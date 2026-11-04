@@ -91,6 +91,7 @@ fn offer_label(k: ProposalKind) -> &'static str {
         ProposalKind::OpenTaskView => "打开任务视图",
         ProposalKind::OfferAgentTask => "交给 Agent 检查",
         ProposalKind::RequestContextAccess => "请你选择并批准要给我看的内容",
+        ProposalKind::WatchTask => "盯着这个任务，结束时告诉你",
     }
 }
 
@@ -123,13 +124,17 @@ pub fn render(c: &Committed) -> String {
         out.push_str(o.summary.trim());
     }
     for m in &c.memory_candidates {
-        out.push_str("\n\n待审阅的记忆建议（尚未保存）：");
-        out.push_str(match m.scope {
+        out.push_str(if m.supersedes.is_some() {
+            "\n\n待审阅的记忆更正（尚未保存）："
+        } else {
+            "\n\n待审阅的记忆建议（尚未保存）："
+        });
+        out.push_str(match m.candidate.scope {
             MemoryScopeHint::Task => "[任务] ",
             MemoryScopeHint::Project => "[项目] ",
             MemoryScopeHint::Global => "[全局] ",
         });
-        out.push_str(m.content.trim());
+        out.push_str(m.candidate.content.trim());
     }
     if !c.evidence_refs.is_empty() {
         out.push_str("\n依据：");
@@ -141,7 +146,21 @@ pub fn render(c: &Committed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use companion_cognition::decision::{MemoryCandidate, Proposal};
+    use companion_cognition::decision::{MemoryCandidate, MemoryKindHint, Proposal};
+    use companion_cognition::validate::CommittedCandidate;
+
+    fn candidate(scope: MemoryScopeHint, content: &str) -> CommittedCandidate {
+        CommittedCandidate {
+            candidate: MemoryCandidate {
+                scope,
+                kind: MemoryKindHint::ProjectKnowledge,
+                content: content.into(),
+                evidence_refs: vec![],
+                supersedes: None,
+            },
+            supersedes: None,
+        }
+    }
 
     fn committed() -> Committed {
         Committed {
@@ -158,11 +177,10 @@ mod tests {
                 target_ref: "task:b".into(),
                 summary: "检查失败原因".into(),
             }),
-            memory_candidates: vec![MemoryCandidate {
-                scope: MemoryScopeHint::Project,
-                content: "此项目构建入口是 make verify".into(),
-                evidence_refs: vec![],
-            }],
+            memory_candidates: vec![candidate(
+                MemoryScopeHint::Project,
+                "此项目构建入口是 make verify",
+            )],
             for_previous_context: false,
         }
     }
@@ -189,14 +207,11 @@ mod tests {
         c.utterance = "长".repeat(MAX_UTTERANCE / 3);
         c.explanation = "x".repeat(MAX_EXPLANATION);
         c.offer.as_mut().unwrap().summary = "y".repeat(MAX_SUMMARY);
-        c.memory_candidates = vec![
-            MemoryCandidate {
-                scope: MemoryScopeHint::Global,
-                content: "z".repeat(MAX_MEMORY_CONTENT),
-                evidence_refs: vec![],
-            };
-            MAX_MEMORY_CANDIDATES
-        ];
+        c.memory_candidates =
+            vec![
+                candidate(MemoryScopeHint::Global, &"z".repeat(MAX_MEMORY_CONTENT));
+                MAX_MEMORY_CANDIDATES
+            ];
         c.evidence_refs = (0..MAX_EVIDENCE_REFS)
             .map(|_| "e".repeat(MAX_REF))
             .collect();

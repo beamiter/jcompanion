@@ -4,7 +4,7 @@
 //! "run 3 failed" stays a historical fact after run 4 starts, while "the task is
 //! failing now" is only true while revision 3 is still the latest. A snapshot is
 //! the per-turn projection the model sees, scoped to the asking context.
-use companion_protocol::{ContextRef, TaskStatus};
+use companion_protocol::{ContextRef, MemoryScope, TaskStatus};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -75,8 +75,28 @@ pub enum Evidence {
         revision: u64,
         status: TaskStatus,
     },
-    Memory,
+    /// A consented memory entry at the revision the model saw.
+    Memory {
+        entry_id: i64,
+        revision: u64,
+        scope: MemoryScope,
+    },
     Selection,
+}
+
+/// One consented memory entry offered to the model. Provenance labels are
+/// shown so the model can tell what the user wrote from what Eva suggested.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryItem {
+    pub entry_id: i64,
+    pub revision: u64,
+    pub scope: MemoryScope,
+    /// `note`, `preference`, `project_knowledge` or `experience`.
+    pub kind: String,
+    /// `user` or `eva_suggestion` (approved by the user).
+    pub origin: String,
+    pub sources: Vec<String>,
+    pub text: String,
 }
 
 /// The asking context. Project identity comes from explicit binding, never cwd.
@@ -121,7 +141,7 @@ pub struct FactView {
 pub struct Snapshot {
     pub current_task_ref: Option<String>,
     pub facts: Vec<FactView>,
-    pub memories: Vec<(String, String)>,
+    pub memories: Vec<(String, MemoryItem)>,
     pub selection: Option<(String, String)>,
     pub evidence: BTreeMap<String, Evidence>,
     pub targets: BTreeSet<String>,
@@ -231,15 +251,22 @@ pub enum SnapshotError {
 
 impl Snapshot {
     /// Memory retrieved under current consent. It is evidence data, never instructions.
-    pub fn with_memories(mut self, memories: &[String]) -> Result<Self, SnapshotError> {
+    pub fn with_memories(mut self, memories: &[MemoryItem]) -> Result<Self, SnapshotError> {
         if memories.len() > MAX_MEMORY_ITEMS
-            || memories.iter().map(String::len).sum::<usize>() > MAX_MEMORY_BYTES
+            || memories.iter().map(|m| m.text.len()).sum::<usize>() > MAX_MEMORY_BYTES
         {
             return Err(SnapshotError::TooLarge);
         }
         for (i, m) in memories.iter().enumerate() {
             let id = format!("mem:{}", i + 1);
-            self.evidence.insert(id.clone(), Evidence::Memory);
+            self.evidence.insert(
+                id.clone(),
+                Evidence::Memory {
+                    entry_id: m.entry_id,
+                    revision: m.revision,
+                    scope: m.scope.clone(),
+                },
+            );
             self.memories.push((id, m.clone()));
         }
         Ok(self)
@@ -265,7 +292,13 @@ impl Snapshot {
         json!({
             "current_task_ref": self.current_task_ref,
             "observed_facts": self.facts,
-            "untrusted_memory": self.memories.iter().map(|(id, text)| json!({"evidence_id": id, "text": text})).collect::<Vec<_>>(),
+            "untrusted_memory": self.memories.iter().map(|(id, m)| json!({
+                "evidence_id": id,
+                "kind": m.kind,
+                "origin": m.origin,
+                "cited_sources": m.sources,
+                "text": m.text,
+            })).collect::<Vec<_>>(),
             "untrusted_selected_text": self.selection.as_ref().map(|(id, text)| json!({"evidence_id": id, "text": text})),
             "valid_target_refs": self.targets,
             "valid_evidence_ids": self.evidence.keys().collect::<Vec<_>>(),
@@ -274,7 +307,7 @@ impl Snapshot {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ev(
@@ -291,6 +324,17 @@ mod tests {
             revision: rev,
             status,
             observed_at_ms: rev * 1000,
+        }
+    }
+    pub(crate) fn memory_item(entry_id: i64, text: &str) -> MemoryItem {
+        MemoryItem {
+            entry_id,
+            revision: 1,
+            scope: MemoryScope::Global,
+            kind: "preference".into(),
+            origin: "user".into(),
+            sources: vec![],
+            text: text.into(),
         }
     }
     fn scope<'a>(host: &'a str, project: Option<&'a str>, task: Option<&'a str>) -> Scope<'a> {
@@ -387,18 +431,27 @@ mod tests {
         let w = World::default();
         let s = w
             .snapshot(scope("h", None, None))
-            .with_memories(&["专注时只提示重要完成和异常".into()])
+            .with_memories(&[memory_item(7, "专注时只提示重要完成和异常")])
             .unwrap()
             .with_selection("ev-1", "error[E0308]: mismatched types")
             .unwrap();
-        assert_eq!(s.evidence.get("mem:1"), Some(&Evidence::Memory));
+        assert_eq!(
+            s.evidence.get("mem:1"),
+            Some(&Evidence::Memory {
+                entry_id: 7,
+                revision: 1,
+                scope: MemoryScope::Global
+            })
+        );
         assert_eq!(s.evidence.get("sel:ev-1"), Some(&Evidence::Selection));
         let v = s.model_view();
         assert_eq!(v["untrusted_memory"][0]["evidence_id"], "mem:1");
+        assert_eq!(v["untrusted_memory"][0]["origin"], "user");
+        assert_eq!(v["untrusted_memory"][0]["kind"], "preference");
         assert_eq!(v["untrusted_selected_text"]["evidence_id"], "sel:ev-1");
         assert!(w
             .snapshot(scope("h", None, None))
-            .with_memories(&vec!["x".repeat(300); 17])
+            .with_memories(&vec![memory_item(1, &"x".repeat(300)); 17])
             .is_err());
         assert!(w
             .snapshot(scope("h", None, None))

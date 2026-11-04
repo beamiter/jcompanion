@@ -45,3 +45,6 @@ jobs:
         # Debug-only simulated provider: grounding, forged/unsupported claims, context switch, cancel, faults, budget,
         # and proactive notices (opt-in, scope, negotiation, own slot, silence, lock withdrawal).
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/cognition_contracts.py --binary target/debug/jcompaniond --report target/cognition-contracts.json
+      - name: Goals and evidenced memory IPC contracts
+        # Durable goals across restart and terminals, approval-only proposals, corrections, decline/stale, cancel, lock.
+        run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/goal_memory_contracts.py --binary target/debug/jcompaniond --report target/goal-memory-contracts.json

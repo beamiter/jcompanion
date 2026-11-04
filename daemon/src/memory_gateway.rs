@@ -252,6 +252,120 @@ impl Gateway {
         }
         Ok(out)
     }
+    /// Model retrieval for decision v2 snapshots: the same consent rules as
+    /// `retrieve`, with each entry's id, revision and provenance so a cited
+    /// memory can be corrected with a revision check.
+    pub fn retrieve_items(
+        &self,
+        context: &ContextRef,
+        scopes: &[MemoryScope],
+        now: u64,
+    ) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
+        if scopes.is_empty() {
+            return Ok(vec![]);
+        }
+        let s = self.store.as_ref().ok_or("memory_unavailable")?;
+        let mut out = vec![];
+        let mut bytes = 0;
+        for scope in scopes {
+            if !allowed(scope, context) {
+                return Err("memory_scope_denied".into());
+            }
+            for (entry, prov) in s
+                .retrieve_evidenced(&convert(scope)?, now, 4)
+                .map_err(error)?
+            {
+                let text = format!("{}: {}", entry.key, entry.value);
+                bytes += text.len();
+                if bytes > 4096 {
+                    return Err("memory_context_budget_narrow_scope".into());
+                }
+                out.push(companion_cognition::world::MemoryItem {
+                    entry_id: entry.id,
+                    revision: entry.revision,
+                    scope: scope.clone(),
+                    kind: serde_json::to_value(prov.kind)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    origin: serde_json::to_value(prov.origin)
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default(),
+                    sources: prov.source_refs,
+                    text,
+                })
+            }
+        }
+        Ok(out)
+    }
+    /// A memory review for a model candidate, bound to the origin connection and
+    /// its exact context like `MemoryPropose`. A correction (`supersedes`) must
+    /// name an existing entry in the same scope at the revision the model saw.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_candidate(
+        &mut self,
+        peer: u64,
+        context: &ContextRef,
+        scope: &MemoryScope,
+        key: &str,
+        value: &str,
+        source_event_id: &str,
+        supersedes: Option<(i64, u64)>,
+        provenance: memory::Provenance,
+    ) -> Result<(u64, String, String), String> {
+        if !allowed(scope, context) {
+            return Err("memory_scope_denied".into());
+        }
+        let s = self.store.as_mut().ok_or("memory_unavailable")?;
+        let (key, expected_revision) = match supersedes {
+            None => (key.to_owned(), None),
+            Some((id, revision)) => {
+                let old = s.get(id).map_err(error)?.ok_or("memory_entry_missing")?;
+                if convert::<_, MemoryScope>(&old.scope)? != *scope || old.revision != revision {
+                    return Err("memory_conflict".into());
+                }
+                (old.key, Some(revision))
+            }
+        };
+        let change = memory::Change::Put {
+            scope: convert(scope)?,
+            key: key.clone(),
+            value: value.into(),
+            source_event_id: source_event_id.into(),
+            expected_revision,
+            expires_at: None,
+        };
+        let review = s.propose_with(change, provenance).map_err(error)?;
+        self.reviews.insert((peer, review.id), context.clone());
+        Ok((review.id, review.digest, key))
+    }
+    /// Commit a candidate review the user approved through its proposal.
+    pub fn approve_candidate(
+        &mut self,
+        peer: u64,
+        context: &ContextRef,
+        review_id: u64,
+        digest: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        if self.reviews.get(&(peer, review_id)) != Some(context) {
+            return Err("memory_review_not_owned".into());
+        }
+        let s = self.store.as_mut().ok_or("memory_unavailable")?;
+        let approved = s.approve(review_id, digest).map_err(error)?;
+        self.reviews.remove(&(peer, review_id));
+        s.commit(approved, now).map_err(error)?;
+        self.reviews.clear();
+        Ok(())
+    }
+    pub fn cancel_candidate(&mut self, peer: u64, review_id: u64) {
+        if self.reviews.remove(&(peer, review_id)).is_some() {
+            if let Some(s) = &mut self.store {
+                s.cancel(review_id);
+            }
+        }
+    }
     pub fn voice_global(&self, now: u64) -> Result<Vec<MemoryEntry>, String> {
         let s = self.store.as_ref().ok_or("memory_unavailable")?;
         let entries = s

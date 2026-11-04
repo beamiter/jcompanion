@@ -8,6 +8,7 @@
 pub mod behavior;
 pub mod budget;
 pub mod decision;
+pub mod goals;
 pub mod operation;
 pub mod trigger;
 pub mod validate;

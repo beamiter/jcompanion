@@ -101,13 +101,17 @@ pub enum ProposalKind {
     OpenTaskView,
     OfferAgentTask,
     RequestContextAccess,
+    /// Watch this task and tell the user when it finishes. Becomes a goal only
+    /// after the user approves the exact proposal.
+    WatchTask,
 }
 impl ProposalKind {
-    pub const ALL: [ProposalKind; 4] = [
+    pub const ALL: [ProposalKind; 5] = [
         ProposalKind::GetTaskStatus,
         ProposalKind::OpenTaskView,
         ProposalKind::OfferAgentTask,
         ProposalKind::RequestContextAccess,
+        ProposalKind::WatchTask,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -115,6 +119,7 @@ impl ProposalKind {
             ProposalKind::OpenTaskView => "open_task_view",
             ProposalKind::OfferAgentTask => "offer_agent_task",
             ProposalKind::RequestContextAccess => "request_context_access",
+            ProposalKind::WatchTask => "watch_task",
         }
     }
 }
@@ -135,12 +140,26 @@ pub enum MemoryScopeHint {
     Global,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKindHint {
+    Note,
+    Preference,
+    ProjectKnowledge,
+    Experience,
+}
+
+/// A suggested memory. It is not saved: the user must approve the exact text.
+/// `supersedes` names a `mem:<n>` evidence id from this turn when the user is
+/// correcting that entry; the correction then replaces it, with a revision check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryCandidate {
     pub scope: MemoryScopeHint,
+    pub kind: MemoryKindHint,
     pub content: String,
     pub evidence_refs: Vec<String>,
+    pub supersedes: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +194,7 @@ const TOP: [&str; 8] = [
     "explanation",
 ];
 const PROPOSAL: [&str; 3] = ["kind", "target_ref", "summary"];
-const CANDIDATE: [&str; 3] = ["scope", "content", "evidence_refs"];
+const CANDIDATE: [&str; 5] = ["scope", "kind", "content", "evidence_refs", "supersedes"];
 
 fn names<T: Copy>(all: &[T], f: fn(T) -> &'static str) -> Vec<Value> {
     all.iter().map(|v| Value::from(f(*v))).collect()
@@ -216,8 +235,10 @@ pub fn schema() -> Value {
                 "required": CANDIDATE,
                 "properties": {
                     "scope": {"type": "string", "enum": ["task", "project", "global"]},
+                    "kind": {"type": "string", "enum": ["note", "preference", "project_knowledge", "experience"]},
                     "content": {"type": "string"},
-                    "evidence_refs": {"type": "array", "items": {"type": "string"}}
+                    "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                    "supersedes": {"type": ["string", "null"]}
                 }
             }},
             "explanation": {"type": "string"}
@@ -311,7 +332,12 @@ impl DecisionProposal {
             if c.content.len() > MAX_MEMORY_CONTENT {
                 return Err(TooLarge);
             }
-            if c.content.trim().is_empty() || !displayable(&c.content) || !refs_ok(&c.evidence_refs)
+            if c.content.trim().is_empty()
+                || !displayable(&c.content)
+                || !refs_ok(&c.evidence_refs)
+                || c.supersedes
+                    .as_deref()
+                    .is_some_and(|r| !r.starts_with("mem:") || !valid_ref(r))
             {
                 return Err(Malformed);
             }
@@ -440,8 +466,7 @@ mod tests {
         v["proposal"]["authorized"] = json!(true);
         assert_eq!(parse(&text(&v)), Err(ContractError::Malformed));
         let mut v = base();
-        v["memory_candidates"] =
-            json!([{"scope":"task","content":"x","evidence_refs":[],"saved":true}]);
+        v["memory_candidates"] = json!([{"scope":"task","kind":"note","content":"x","evidence_refs":[],"supersedes":null,"saved":true}]);
         assert_eq!(parse(&text(&v)), Err(ContractError::Malformed));
         let mut v = base();
         v["gesture"] = json!("follow_focus");
@@ -468,7 +493,7 @@ mod tests {
         v["attention_ref"] = Value::Null;
         let d = parse(&text(&v)).unwrap();
         assert_eq!(d.mode, Mode::Silence);
-        v["memory_candidates"] = json!([{"scope":"task","content":"x","evidence_refs":[]}]);
+        v["memory_candidates"] = json!([{"scope":"task","kind":"note","content":"x","evidence_refs":[],"supersedes":null}]);
         assert_eq!(parse(&text(&v)), Err(ContractError::Inconsistent));
     }
 
@@ -513,9 +538,9 @@ mod tests {
         assert_eq!(parse(&text(&v)), Err(ContractError::Malformed));
         let mut v = base();
         v["memory_candidates"] = json!([
-            {"scope":"task","content":"a","evidence_refs":[]},
-            {"scope":"task","content":"b","evidence_refs":[]},
-            {"scope":"task","content":"c","evidence_refs":[]}
+            {"scope":"task","kind":"note","content":"a","evidence_refs":[],"supersedes":null},
+            {"scope":"task","kind":"note","content":"b","evidence_refs":[],"supersedes":null},
+            {"scope":"task","kind":"note","content":"c","evidence_refs":[],"supersedes":null}
         ]);
         assert_eq!(parse(&text(&v)), Err(ContractError::TooLarge));
         let mut v = base();

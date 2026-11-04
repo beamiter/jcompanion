@@ -9,7 +9,7 @@ use crate::decision::{
     DecisionProposal, Gesture, MemoryCandidate, MemoryScopeHint, Mode, Proposal,
 };
 use crate::world::{task_ref, Evidence, Snapshot, World};
-use companion_protocol::{ContextRef, TaskStatus};
+use companion_protocol::{ContextRef, MemoryScope, TaskStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Written by the daemon when the request is built; never by the model.
@@ -97,6 +97,20 @@ impl Reject {
     }
 }
 
+/// The exact entry a correction replaces, at the revision the model saw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryTarget {
+    pub entry_id: i64,
+    pub revision: u64,
+    pub scope: MemoryScope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedCandidate {
+    pub candidate: MemoryCandidate,
+    pub supersedes: Option<MemoryTarget>,
+}
+
 /// What may now happen locally. `offer` is review-only and `memory_candidates`
 /// are not saved: both still need the user's explicit, existing review flow.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +124,7 @@ pub struct Committed {
     pub attention_ref: Option<String>,
     pub behavior: Option<Plan>,
     pub offer: Option<Proposal>,
-    pub memory_candidates: Vec<MemoryCandidate>,
+    pub memory_candidates: Vec<CommittedCandidate>,
     /// The origin pane moved on: text returns to its original card only and no
     /// body behaviour is applied to the new context.
     pub for_previous_context: bool,
@@ -150,6 +164,7 @@ pub fn commit(
             return Err(Reject::InvalidTarget);
         }
     }
+    let mut candidates = Vec::with_capacity(d.memory_candidates.len());
     for c in &d.memory_candidates {
         let allowed = match c.scope {
             MemoryScopeHint::Task => env.context.task_id.is_some(),
@@ -159,6 +174,38 @@ pub fn commit(
         if !allowed {
             return Err(Reject::ScopeNotAllowed);
         }
+        // A correction must cite a memory entry from this turn, in the same scope.
+        let supersedes = match c.supersedes.as_deref() {
+            None => None,
+            Some(r) => match env.evidence.get(r) {
+                Some(Evidence::Memory {
+                    entry_id,
+                    revision,
+                    scope,
+                }) => {
+                    let same = matches!(
+                        (c.scope, scope),
+                        (MemoryScopeHint::Task, MemoryScope::Task(_))
+                            | (MemoryScopeHint::Project, MemoryScope::Project(_))
+                            | (MemoryScopeHint::Global, MemoryScope::Global)
+                    );
+                    if !same {
+                        return Err(Reject::ScopeNotAllowed);
+                    }
+                    Some(MemoryTarget {
+                        entry_id: *entry_id,
+                        revision: *revision,
+                        scope: scope.clone(),
+                    })
+                }
+                Some(_) => return Err(Reject::InvalidTarget),
+                None => return Err(Reject::ForgedEvidence),
+            },
+        };
+        candidates.push(CommittedCandidate {
+            candidate: c.clone(),
+            supersedes,
+        });
     }
     let wanted = match d.gesture {
         Some(Gesture::CelebrateBriefly) => Some(TaskStatus::Succeeded),
@@ -205,7 +252,7 @@ pub fn commit(
         attention_ref: d.attention_ref.clone(),
         behavior,
         offer: d.proposal.clone(),
-        memory_candidates: d.memory_candidates.clone(),
+        memory_candidates: candidates,
         for_previous_context,
     })
 }
@@ -243,7 +290,7 @@ mod tests {
         let c = context();
         let snap = w
             .snapshot(Scope::of(&c))
-            .with_memories(&["prefer short".into()])
+            .with_memories(&[crate::world::tests::memory_item(7, "prefer short")])
             .unwrap();
         RuntimeEnvelope::new(
             EnvelopeHeader {
@@ -314,7 +361,7 @@ mod tests {
             Err(Reject::ForgedEvidence)
         );
         let mut v = guard();
-        v["memory_candidates"] = json!([{"scope":"task","content":"x","evidence_refs":["mem:9"]}]);
+        v["memory_candidates"] = json!([{"scope":"task","kind":"note","content":"x","evidence_refs":["mem:9"],"supersedes":null}]);
         assert_eq!(
             commit(&env, &decision(v), &view(&w, &c)),
             Err(Reject::ForgedEvidence)
@@ -446,6 +493,38 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_must_cite_a_memory_entry_in_the_same_scope() {
+        let w = world(TaskStatus::Failed);
+        let env = envelope(&w);
+        let c = context();
+        let candidate = |scope: &str, supersedes: &str| {
+            let mut v = guard();
+            v["gesture"] = Value::Null;
+            v["memory_candidates"] = json!([{"scope": scope, "kind": "preference",
+                "content": "完成再说", "evidence_refs": ["mem:1"], "supersedes": supersedes}]);
+            decision(v)
+        };
+        // mem:1 is a global entry (id 7, revision 1) in this envelope.
+        let got = commit(&env, &candidate("global", "mem:1"), &view(&w, &c)).unwrap();
+        assert_eq!(
+            got.memory_candidates[0].supersedes,
+            Some(MemoryTarget {
+                entry_id: 7,
+                revision: 1,
+                scope: MemoryScope::Global
+            })
+        );
+        assert_eq!(
+            commit(&env, &candidate("task", "mem:1"), &view(&w, &c)),
+            Err(Reject::ScopeNotAllowed)
+        );
+        assert_eq!(
+            commit(&env, &candidate("global", "mem:2"), &view(&w, &c)),
+            Err(Reject::ForgedEvidence)
+        );
+    }
+
+    #[test]
     fn memory_candidate_scope_must_exist_in_this_context() {
         let w = world(TaskStatus::Failed);
         let mut env = envelope(&w);
@@ -453,7 +532,7 @@ mod tests {
         let c = env.context.clone();
         let mut v = guard();
         v["gesture"] = Value::Null;
-        v["memory_candidates"] = json!([{"scope":"task","content":"x","evidence_refs":["mem:1"]}]);
+        v["memory_candidates"] = json!([{"scope":"task","kind":"note","content":"x","evidence_refs":["mem:1"],"supersedes":null}]);
         assert_eq!(
             commit(&env, &decision(v.clone()), &view(&w, &c)),
             Err(Reject::ScopeNotAllowed)

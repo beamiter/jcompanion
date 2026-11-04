@@ -3,6 +3,7 @@ mod cognition_turns;
 mod dialogue;
 mod dialogue_events;
 mod dialogue_store;
+mod goal_store;
 mod host_admission;
 mod memory_gateway;
 mod providers;
@@ -14,7 +15,8 @@ mod voice_text;
 use companion_client::Framed;
 use companion_cognition::{
     budget::Lane,
-    decision::Mode,
+    decision::{MemoryKindHint, MemoryScopeHint, Mode, ProposalKind},
+    goals::{self, Goal, GoalBook, NewGoal},
     trigger::{Conditions, Limiter, Proactivity, Trigger, Wake},
     validate::{self, RuntimeView},
     world::{task_evidence_id, task_ref, Observed, Scope, TaskEvent, World},
@@ -59,6 +61,8 @@ struct Peer {
     voice_text_host: bool,
     /// Host negotiated `CognitionNoticeV1`; only such hosts receive notices.
     notices: bool,
+    /// Host negotiated `CognitionProposalV1`: proposals, goals, watch requests.
+    proposals: bool,
     /// Eva negotiated dialogue version 3 (request-bound voice text).
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
@@ -266,6 +270,14 @@ fn run() -> io::Result<()> {
     let mut delivered = HashMap::<String, Delivered>::new();
     let mut background_seq = 0u64;
     let mut notice_seq = 0u64;
+    // User-approved goals survive restarts; proposals are session-only.
+    let mut goals = goal_store::Store::open(&dir);
+    if goals.book().is_none() {
+        eprintln!("EVA goals unavailable; watching tasks is disabled");
+    }
+    let mut goals_dirty = true;
+    let mut proposals = HashMap::<String, PendingProposal>::new();
+    let mut proposal_seq = 0u64;
     let mut history_failure_reported = provider.ledger.journal_failed();
     let mut turn_owners = HashMap::<String, (u64, ContextRef)>::new();
     let mut history_withheld = false;
@@ -288,6 +300,11 @@ fn run() -> io::Result<()> {
             }
             delivered.clear();
             wakes.clear();
+            for (_, pp) in proposals.drain() {
+                if let ProposalAction::Remember { review_id, .. } = pp.action {
+                    memories.cancel_candidate(pp.peer, review_id);
+                }
+            }
         }
         history_withheld = withheld;
         // Eva may hold recent spoken text only while memory accepts writes
@@ -344,6 +361,7 @@ fn run() -> io::Result<()> {
                             history: false,
                             voice_text_host: false,
                             notices: false,
+                            proposals: false,
                             voice_text: false,
                             voice_retention: None,
                             io: Framed::new(s)?,
@@ -535,6 +553,7 @@ fn run() -> io::Result<()> {
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
                                 p.notices = features.contains(&HostFeature::CognitionNoticeV1);
+                                p.proposals = features.contains(&HostFeature::CognitionProposalV1);
                                 let nonce = random_id()?;
                                 p.admission.negotiate(nonce.clone());
                                 p.queue(&Reply::HostAccepted {
@@ -1000,6 +1019,15 @@ fn run() -> io::Result<()> {
                                         .as_ref()
                                         .map(|t| vec![MemoryScope::Task(t.clone())])
                                         .unwrap_or_default();
+                                    if p.proposals {
+                                        p.queue(&Reply::Goals {
+                                            context: context.clone(),
+                                            goals: goals
+                                                .book()
+                                                .map(|b| goal_views(b, &context))
+                                                .unwrap_or_default(),
+                                        })?;
+                                    }
                                     p.context = Some(context);
                                     p.last_activity = now;
                                     if state
@@ -1317,9 +1345,16 @@ fn run() -> io::Result<()> {
                                                 // verified facts, consented memory and
                                                 // the reviewed selection; the envelope
                                                 // is fixed before the request leaves.
+                                                let items = memories
+                                                    .retrieve_items(
+                                                        &context,
+                                                        &p.memory_scopes,
+                                                        unix_millis(),
+                                                    )
+                                                    .unwrap_or_default();
                                                 let snapshot = world
                                                     .snapshot(Scope::of(&context))
-                                                    .with_memories(&memory)
+                                                    .with_memories(&items)
                                                     .and_then(|s| match &turn.approved_selection {
                                                         Some(sel) => s.with_selection(
                                                             &sel.source_event_id,
@@ -1869,6 +1904,14 @@ fn run() -> io::Result<()> {
                                             observed_at_ms: unix_millis(),
                                         };
                                         let observed = world.observe(event.clone());
+                                        let fulfilled = if observed == Observed::New {
+                                            goals.update(|b| b.observe(&event)).unwrap_or_default()
+                                        } else {
+                                            vec![]
+                                        };
+                                        if !fulfilled.is_empty() {
+                                            goals_dirty = true;
+                                        }
                                         let trigger = match status {
                                             TaskStatus::Failed => Some(Trigger::TaskFailed),
                                             TaskStatus::NeedsReview => {
@@ -1877,8 +1920,10 @@ fn run() -> io::Result<()> {
                                             TaskStatus::Succeeded => Some(Trigger::TaskSucceeded),
                                             TaskStatus::Running | TaskStatus::Unknown => None,
                                         };
+                                        // A fulfilled goal already tells the user locally.
                                         if let Some(trigger) = trigger.filter(|_| {
                                             observed == Observed::New
+                                                && fulfilled.is_empty()
                                                 && provider.proactivity() != Proactivity::Quiet
                                         }) {
                                             if wakes.len() >= 8 {
@@ -1910,6 +1955,196 @@ fn run() -> io::Result<()> {
                                         }
                                     }
                                     Ok(false) => {}
+                                }
+                                None
+                            }
+                            Request::CognitionProposalApprove {
+                                proposal_id,
+                                context,
+                                digest,
+                            } => {
+                                let status = if !p.proposals {
+                                    "proposal_not_negotiated".to_owned()
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    "desktop_locked_or_unknown".to_owned()
+                                } else if !proposals.get(&proposal_id).is_some_and(|pp| {
+                                    pp.peer == id
+                                        && pp.context == context
+                                        && pp.digest == digest
+                                        && p.context.as_ref() == Some(&context)
+                                }) {
+                                    "proposal_stale".to_owned()
+                                } else {
+                                    let pp = proposals.remove(&proposal_id).expect("checked");
+                                    match pp.action {
+                                        ProposalAction::Watch {
+                                            task_id,
+                                            project_id,
+                                            notify_on,
+                                            ttl_ms,
+                                            decision_id,
+                                        } => {
+                                            let baseline = goals::baseline_for(
+                                                world
+                                                    .latest(&task_id)
+                                                    .map(|e| (e.revision, e.status)),
+                                            );
+                                            match goals.create(NewGoal {
+                                                task_id: &task_id,
+                                                project_id: project_id.as_deref(),
+                                                baseline_revision: baseline,
+                                                notify_on,
+                                                now_ms: unix_millis(),
+                                                ttl_ms,
+                                                origin: goals::Origin::ApprovedSuggestion {
+                                                    decision_id,
+                                                },
+                                            }) {
+                                                Ok(_) => {
+                                                    goals_dirty = true;
+                                                    "goal_active".to_owned()
+                                                }
+                                                Err(e) => e,
+                                            }
+                                        }
+                                        ProposalAction::Remember {
+                                            review_id,
+                                            store_digest,
+                                        } => match memories.approve_candidate(
+                                            id,
+                                            &context,
+                                            review_id,
+                                            &store_digest,
+                                            unix_millis(),
+                                        ) {
+                                            Ok(()) => "remembered".to_owned(),
+                                            Err(e) => e,
+                                        },
+                                    }
+                                };
+                                p.queue(&Reply::CognitionProposalResult {
+                                    proposal_id: Some(proposal_id),
+                                    status,
+                                })?;
+                                None
+                            }
+                            Request::CognitionProposalDecline { proposal_id } => {
+                                let status = if !p.proposals {
+                                    "proposal_not_negotiated"
+                                } else if let Some(pp) = proposals
+                                    .get(&proposal_id)
+                                    .is_some_and(|pp| pp.peer == id)
+                                    .then(|| proposals.remove(&proposal_id))
+                                    .flatten()
+                                {
+                                    if let ProposalAction::Remember { review_id, .. } = pp.action {
+                                        memories.cancel_candidate(id, review_id);
+                                    }
+                                    "declined"
+                                } else {
+                                    "proposal_stale"
+                                };
+                                p.queue(&Reply::CognitionProposalResult {
+                                    proposal_id: Some(proposal_id),
+                                    status: status.into(),
+                                })?;
+                                None
+                            }
+                            Request::WatchTask { context } => {
+                                let status = if !p.proposals {
+                                    "proposal_not_negotiated".to_owned()
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    "desktop_locked_or_unknown".to_owned()
+                                } else if p.context.as_ref() != Some(&context) {
+                                    "stale_context".to_owned()
+                                } else if let Some(task_id) = context.task_id.as_deref() {
+                                    match task_authority
+                                        .bind(&h, task_id, context.project_id.as_deref())
+                                        .and_then(|_| task_authority.project_for(&h, task_id))
+                                    {
+                                        Err(reason) => reason,
+                                        Ok(project) => {
+                                            let baseline = goals::baseline_for(
+                                                world
+                                                    .latest(task_id)
+                                                    .map(|e| (e.revision, e.status)),
+                                            );
+                                            match goals.create(NewGoal {
+                                                task_id,
+                                                project_id: project.as_deref(),
+                                                baseline_revision: baseline,
+                                                notify_on: goals::default_notify_on(),
+                                                now_ms: unix_millis(),
+                                                ttl_ms: goals::DEFAULT_TTL_MS,
+                                                origin: goals::Origin::Explicit,
+                                            }) {
+                                                Ok(_) => {
+                                                    goals_dirty = true;
+                                                    "goal_active".to_owned()
+                                                }
+                                                Err(e) => e,
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    "no_current_task".to_owned()
+                                };
+                                p.queue(&Reply::CognitionProposalResult {
+                                    proposal_id: None,
+                                    status,
+                                })?;
+                                None
+                            }
+                            Request::GoalCancel { goal_id } => {
+                                let visible = p.context.as_ref().is_some_and(|c| {
+                                    goals
+                                        .book()
+                                        .and_then(|b| b.get(&goal_id))
+                                        .is_some_and(|g| goal_visible(g, c))
+                                });
+                                let status = if !p.proposals {
+                                    "proposal_not_negotiated".to_owned()
+                                } else if !visible {
+                                    "goal_not_visible".to_owned()
+                                } else {
+                                    match goals.update(|b| b.cancel(&goal_id)) {
+                                        Ok(true) => {
+                                            goals_dirty = true;
+                                            "goal_cancelled".to_owned()
+                                        }
+                                        Ok(false) => "goal_not_active".to_owned(),
+                                        Err(e) => e.to_owned(),
+                                    }
+                                };
+                                p.queue(&Reply::CognitionProposalResult {
+                                    proposal_id: None,
+                                    status,
+                                })?;
+                                None
+                            }
+                            Request::GoalList { context } => {
+                                if !p.proposals || p.context.as_ref() != Some(&context) {
+                                    p.queue(&Reply::CognitionProposalResult {
+                                        proposal_id: None,
+                                        status: if p.proposals {
+                                            "stale_context"
+                                        } else {
+                                            "proposal_not_negotiated"
+                                        }
+                                        .into(),
+                                    })?;
+                                } else {
+                                    p.queue(&Reply::Goals {
+                                        goals: goals
+                                            .book()
+                                            .map(|b| goal_views(b, &context))
+                                            .unwrap_or_default(),
+                                        context,
+                                    })?;
                                 }
                                 None
                             }
@@ -2102,6 +2337,7 @@ fn run() -> io::Result<()> {
         }
         for id in dead {
             if let Some(p) = peers.remove(&id) {
+                proposals.retain(|_, pp| pp.peer != id);
                 memories.invalidate(id);
                 task_authority.invalidate(id);
                 if p.desktop.is_some() {
@@ -2236,6 +2472,24 @@ fn run() -> io::Result<()> {
                                     if let Some(plan) = &c.behavior {
                                         scheduler.direct(plan.directed.clone());
                                     }
+                                    if p.proposals && !c.for_previous_context {
+                                        for proposal in decision_proposals(
+                                            *owner,
+                                            original,
+                                            &c,
+                                            &world,
+                                            &mut memories,
+                                            &mut proposal_seq,
+                                        ) {
+                                            if proposals.len() >= 32 {
+                                                break;
+                                            }
+                                            p.queue(&Reply::CognitionProposal {
+                                                proposal: proposal.0,
+                                            })?;
+                                            proposals.insert(proposal.1, proposal.2);
+                                        }
+                                    }
                                     (
                                         if c.for_previous_context {
                                             "generated_for_previous_context".to_owned()
@@ -2315,6 +2569,64 @@ fn run() -> io::Result<()> {
                 }
             }
         }
+        // Goals: expire, push changes to hosts that can show them, and deliver
+        // fulfilment notices to the body's host (the user asked to be told,
+        // whatever project that host is in now). Nothing here calls a model.
+        if now.saturating_sub(last_tick) >= 100 {
+            if let Ok(expired) = goals.update(|b| b.expire(unix_millis())) {
+                goals_dirty |= !expired.is_empty();
+            }
+        }
+        let desktop_usable = !(state.locked || (state.desktop_observed && !state.desktop_known));
+        if desktop_usable {
+            let waiting: Vec<Goal> = goals
+                .book()
+                .map(|b| b.undelivered().cloned().collect())
+                .unwrap_or_default();
+            if !waiting.is_empty() {
+                let body = state.possible_body.as_ref().map(|t| t.host_id.clone());
+                if let Some((peer_id, p)) = peers.iter_mut().find(|(_, p)| {
+                    p.notices
+                        && p.context.is_some()
+                        && p.host.as_ref().map(|h| &h.id) == body.as_ref()
+                }) {
+                    for g in waiting {
+                        let Some(notice) = goal_notice(&g, p.context.as_ref().expect("checked"))
+                        else {
+                            continue;
+                        };
+                        if goals.update(|b| b.mark_delivered(&g.goal_id)) == Ok(true) {
+                            if delivered.len() >= 64 {
+                                delivered.clear();
+                            }
+                            delivered.insert(
+                                notice.notice_id.clone(),
+                                Delivered {
+                                    peer: *peer_id,
+                                    cause: format!("goal:{}", g.goal_id),
+                                    displayed: false,
+                                },
+                            );
+                            p.queue(&Reply::CognitionNotice { notice })?;
+                        }
+                    }
+                }
+            }
+        }
+        if goals_dirty {
+            goals_dirty = false;
+            for p in peers.values_mut().filter(|p| p.proposals) {
+                if let Some(context) = p.context.clone() {
+                    p.queue(&Reply::Goals {
+                        goals: goals
+                            .book()
+                            .map(|b| goal_views(b, &context))
+                            .unwrap_or_default(),
+                        context,
+                    })?;
+                }
+            }
+        }
         if !wakes.is_empty() {
             // Hard filters first (trigger::Limiter); the value score only ranks.
             let desktop_usable =
@@ -2363,7 +2675,20 @@ fn run() -> io::Result<()> {
                         keep.push_back(w);
                     }
                     Wake::Cognize { .. } => {
-                        let snapshot = world.snapshot(Scope::of(&context));
+                        // The body host's own consented retrieval scopes only.
+                        let items = body
+                            .map(|(_, p)| p.memory_scopes.clone())
+                            .and_then(|scopes| {
+                                memories
+                                    .retrieve_items(&context, &scopes, unix_millis())
+                                    .ok()
+                            })
+                            .unwrap_or_default();
+                        let Ok(snapshot) =
+                            world.snapshot(Scope::of(&context)).with_memories(&items)
+                        else {
+                            continue;
+                        };
                         let event = companion_openai::EventTrigger {
                             trigger: trigger_name(w.trigger).into(),
                             task_ref: task_ref(&e.task_id),
@@ -2473,6 +2798,230 @@ fn run() -> io::Result<()> {
     }
 }
 
+/// A proposal waiting for the user's exact approval on its origin connection.
+struct PendingProposal {
+    peer: u64,
+    context: ContextRef,
+    digest: String,
+    action: ProposalAction,
+}
+enum ProposalAction {
+    Watch {
+        task_id: String,
+        project_id: Option<String>,
+        notify_on: Vec<TaskStatus>,
+        ttl_ms: u64,
+        decision_id: String,
+    },
+    /// The memory store's own review for the exact entry; approval commits it.
+    Remember {
+        review_id: u64,
+        store_digest: String,
+    },
+}
+fn proposal_digest(id: &str, context: &ContextRef, change: &ProposalChange) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(id, context, change)).unwrap_or_default())
+    )
+}
+/// Proposals from a committed explicit-dialogue decision: a `watch_task` offer
+/// and each memory candidate. Nothing is created or saved until approval.
+fn decision_proposals(
+    peer: u64,
+    context: &ContextRef,
+    c: &validate::Committed,
+    world: &World,
+    memories: &mut memory_gateway::Gateway,
+    seq: &mut u64,
+) -> Vec<(CognitionProposal, String, PendingProposal)> {
+    let mut out = Vec::new();
+    let next_id = |seq: &mut u64| {
+        *seq += 1;
+        format!("prop-{seq}")
+    };
+    if let Some(offer) = c
+        .offer
+        .as_ref()
+        .filter(|o| o.kind == ProposalKind::WatchTask)
+    {
+        if let Some(task_id) = offer.target_ref.strip_prefix("task:") {
+            let project_id = world
+                .latest(task_id)
+                .and_then(|e| e.project_id.clone())
+                .or_else(|| {
+                    (context.task_id.as_deref() == Some(task_id))
+                        .then(|| context.project_id.clone())
+                        .flatten()
+                });
+            let notify_on = goals::default_notify_on();
+            let change = ProposalChange::WatchTask {
+                task_ref: offer.target_ref.clone(),
+                notify_on: notify_on.clone(),
+                expires_at_ms: unix_millis().saturating_add(goals::DEFAULT_TTL_MS),
+            };
+            let id = next_id(seq);
+            let proposal = CognitionProposal {
+                digest: proposal_digest(&id, context, &change),
+                proposal_id: id.clone(),
+                context: context.clone(),
+                change,
+                explanation: c.explanation.trim().into(),
+            };
+            if valid_proposal(&proposal) {
+                out.push((
+                    proposal.clone(),
+                    id,
+                    PendingProposal {
+                        peer,
+                        context: context.clone(),
+                        digest: proposal.digest,
+                        action: ProposalAction::Watch {
+                            task_id: task_id.into(),
+                            project_id,
+                            notify_on,
+                            ttl_ms: goals::DEFAULT_TTL_MS,
+                            decision_id: c.decision_id.clone(),
+                        },
+                    },
+                ));
+            }
+        }
+    }
+    for m in &c.memory_candidates {
+        let scope = match (&m.supersedes, m.candidate.scope) {
+            (Some(t), _) => t.scope.clone(),
+            (None, MemoryScopeHint::Global) => MemoryScope::Global,
+            (None, MemoryScopeHint::Project) => match &context.project_id {
+                Some(p) => MemoryScope::Project(p.clone()),
+                None => continue,
+            },
+            (None, MemoryScopeHint::Task) => match &context.task_id {
+                Some(t) => MemoryScope::Task(t.clone()),
+                None => continue,
+            },
+        };
+        let (kind, kind_name) = match m.candidate.kind {
+            MemoryKindHint::Note => (companion_memory::Kind::Note, "note"),
+            MemoryKindHint::Preference => (companion_memory::Kind::Preference, "preference"),
+            MemoryKindHint::ProjectKnowledge => (
+                companion_memory::Kind::ProjectKnowledge,
+                "project_knowledge",
+            ),
+            MemoryKindHint::Experience => (companion_memory::Kind::Experience, "experience"),
+        };
+        let key = {
+            use sha2::{Digest, Sha256};
+            let h = format!("{:x}", Sha256::digest(m.candidate.content.as_bytes()));
+            format!("eva-{}", &h[..12])
+        };
+        let value = m.candidate.content.trim().to_owned();
+        let Ok((review_id, store_digest, key)) = memories.propose_candidate(
+            peer,
+            context,
+            &scope,
+            &key,
+            &value,
+            &c.decision_id,
+            m.supersedes.as_ref().map(|t| (t.entry_id, t.revision)),
+            companion_memory::Provenance {
+                origin: companion_memory::Origin::EvaSuggestion,
+                kind,
+                source_refs: m.candidate.evidence_refs.clone(),
+            },
+        ) else {
+            continue;
+        };
+        let change = ProposalChange::Remember {
+            scope,
+            key,
+            value,
+            memory_kind: kind_name.into(),
+            supersedes: m.supersedes.as_ref().map(|t| t.entry_id),
+            source_refs: m.candidate.evidence_refs.clone(),
+        };
+        let id = next_id(seq);
+        let proposal = CognitionProposal {
+            digest: proposal_digest(&id, context, &change),
+            proposal_id: id.clone(),
+            context: context.clone(),
+            change,
+            explanation: c.explanation.trim().into(),
+        };
+        if !valid_proposal(&proposal) {
+            memories.cancel_candidate(peer, review_id);
+            continue;
+        }
+        out.push((
+            proposal.clone(),
+            id,
+            PendingProposal {
+                peer,
+                context: context.clone(),
+                digest: proposal.digest,
+                action: ProposalAction::Remember {
+                    review_id,
+                    store_digest,
+                },
+            },
+        ));
+    }
+    out
+}
+/// A goal is listed (and may be stopped) where its task is visible: the same
+/// explicit project, or the exact current task.
+fn goal_visible(g: &Goal, c: &ContextRef) -> bool {
+    match (&g.project_id, &c.project_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => c.task_id.as_deref() == Some(g.task_id.as_str()),
+    }
+}
+fn goal_views(b: &GoalBook, c: &ContextRef) -> Vec<GoalView> {
+    let mut v: Vec<GoalView> = b
+        .active()
+        .filter(|g| goal_visible(g, c))
+        .map(|g| GoalView {
+            goal_id: g.goal_id.clone(),
+            task_ref: task_ref(&g.task_id),
+            notify_on: g.notify_on.clone(),
+            expires_at_ms: g.expires_at_ms,
+            origin: match g.origin {
+                goals::Origin::Explicit => "explicit",
+                goals::Origin::ApprovedSuggestion { .. } => "approved_suggestion",
+            }
+            .into(),
+        })
+        .collect();
+    v.reverse();
+    v.truncate(MAX_GOALS_LISTED);
+    v
+}
+/// The local, model-free notice for a fulfilled goal.
+fn goal_notice(g: &Goal, context: &ContextRef) -> Option<Notice> {
+    let o = g.outcome.as_ref()?;
+    let what = match o.status {
+        TaskStatus::Failed => "失败了",
+        TaskStatus::Succeeded => "成功了",
+        TaskStatus::NeedsReview => "需要你审阅",
+        TaskStatus::Running | TaskStatus::Unknown => return None,
+    };
+    let notice = Notice {
+        notice_id: format!("notice-{}", g.goal_id),
+        context: context.clone(),
+        task_ref: task_ref(&g.task_id),
+        mode: "report_status".into(),
+        text: format!(
+            "你让我盯着的 {} {what}（第 {} 次运行）。",
+            task_ref(&g.task_id),
+            o.revision
+        ),
+        explanation: "这是你批准的盯任务目标；我只看到任务状态回执，没有输出内容。".into(),
+        evidence_refs: vec![task_evidence_id(&g.task_id, o.revision, o.status)],
+        offer: None,
+    };
+    valid_notice(&notice).then_some(notice)
+}
 /// A new task fact waiting for the proactive wake filter.
 struct Wakeup {
     cause: String,
