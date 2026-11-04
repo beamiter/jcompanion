@@ -27,7 +27,7 @@ search_memory / list_goals，按附录 C 无状态续接、单调用、最多 4 
 第五轮（P3 后半）：Agent 委托。`offer_agent_task` 经批准成为 `AgentHandoff`，宿主打开自己的
 任务编写器预填，由用户创建任务；宿主回执与任务运行时状态驱动绑定的操作与世界事实，只有验证通过
 的完成才算已核实成功，自动盯任务目标在待审阅/失败/完成时本地通知。新协商能力
-`cognition_delegation_v1`：anvil、forge 已接入，ember、frost 不请求。7 项 IPC 契约（变异验证）、
+`cognition_delegation_v1`：四个终端均已接入（ember、frost 为后续提交）。7 项 IPC 契约（变异验证）、
 各 3 项编写器 GTK 测试（Xvfb）。未运行真实 API 与真实 Agent。
 
 ## 默认启动策略（2026-11-01）
