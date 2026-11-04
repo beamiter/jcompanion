@@ -51,3 +51,6 @@ jobs:
       - name: Read-only tool loop IPC contracts
         # Stateless continuation, scope refusal, unknown/malformed calls, operation ledger, citable tool evidence.
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/tool_contracts.py --binary target/debug/jcompaniond --report target/tool-contracts.json
+      - name: Agent handoff IPC contracts
+        # Approval-only handoff, bound receipts, validation-gated verification, cancel, restart as unknown.
+        run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/delegation_contracts.py --binary target/debug/jcompaniond --report target/delegation-contracts.json

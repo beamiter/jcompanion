@@ -65,6 +65,8 @@ struct Peer {
     notices: bool,
     /// Host negotiated `CognitionProposalV1`: proposals, goals, watch requests.
     proposals: bool,
+    /// Host negotiated `CognitionDelegationV1`: it can open its own task composer.
+    delegation: bool,
     /// Eva negotiated dialogue version 3 (request-bound voice text).
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
@@ -281,6 +283,8 @@ fn run() -> io::Result<()> {
     let mut proposals = HashMap::<String, PendingProposal>::new();
     let mut proposal_seq = 0u64;
     let mut operations = operation_log::Log::open(&dir);
+    // Session-only labels for handoff notices; the ledger keeps no content.
+    let mut handoff_titles = HashMap::<String, String>::new();
     if operations.failed() {
         eprintln!("EVA operation ledger unavailable; tool calls are refused");
     }
@@ -368,6 +372,7 @@ fn run() -> io::Result<()> {
                             voice_text_host: false,
                             notices: false,
                             proposals: false,
+                            delegation: false,
                             voice_text: false,
                             voice_retention: None,
                             io: Framed::new(s)?,
@@ -560,6 +565,8 @@ fn run() -> io::Result<()> {
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
                                 p.notices = features.contains(&HostFeature::CognitionNoticeV1);
                                 p.proposals = features.contains(&HostFeature::CognitionProposalV1);
+                                p.delegation =
+                                    features.contains(&HostFeature::CognitionDelegationV1);
                                 let nonce = random_id()?;
                                 p.admission.negotiate(nonce.clone());
                                 p.queue(&Reply::HostAccepted {
@@ -2015,6 +2022,64 @@ fn run() -> io::Result<()> {
                                                 Err(e) => e,
                                             }
                                         }
+                                        ProposalAction::Handoff {
+                                            title,
+                                            goal,
+                                            decision_id,
+                                        } => {
+                                            if !p.delegation {
+                                                "delegation_not_negotiated".to_owned()
+                                            } else {
+                                                match operations.dispatch_bound(
+                                                    "agent.handoff",
+                                                    &goal,
+                                                    operation_log::Binding {
+                                                        host_id: h.id.clone(),
+                                                        project_id: context.project_id.clone(),
+                                                        ..Default::default()
+                                                    },
+                                                ) {
+                                                    Err(reason) => reason.to_owned(),
+                                                    Ok(op) => {
+                                                        // The created task is reported under the
+                                                        // operation id; watch it for the user.
+                                                        let _ = goals.create(NewGoal {
+                                                            task_id: &op,
+                                                            project_id: context
+                                                                .project_id
+                                                                .as_deref(),
+                                                            baseline_revision: 0,
+                                                            notify_on: vec![
+                                                                TaskStatus::NeedsReview,
+                                                                TaskStatus::Failed,
+                                                                TaskStatus::Succeeded,
+                                                            ],
+                                                            now_ms: unix_millis(),
+                                                            ttl_ms: goals::MAX_TTL_MS,
+                                                            origin:
+                                                                goals::Origin::ApprovedSuggestion {
+                                                                    decision_id,
+                                                                },
+                                                        });
+                                                        goals_dirty = true;
+                                                        if handoff_titles.len() >= 64 {
+                                                            handoff_titles.clear();
+                                                        }
+                                                        handoff_titles
+                                                            .insert(op.clone(), title.clone());
+                                                        p.queue(&Reply::AgentHandoff {
+                                                            handoff: AgentHandoff {
+                                                                operation_id: op,
+                                                                context: context.clone(),
+                                                                title,
+                                                                goal,
+                                                            },
+                                                        })?;
+                                                        "handoff_sent".to_owned()
+                                                    }
+                                                }
+                                            }
+                                        }
                                         ProposalAction::Remember {
                                             review_id,
                                             store_digest,
@@ -2151,6 +2216,170 @@ fn run() -> io::Result<()> {
                                             .unwrap_or_default(),
                                         context,
                                     })?;
+                                }
+                                None
+                            }
+                            Request::AgentHandoffReceipt {
+                                operation_id,
+                                outcome,
+                            } => {
+                                use companion_cognition::operation::{Receipt, State as Op};
+                                let (to, created, receipt) = match &outcome {
+                                    HandoffOutcome::ComposerOpened => (Op::Dispatched, None, None),
+                                    HandoffOutcome::ComposerClosed => (Op::Cancelled, None, None),
+                                    HandoffOutcome::Unavailable { reason } => (
+                                        Op::Failed,
+                                        None,
+                                        Some(Receipt {
+                                            executor: h.id.clone(),
+                                            reference: reason.clone(),
+                                            verified: false,
+                                        }),
+                                    ),
+                                    HandoffOutcome::TaskCreated { agent_task_id } => {
+                                        (Op::Running, Some(agent_task_id.as_str()), None)
+                                    }
+                                };
+                                let result = if !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if matches!(outcome, HandoffOutcome::ComposerOpened)
+                                    && operations.get(&operation_id).is_some_and(|o| {
+                                        o.state != companion_cognition::operation::State::Dispatched
+                                    })
+                                {
+                                    // Opening is informational once anything later happened.
+                                    Ok(None)
+                                } else {
+                                    operations
+                                        .report(&operation_id, &h.id, to, receipt, created)
+                                        .map(Some)
+                                };
+                                match result {
+                                    Err(reason) => p.queue(&Reply::OperationError {
+                                        operation: "agent_handoff".into(),
+                                        reason: reason.into(),
+                                    })?,
+                                    Ok(Some(binding)) => {
+                                        if matches!(to, Op::Cancelled | Op::Failed) {
+                                            if let Ok(true) = goals.update(|b| {
+                                                let id = b
+                                                    .active()
+                                                    .find(|g| g.task_id == operation_id)
+                                                    .map(|g| g.goal_id.clone());
+                                                id.is_some_and(|id| b.cancel(&id))
+                                            }) {
+                                                goals_dirty = true;
+                                            }
+                                        }
+                                        if to == Op::Running {
+                                            world.observe(TaskEvent {
+                                                task_id: operation_id.clone(),
+                                                host_id: h.id.clone(),
+                                                project_id: binding.project_id.clone(),
+                                                revision: binding.reports,
+                                                status: TaskStatus::Running,
+                                                observed_at_ms: unix_millis(),
+                                            });
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                }
+                                None
+                            }
+                            Request::AgentTaskStatus {
+                                operation_id,
+                                agent_task_id,
+                                state: task_state,
+                                validation,
+                            } => {
+                                use companion_cognition::operation::{Receipt, State as Op};
+                                // The host's own lifecycle, mapped to a world fact and
+                                // the operation. "Completed" is verified success only
+                                // when the task's validation passed.
+                                let (fact, op) = match task_state {
+                                    AgentTaskState::Created
+                                    | AgentTaskState::Starting
+                                    | AgentTaskState::Working
+                                    | AgentTaskState::WaitingForApproval
+                                    | AgentTaskState::WaitingForHuman => {
+                                        (Some(TaskStatus::Running), Op::Running)
+                                    }
+                                    AgentTaskState::ReadyForReview => {
+                                        (Some(TaskStatus::NeedsReview), Op::Running)
+                                    }
+                                    AgentTaskState::Completed => {
+                                        (Some(TaskStatus::Succeeded), Op::Succeeded)
+                                    }
+                                    AgentTaskState::Failed => {
+                                        (Some(TaskStatus::Failed), Op::Failed)
+                                    }
+                                    AgentTaskState::Cancelled => (None, Op::Cancelled),
+                                    AgentTaskState::Archived => (None, Op::Running),
+                                };
+                                let receipt =
+                                    matches!(op, Op::Succeeded | Op::Failed).then(|| Receipt {
+                                        executor: h.id.clone(),
+                                        reference: agent_task_id.clone(),
+                                        verified: validation == AgentValidation::Passed,
+                                    });
+                                let result = if !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if task_state == AgentTaskState::Archived {
+                                    Ok(None)
+                                } else {
+                                    operations
+                                        .report(
+                                            &operation_id,
+                                            &h.id,
+                                            op,
+                                            receipt,
+                                            Some(&agent_task_id),
+                                        )
+                                        .map(Some)
+                                };
+                                match result {
+                                    Err(reason) => p.queue(&Reply::OperationError {
+                                        operation: "agent_task_status".into(),
+                                        reason: reason.into(),
+                                    })?,
+                                    Ok(Some(binding)) => {
+                                        if let Some(status) = fact {
+                                            let event = TaskEvent {
+                                                task_id: operation_id.clone(),
+                                                host_id: h.id.clone(),
+                                                project_id: binding.project_id.clone(),
+                                                revision: binding.reports,
+                                                status,
+                                                observed_at_ms: unix_millis(),
+                                            };
+                                            if world.observe(event.clone()) == Observed::New {
+                                                if let Ok(done) =
+                                                    goals.update(|b| b.observe(&event))
+                                                {
+                                                    goals_dirty |= !done.is_empty();
+                                                }
+                                            }
+                                        }
+                                        if op == Op::Cancelled {
+                                            if let Ok(true) = goals.update(|b| {
+                                                let id = b
+                                                    .active()
+                                                    .find(|g| g.task_id == operation_id)
+                                                    .map(|g| g.goal_id.clone());
+                                                id.is_some_and(|id| b.cancel(&id))
+                                            }) {
+                                                goals_dirty = true;
+                                            }
+                                        }
+                                        if let Some(title) = handoff_titles.get_mut(&operation_id) {
+                                            if validation == AgentValidation::Passed
+                                                && !title.ends_with("（验证通过）")
+                                            {
+                                                title.push_str("（验证通过）");
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => {}
                                 }
                                 None
                             }
@@ -2527,6 +2756,7 @@ fn run() -> io::Result<()> {
                                         &world,
                                         &mut memories,
                                         &mut proposal_seq,
+                                        p.delegation,
                                     ) {
                                         if proposals.len() >= 32 {
                                             break;
@@ -2642,8 +2872,11 @@ fn run() -> io::Result<()> {
                         && p.host.as_ref().map(|h| &h.id) == body.as_ref()
                 }) {
                     for g in waiting {
-                        let Some(notice) = goal_notice(&g, p.context.as_ref().expect("checked"))
-                        else {
+                        let Some(notice) = goal_notice(
+                            &g,
+                            p.context.as_ref().expect("checked"),
+                            handoff_titles.get(&g.task_id).map(String::as_str),
+                        ) else {
                             continue;
                         };
                         if goals.update(|b| b.mark_delivered(&g.goal_id)) == Ok(true) {
@@ -2869,6 +3102,44 @@ enum ProposalAction {
         review_id: u64,
         store_digest: String,
     },
+    /// Open the host's task composer prefilled; approval also watches the task.
+    Handoff {
+        title: String,
+        goal: String,
+        decision_id: String,
+    },
+}
+/// Title and goal for a handoff, from the model's offer and visible reasoning.
+/// The user edits both in the task composer before anything is created.
+fn handoff_text(
+    offer: &companion_cognition::decision::Proposal,
+    c: &validate::Committed,
+) -> (String, String) {
+    let first = offer.summary.lines().next().unwrap_or("").trim();
+    let mut title: String = first.chars().take(80).collect();
+    if title.is_empty() {
+        title = "Eva 建议的任务".into();
+    }
+    let mut goal = format!(
+        "{}\n\nEva 的说明：{}",
+        offer.summary.trim(),
+        c.utterance.trim()
+    );
+    if !c.evidence_refs.is_empty() {
+        goal.push_str("\n依据：");
+        goal.push_str(&c.evidence_refs.join(", "));
+    }
+    goal.push_str(
+        "\n\n这是 Eva 根据任务状态回执提出的建议，没有附带终端输出。请在创建前确认目标与验证方式。",
+    );
+    if goal.len() > MAX_HANDOFF_GOAL {
+        let mut cut = MAX_HANDOFF_GOAL;
+        while !goal.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        goal.truncate(cut);
+    }
+    (title, goal)
 }
 fn proposal_digest(id: &str, context: &ContextRef, change: &ProposalChange) -> String {
     use sha2::{Digest, Sha256};
@@ -2886,12 +3157,50 @@ fn decision_proposals(
     world: &World,
     memories: &mut memory_gateway::Gateway,
     seq: &mut u64,
+    delegation: bool,
 ) -> Vec<(CognitionProposal, String, PendingProposal)> {
     let mut out = Vec::new();
     let next_id = |seq: &mut u64| {
         *seq += 1;
         format!("prop-{seq}")
     };
+    // An agent-task offer becomes an approvable handoff only for a host that can
+    // open its own task composer; elsewhere it stays the labelled text it was.
+    if let Some(offer) = c
+        .offer
+        .as_ref()
+        .filter(|o| delegation && o.kind == ProposalKind::OfferAgentTask)
+    {
+        let (title, goal) = handoff_text(offer, c);
+        let change = ProposalChange::AgentTask {
+            title: title.clone(),
+            goal: goal.clone(),
+        };
+        let id = next_id(seq);
+        let proposal = CognitionProposal {
+            digest: proposal_digest(&id, context, &change),
+            proposal_id: id.clone(),
+            context: context.clone(),
+            change,
+            explanation: c.explanation.trim().into(),
+        };
+        if valid_proposal(&proposal) {
+            out.push((
+                proposal.clone(),
+                id,
+                PendingProposal {
+                    peer,
+                    context: context.clone(),
+                    digest: proposal.digest,
+                    action: ProposalAction::Handoff {
+                        title,
+                        goal,
+                        decision_id: c.decision_id.clone(),
+                    },
+                },
+            ));
+        }
+    }
     if let Some(offer) = c
         .offer
         .as_ref()
@@ -3133,7 +3442,7 @@ fn goal_views(b: &GoalBook, c: &ContextRef) -> Vec<GoalView> {
     v
 }
 /// The local, model-free notice for a fulfilled goal.
-fn goal_notice(g: &Goal, context: &ContextRef) -> Option<Notice> {
+fn goal_notice(g: &Goal, context: &ContextRef, handoff: Option<&str>) -> Option<Notice> {
     let o = g.outcome.as_ref()?;
     let what = match o.status {
         TaskStatus::Failed => "失败了",
@@ -3141,17 +3450,31 @@ fn goal_notice(g: &Goal, context: &ContextRef) -> Option<Notice> {
         TaskStatus::NeedsReview => "需要你审阅",
         TaskStatus::Running | TaskStatus::Unknown => return None,
     };
+    let (text, explanation) = if g.task_id.starts_with("op-") {
+        (
+            format!(
+                "交给 Agent 的任务「{}」{what}。",
+                handoff.unwrap_or("Eva 建议的任务")
+            ),
+            "这是你批准的 Agent 交接；状态来自终端的任务面板，接受或合并仍在那里由你决定。",
+        )
+    } else {
+        (
+            format!(
+                "你让我盯着的 {} {what}（第 {} 次运行）。",
+                task_ref(&g.task_id),
+                o.revision
+            ),
+            "这是你批准的盯任务目标；我只看到任务状态回执，没有输出内容。",
+        )
+    };
     let notice = Notice {
         notice_id: format!("notice-{}", g.goal_id),
         context: context.clone(),
         task_ref: task_ref(&g.task_id),
         mode: "report_status".into(),
-        text: format!(
-            "你让我盯着的 {} {what}（第 {} 次运行）。",
-            task_ref(&g.task_id),
-            o.revision
-        ),
-        explanation: "这是你批准的盯任务目标；我只看到任务状态回执，没有输出内容。".into(),
+        text,
+        explanation: explanation.into(),
         evidence_refs: vec![task_evidence_id(&g.task_id, o.revision, o.status)],
         offer: None,
     };

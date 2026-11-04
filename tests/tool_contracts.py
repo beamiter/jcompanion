@@ -44,7 +44,11 @@ class ToolContracts(cog.CognitionContracts):
 
     def operations(self):
         path = self.profile / "operations.json"
-        return json.loads(path.read_text())["operations"] if path.exists() else []
+        if not path.exists():
+            return []
+        data = json.loads(path.read_text())
+        self.assertEqual(data["schema"], 2)
+        return [r["op"] for r in data["records"]]
 
     def outputs(self, request):
         return [i for i in request["input"] if i.get("type") == "function_call_output"]
