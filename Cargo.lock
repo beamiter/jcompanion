@@ -103,6 +103,7 @@ dependencies = [
 name = "companion-openai"
 version = "0.1.0"
 dependencies = [
+ "companion-cognition",
  "companion-protocol",
  "jagent",
  "serde",
