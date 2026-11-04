@@ -38,6 +38,20 @@ derived rows. Clearing is reviewed and scoped; deleting global preferences does
 not silently delete task/project entries. Existing application memories are not
 automatically imported or modified.
 
+## Provenance (schema 2)
+
+Schema 2 adds per-entry provenance: origin (`user`, or `eva_suggestion` for an
+entry Eva proposed and the user approved), kind (`note`, `preference`,
+`project_knowledge`, `experience`) and up to 8 cited evidence identifiers.
+`propose_with` covers provenance in the review digest; `propose` keeps the
+original digest shape. `retrieve_evidenced` returns entries with provenance
+under the same paused/expiry/scope rules as `retrieve`. A schema-1 database is
+migrated in place by one additive transaction (existing entries become user
+notes without sources); a failure leaves it at schema 1. An older coordinator
+refuses schema 2 rather than guessing ("unsupported memory schema"), so rolling
+back the binary disables memory instead of corrupting it. The wire
+`MemoryEntry` is unchanged; provenance is not yet shown in host memory pages.
+
 ## Storage and limits
 
 The database requires an existing private non-symlink directory and private

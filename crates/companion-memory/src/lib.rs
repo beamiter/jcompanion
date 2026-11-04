@@ -7,6 +7,8 @@ use std::{collections::HashMap, path::Path};
 
 pub const MAX_VALUE_BYTES: usize = 8192;
 pub const MAX_ENTRIES: i64 = 4096;
+pub const MAX_SOURCE_REFS: usize = 8;
+pub const SCHEMA: i64 = 2;
 #[derive(Debug)]
 pub enum Error {
     Database(rusqlite::Error),
@@ -69,6 +71,84 @@ pub struct Entry {
     pub created_at: u64,
     pub expires_at: Option<u64>,
 }
+/// Who put an entry forward. Every persisted entry still passed user review.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// The user wrote it (or explicitly saved it) in a host UI.
+    #[default]
+    User,
+    /// Eva suggested it from cited evidence; the user approved the exact text.
+    EvaSuggestion,
+}
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Note,
+    Preference,
+    ProjectKnowledge,
+    Experience,
+}
+/// Stored beside an entry and covered by its review digest. Source refs are
+/// opaque evidence identifiers (e.g. `evt:task:build:3:failed`), never content.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Provenance {
+    pub origin: Origin,
+    pub kind: Kind,
+    pub source_refs: Vec<String>,
+}
+fn origin_str(o: Origin) -> &'static str {
+    match o {
+        Origin::User => "user",
+        Origin::EvaSuggestion => "eva_suggestion",
+    }
+}
+fn kind_str(k: Kind) -> &'static str {
+    match k {
+        Kind::Note => "note",
+        Kind::Preference => "preference",
+        Kind::ProjectKnowledge => "project_knowledge",
+        Kind::Experience => "experience",
+    }
+}
+fn source_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 192
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+}
+impl Provenance {
+    fn valid(&self) -> bool {
+        self.source_refs.len() <= MAX_SOURCE_REFS && self.source_refs.iter().all(|r| source_ref(r))
+    }
+}
+fn decode_provenance(origin: &str, kind: &str, refs: &str) -> Result<Provenance> {
+    let origin = match origin {
+        "user" => Origin::User,
+        "eva_suggestion" => Origin::EvaSuggestion,
+        _ => return Err(Error::Invalid("memory origin")),
+    };
+    let kind = match kind {
+        "note" => Kind::Note,
+        "preference" => Kind::Preference,
+        "project_knowledge" => Kind::ProjectKnowledge,
+        "experience" => Kind::Experience,
+        _ => return Err(Error::Invalid("memory kind")),
+    };
+    let source_refs: Vec<String> =
+        serde_json::from_str(refs).map_err(|_| Error::Invalid("memory source refs"))?;
+    let p = Provenance {
+        origin,
+        kind,
+        source_refs,
+    };
+    if !p.valid() {
+        return Err(Error::Invalid("memory source refs"));
+    }
+    Ok(p)
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Change {
@@ -98,6 +178,7 @@ pub struct Review {
 /// Private, single-use approval bound to exact reviewed change and store generation.
 pub struct Approved {
     review: Review,
+    provenance: Provenance,
     store_id: u64,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -108,6 +189,7 @@ pub struct Page {
 pub struct Store {
     db: Connection,
     pending: HashMap<u64, Review>,
+    provenance: HashMap<u64, Provenance>,
     next: u64,
     generation: u64,
     paused: bool,
@@ -156,7 +238,21 @@ impl Store {
             db.query_row("SELECT value FROM settings WHERE key='schema'", [], |r| {
                 r.get(0)
             })?;
-        if schema != 1 {
+        if schema == 1 {
+            // Additive, transactional: existing entries become user-written notes
+            // with no cited sources. A failure leaves schema 1 untouched.
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+   ALTER TABLE entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';
+   ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'note';
+   ALTER TABLE entries ADD COLUMN source_refs TEXT NOT NULL DEFAULT '[]';
+   UPDATE settings SET value=2 WHERE key='schema';
+   COMMIT;",
+            )
+            .inspect_err(|_| {
+                let _ = db.execute_batch("ROLLBACK;");
+            })?;
+        } else if schema != SCHEMA {
             return Err(Error::Invalid("unsupported memory schema"));
         }
         let generation: i64 = db.query_row(
@@ -191,6 +287,7 @@ impl Store {
         Ok(Self {
             db,
             pending: HashMap::new(),
+            provenance: HashMap::new(),
             next: 0,
             generation: generation as u64,
             paused: paused == 1,
@@ -228,9 +325,20 @@ impl Store {
         self.generation = generation;
         self.paused = paused;
         self.pending.clear();
+        self.provenance.clear();
         Ok(())
     }
     pub fn propose(&mut self, change: Change) -> Result<Review> {
+        self.propose_with(change, Provenance::default())
+    }
+    /// A review whose digest also covers where the entry came from. Only a
+    /// `Put` carries provenance; anything else must use the default.
+    pub fn propose_with(&mut self, change: Change, provenance: Provenance) -> Result<Review> {
+        if !provenance.valid()
+            || (provenance != Provenance::default() && !matches!(change, Change::Put { .. }))
+        {
+            return Err(Error::Invalid("memory provenance"));
+        }
         if self.paused && matches!(change, Change::Put { .. }) {
             return Err(Error::Paused);
         }
@@ -273,8 +381,13 @@ impl Store {
             .next
             .checked_add(1)
             .ok_or(Error::Invalid("review id exhausted"))?;
-        let bytes = serde_json::to_vec(&(self.next, self.generation, &change))
-            .map_err(|_| Error::Invalid("review encoding"))?;
+        // Default provenance keeps the original digest shape.
+        let bytes = if provenance == Provenance::default() {
+            serde_json::to_vec(&(self.next, self.generation, &change))
+        } else {
+            serde_json::to_vec(&(self.next, self.generation, &change, &provenance))
+        }
+        .map_err(|_| Error::Invalid("review encoding"))?;
         let review = Review {
             id: self.next,
             digest: format!("{:x}", Sha256::digest(bytes)),
@@ -282,6 +395,7 @@ impl Store {
             generation: self.generation,
         };
         self.pending.insert(review.id, review.clone());
+        self.provenance.insert(review.id, provenance);
         Ok(review)
     }
     /// Caller must bind this UI action to the presented exact scope and digest.
@@ -296,11 +410,13 @@ impl Store {
         }
         Ok(Approved {
             review: self.pending.remove(&id).unwrap(),
+            provenance: self.provenance.remove(&id).unwrap_or_default(),
             store_id: self.store_id,
         })
     }
     pub fn cancel(&mut self, id: u64) {
         self.pending.remove(&id);
+        self.provenance.remove(&id);
     }
     pub fn commit(&mut self, approved: Approved, now: u64) -> Result<()> {
         if self.paused && matches!(approved.review.change, Change::Put { .. }) {
@@ -317,6 +433,8 @@ impl Store {
             .checked_add(1)
             .filter(|x| *x <= i64::MAX as u64)
             .ok_or(Error::Invalid("generation exhausted"))?;
+        let refs = serde_json::to_string(&approved.provenance.source_refs)
+            .map_err(|_| Error::Invalid("memory source refs"))?;
         let tx = self.db.transaction()?;
         let actual: i64 = tx.query_row(
             "SELECT value FROM settings WHERE key='generation'",
@@ -353,10 +471,11 @@ impl Store {
                         if count >= MAX_ENTRIES {
                             return Err(Error::Invalid("memory capacity"));
                         }
-                        tx.execute("INSERT INTO entries(scope,key,value,source,revision,created,expires) VALUES(?1,?2,?3,?4,1,?5,?6)",params![scope,key,value,source_event_id,now as i64,expires_at.map(|t|t as i64)])?;
+                        tx.execute("INSERT INTO entries(scope,key,value,source,revision,created,expires,origin,kind,source_refs) VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8,?9)",params![scope,key,value,source_event_id,now as i64,expires_at.map(|t|t as i64),origin_str(approved.provenance.origin),kind_str(approved.provenance.kind),refs])?;
                     }
                     (Some((id, revision)), Some(expected)) if revision as u64 == expected => {
-                        tx.execute("UPDATE entries SET value=?1,source=?2,revision=revision+1,expires=?3 WHERE id=?4",params![value,source_event_id,expires_at.map(|t|t as i64),id])?;
+                        // A correction replaces the current value and its provenance.
+                        tx.execute("UPDATE entries SET value=?1,source=?2,revision=revision+1,expires=?3,origin=?4,kind=?5,source_refs=?6 WHERE id=?7",params![value,source_event_id,expires_at.map(|t|t as i64),origin_str(approved.provenance.origin),kind_str(approved.provenance.kind),refs,id])?;
                         tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
                     }
                     _ => return Err(Error::Conflict),
@@ -385,6 +504,7 @@ impl Store {
         tx.commit()?;
         self.generation = next;
         self.pending.clear();
+        self.provenance.clear();
         Ok(())
     }
     /// Explicit management reads remain available when automatic memory use is paused.
@@ -408,6 +528,27 @@ impl Store {
             return Err(Error::Paused);
         }
         self.search(scope, query, now, limit)
+    }
+    /// Model retrieval with provenance: what each entry is and which evidence it
+    /// cites. Same paused/expiry/scope rules as `retrieve`, newest first.
+    pub fn retrieve_evidenced(
+        &self,
+        scope: &Scope,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<(Entry, Provenance)>> {
+        let entries = self.retrieve(scope, "", now, limit)?;
+        entries
+            .into_iter()
+            .map(|e| {
+                let (origin, kind, refs): (String, String, String) = self.db.query_row(
+                    "SELECT origin,kind,source_refs FROM entries WHERE id=?1",
+                    [e.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                Ok((e, decode_provenance(&origin, &kind, &refs)?))
+            })
+            .collect()
     }
     /// Exact scope, literal search, stable descending ID cursor. No hidden cross-project union.
     /// `include_expired` is only for explicit memory management, never model retrieval.
@@ -584,6 +725,141 @@ mod tests {
         let p = s.propose(c).unwrap();
         let a = s.approve(p.id, &p.digest).unwrap();
         s.commit(a, 10).unwrap();
+    }
+    fn suggested(refs: &[&str]) -> Provenance {
+        Provenance {
+            origin: Origin::EvaSuggestion,
+            kind: Kind::Preference,
+            source_refs: refs.iter().map(|r| r.to_string()).collect(),
+        }
+    }
+    fn private_dir() -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!(
+            "eva-memory-v1-{}-{}",
+            std::process::id(),
+            STORE_ID.load(std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+    #[test]
+    fn schema_one_file_migrates_in_place_and_keeps_every_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir();
+        let path = dir.join("memory.sqlite");
+        {
+            // Exactly the schema-1 layout an earlier coordinator wrote.
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
+              INSERT INTO settings VALUES('schema',1),('generation',7),('paused',0);
+              CREATE TABLE entries(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER,UNIQUE(scope,key));
+              CREATE TABLE derived(entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,value TEXT NOT NULL);
+              INSERT INTO entries VALUES(3,'global','tone','short replies','user-ev',2,5,NULL);").unwrap();
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let s = Store::open(&path).unwrap();
+        let got = s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0.id, got[0].0.revision), (3, 2));
+        assert_eq!(got[0].0.value, "short replies");
+        assert_eq!(got[0].1, Provenance::default());
+        let schema: i64 =
+            s.db.query_row("SELECT value FROM settings WHERE key='schema'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!((schema, s.generation), (2, 7));
+        drop(s);
+        // Reopening a migrated store is a no-op.
+        assert_eq!(
+            Store::open(&path)
+                .unwrap()
+                .list(&Scope::Global, 10, 4)
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn unknown_future_schema_fails_closed() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
+            INSERT INTO settings VALUES('schema',3),('generation',0),('paused',0);",
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::from_connection(db),
+            Err(Error::Invalid("unsupported memory schema"))
+        ));
+    }
+    #[test]
+    fn provenance_is_reviewed_stored_and_replaced_by_a_correction() {
+        let mut s = Store::in_memory().unwrap();
+        let plain = s.propose(put(Scope::Global, "notify on failures")).unwrap();
+        let cited = s
+            .propose_with(
+                put(Scope::Global, "notify on failures"),
+                suggested(&["evt:task:b:3:failed"]),
+            )
+            .unwrap();
+        assert_ne!(plain.digest, cited.digest, "the digest covers provenance");
+        s.cancel(plain.id);
+        let a = s.approve(cited.id, &cited.digest).unwrap();
+        s.commit(a, 10).unwrap();
+        let [(entry, prov)] = &s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap()[..] else {
+            panic!("one entry")
+        };
+        assert_eq!(prov, &suggested(&["evt:task:b:3:failed"]));
+        // The user corrects it: same key, CAS on the revision, new provenance.
+        let fix = Change::Put {
+            scope: Scope::Global,
+            key: entry.key.clone(),
+            value: "only notify when done".into(),
+            source_event_id: "explicit-user-2".into(),
+            expected_revision: Some(entry.revision),
+            expires_at: None,
+        };
+        save(&mut s, fix.clone());
+        let [(entry2, prov2)] = &s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap()[..] else {
+            panic!("still one entry")
+        };
+        assert_eq!((entry2.id, entry2.revision), (entry.id, 2));
+        assert_eq!(entry2.value, "only notify when done");
+        assert_eq!(prov2, &Provenance::default());
+        // A second correction against the stale revision conflicts.
+        let p = s.propose(fix).unwrap();
+        let a = s.approve(p.id, &p.digest).unwrap();
+        assert!(matches!(s.commit(a, 11), Err(Error::Conflict)));
+    }
+    #[test]
+    fn provenance_bounds_and_non_put_changes() {
+        let mut s = Store::in_memory().unwrap();
+        assert!(s
+            .propose_with(put(Scope::Global, "x"), suggested(&["evt bad"]))
+            .is_err());
+        assert!(s
+            .propose_with(
+                put(Scope::Global, "x"),
+                suggested(&["e"; MAX_SOURCE_REFS + 1])
+            )
+            .is_err());
+        assert!(s
+            .propose_with(
+                Change::Clear {
+                    scope: Scope::Global
+                },
+                suggested(&[])
+            )
+            .is_err());
+        s.set_paused(true).unwrap();
+        assert!(matches!(
+            s.retrieve_evidenced(&Scope::Global, 1, 1),
+            Err(Error::Paused)
+        ));
     }
     #[test]
     fn proposals_are_not_memory() {
