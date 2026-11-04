@@ -94,7 +94,8 @@ impl<'a> Scope<'a> {
             task_id: c.task_id.as_deref(),
         }
     }
-    fn sees(&self, e: &TaskEvent) -> bool {
+    /// Whether a fact about this task may appear in this context's snapshot.
+    pub fn sees(&self, e: &TaskEvent) -> bool {
         let same_project =
             matches!((self.project_id, e.project_id.as_deref()), (Some(a), Some(b)) if a == b);
         let current_task = e.host_id == self.host_id && Some(e.task_id.as_str()) == self.task_id;

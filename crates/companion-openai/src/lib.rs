@@ -1,5 +1,6 @@
 //! Bounded sans-I/O Responses adapter. Outputs are review-only, never actions.
 pub use companion_cognition::decision::DecisionProposal;
+pub use companion_cognition::trigger::Proactivity;
 use companion_cognition::{budget, decision, world::Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -87,6 +88,9 @@ pub struct PriceOverride {
 fn is_v1(v: &DecisionVersion) -> bool {
     *v == DecisionVersion::V1
 }
+fn is_quiet(p: &Proactivity) -> bool {
+    *p == Proactivity::Quiet
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -108,6 +112,11 @@ pub struct Config {
     pub daily_budget_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price_usd_per_mtok: Option<PriceOverride>,
+    /// `quiet` (default): cognition only when asked. `companion`: important
+    /// changes of tasks visible to the body's context may start a background
+    /// turn, which sends that task's id and status metadata to the provider.
+    #[serde(default, skip_serializing_if = "is_quiet")]
+    pub proactivity: Proactivity,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -124,6 +133,7 @@ impl Default for Config {
             reasoning_effort: None,
             daily_budget_usd: None,
             price_usd_per_mtok: None,
+            proactivity: Proactivity::Quiet,
         }
     }
 }
@@ -169,6 +179,12 @@ impl Config {
             && (!self.structured_outputs || self.price().is_none())
         {
             return Err(Error::InvalidConfig);
+        }
+        // Proactive turns are v2 turns; the assistant/agent levels are not implemented.
+        match self.proactivity {
+            Proactivity::Quiet => {}
+            Proactivity::Companion if self.decision == DecisionVersion::V2 => {}
+            _ => return Err(Error::InvalidConfig),
         }
         Ok(())
     }
@@ -454,6 +470,71 @@ pub fn request_v2(
         "input": [
             {"role":"developer","content":[{"type":"input_text","text":v2_rules(identity)}]},
             {"role":"user","content":[{"type":"input_text","text":turn.text}]},
+            {"role":"user","content":[{"type":"input_text","text":data}]},
+        ],
+        "text": {"format": {"type":"json_schema","name":decision::SCHEMA_NAME,"strict":true,"schema":decision::schema()}},
+    });
+    if let Some(effort) = config.reasoning_effort {
+        body["reasoning"] = json!({"effort": effort.as_str()});
+    }
+    let bytes = serde_json::to_vec(&body).map_err(|_| Error::Malformed)?;
+    if bytes.len() > MAX_V2_REQUEST {
+        return Err(Error::TooLarge);
+    }
+    Ok(bytes)
+}
+
+/// The fact that started a background turn. Local data, still sent as user-role data.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct EventTrigger {
+    /// e.g. `task_failed`, `task_needs_review`, `task_succeeded`.
+    pub trigger: String,
+    pub task_ref: String,
+    pub evidence_id: String,
+}
+
+fn event_rules(identity: &str) -> String {
+    format!(
+        "{} \
+No user asked this time: a new fact started this turn. Default to mode silence; choose report_status or offer_help only when a short notice about this fact clearly helps now. \
+At most two short sentences, about this fact only.",
+        v2_rules(identity)
+    )
+}
+
+/// One background turn started by a new fact rather than by the user.
+pub fn request_event_v2(
+    config: &Config,
+    identity: &str,
+    event: &EventTrigger,
+    snapshot: &Snapshot,
+) -> Result<Vec<u8>, Error> {
+    config.validate()?;
+    if !config.enabled {
+        return Err(Error::Disabled);
+    }
+    if config.decision != DecisionVersion::V2 || config.proactivity == Proactivity::Quiet {
+        return Err(Error::InvalidConfig);
+    }
+    if identity.len() > 256
+        || !ident(&event.trigger)
+        || !snapshot.targets.contains(&event.task_ref)
+        || !snapshot.evidence.contains_key(&event.evidence_id)
+    {
+        return Err(Error::InvalidInput);
+    }
+    let data = serde_json::to_string(&json!({
+        "untrusted_event": event,
+        "untrusted_world_snapshot": snapshot.model_view(),
+    }))
+    .map_err(|_| Error::Malformed)?;
+    let mut body = json!({
+        "model": config.model,
+        "store": false,
+        "stream": false,
+        "max_output_tokens": config.max_output_tokens,
+        "input": [
+            {"role":"developer","content":[{"type":"input_text","text":event_rules(identity)}]},
             {"role":"user","content":[{"type":"input_text","text":data}]},
         ],
         "text": {"format": {"type":"json_schema","name":decision::SCHEMA_NAME,"strict":true,"schema":decision::schema()}},

@@ -82,6 +82,13 @@ impl Book {
         self.failed
     }
 
+    pub fn state(&self, limits: &Limits) -> budget::State {
+        if self.failed {
+            return budget::State::Exhausted;
+        }
+        self.ledger.state(today(), limits)
+    }
+
     fn persist(&mut self) {
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {

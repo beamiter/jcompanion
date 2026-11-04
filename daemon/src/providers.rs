@@ -268,6 +268,7 @@ impl Transport for FixtureTransport {
 pub struct Completion {
     pub turn_id: String,
     pub context: ContextRef,
+    pub lane: Lane,
     pub result: Result<Outcome, Error>,
 }
 enum Parsed {
@@ -290,14 +291,19 @@ struct Active {
     cancel: Arc<AtomicBool>,
     started: Instant,
     reserved: bool,
+    lane: Lane,
 }
 /// Runs the local commit check for a parsed v2 decision before anything is
 /// recorded or shown: (turn id, proposal) -> committed or rejected.
 pub type Commit<'a> = dyn FnMut(&str, &DecisionProposal) -> Result<Committed, Reject> + 'a;
+/// One explicit (user) request at a time, plus at most one event-started
+/// background request in its own slot, so background cognition never blocks
+/// an explicit question or a voice preflight.
 pub struct Service {
     config: Config,
     transport: Arc<dyn Transport>,
     active: Option<Active>,
+    background: Option<Active>,
     tx: mpsc::SyncSender<WorkerDone>,
     rx: mpsc::Receiver<WorkerDone>,
     pub ledger: Ledger,
@@ -305,12 +311,30 @@ pub struct Service {
     requests: u32,
 }
 impl Service {
+    /// The explicit (user) request in flight; background turns are separate.
     pub fn active_turn(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.turn_id.as_str())
+    }
+    pub fn background_turn(&self) -> Option<&str> {
+        self.background.as_ref().map(|a| a.turn_id.as_str())
     }
     /// Explicit turns use the v2 decision contract.
     pub fn decision_v2(&self) -> bool {
         self.config.enabled && self.config.decision == DecisionVersion::V2
+    }
+    pub fn proactivity(&self) -> adapter::Proactivity {
+        if self.decision_v2() {
+            self.config.proactivity
+        } else {
+            adapter::Proactivity::Quiet
+        }
+    }
+    /// Budget state for background requests (explicit turns use the hard limit).
+    pub fn budget_state(&self) -> companion_cognition::budget::State {
+        if self.config.price().is_none() {
+            return companion_cognition::budget::State::Exhausted;
+        }
+        self.budget.state(&self.config.budget_limits())
     }
     pub fn model(&self) -> &str {
         &self.config.model
@@ -334,11 +358,13 @@ impl Service {
         Ok(Self::with_transport_unchecked(config, transport))
     }
     fn with_transport_unchecked(config: Config, transport: Arc<dyn Transport>) -> Self {
-        let (tx, rx) = mpsc::sync_channel(1);
+        // One result per slot can be waiting.
+        let (tx, rx) = mpsc::sync_channel(2);
         Self {
             config,
             transport,
             active: None,
+            background: None,
             tx,
             rx,
             ledger: Ledger::default(),
@@ -358,11 +384,15 @@ impl Service {
     ) -> Result<(), Error> {
         self.start_owned(turn, identity, memory, targets, None)
     }
-    fn admit(&self) -> Result<(), Error> {
+    fn admit(&self, lane: Lane) -> Result<(), Error> {
         if !self.config.enabled {
             return Err(Error::Disabled);
         }
-        if self.active.is_some() {
+        let slot = match lane {
+            Lane::User => &self.active,
+            Lane::Background => &self.background,
+        };
+        if slot.is_some() {
             return Err(Error::Busy);
         }
         if self.requests >= self.config.max_requests_per_session {
@@ -378,9 +408,15 @@ impl Service {
         targets: BTreeSet<String>,
         publisher: Option<Publisher>,
     ) -> Result<(), Error> {
-        self.admit()?;
+        self.admit(Lane::User)?;
         let body = adapter::request(&self.config, &turn, identity, memory, &targets)?;
-        self.dispatch(turn, body, Parser::V1(targets), publisher)
+        self.dispatch(
+            turn.turn_id.clone(),
+            turn.context.clone(),
+            body,
+            Parser::V1(targets),
+            Some((&turn, publisher)),
+        )
     }
     /// One explicit v2 turn. The caller keeps the runtime envelope for this turn
     /// and checks the decision against it in `poll`.
@@ -391,25 +427,51 @@ impl Service {
         snapshot: &Snapshot,
         publisher: Option<Publisher>,
     ) -> Result<(), Error> {
-        self.admit()?;
+        self.admit(Lane::User)?;
         let body = adapter::request_v2(&self.config, &turn, identity, snapshot)?;
-        self.dispatch(turn, body, Parser::V2, publisher)
+        self.dispatch(
+            turn.turn_id.clone(),
+            turn.context.clone(),
+            body,
+            Parser::V2,
+            Some((&turn, publisher)),
+        )
+    }
+    /// One event-started background turn. It is not a dialogue turn: nothing is
+    /// added to dialogue history; money is reserved on the background lane.
+    pub fn start_background(
+        &mut self,
+        turn_id: &str,
+        context: &ContextRef,
+        identity: &str,
+        event: &adapter::EventTrigger,
+        snapshot: &Snapshot,
+    ) -> Result<(), Error> {
+        self.admit(Lane::Background)?;
+        let body = adapter::request_event_v2(&self.config, identity, event, snapshot)?;
+        self.dispatch(turn_id.into(), context.clone(), body, Parser::V2, None)
     }
     fn dispatch(
         &mut self,
-        turn: UserTurn,
+        turn_id: String,
+        context: ContextRef,
         body: Vec<u8>,
         parser: Parser,
-        publisher: Option<Publisher>,
+        dialogue: Option<(&UserTurn, Option<Publisher>)>,
     ) -> Result<(), Error> {
+        let lane = if dialogue.is_some() {
+            Lane::User
+        } else {
+            Lane::Background
+        };
         // Reserve the upper bound before anything can leave: request bytes bound
         // input tokens, and the output allowance includes billed reasoning.
         let reserved = match self.config.price() {
             Some(price) => {
                 self.budget
                     .reserve(
-                        &turn.turn_id,
-                        Lane::User,
+                        &turn_id,
+                        lane,
                         &self.config.model,
                         price,
                         body.len() as u64,
@@ -419,30 +481,38 @@ impl Service {
                     .map_err(|_| Error::Budget)?;
                 true
             }
+            None if lane == Lane::Background => return Err(Error::Budget),
             None => false,
         };
-        if let Err(e) = self
-            .ledger
-            .begin_input(&turn, Route::TextResponses, publisher)
-        {
-            if reserved {
-                self.budget.release(&turn.turn_id);
+        if let Some((turn, publisher)) = dialogue {
+            if let Err(e) = self
+                .ledger
+                .begin_input(turn, Route::TextResponses, publisher)
+            {
+                if reserved {
+                    self.budget.release(&turn_id);
+                }
+                return Err(e);
             }
-            return Err(e);
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.active = Some(Active {
-            turn_id: turn.turn_id.clone(),
-            context: turn.context.clone(),
+        let active = Active {
+            turn_id: turn_id.clone(),
+            context: context.clone(),
             cancel: cancel.clone(),
             started: Instant::now(),
             reserved,
-        });
+            lane,
+        };
+        match lane {
+            Lane::User => self.active = Some(active),
+            Lane::Background => self.background = Some(active),
+        }
         self.requests += 1;
         let tx = self.tx.clone();
         let config = self.config.clone();
         let transport = self.transport.clone();
-        let turn_id = turn.turn_id.clone();
+        let worker_turn = turn_id.clone();
         let spawned = thread::Builder::new()
             .name("eva-responses".into())
             .spawn(move || {
@@ -469,18 +539,23 @@ impl Service {
                         }
                     });
                 let _ = tx.send(WorkerDone {
-                    turn_id: turn.turn_id,
-                    context: turn.context,
+                    turn_id: worker_turn,
+                    context,
                     result,
                     usage,
                 });
             });
         if spawned.is_err() {
-            self.active = None;
+            match lane {
+                Lane::User => {
+                    self.active = None;
+                    let _ = self.ledger.finish(&turn_id, false);
+                }
+                Lane::Background => self.background = None,
+            }
             if reserved {
                 self.budget.release(&turn_id);
             }
-            let _ = self.ledger.finish(&turn_id, false);
             return Err(Error::Transport);
         }
         Ok(())
@@ -488,6 +563,10 @@ impl Service {
     /// Cancellation keeps the inflight slot until the bounded worker exits; never
     /// spawn unbounded orphan requests or automatically retry 429/unknown outcomes.
     pub fn cancel(&mut self, id: &str) -> Result<(), Error> {
+        if let Some(b) = self.background.as_ref().filter(|b| b.turn_id == id) {
+            b.cancel.store(true, Ordering::Release);
+            return Ok(());
+        }
         let a = self.active.as_ref().ok_or(Error::Stale)?;
         if a.turn_id != id {
             return Err(Error::Stale);
@@ -496,15 +575,30 @@ impl Service {
         self.ledger.interrupt(id)
     }
     pub fn poll(&mut self, commit: &mut Commit<'_>) -> Option<Completion> {
-        if let Some(a) = &self.active {
+        for a in [&self.active, &self.background].into_iter().flatten() {
             if a.started.elapsed() > Duration::from_millis(self.config.timeout_ms) {
                 a.cancel.store(true, Ordering::Release);
             }
         }
         let done = self.rx.try_recv().ok()?;
-        let a = self.active.take()?;
+        let a = if self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.turn_id == done.turn_id)
+        {
+            self.active.take()?
+        } else if self
+            .background
+            .as_ref()
+            .is_some_and(|a| a.turn_id == done.turn_id)
+        {
+            self.background.take()?
+        } else {
+            // Only slot workers send; an unmatched result cannot be attributed.
+            return None;
+        };
         let mut result = done.result;
-        if done.turn_id != a.turn_id || done.context != a.context {
+        if done.context != a.context {
             result = Err(Error::Stale)
         } else if a.cancel.load(Ordering::Acquire) {
             result = Err(
@@ -537,24 +631,29 @@ impl Service {
             }),
             Err(e) => Err(e),
         };
-        let accounting = self
-            .ledger
-            .account(&a.turn_id, self.config.model.clone(), done.usage);
-        let recorded = match &result {
-            Ok(Outcome::Suggestion(reply)) => self.ledger.finish_output(&a.turn_id, &reply.reply),
-            Ok(Outcome::Decision(c)) => self
+        if a.lane == Lane::User {
+            let accounting = self
                 .ledger
-                .finish_output(&a.turn_id, &cognition_turns::render(c)),
-            Ok(Outcome::Rejected(_)) | Err(_) => self.ledger.finish(&a.turn_id, false),
-        };
-        if accounting == Err(Error::LocalHistoryUnavailable)
-            || recorded == Err(Error::LocalHistoryUnavailable)
-        {
-            result = Err(Error::LocalHistoryUnavailable);
+                .account(&a.turn_id, self.config.model.clone(), done.usage);
+            let recorded = match &result {
+                Ok(Outcome::Suggestion(reply)) => {
+                    self.ledger.finish_output(&a.turn_id, &reply.reply)
+                }
+                Ok(Outcome::Decision(c)) => self
+                    .ledger
+                    .finish_output(&a.turn_id, &cognition_turns::render(c)),
+                Ok(Outcome::Rejected(_)) | Err(_) => self.ledger.finish(&a.turn_id, false),
+            };
+            if accounting == Err(Error::LocalHistoryUnavailable)
+                || recorded == Err(Error::LocalHistoryUnavailable)
+            {
+                result = Err(Error::LocalHistoryUnavailable);
+            }
         }
         Some(Completion {
             turn_id: a.turn_id,
             context: a.context,
+            lane: a.lane,
             result,
         })
     }
@@ -564,7 +663,7 @@ impl Service {
 }
 impl Drop for Service {
     fn drop(&mut self) {
-        if let Some(a) = &self.active {
+        for a in [&self.active, &self.background].into_iter().flatten() {
             a.cancel.store(true, Ordering::Release);
         }
     }
@@ -1005,5 +1104,173 @@ mod v2_tests {
             Err(Error::InvalidConfig)
         );
         assert_eq!(m.calls.load(Ordering::SeqCst), 0);
+    }
+}
+#[cfg(test)]
+mod background_tests {
+    use super::*;
+    use companion_cognition::world::{Scope, TaskEvent, World};
+    use companion_protocol::TaskStatus;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Labeled mock: a request whose body mentions "No user asked" waits until
+    /// cancelled or released, so the background slot stays busy on purpose.
+    struct Split {
+        calls: AtomicUsize,
+        release: AtomicBool,
+    }
+    fn reply() -> Vec<u8> {
+        let d = json!({"mode":"silence","utterance":"","gesture":null,"attention_ref":null,
+            "evidence_refs":[],"proposal":null,"memory_candidates":[],"explanation":"不需要打扰。"});
+        serde_json::to_vec(&json!({"status":"completed","output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":d.to_string()}]}],"usage":{"input_tokens":10,"output_tokens":10,"total_tokens":20}})).unwrap()
+    }
+    impl Transport for Split {
+        fn send(
+            &self,
+            _: &Config,
+            body: &[u8],
+            cancel: &AtomicBool,
+        ) -> Result<(u16, Vec<u8>), Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if String::from_utf8_lossy(body).contains("No user asked") {
+                while !self.release.load(Ordering::Acquire) {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(Error::Cancelled);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok((200, reply()))
+        }
+    }
+    fn cfg() -> Config {
+        Config {
+            enabled: true,
+            model: "gpt-6.1-sol".into(),
+            structured_outputs: true,
+            decision: DecisionVersion::V2,
+            proactivity: adapter::Proactivity::Companion,
+            timeout_ms: 2000,
+            ..Config::default()
+        }
+    }
+    fn context() -> ContextRef {
+        ContextRef {
+            host_id: "frost".into(),
+            pane_id: "p".into(),
+            task_id: Some("build".into()),
+            project_id: Some("alpha".into()),
+            revision: 1,
+        }
+    }
+    fn snapshot() -> Snapshot {
+        let mut w = World::default();
+        w.observe(TaskEvent {
+            task_id: "build".into(),
+            host_id: "frost".into(),
+            project_id: Some("alpha".into()),
+            revision: 3,
+            status: TaskStatus::Failed,
+            observed_at_ms: 1,
+        });
+        w.snapshot(Scope::of(&context()))
+    }
+    fn event() -> adapter::EventTrigger {
+        adapter::EventTrigger {
+            trigger: "task_failed".into(),
+            task_ref: "task:build".into(),
+            evidence_id: "evt:task:build:3:failed".into(),
+        }
+    }
+    fn reject(_: &str, _: &DecisionProposal) -> Result<Committed, Reject> {
+        Err(Reject::Expired)
+    }
+    fn wait(s: &mut Service) -> Completion {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(c) = s.poll(&mut reject) {
+                return c;
+            }
+            assert!(Instant::now() < deadline, "worker did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn turn(id: &str) -> UserTurn {
+        UserTurn {
+            turn_id: id.into(),
+            context: context(),
+            text: "哪里出错了？".into(),
+            approved_selection: None,
+        }
+    }
+
+    #[test]
+    fn background_turn_neither_blocks_nor_is_blocked_by_an_explicit_turn() {
+        let m = Arc::new(Split {
+            calls: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+        });
+        let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
+        s.start_background("bg-1", &context(), "Eva", &event(), &snapshot())
+            .unwrap();
+        assert_eq!(s.background_turn(), Some("bg-1"));
+        assert_eq!(
+            s.active_turn(),
+            None,
+            "voice/explicit checks see no user turn"
+        );
+        assert_eq!(
+            s.start_background("bg-2", &context(), "Eva", &event(), &snapshot()),
+            Err(Error::Busy)
+        );
+        // The explicit question runs while the background turn is still out.
+        s.start_decision(turn("t1"), "Eva", &snapshot(), None)
+            .unwrap();
+        let first = wait(&mut s);
+        assert_eq!((first.turn_id.as_str(), first.lane), ("t1", Lane::User));
+        m.release.store(true, Ordering::Release);
+        let second = wait(&mut s);
+        assert_eq!(
+            (second.turn_id.as_str(), second.lane),
+            ("bg-1", Lane::Background)
+        );
+        // Background turns never enter dialogue history; both are settled on budget.
+        assert!(s.ledger.entry("bg-1").is_none());
+        assert!(s.ledger.entry("t1").is_some());
+        let l = s.budget.ledger();
+        assert!(l.reserved.is_empty());
+        assert_eq!(l.background_spent_micro_usd, 10 * 2 + 10 * 10);
+        assert_eq!(m.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn background_cancel_and_quiet_config() {
+        let m = Arc::new(Split {
+            calls: AtomicUsize::new(0),
+            release: AtomicBool::new(false),
+        });
+        let mut s = Service::with_transport(cfg(), m).unwrap();
+        s.start_background("bg-1", &context(), "Eva", &event(), &snapshot())
+            .unwrap();
+        s.cancel("bg-1").unwrap();
+        assert_eq!(wait(&mut s).result, Err(Error::Cancelled));
+        assert!(s.background_turn().is_none());
+        let mut quiet = cfg();
+        quiet.proactivity = adapter::Proactivity::Quiet;
+        let mut s = Service::with_transport(
+            quiet,
+            Arc::new(Split {
+                calls: AtomicUsize::new(0),
+                release: AtomicBool::new(true),
+            }),
+        )
+        .unwrap();
+        assert_eq!(s.proactivity(), adapter::Proactivity::Quiet);
+        assert_eq!(
+            s.start_background("bg-1", &context(), "Eva", &event(), &snapshot()),
+            Err(Error::InvalidConfig)
+        );
+        assert!(s.budget.ledger().reserved.is_empty());
     }
 }

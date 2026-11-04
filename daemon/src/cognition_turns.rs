@@ -1,9 +1,13 @@
 //! Daemon side of decision v2 turns: the runtime envelope written before a
 //! request leaves, the generation/policy counters a late result is checked
 //! against, and the text shown in the origin card.
+use companion_cognition::decision::Proposal;
 use companion_cognition::decision::{MemoryScopeHint, Mode, ProposalKind};
 use companion_cognition::validate::{Committed, EnvelopeHeader, RuntimeEnvelope};
-use companion_cognition::{budget, world::Snapshot};
+use companion_cognition::{
+    budget::{self, Lane},
+    world::Snapshot,
+};
 use companion_protocol::ContextRef;
 use std::collections::HashMap;
 
@@ -16,6 +20,8 @@ pub struct Turns {
     decisions: u64,
     /// Bumped by explicit cancellation and lock: older results apply nothing.
     pub generation: u64,
+    /// Background turns are voided by lock, not by cancelling a dialogue turn.
+    pub background_generation: u64,
     /// Bumped by memory pause/scope and comfort changes.
     pub policy_revision: u64,
 }
@@ -24,6 +30,7 @@ impl Turns {
     #[allow(clippy::too_many_arguments)]
     pub fn begin(
         &mut self,
+        lane: Lane,
         turn_id: &str,
         context: &ContextRef,
         model: &str,
@@ -39,7 +46,7 @@ impl Turns {
             EnvelopeHeader {
                 decision_id: format!("dec-{}", self.decisions),
                 interaction_id: turn_id.into(),
-                goal_generation: self.generation,
+                goal_generation: self.generation_for(lane),
                 context: context.clone(),
                 policy_revision: self.policy_revision,
                 model: model.into(),
@@ -58,8 +65,20 @@ impl Turns {
     pub fn forget(&mut self, turn_id: &str) {
         self.pending.remove(turn_id);
     }
+    pub fn generation_for(&self, lane: Lane) -> u64 {
+        match lane {
+            Lane::User => self.generation,
+            Lane::Background => self.background_generation,
+        }
+    }
+    /// The user cancelled an explicit turn.
+    pub fn cancel_dialogue(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    /// Lock: nothing in flight may apply afterwards.
     pub fn cancel_all(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.background_generation = self.background_generation.wrapping_add(1);
     }
     pub fn policy_changed(&mut self) {
         self.policy_revision = self.policy_revision.wrapping_add(1);
@@ -73,6 +92,16 @@ fn offer_label(k: ProposalKind) -> &'static str {
         ProposalKind::OfferAgentTask => "交给 Agent 检查",
         ProposalKind::RequestContextAccess => "请你选择并批准要给我看的内容",
     }
+}
+
+/// One-line label for an offer that was not executed.
+pub fn offer_text(o: &Proposal) -> String {
+    format!(
+        "{} · {} · {}（尚未执行）",
+        offer_label(o.kind),
+        o.target_ref,
+        o.summary.trim()
+    )
 }
 
 /// Card text for a committed decision. Offers and memory candidates are
@@ -186,11 +215,28 @@ mod tests {
             project_id: None,
             revision: 1,
         };
-        let env = t.begin("t1", &ctx, "gpt-6.1-sol", 100, 1000, &Snapshot::default());
+        let env = t.begin(
+            Lane::User,
+            "t1",
+            &ctx,
+            "gpt-6.1-sol",
+            100,
+            1000,
+            &Snapshot::default(),
+        );
         assert_eq!((env.goal_generation, env.policy_revision), (1, 1));
         assert_eq!(env.deadline_ms, 6100);
         t.cancel_all();
         assert_eq!(t.take("t1").unwrap().goal_generation, 1);
         assert!(t.take("t1").is_none());
+        // Cancelling a dialogue turn does not void background turns; lock does.
+        t.cancel_dialogue();
+        assert_eq!(
+            (
+                t.generation_for(Lane::User),
+                t.generation_for(Lane::Background)
+            ),
+            (3, 2)
+        );
     }
 }

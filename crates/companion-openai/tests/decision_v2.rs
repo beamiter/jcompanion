@@ -180,3 +180,54 @@ fn v2_config_is_optional_backward_compatible_and_validated() {
     v["decision"] = json!("v3");
     assert!(Config::from_json(&serde_json::to_vec(&v).unwrap()).is_err());
 }
+
+#[test]
+fn event_turn_requires_opt_in_and_a_fact_from_the_snapshot() {
+    let c = context();
+    let snap = world().snapshot(companion_cognition::world::Scope::of(&c));
+    let event = EventTrigger {
+        trigger: "task_failed".into(),
+        task_ref: "task:build".into(),
+        evidence_id: "evt:task:build:3:failed".into(),
+    };
+    assert_eq!(
+        request_event_v2(&config(), "Eva", &event, &snap),
+        Err(Error::InvalidConfig),
+        "quiet is the default"
+    );
+    let mut cfg = config();
+    cfg.proactivity = Proactivity::Companion;
+    let v: Value =
+        serde_json::from_slice(&request_event_v2(&cfg, "Eva", &event, &snap).unwrap()).unwrap();
+    assert_eq!(v["input"].as_array().unwrap().len(), 2);
+    assert!(v["input"][0]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("No user asked"));
+    assert_eq!(v["input"][1]["role"], "user");
+    assert!(v["input"][1]
+        .to_string()
+        .contains("evt:task:build:3:failed"));
+    let mut forged = event.clone();
+    forged.evidence_id = "evt:task:build:9:failed".into();
+    assert_eq!(
+        request_event_v2(&cfg, "Eva", &forged, &snap),
+        Err(Error::InvalidInput)
+    );
+    let mut other = event;
+    other.task_ref = "task:elsewhere".into();
+    assert_eq!(
+        request_event_v2(&cfg, "Eva", &other, &snap),
+        Err(Error::InvalidInput)
+    );
+    // Companion proactivity needs v2; assistant/agent are not implemented.
+    let mut v1 = cfg.clone();
+    v1.decision = DecisionVersion::V1;
+    v1.structured_outputs = false;
+    assert_eq!(v1.validate(), Err(Error::InvalidConfig));
+    for level in [Proactivity::Assistant, Proactivity::Agent] {
+        let mut c = cfg.clone();
+        c.proactivity = level;
+        assert_eq!(c.validate(), Err(Error::InvalidConfig));
+    }
+}

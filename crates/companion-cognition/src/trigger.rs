@@ -13,6 +13,8 @@ pub const HOUR_MS: u64 = 3_600_000;
 pub const TYPING_QUIET_MS: u64 = 3000;
 pub const BUSY_RETRY_MS: u64 = 5000;
 pub const CAUSE_COOLDOWN_MS: u64 = 30 * 60 * 1000;
+/// A dismissed notice keeps its cause quiet this long.
+pub const DISMISSED_QUIET_MS: u64 = 4 * HOUR_MS;
 pub const MAX_CAUSES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +84,7 @@ pub struct Limiter {
     pub per_hour: usize,
     recent: VecDeque<u64>,
     causes: HashMap<String, u64>,
+    quiet_until: HashMap<String, u64>,
 }
 impl Default for Limiter {
     fn default() -> Self {
@@ -89,6 +92,7 @@ impl Default for Limiter {
             per_hour: 2,
             recent: VecDeque::new(),
             causes: HashMap::new(),
+            quiet_until: HashMap::new(),
         }
     }
 }
@@ -129,6 +133,7 @@ impl Limiter {
             .causes
             .get(cause)
             .is_some_and(|t| c.now_ms.saturating_sub(*t) < CAUSE_COOLDOWN_MS)
+            || self.quiet_until.get(cause).is_some_and(|t| c.now_ms < *t)
         {
             return Wake::Skip(Skip::Repeated);
         }
@@ -156,6 +161,17 @@ impl Limiter {
             }
         }
         Wake::Cognize { score }
+    }
+
+    /// The user closed a notice for this cause: keep that cause quiet longer.
+    pub fn dismissed(&mut self, cause: &str, now_ms: u64) {
+        if self.quiet_until.len() >= MAX_CAUSES {
+            self.quiet_until.retain(|_, t| now_ms < *t);
+        }
+        if self.quiet_until.len() < MAX_CAUSES {
+            self.quiet_until
+                .insert(cause.into(), now_ms.saturating_add(DISMISSED_QUIET_MS));
+        }
     }
 
     /// Record only once a turn was actually dispatched.
@@ -284,6 +300,40 @@ mod tests {
         );
         assert!(matches!(
             l.evaluate(Trigger::TaskFailed, "c", Observed::New, &c),
+            Wake::Cognize { .. }
+        ));
+    }
+
+    #[test]
+    fn dismissal_quiets_that_cause_only() {
+        let mut l = Limiter::default();
+        l.dismissed("task:a:failed", 0);
+        let later = CAUSE_COOLDOWN_MS + 1;
+        assert_eq!(
+            l.evaluate(
+                Trigger::TaskFailed,
+                "task:a:failed",
+                Observed::New,
+                &ok(later)
+            ),
+            Wake::Skip(Skip::Repeated)
+        );
+        assert!(matches!(
+            l.evaluate(
+                Trigger::TaskFailed,
+                "task:b:failed",
+                Observed::New,
+                &ok(later)
+            ),
+            Wake::Cognize { .. }
+        ));
+        assert!(matches!(
+            l.evaluate(
+                Trigger::TaskFailed,
+                "task:a:failed",
+                Observed::New,
+                &ok(DISMISSED_QUIET_MS)
+            ),
             Wake::Cognize { .. }
         ));
     }

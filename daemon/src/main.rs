@@ -13,8 +13,11 @@ mod usage_ledger;
 mod voice_text;
 use companion_client::Framed;
 use companion_cognition::{
+    budget::Lane,
+    decision::Mode,
+    trigger::{Conditions, Limiter, Proactivity, Trigger, Wake},
     validate::{self, RuntimeView},
-    world::{Scope, TaskEvent, World},
+    world::{task_evidence_id, task_ref, Observed, Scope, TaskEvent, World},
 };
 use companion_core::{
     behavior::{Facts, FocusPolicy, Motion, Scheduler, Work},
@@ -54,6 +57,8 @@ struct Peer {
     history: bool,
     /// Host negotiated `VoiceTextV1`.
     voice_text_host: bool,
+    /// Host negotiated `CognitionNoticeV1`; only such hosts receive notices.
+    notices: bool,
     /// Eva negotiated dialogue version 3 (request-bound voice text).
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
@@ -254,6 +259,13 @@ fn run() -> io::Result<()> {
     }
     let mut world = World::default();
     let mut cognition = cognition_turns::Turns::default();
+    // Proactive cognition (provider `proactivity: "companion"` only).
+    let mut limiter = Limiter::default();
+    let mut wakes = std::collections::VecDeque::<Wakeup>::new();
+    let mut background_turns = HashMap::<String, BackgroundTurn>::new();
+    let mut delivered = HashMap::<String, Delivered>::new();
+    let mut background_seq = 0u64;
+    let mut notice_seq = 0u64;
     let mut history_failure_reported = provider.ledger.journal_failed();
     let mut turn_owners = HashMap::<String, (u64, ContextRef)>::new();
     let mut history_withheld = false;
@@ -269,6 +281,13 @@ fn run() -> io::Result<()> {
                     reason: "desktop_locked_or_unknown".into(),
                 })?;
             }
+            for p in peers.values_mut().filter(|p| p.notices) {
+                p.queue(&Reply::CognitionNoticeWithdrawn {
+                    reason: "desktop_locked_or_unknown".into(),
+                })?;
+            }
+            delivered.clear();
+            wakes.clear();
         }
         history_withheld = withheld;
         // Eva may hold recent spoken text only while memory accepts writes
@@ -324,6 +343,7 @@ fn run() -> io::Result<()> {
                             voice_dialogue: false,
                             history: false,
                             voice_text_host: false,
+                            notices: false,
                             voice_text: false,
                             voice_retention: None,
                             io: Framed::new(s)?,
@@ -514,6 +534,7 @@ fn run() -> io::Result<()> {
                                 // accept exactly what this host requested.
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
+                                p.notices = features.contains(&HostFeature::CognitionNoticeV1);
                                 let nonce = random_id()?;
                                 p.admission.negotiate(nonce.clone());
                                 p.queue(&Reply::HostAccepted {
@@ -1312,6 +1333,7 @@ fn run() -> io::Result<()> {
                                                     }
                                                     Ok(snapshot) => {
                                                         cognition.begin(
+                                                            Lane::User,
                                                             &turn_id,
                                                             &context,
                                                             provider.model(),
@@ -1406,7 +1428,7 @@ fn run() -> io::Result<()> {
                                             reason: error.to_string(),
                                         })?;
                                     } else {
-                                        cognition.cancel_all();
+                                        cognition.cancel_dialogue();
                                     }
                                 } else {
                                     p.queue(&Reply::OperationError {
@@ -1838,14 +1860,42 @@ fn run() -> io::Result<()> {
                                     })?,
                                     Ok(true) => {
                                         p.last_activity = now;
-                                        world.observe(TaskEvent {
+                                        let event = TaskEvent {
                                             task_id: task_id.clone(),
                                             host_id: h.id.clone(),
                                             project_id: registered_project.clone(),
                                             revision: context_revision,
                                             status,
                                             observed_at_ms: unix_millis(),
-                                        });
+                                        };
+                                        let observed = world.observe(event.clone());
+                                        let trigger = match status {
+                                            TaskStatus::Failed => Some(Trigger::TaskFailed),
+                                            TaskStatus::NeedsReview => {
+                                                Some(Trigger::TaskNeedsReview)
+                                            }
+                                            TaskStatus::Succeeded => Some(Trigger::TaskSucceeded),
+                                            TaskStatus::Running | TaskStatus::Unknown => None,
+                                        };
+                                        if let Some(trigger) = trigger.filter(|_| {
+                                            observed == Observed::New
+                                                && provider.proactivity() != Proactivity::Quiet
+                                        }) {
+                                            if wakes.len() >= 8 {
+                                                wakes.pop_front();
+                                            }
+                                            wakes.push_back(Wakeup {
+                                                cause: format!(
+                                                    "{}:{}",
+                                                    task_ref(&task_id),
+                                                    companion_cognition::world::status_str(status)
+                                                ),
+                                                trigger,
+                                                event,
+                                                due: now,
+                                                first_seen: now,
+                                            });
+                                        }
                                         if let Err(error) = provider.ledger.record_task_result(
                                             &h,
                                             &task_id,
@@ -1860,6 +1910,32 @@ fn run() -> io::Result<()> {
                                         }
                                     }
                                     Ok(false) => {}
+                                }
+                                None
+                            }
+                            Request::CognitionNoticeDisplayed { notice_id } => {
+                                if !p.notices {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "notice".into(),
+                                        reason: "notice_not_negotiated".into(),
+                                    })?;
+                                } else if let Some(d) =
+                                    delivered.get_mut(&notice_id).filter(|d| d.peer == id)
+                                {
+                                    d.displayed = true;
+                                }
+                                None
+                            }
+                            Request::CognitionNoticeDismissed { notice_id } => {
+                                if !p.notices {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "notice".into(),
+                                        reason: "notice_not_negotiated".into(),
+                                    })?;
+                                } else if delivered.get(&notice_id).is_some_and(|d| d.peer == id) {
+                                    if let Some(d) = delivered.remove(&notice_id) {
+                                        limiter.dismissed(&d.cause, now);
+                                    }
                                 }
                                 None
                             }
@@ -2060,12 +2136,21 @@ fn run() -> io::Result<()> {
             let body_host = state.possible_body.as_ref().map(|t| t.host_id.as_str());
             let mut check = |turn_id: &str, d: &companion_openai::DecisionProposal| {
                 let env = cognition.take(turn_id).ok_or(validate::Reject::Expired)?;
-                let origin = turn_owners
-                    .get(turn_id)
-                    .and_then(|(owner, _)| peers.get(owner));
+                let background = background_turns.get(turn_id);
+                let origin = match background {
+                    Some(b) => peers.get(&b.peer),
+                    None => turn_owners
+                        .get(turn_id)
+                        .and_then(|(owner, _)| peers.get(owner)),
+                };
+                let lane = if background.is_some() {
+                    Lane::Background
+                } else {
+                    Lane::User
+                };
                 let view = RuntimeView {
                     now_ms,
-                    goal_generation: cognition.generation,
+                    goal_generation: cognition.generation_for(lane),
                     policy_revision: cognition.policy_revision,
                     context: origin.and_then(|p| p.context.as_ref()),
                     world: &world,
@@ -2082,6 +2167,61 @@ fn run() -> io::Result<()> {
         }
         for completion in completions {
             cognition.forget(&completion.turn_id);
+            if completion.lane == Lane::Background {
+                let Some(bg) = background_turns.remove(&completion.turn_id) else {
+                    continue;
+                };
+                let desktop_usable =
+                    !(state.locked || (state.desktop_observed && !state.desktop_known));
+                // Rejected decisions, provider faults and silence show nothing.
+                let Ok(providers::Outcome::Decision(c)) = completion.result else {
+                    continue;
+                };
+                if !desktop_usable {
+                    continue;
+                }
+                if let Some(plan) = &c.behavior {
+                    scheduler.direct(plan.directed.clone());
+                }
+                // A notice must cite the very fact that started its turn.
+                if c.mode == Mode::Silence
+                    || c.for_previous_context
+                    || !c.evidence_refs.contains(&bg.evidence_id)
+                {
+                    continue;
+                }
+                if let Some(p) = peers
+                    .get_mut(&bg.peer)
+                    .filter(|p| p.notices && p.context.as_ref() == Some(&bg.context))
+                {
+                    notice_seq += 1;
+                    let notice = Notice {
+                        notice_id: format!("notice-{notice_seq}"),
+                        context: bg.context.clone(),
+                        task_ref: bg.task_ref.clone(),
+                        mode: c.mode.as_str().into(),
+                        text: c.utterance.trim().into(),
+                        explanation: c.explanation.trim().into(),
+                        evidence_refs: c.evidence_refs.clone(),
+                        offer: c.offer.as_ref().map(cognition_turns::offer_text),
+                    };
+                    if valid_notice(&notice) {
+                        if delivered.len() >= 64 {
+                            delivered.clear();
+                        }
+                        delivered.insert(
+                            notice.notice_id.clone(),
+                            Delivered {
+                                peer: bg.peer,
+                                cause: bg.cause.clone(),
+                                displayed: false,
+                            },
+                        );
+                        p.queue(&Reply::CognitionNotice { notice })?;
+                    }
+                }
+                continue;
+            }
             if let Some((owner, original)) = turn_owners.get(&completion.turn_id) {
                 if original != &completion.context {
                     continue;
@@ -2175,6 +2315,98 @@ fn run() -> io::Result<()> {
                 }
             }
         }
+        if !wakes.is_empty() {
+            // Hard filters first (trigger::Limiter); the value score only ranks.
+            let desktop_usable =
+                !(state.locked || (state.desktop_observed && !state.desktop_known));
+            let body = state.possible_body.as_ref().and_then(|t| {
+                peers
+                    .iter()
+                    .find(|(_, p)| p.host.as_ref().is_some_and(|h| h.id == t.host_id))
+                    .map(|(id, p)| (*id, p))
+            });
+            let mut keep = std::collections::VecDeque::new();
+            while let Some(mut w) = wakes.pop_front() {
+                if now < w.due {
+                    keep.push_back(w);
+                    continue;
+                }
+                let e = &w.event;
+                if now.saturating_sub(w.first_seen) > WAKE_PATIENCE_MS
+                    || !world.is_current(&e.task_id, e.revision, e.status)
+                {
+                    continue;
+                }
+                let Some((body_peer, context)) =
+                    body.and_then(|(id, p)| p.context.clone().map(|c| (id, c)))
+                else {
+                    continue;
+                };
+                let conditions = Conditions {
+                    now_ms: now,
+                    proactivity: provider.proactivity(),
+                    desktop_usable,
+                    voice_active: state.voice_lease.is_some(),
+                    inflight: provider.active_turn().is_some()
+                        || provider.background_turn().is_some(),
+                    budget: provider.budget_state(),
+                    last_input_ms: body.filter(|(_, p)| p.input || p.selecting).map(|_| now),
+                    focus_mode: state.quiet,
+                    // Only spend a turn when the body's host can show the
+                    // notice and its context may see this task.
+                    relevant: body.is_some_and(|(_, p)| p.notices) && Scope::of(&context).sees(e),
+                };
+                match limiter.evaluate(w.trigger, &w.cause, Observed::New, &conditions) {
+                    Wake::Skip(_) => {}
+                    Wake::Defer { until_ms } => {
+                        w.due = until_ms;
+                        keep.push_back(w);
+                    }
+                    Wake::Cognize { .. } => {
+                        let snapshot = world.snapshot(Scope::of(&context));
+                        let event = companion_openai::EventTrigger {
+                            trigger: trigger_name(w.trigger).into(),
+                            task_ref: task_ref(&e.task_id),
+                            evidence_id: task_evidence_id(&e.task_id, e.revision, e.status),
+                        };
+                        background_seq += 1;
+                        let turn_id = format!("bg-{background_seq}");
+                        cognition.begin(
+                            Lane::Background,
+                            &turn_id,
+                            &context,
+                            provider.model(),
+                            now,
+                            provider.timeout_ms(),
+                            &snapshot,
+                        );
+                        match provider.start_background(
+                            &turn_id,
+                            &context,
+                            &state.name,
+                            &event,
+                            &snapshot,
+                        ) {
+                            Ok(()) => {
+                                limiter.dispatched(&w.cause, now);
+                                background_turns.insert(
+                                    turn_id,
+                                    BackgroundTurn {
+                                        peer: body_peer,
+                                        context,
+                                        cause: w.cause.clone(),
+                                        task_ref: event.task_ref,
+                                        evidence_id: event.evidence_id,
+                                    },
+                                );
+                            }
+                            Err(_) => cognition.forget(&turn_id),
+                        }
+                    }
+                }
+            }
+            wakes = keep;
+        }
         if now.saturating_sub(last_tick) >= 100 {
             last_tick = now;
             let (listening, playing) = companion_voice::boottime_ns()
@@ -2241,6 +2473,39 @@ fn run() -> io::Result<()> {
     }
 }
 
+/// A new task fact waiting for the proactive wake filter.
+struct Wakeup {
+    cause: String,
+    trigger: Trigger,
+    event: TaskEvent,
+    due: u64,
+    first_seen: u64,
+}
+/// A deferred fact older than this is no longer news.
+const WAKE_PATIENCE_MS: u64 = 5 * 60 * 1000;
+/// An event-started turn and where its notice may go.
+struct BackgroundTurn {
+    peer: u64,
+    context: ContextRef,
+    cause: String,
+    task_ref: String,
+    evidence_id: String,
+}
+struct Delivered {
+    peer: u64,
+    cause: String,
+    displayed: bool,
+}
+fn trigger_name(t: Trigger) -> &'static str {
+    match t {
+        Trigger::TaskFailed => "task_failed",
+        Trigger::TaskNeedsReview => "task_needs_review",
+        Trigger::TaskSucceeded => "task_succeeded",
+        Trigger::TaskRunning => "task_running",
+        Trigger::TaskUnknown => "task_unknown",
+        Trigger::GoalExpired => "goal_expired",
+    }
+}
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
