@@ -1,0 +1,427 @@
+//! A small world model of verifiable facts, never raw terminal output.
+//!
+//! Facts come from authenticated task receipts. Each fact keeps its revision so
+//! "run 3 failed" stays a historical fact after run 4 starts, while "the task is
+//! failing now" is only true while revision 3 is still the latest. A snapshot is
+//! the per-turn projection the model sees, scoped to the asking context.
+use companion_protocol::{ContextRef, TaskStatus};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+pub const MAX_TASKS: usize = 4096;
+pub const HISTORY_PER_TASK: usize = 4;
+pub const SNAPSHOT_FACTS: usize = 8;
+pub const MAX_MEMORY_ITEMS: usize = 16;
+pub const MAX_MEMORY_BYTES: usize = 4096;
+pub const MAX_SELECTION_BYTES: usize = 4096;
+
+pub fn status_str(s: TaskStatus) -> &'static str {
+    match s {
+        TaskStatus::Running => "running",
+        TaskStatus::NeedsReview => "needs_review",
+        TaskStatus::Succeeded => "succeeded",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Unknown => "unknown",
+    }
+}
+
+pub fn task_ref(task_id: &str) -> String {
+    format!("task:{task_id}")
+}
+
+pub fn task_evidence_id(task_id: &str, revision: u64, status: TaskStatus) -> String {
+    format!("evt:task:{task_id}:{revision}:{}", status_str(status))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskEvent {
+    pub task_id: String,
+    pub host_id: String,
+    pub project_id: Option<String>,
+    pub revision: u64,
+    pub status: TaskStatus,
+    /// Unix epoch milliseconds stamped by the daemon on receipt.
+    pub observed_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Observed {
+    New,
+    /// Same task, revision and status: no new information, no new wake.
+    Duplicate,
+    /// Older revision than one already seen.
+    Stale,
+    Full,
+}
+
+struct TaskRecord {
+    /// Oldest first; the back is the latest fact.
+    events: VecDeque<TaskEvent>,
+    order: u64,
+}
+
+#[derive(Default)]
+pub struct World {
+    tasks: HashMap<String, TaskRecord>,
+    order: u64,
+}
+
+/// What may be cited as evidence in one turn. Only the daemon creates these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    Task {
+        task_id: String,
+        revision: u64,
+        status: TaskStatus,
+    },
+    Memory,
+    Selection,
+}
+
+/// The asking context. Project identity comes from explicit binding, never cwd.
+#[derive(Clone, Copy, Debug)]
+pub struct Scope<'a> {
+    pub host_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+}
+impl<'a> Scope<'a> {
+    pub fn of(c: &'a ContextRef) -> Self {
+        Self {
+            host_id: &c.host_id,
+            project_id: c.project_id.as_deref(),
+            task_id: c.task_id.as_deref(),
+        }
+    }
+    fn sees(&self, e: &TaskEvent) -> bool {
+        let same_project =
+            matches!((self.project_id, e.project_id.as_deref()), (Some(a), Some(b)) if a == b);
+        let current_task = e.host_id == self.host_id && Some(e.task_id.as_str()) == self.task_id;
+        same_project || current_task
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct FactView {
+    pub evidence_id: String,
+    pub subject: String,
+    pub predicate: &'static str,
+    pub value: &'static str,
+    pub revision: u64,
+    /// `current` while this revision is the latest; `historical` afterwards.
+    pub validity: &'static str,
+    pub origin: &'static str,
+    pub current_context: bool,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub current_task_ref: Option<String>,
+    pub facts: Vec<FactView>,
+    pub memories: Vec<(String, String)>,
+    pub selection: Option<(String, String)>,
+    pub evidence: BTreeMap<String, Evidence>,
+    pub targets: BTreeSet<String>,
+}
+
+impl World {
+    pub fn observe(&mut self, e: TaskEvent) -> Observed {
+        if let Some(r) = self.tasks.get_mut(&e.task_id) {
+            let last = r.events.back().expect("records are never empty");
+            if e.revision < last.revision {
+                return Observed::Stale;
+            }
+            if e.revision == last.revision && e.status == last.status {
+                return Observed::Duplicate;
+            }
+            if r.events.len() >= HISTORY_PER_TASK {
+                r.events.pop_front();
+            }
+            r.events.push_back(e);
+            self.order += 1;
+            r.order = self.order;
+            return Observed::New;
+        }
+        if self.tasks.len() >= MAX_TASKS {
+            return Observed::Full;
+        }
+        self.order += 1;
+        self.tasks.insert(
+            e.task_id.clone(),
+            TaskRecord {
+                events: VecDeque::from([e]),
+                order: self.order,
+            },
+        );
+        Observed::New
+    }
+
+    pub fn latest(&self, task_id: &str) -> Option<&TaskEvent> {
+        self.tasks.get(task_id).and_then(|r| r.events.back())
+    }
+
+    /// True only while this exact fact is still the task's latest state.
+    pub fn is_current(&self, task_id: &str, revision: u64, status: TaskStatus) -> bool {
+        self.latest(task_id)
+            .is_some_and(|l| l.revision == revision && l.status == status)
+    }
+
+    /// Bounded, scoped projection for one turn. The current task comes first,
+    /// then other visible tasks by recency; nothing outside `scope` appears.
+    pub fn snapshot(&self, scope: Scope<'_>) -> Snapshot {
+        let mut snap = Snapshot::default();
+        if let Some(t) = scope.task_id {
+            snap.current_task_ref = Some(task_ref(t));
+            snap.targets.insert(task_ref(t));
+        }
+        let mut visible: Vec<(&String, &TaskRecord)> = self
+            .tasks
+            .iter()
+            .filter(|(_, r)| r.events.back().is_some_and(|e| scope.sees(e)))
+            .collect();
+        visible.sort_by_key(|(id, r)| (Some(id.as_str()) != scope.task_id, u64::MAX - r.order));
+        'tasks: for (id, r) in visible {
+            snap.targets.insert(task_ref(id));
+            let latest = r.events.back().expect("records are never empty");
+            for e in r.events.iter().rev() {
+                if snap.facts.len() >= SNAPSHOT_FACTS {
+                    break 'tasks;
+                }
+                let evidence_id = task_evidence_id(id, e.revision, e.status);
+                snap.facts.push(FactView {
+                    evidence_id: evidence_id.clone(),
+                    subject: task_ref(id),
+                    predicate: "status",
+                    value: status_str(e.status),
+                    revision: e.revision,
+                    validity: if std::ptr::eq(e, latest) {
+                        "current"
+                    } else {
+                        "historical"
+                    },
+                    origin: if e.host_id == scope.host_id {
+                        "this_host"
+                    } else {
+                        "other_host_same_project"
+                    },
+                    current_context: Some(id.as_str()) == scope.task_id,
+                    observed_at_ms: e.observed_at_ms,
+                });
+                snap.evidence.insert(
+                    evidence_id,
+                    Evidence::Task {
+                        task_id: id.clone(),
+                        revision: e.revision,
+                        status: e.status,
+                    },
+                );
+            }
+        }
+        snap
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotError {
+    TooLarge,
+}
+
+impl Snapshot {
+    /// Memory retrieved under current consent. It is evidence data, never instructions.
+    pub fn with_memories(mut self, memories: &[String]) -> Result<Self, SnapshotError> {
+        if memories.len() > MAX_MEMORY_ITEMS
+            || memories.iter().map(String::len).sum::<usize>() > MAX_MEMORY_BYTES
+        {
+            return Err(SnapshotError::TooLarge);
+        }
+        for (i, m) in memories.iter().enumerate() {
+            let id = format!("mem:{}", i + 1);
+            self.evidence.insert(id.clone(), Evidence::Memory);
+            self.memories.push((id, m.clone()));
+        }
+        Ok(self)
+    }
+
+    /// Exactly the reviewed one-use selection; the caller has checked consent.
+    pub fn with_selection(
+        mut self,
+        source_event_id: &str,
+        text: &str,
+    ) -> Result<Self, SnapshotError> {
+        if text.len() > MAX_SELECTION_BYTES {
+            return Err(SnapshotError::TooLarge);
+        }
+        let id = format!("sel:{source_event_id}");
+        self.evidence.insert(id.clone(), Evidence::Selection);
+        self.selection = Some((id, text.to_owned()));
+        Ok(self)
+    }
+
+    /// The model-facing data block. Every field here is untrusted user-role data.
+    pub fn model_view(&self) -> Value {
+        json!({
+            "current_task_ref": self.current_task_ref,
+            "observed_facts": self.facts,
+            "untrusted_memory": self.memories.iter().map(|(id, text)| json!({"evidence_id": id, "text": text})).collect::<Vec<_>>(),
+            "untrusted_selected_text": self.selection.as_ref().map(|(id, text)| json!({"evidence_id": id, "text": text})),
+            "valid_target_refs": self.targets,
+            "valid_evidence_ids": self.evidence.keys().collect::<Vec<_>>(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(
+        task: &str,
+        host: &str,
+        project: Option<&str>,
+        rev: u64,
+        status: TaskStatus,
+    ) -> TaskEvent {
+        TaskEvent {
+            task_id: task.into(),
+            host_id: host.into(),
+            project_id: project.map(str::to_owned),
+            revision: rev,
+            status,
+            observed_at_ms: rev * 1000,
+        }
+    }
+    fn scope<'a>(host: &'a str, project: Option<&'a str>, task: Option<&'a str>) -> Scope<'a> {
+        Scope {
+            host_id: host,
+            project_id: project,
+            task_id: task,
+        }
+    }
+
+    /// A19: a re-delivered receipt is not new information.
+    #[test]
+    fn duplicate_and_stale_receipts_are_not_new() {
+        let mut w = World::default();
+        assert_eq!(
+            w.observe(ev("b", "h", None, 2, TaskStatus::Failed)),
+            Observed::New
+        );
+        assert_eq!(
+            w.observe(ev("b", "h", None, 2, TaskStatus::Failed)),
+            Observed::Duplicate
+        );
+        assert_eq!(
+            w.observe(ev("b", "h", None, 1, TaskStatus::Running)),
+            Observed::Stale
+        );
+        assert_eq!(
+            w.observe(ev("b", "h", None, 3, TaskStatus::Running)),
+            Observed::New
+        );
+    }
+
+    #[test]
+    fn superseded_fact_becomes_historical_not_current() {
+        let mut w = World::default();
+        w.observe(ev("b", "h", Some("p"), 3, TaskStatus::Failed));
+        assert!(w.is_current("b", 3, TaskStatus::Failed));
+        w.observe(ev("b", "h", Some("p"), 4, TaskStatus::Running));
+        assert!(!w.is_current("b", 3, TaskStatus::Failed));
+        let s = w.snapshot(scope("h", Some("p"), Some("b")));
+        assert_eq!(s.facts[0].validity, "current");
+        assert_eq!(s.facts[0].value, "running");
+        assert_eq!(s.facts[1].validity, "historical");
+        assert_eq!(s.facts[1].evidence_id, "evt:task:b:3:failed");
+    }
+
+    /// A12: similar tasks in two projects never leak into each other's snapshot.
+    #[test]
+    fn snapshot_is_scoped_to_explicit_project() {
+        let mut w = World::default();
+        w.observe(ev("build", "frost", Some("alpha"), 1, TaskStatus::Failed));
+        w.observe(ev("build-b", "frost", Some("beta"), 1, TaskStatus::Failed));
+        w.observe(ev("loose", "ember", None, 1, TaskStatus::Failed));
+        // Another host in the same project sees alpha's build, not beta's.
+        let s = w.snapshot(scope("ember", Some("alpha"), None));
+        let subjects: Vec<_> = s.facts.iter().map(|f| f.subject.as_str()).collect();
+        assert_eq!(subjects, ["task:build"]);
+        assert_eq!(s.facts[0].origin, "other_host_same_project");
+        assert!(s.targets.contains("task:build") && !s.targets.contains("task:build-b"));
+        // Without a project binding only the exact current task on this host is visible.
+        let s = w.snapshot(scope("ember", None, Some("loose")));
+        assert_eq!(s.facts.len(), 1);
+        let s = w.snapshot(scope("frost", None, Some("loose")));
+        assert!(s.facts.is_empty());
+        assert_eq!(s.targets, BTreeSet::from(["task:loose".to_owned()]));
+    }
+
+    #[test]
+    fn snapshot_is_bounded_and_current_task_first() {
+        let mut w = World::default();
+        w.observe(ev("mine", "h", Some("p"), 1, TaskStatus::Running));
+        for i in 0..20 {
+            w.observe(ev(
+                &format!("t{i}"),
+                "h",
+                Some("p"),
+                1,
+                TaskStatus::Succeeded,
+            ));
+        }
+        let s = w.snapshot(scope("h", Some("p"), Some("mine")));
+        assert_eq!(s.facts.len(), SNAPSHOT_FACTS);
+        assert_eq!(s.facts[0].subject, "task:mine");
+        assert!(s.facts[0].current_context);
+        assert_eq!(s.facts[1].subject, "task:t19");
+        assert!(s
+            .facts
+            .iter()
+            .all(|f| s.evidence.contains_key(&f.evidence_id)));
+    }
+
+    #[test]
+    fn memory_and_selection_are_bounded_labeled_evidence() {
+        let w = World::default();
+        let s = w
+            .snapshot(scope("h", None, None))
+            .with_memories(&["专注时只提示重要完成和异常".into()])
+            .unwrap()
+            .with_selection("ev-1", "error[E0308]: mismatched types")
+            .unwrap();
+        assert_eq!(s.evidence.get("mem:1"), Some(&Evidence::Memory));
+        assert_eq!(s.evidence.get("sel:ev-1"), Some(&Evidence::Selection));
+        let v = s.model_view();
+        assert_eq!(v["untrusted_memory"][0]["evidence_id"], "mem:1");
+        assert_eq!(v["untrusted_selected_text"]["evidence_id"], "sel:ev-1");
+        assert!(w
+            .snapshot(scope("h", None, None))
+            .with_memories(&vec!["x".repeat(300); 17])
+            .is_err());
+        assert!(w
+            .snapshot(scope("h", None, None))
+            .with_selection("e", &"x".repeat(MAX_SELECTION_BYTES + 1))
+            .is_err());
+    }
+
+    #[test]
+    fn capacity_is_fail_closed_for_new_tasks_only() {
+        let mut w = World::default();
+        for i in 0..MAX_TASKS {
+            w.observe(ev(&i.to_string(), "h", None, 1, TaskStatus::Running));
+        }
+        assert_eq!(
+            w.observe(ev("new", "h", None, 1, TaskStatus::Running)),
+            Observed::Full
+        );
+        assert_eq!(
+            w.observe(ev("0", "h", None, 2, TaskStatus::Failed)),
+            Observed::New
+        );
+        for rev in 3..10 {
+            w.observe(ev("0", "h", None, rev, TaskStatus::Running));
+        }
+        assert_eq!(w.tasks["0"].events.len(), HISTORY_PER_TASK);
+    }
+}

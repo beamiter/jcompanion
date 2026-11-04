@@ -59,6 +59,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "companion-cognition"
+version = "0.1.0"
+dependencies = [
+ "companion-core",
+ "companion-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "companion-core"
 version = "0.1.0"
 dependencies = [

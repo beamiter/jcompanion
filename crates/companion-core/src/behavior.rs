@@ -63,6 +63,17 @@ pub struct Facts {
     pub quiet: bool,
     pub idle_since: u64,
 }
+/// A bounded behaviour chosen by validated cognition and executed locally.
+/// It never outranks input avoidance, review attention, listening or speech,
+/// and it ends at its deadline, on lock/hide, on body movement, and (when
+/// asked) on user input or a change of the observed work fact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Directed {
+    pub pose: Pose,
+    pub until: u64,
+    pub end_on_input: bool,
+    pub end_on_work_change: bool,
+}
 #[derive(Clone, Debug)]
 pub struct Scheduler {
     seed: u64,
@@ -74,6 +85,7 @@ pub struct Scheduler {
     celebrate_until: u64,
     movement: Option<u64>,
     peek_until: u64,
+    directed: Option<Directed>,
 }
 impl Scheduler {
     pub fn new(seed: u64) -> Self {
@@ -87,10 +99,18 @@ impl Scheduler {
             celebrate_until: 0,
             movement: None,
             peek_until: 0,
+            directed: None,
         }
+    }
+    pub fn direct(&mut self, d: Directed) {
+        self.directed = Some(d);
+    }
+    pub fn directed(&self) -> Option<&Directed> {
+        self.directed.as_ref()
     }
     pub fn transfer_started(&mut self, now: u64) {
         self.movement = Some(now);
+        self.directed = None;
     }
     pub fn content_entered_view(&mut self, now: u64) {
         self.peek_until = now.saturating_add(700);
@@ -101,6 +121,7 @@ impl Scheduler {
         self.next = now.saturating_add(5000);
         self.last_now = now;
         self.celebrate_until = 0;
+        self.directed = None;
         self.pose = Pose::Idle;
     }
     pub fn tick(&mut self, now: u64, f: &Facts, m: Motion) -> Option<Pose> {
@@ -114,9 +135,19 @@ impl Scheduler {
             if f.work == Work::Succeeded {
                 self.celebrate_until = now.saturating_add(1200)
             }
+            if self.directed.as_ref().is_some_and(|d| d.end_on_work_change) {
+                self.directed = None;
+            }
+        }
+        if self.directed.as_ref().is_some_and(|d| now >= d.until) {
+            self.directed = None;
         }
         if f.locked || f.hidden {
+            self.directed = None;
             return None;
+        }
+        if (f.input || f.selecting) && self.directed.as_ref().is_some_and(|d| d.end_on_input) {
+            self.directed = None;
         }
         let p = if f.input || f.selecting {
             Pose::Retreat
@@ -126,6 +157,8 @@ impl Scheduler {
             Pose::Listen
         } else if f.playing || f.text_output {
             Pose::Speak
+        } else if let Some(d) = &self.directed {
+            d.pose
         } else if f.work == Work::Failed {
             Pose::GuardFailure
         } else if f.work == Work::Succeeded && now < self.celebrate_until {
@@ -344,6 +377,93 @@ mod activity_tests {
             ),
             Some(Pose::CurlUp)
         );
+    }
+    fn directed(pose: Pose, until: u64) -> Directed {
+        Directed {
+            pose,
+            until,
+            end_on_input: true,
+            end_on_work_change: true,
+        }
+    }
+    #[test]
+    fn directed_pose_is_bounded_and_yields_to_local_facts() {
+        let mut s = Scheduler::new(1);
+        let f = Facts {
+            idle_since: 0,
+            ..Facts::default()
+        };
+        s.tick(10, &f, Motion::Full);
+        s.direct(directed(Pose::LookAt, 1000));
+        assert_eq!(s.tick(20, &f, Motion::Full), Some(Pose::LookAt));
+        // Speech and listening outrank a model-chosen pose without ending it.
+        let speaking = Facts {
+            playing: true,
+            ..f.clone()
+        };
+        assert_eq!(s.tick(30, &speaking, Motion::Full), Some(Pose::Speak));
+        assert_eq!(s.tick(40, &f, Motion::Full), Some(Pose::LookAt));
+        // Deadline ends it.
+        assert_ne!(s.tick(1000, &f, Motion::Full), Some(Pose::LookAt));
+        assert!(s.directed().is_none());
+    }
+    #[test]
+    fn directed_pose_ends_on_input_work_change_lock_and_movement() {
+        let f = Facts::default();
+        let mut s = Scheduler::new(1);
+        s.tick(10, &f, Motion::Calm);
+        s.direct(directed(Pose::Sit, 9000));
+        let typing = Facts {
+            input: true,
+            ..f.clone()
+        };
+        assert_eq!(s.tick(20, &typing, Motion::Calm), Some(Pose::Retreat));
+        assert!(s.directed().is_none());
+
+        s.direct(directed(Pose::GuardFailure, 9000));
+        let failed = Facts {
+            work: Work::Failed,
+            work_event: Some("h:build:4".into()),
+            ..f.clone()
+        };
+        // The fact the decision was about changed: the directed pose ends and the
+        // local fact pose takes over.
+        assert_eq!(s.tick(30, &failed, Motion::Calm), Some(Pose::GuardFailure));
+        assert!(s.directed().is_none());
+
+        s.direct(directed(Pose::Sit, 9000));
+        let locked = Facts {
+            locked: true,
+            ..failed.clone()
+        };
+        assert_eq!(s.tick(40, &locked, Motion::Calm), None);
+        assert!(s.directed().is_none());
+
+        s.direct(directed(Pose::Sit, 9000));
+        s.transfer_started(50);
+        assert!(s.directed().is_none());
+    }
+    #[test]
+    fn directed_pose_can_keep_quiet_over_a_failed_fact() {
+        let failed = Facts {
+            work: Work::Failed,
+            work_event: Some("h:build:4".into()),
+            ..Facts::default()
+        };
+        let mut s = Scheduler::new(1);
+        assert_eq!(s.tick(10, &failed, Motion::Full), Some(Pose::GuardFailure));
+        s.direct(Directed {
+            pose: Pose::Sit,
+            until: 5000,
+            end_on_input: true,
+            end_on_work_change: true,
+        });
+        assert_eq!(s.tick(20, &failed, Motion::Full), Some(Pose::Sit));
+        let review = Facts {
+            work: Work::NeedsReview,
+            ..failed
+        };
+        assert_eq!(s.tick(30, &review, Motion::Full), Some(Pose::LookAt));
     }
     #[test]
     fn movement_and_content_cues_are_bounded() {
