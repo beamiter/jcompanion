@@ -23,6 +23,17 @@ There is deliberately no default model. Enable only after choosing a model/capab
 
 Credentials belong only to the daemon. The existing Eva environment strategy `OPENAI_API_KEY` is reused; an optional daemon-only `EVA_COMPANION_OPENAI_API_KEY` override is available. Eva Secret Service/file resolution is not silently imported by this transport; deployments using those sources should inject a trusted daemon credential resolver instead of copying keys into GUI config. Eva's existing voice/model selection is not changed. Do not put a key in this config, shell history, frontend configuration, issue, or logs. Curl receives Authorization through stdin rather than process arguments; error output is suppressed and application errors are fixed categories. The endpoint is validated exactly; redirects are disabled; trusted proxy/TLS environment policy is preserved. Both credential variables are removed from the curl child environment. `store:false` is not a promise of zero provider logging or ZDR.
 
+## Decision v2 and money budget (optional)
+
+All four fields are optional; a file without them keeps the v1 contract unchanged.
+
+```json
+{ "decision": "v2", "reasoning_effort": "low", "daily_budget_usd": 0.5,
+  "price_usd_per_mtok": { "input_usd_per_mtok": 2.0, "output_usd_per_mtok": 10.0 } }
+```
+
+`decision: "v2"` sends a scoped world snapshot and asks for the strict `eva_decision_v2` object from `companion-cognition`; it requires `structured_outputs: true` and a known price (built-in table for gpt-6-luna / gpt-6.1-sol / gpt-6-astra, or `price_usd_per_mtok`). `response_v2` only parses: evidence, targets and success/failure claims are checked by the daemon against the request envelope and current facts. Whenever a price is known (v1 included), every request reserves request bytes + the whole output allowance before dispatch and settles on reported usage; missing usage is charged in full. Default daily budget is 2.00 USD. See [cognition v2](../../docs/cognition-v2.md).
+
 ## Privacy and response contract
 
 Inputs contain identity rules, explicit user request, and (only after the daemon's exact host/pane/task/project/revision one-use review) bounded selected evidence with provenance. Memory must be retrieved with current consent through the memory store's paused-aware retrieval API. There is no filesystem, SSH, clipboard, scrollback, or audio collection in this crate. Evidence/memory are untrusted user-role data, never developer instructions.

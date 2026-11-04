@@ -1,4 +1,5 @@
 //! Single-threaded authority. Durable state is committed BEFORE any revoke/grant is enqueued.
+mod cognition_turns;
 mod dialogue;
 mod dialogue_events;
 mod dialogue_store;
@@ -8,8 +9,13 @@ mod providers;
 mod storage;
 mod task_authority;
 mod task_facts;
+mod usage_ledger;
 mod voice_text;
 use companion_client::Framed;
+use companion_cognition::{
+    validate::{self, RuntimeView},
+    world::{Scope, TaskEvent, World},
+};
 use companion_core::{
     behavior::{Facts, FocusPolicy, Motion, Scheduler, Work},
     Effect, Phase, State,
@@ -242,6 +248,12 @@ fn run() -> io::Result<()> {
             eprintln!("EVA dialogue history unavailable; new provider turns are disabled");
             dialogue::Ledger::unavailable()
         });
+    provider.budget = usage_ledger::Book::open(&dir);
+    if provider.budget.failed() {
+        eprintln!("EVA usage ledger unavailable; priced provider turns are disabled");
+    }
+    let mut world = World::default();
+    let mut cognition = cognition_turns::Turns::default();
     let mut history_failure_reported = provider.ledger.journal_failed();
     let mut turn_owners = HashMap::<String, (u64, ContextRef)>::new();
     let mut history_withheld = false;
@@ -565,6 +577,7 @@ fn run() -> io::Result<()> {
                                         {
                                             let _ = provider.cancel(&turn);
                                         }
+                                        cognition.cancel_all();
                                     }
                                     let change = state.desktop_status(locked, true);
                                     commit(&store, &mut state, change, &mut peers)?;
@@ -1031,6 +1044,7 @@ fn run() -> io::Result<()> {
                                     && memory_gateway::Gateway::scopes_allowed(&context, &scopes)
                                 {
                                     p.memory_scopes = scopes;
+                                    cognition.policy_changed();
                                     p.queue(&Reply::MemoryResult {
                                         review_id: None,
                                         status: "retrieval_scopes_updated".into(),
@@ -1051,6 +1065,9 @@ fn run() -> io::Result<()> {
                             | Request::MemoryApprove { .. }
                             | Request::MemoryCancel { .. }
                             | Request::MemoryPause { .. }) => {
+                                if matches!(request, Request::MemoryPause { .. }) {
+                                    cognition.policy_changed();
+                                }
                                 let reply = memories
                                     .handle(id, p.context.as_ref(), &request, unix_millis())
                                     .unwrap_or_else(|error| Reply::MemoryResult {
@@ -1270,18 +1287,62 @@ fn run() -> io::Result<()> {
                                                 text,
                                                 approved_selection,
                                             };
-                                            let targets = context.task_id.iter().cloned().collect();
                                             let publisher = Some(dialogue::Publisher {
                                                 source_id: e.source_id.clone(),
                                                 host_incarnation: h.incarnation,
                                             });
-                                            match provider.start_owned(
-                                                turn.clone(),
-                                                &state.name,
-                                                &memory,
-                                                targets,
-                                                publisher.clone(),
-                                            ) {
+                                            let started = if provider.decision_v2() {
+                                                // Decision v2: a scoped snapshot of
+                                                // verified facts, consented memory and
+                                                // the reviewed selection; the envelope
+                                                // is fixed before the request leaves.
+                                                let snapshot = world
+                                                    .snapshot(Scope::of(&context))
+                                                    .with_memories(&memory)
+                                                    .and_then(|s| match &turn.approved_selection {
+                                                        Some(sel) => s.with_selection(
+                                                            &sel.source_event_id,
+                                                            &sel.text,
+                                                        ),
+                                                        None => Ok(s),
+                                                    });
+                                                match snapshot {
+                                                    Err(_) => {
+                                                        Err(companion_openai::Error::TooLarge)
+                                                    }
+                                                    Ok(snapshot) => {
+                                                        cognition.begin(
+                                                            &turn_id,
+                                                            &context,
+                                                            provider.model(),
+                                                            now,
+                                                            provider.timeout_ms(),
+                                                            &snapshot,
+                                                        );
+                                                        let r = provider.start_decision(
+                                                            turn.clone(),
+                                                            &state.name,
+                                                            &snapshot,
+                                                            publisher.clone(),
+                                                        );
+                                                        if r.is_err() {
+                                                            cognition.forget(&turn_id);
+                                                        }
+                                                        r
+                                                    }
+                                                }
+                                            } else {
+                                                let targets =
+                                                    context.task_id.iter().cloned().collect();
+                                                provider.start_owned(
+                                                    turn.clone(),
+                                                    &state.name,
+                                                    &memory,
+                                                    targets,
+                                                    publisher.clone(),
+                                                )
+                                            };
+                                            match started {
                                                 Ok(()) => {
                                                     turn_owners.insert(
                                                         turn_id.clone(),
@@ -1344,6 +1405,8 @@ fn run() -> io::Result<()> {
                                             operation: "dialogue_cancel".into(),
                                             reason: error.to_string(),
                                         })?;
+                                    } else {
+                                        cognition.cancel_all();
                                     }
                                 } else {
                                     p.queue(&Reply::OperationError {
@@ -1685,6 +1748,7 @@ fn run() -> io::Result<()> {
                                 Some(Ok((n, effects)))
                             }
                             Request::Comfort { quiet, night } => {
+                                cognition.policy_changed();
                                 let mut n = state.clone();
                                 n.quiet = quiet;
                                 n.night = night;
@@ -1774,6 +1838,14 @@ fn run() -> io::Result<()> {
                                     })?,
                                     Ok(true) => {
                                         p.last_activity = now;
+                                        world.observe(TaskEvent {
+                                            task_id: task_id.clone(),
+                                            host_id: h.id.clone(),
+                                            project_id: registered_project.clone(),
+                                            revision: context_revision,
+                                            status,
+                                            observed_at_ms: unix_millis(),
+                                        });
                                         if let Err(error) = provider.ledger.record_task_result(
                                             &h,
                                             &task_id,
@@ -1978,7 +2050,38 @@ fn run() -> io::Result<()> {
                 }
             }
         }
-        while let Some(completion) = provider.poll() {
+        let mut completions = Vec::new();
+        {
+            // Decision v2 is checked against its envelope and the state at
+            // arrival before the ledger records or any card shows it.
+            let now_ms = start.elapsed().as_millis() as u64;
+            let desktop_usable =
+                !(state.locked || (state.desktop_observed && !state.desktop_known));
+            let body_host = state.possible_body.as_ref().map(|t| t.host_id.as_str());
+            let mut check = |turn_id: &str, d: &companion_openai::DecisionProposal| {
+                let env = cognition.take(turn_id).ok_or(validate::Reject::Expired)?;
+                let origin = turn_owners
+                    .get(turn_id)
+                    .and_then(|(owner, _)| peers.get(owner));
+                let view = RuntimeView {
+                    now_ms,
+                    goal_generation: cognition.generation,
+                    policy_revision: cognition.policy_revision,
+                    context: origin.and_then(|p| p.context.as_ref()),
+                    world: &world,
+                    body_available: desktop_usable
+                        && origin
+                            .and_then(|p| p.host.as_ref())
+                            .is_some_and(|h| Some(h.id.as_str()) == body_host),
+                };
+                validate::commit(&env, d, &view)
+            };
+            while let Some(c) = provider.poll(&mut check) {
+                completions.push(c);
+            }
+        }
+        for completion in completions {
+            cognition.forget(&completion.turn_id);
             if let Some((owner, original)) = turn_owners.get(&completion.turn_id) {
                 if original != &completion.context {
                     continue;
@@ -1989,7 +2092,23 @@ fn run() -> io::Result<()> {
                             ("withheld_while_locked_or_unknown".into(), None)
                         } else {
                             match completion.result {
-                                Ok(suggestion) => {
+                                Ok(providers::Outcome::Decision(c)) => {
+                                    if let Some(plan) = &c.behavior {
+                                        scheduler.direct(plan.directed.clone());
+                                    }
+                                    (
+                                        if c.for_previous_context {
+                                            "generated_for_previous_context".to_owned()
+                                        } else {
+                                            "generated".to_owned()
+                                        },
+                                        Some(cognition_turns::render(&c)),
+                                    )
+                                }
+                                Ok(providers::Outcome::Rejected(r)) => {
+                                    (format!("decision_rejected_{}", r.as_str()), None)
+                                }
+                                Ok(providers::Outcome::Suggestion(suggestion)) => {
                                     let mut text = suggestion.reply;
                                     if let Some(proposal) = suggestion.memory_proposal {
                                         text.push_str("\n\n待审阅的记忆建议（尚未保存）：");
@@ -2157,6 +2276,15 @@ fn load_provider(dir: &std::path::Path) -> (providers::Service, Option<String>) 
         companion_protocol::strict_json::parse(&bytes).map_err(|_| "provider_duplicate_or_json")?;
         let config: companion_openai::Config =
             serde_json::from_slice(&bytes).map_err(|_| "provider_schema")?;
+        #[cfg(debug_assertions)]
+        if env::var("EVA_COMPANION_FIXTURE_TRANSPORT").as_deref() == Ok("1") {
+            eprintln!("EVA provider uses the SIMULATED fixture transport (debug build only)");
+            return providers::Service::with_transport(
+                config,
+                std::sync::Arc::new(providers::FixtureTransport::new(dir)),
+            )
+            .map_err(|_| "provider_invalid".into());
+        }
         providers::Service::from_config(config).map_err(|_| "provider_invalid".into())
     })();
     match result {

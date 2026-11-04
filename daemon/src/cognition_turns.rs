@@ -1,0 +1,196 @@
+//! Daemon side of decision v2 turns: the runtime envelope written before a
+//! request leaves, the generation/policy counters a late result is checked
+//! against, and the text shown in the origin card.
+use companion_cognition::decision::{MemoryScopeHint, Mode, ProposalKind};
+use companion_cognition::validate::{Committed, EnvelopeHeader, RuntimeEnvelope};
+use companion_cognition::{budget, world::Snapshot};
+use companion_protocol::ContextRef;
+use std::collections::HashMap;
+
+/// One request is in flight at a time; this bound only guards bookkeeping.
+const MAX_PENDING: usize = 64;
+
+#[derive(Default)]
+pub struct Turns {
+    pending: HashMap<String, RuntimeEnvelope>,
+    decisions: u64,
+    /// Bumped by explicit cancellation and lock: older results apply nothing.
+    pub generation: u64,
+    /// Bumped by memory pause/scope and comfort changes.
+    pub policy_revision: u64,
+}
+
+impl Turns {
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin(
+        &mut self,
+        turn_id: &str,
+        context: &ContextRef,
+        model: &str,
+        now_ms: u64,
+        timeout_ms: u64,
+        snapshot: &Snapshot,
+    ) -> RuntimeEnvelope {
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.clear();
+        }
+        self.decisions += 1;
+        let env = RuntimeEnvelope::new(
+            EnvelopeHeader {
+                decision_id: format!("dec-{}", self.decisions),
+                interaction_id: turn_id.into(),
+                goal_generation: self.generation,
+                context: context.clone(),
+                policy_revision: self.policy_revision,
+                model: model.into(),
+                price_version: budget::PRICE_VERSION.into(),
+                // Slack for the worker's own bounded exit after its timeout.
+                deadline_ms: now_ms.saturating_add(timeout_ms).saturating_add(5000),
+            },
+            snapshot,
+        );
+        self.pending.insert(turn_id.into(), env.clone());
+        env
+    }
+    pub fn take(&mut self, turn_id: &str) -> Option<RuntimeEnvelope> {
+        self.pending.remove(turn_id)
+    }
+    pub fn forget(&mut self, turn_id: &str) {
+        self.pending.remove(turn_id);
+    }
+    pub fn cancel_all(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+    pub fn policy_changed(&mut self) {
+        self.policy_revision = self.policy_revision.wrapping_add(1);
+    }
+}
+
+fn offer_label(k: ProposalKind) -> &'static str {
+    match k {
+        ProposalKind::GetTaskStatus => "查看任务状态",
+        ProposalKind::OpenTaskView => "打开任务视图",
+        ProposalKind::OfferAgentTask => "交给 Agent 检查",
+        ProposalKind::RequestContextAccess => "请你选择并批准要给我看的内容",
+    }
+}
+
+/// Card text for a committed decision. Offers and memory candidates are
+/// labelled as not executed / not saved: they still need the user's review.
+pub fn render(c: &Committed) -> String {
+    let mut out = if c.mode == Mode::Silence {
+        "（Eva 选择安静陪伴）".to_owned()
+    } else {
+        c.utterance.trim().to_owned()
+    };
+    out.push_str("\n\n理由：");
+    out.push_str(c.explanation.trim());
+    if let Some(o) = &c.offer {
+        out.push_str("\n\n建议（尚未执行，需要你确认）：");
+        out.push_str(offer_label(o.kind));
+        out.push_str(" · ");
+        out.push_str(&o.target_ref);
+        out.push_str(" · ");
+        out.push_str(o.summary.trim());
+    }
+    for m in &c.memory_candidates {
+        out.push_str("\n\n待审阅的记忆建议（尚未保存）：");
+        out.push_str(match m.scope {
+            MemoryScopeHint::Task => "[任务] ",
+            MemoryScopeHint::Project => "[项目] ",
+            MemoryScopeHint::Global => "[全局] ",
+        });
+        out.push_str(m.content.trim());
+    }
+    if !c.evidence_refs.is_empty() {
+        out.push_str("\n依据：");
+        out.push_str(&c.evidence_refs.join(", "));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use companion_cognition::decision::{MemoryCandidate, Proposal};
+
+    fn committed() -> Committed {
+        Committed {
+            decision_id: "dec-1".into(),
+            interaction_id: "t".into(),
+            mode: Mode::OfferHelp,
+            utterance: "构建失败了。".into(),
+            explanation: "收到失败回执。".into(),
+            evidence_refs: vec!["evt:task:b:3:failed".into()],
+            attention_ref: Some("task:b".into()),
+            behavior: None,
+            offer: Some(Proposal {
+                kind: ProposalKind::OfferAgentTask,
+                target_ref: "task:b".into(),
+                summary: "检查失败原因".into(),
+            }),
+            memory_candidates: vec![MemoryCandidate {
+                scope: MemoryScopeHint::Project,
+                content: "此项目构建入口是 make verify".into(),
+                evidence_refs: vec![],
+            }],
+            for_previous_context: false,
+        }
+    }
+
+    #[test]
+    fn offers_and_memories_are_labelled_unexecuted_and_unsaved() {
+        let text = render(&committed());
+        assert!(text.starts_with("构建失败了。"));
+        assert!(text.contains("建议（尚未执行，需要你确认）：交给 Agent 检查 · task:b"));
+        assert!(text.contains("待审阅的记忆建议（尚未保存）：[项目] "));
+        assert!(text.contains("依据：evt:task:b:3:failed"));
+        let mut quiet = committed();
+        quiet.mode = Mode::Silence;
+        quiet.utterance.clear();
+        quiet.offer = None;
+        quiet.memory_candidates.clear();
+        assert!(render(&quiet).starts_with("（Eva 选择安静陪伴）"));
+    }
+
+    #[test]
+    fn worst_case_render_fits_the_reply_limit() {
+        use companion_cognition::decision::*;
+        let mut c = committed();
+        c.utterance = "长".repeat(MAX_UTTERANCE / 3);
+        c.explanation = "x".repeat(MAX_EXPLANATION);
+        c.offer.as_mut().unwrap().summary = "y".repeat(MAX_SUMMARY);
+        c.memory_candidates = vec![
+            MemoryCandidate {
+                scope: MemoryScopeHint::Global,
+                content: "z".repeat(MAX_MEMORY_CONTENT),
+                evidence_refs: vec![],
+            };
+            MAX_MEMORY_CANDIDATES
+        ];
+        c.evidence_refs = (0..MAX_EVIDENCE_REFS)
+            .map(|_| "e".repeat(MAX_REF))
+            .collect();
+        assert!(render(&c).len() <= companion_openai::MAX_REPLY);
+    }
+
+    #[test]
+    fn envelope_carries_counters_at_dispatch_time() {
+        let mut t = Turns::default();
+        t.cancel_all();
+        t.policy_changed();
+        let ctx = ContextRef {
+            host_id: "h".into(),
+            pane_id: "p".into(),
+            task_id: None,
+            project_id: None,
+            revision: 1,
+        };
+        let env = t.begin("t1", &ctx, "gpt-6.1-sol", 100, 1000, &Snapshot::default());
+        assert_eq!((env.goal_generation, env.policy_revision), (1, 1));
+        assert_eq!(env.deadline_ms, 6100);
+        t.cancel_all();
+        assert_eq!(t.take("t1").unwrap().goal_generation, 1);
+        assert!(t.take("t1").is_none());
+    }
+}

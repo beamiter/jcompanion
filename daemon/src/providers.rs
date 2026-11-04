@@ -2,7 +2,16 @@
 //! travel through stdin, not arguments, frontend payloads, Debug, or logs.
 //! No transport is invoked except by a successful explicit start().
 use crate::dialogue::{Ledger, Publisher, Route};
-use companion_openai::{self as adapter, Config, ContextRef, Error, Suggestion, UserTurn};
+use crate::{cognition_turns, usage_ledger};
+use companion_cognition::{
+    budget::Lane,
+    decision::DecisionProposal,
+    validate::{Committed, Reject},
+    world::Snapshot,
+};
+use companion_openai::{
+    self as adapter, Config, ContextRef, DecisionVersion, Error, Suggestion, UserTurn,
+};
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
@@ -191,30 +200,123 @@ impl Transport for CurlTransport {
         result
     }
 }
+/// What the origin card receives. `Decision` passed the local commit check;
+/// `Rejected` means the model answered but nothing from it was applied.
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Suggestion(Suggestion),
+    Decision(Committed),
+    Rejected(Reject),
+}
+/// Simulated provider for real-daemon IPC contracts. Compiled only into debug
+/// builds and enabled only by `EVA_COMPANION_FIXTURE_TRANSPORT=1`: it never opens
+/// a network connection or reads a credential. Responses are served in order
+/// from `PROFILE/provider-fixture-responses.json`
+/// (`[{"status":200,"body":{..},"delay_ms":0}]`)
+/// and each request body is appended to `PROFILE/provider-fixture-requests.jsonl`.
+#[cfg(debug_assertions)]
+pub struct FixtureTransport {
+    dir: std::path::PathBuf,
+    served: std::sync::atomic::AtomicUsize,
+}
+#[cfg(debug_assertions)]
+impl FixtureTransport {
+    pub fn new(dir: &std::path::Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+            served: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+#[cfg(debug_assertions)]
+impl Transport for FixtureTransport {
+    fn send(
+        &self,
+        config: &Config,
+        body: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<(u16, Vec<u8>), Error> {
+        config.validate()?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(Error::Cancelled);
+        }
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("provider-fixture-requests.jsonl"))
+            .map_err(|_| Error::Transport)?;
+        log.write_all(body).map_err(|_| Error::Transport)?;
+        log.write_all(b"\n").map_err(|_| Error::Transport)?;
+        let bytes = std::fs::read(self.dir.join("provider-fixture-responses.json"))
+            .map_err(|_| Error::Transport)?;
+        let all: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Transport)?;
+        let i = self.served.fetch_add(1, Ordering::SeqCst);
+        let item = all.get(i).ok_or(Error::Transport)?;
+        let until = Instant::now() + Duration::from_millis(item["delay_ms"].as_u64().unwrap_or(0));
+        while Instant::now() < until {
+            if cancel.load(Ordering::Acquire) {
+                return Err(Error::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let status = item["status"].as_u64().ok_or(Error::Transport)? as u16;
+        let body = serde_json::to_vec(&item["body"]).map_err(|_| Error::Transport)?;
+        Ok((status, body))
+    }
+}
 pub struct Completion {
     pub turn_id: String,
     pub context: ContextRef,
-    pub result: Result<Suggestion, Error>,
-    pub usage: Option<adapter::Usage>,
+    pub result: Result<Outcome, Error>,
+}
+enum Parsed {
+    Suggestion(Suggestion),
+    Decision(DecisionProposal),
+}
+struct WorkerDone {
+    turn_id: String,
+    context: ContextRef,
+    result: Result<Parsed, Error>,
+    usage: Option<adapter::Usage>,
+}
+enum Parser {
+    V1(BTreeSet<String>),
+    V2,
 }
 struct Active {
     turn_id: String,
     context: ContextRef,
     cancel: Arc<AtomicBool>,
     started: Instant,
+    reserved: bool,
 }
+/// Runs the local commit check for a parsed v2 decision before anything is
+/// recorded or shown: (turn id, proposal) -> committed or rejected.
+pub type Commit<'a> = dyn FnMut(&str, &DecisionProposal) -> Result<Committed, Reject> + 'a;
 pub struct Service {
     config: Config,
     transport: Arc<dyn Transport>,
     active: Option<Active>,
-    tx: mpsc::SyncSender<Completion>,
-    rx: mpsc::Receiver<Completion>,
+    tx: mpsc::SyncSender<WorkerDone>,
+    rx: mpsc::Receiver<WorkerDone>,
     pub ledger: Ledger,
+    pub budget: usage_ledger::Book,
     requests: u32,
 }
 impl Service {
     pub fn active_turn(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.turn_id.as_str())
+    }
+    /// Explicit turns use the v2 decision contract.
+    pub fn decision_v2(&self) -> bool {
+        self.config.enabled && self.config.decision == DecisionVersion::V2
+    }
+    pub fn model(&self) -> &str {
+        &self.config.model
+    }
+    pub fn timeout_ms(&self) -> u64 {
+        self.config.timeout_ms
     }
     pub fn disabled() -> Self {
         Self::with_transport_unchecked(Config::default(), Arc::new(CurlTransport))
@@ -240,6 +342,7 @@ impl Service {
             tx,
             rx,
             ledger: Ledger::default(),
+            budget: usage_ledger::Book::memory(),
             requests: 0,
         }
     }
@@ -255,14 +358,7 @@ impl Service {
     ) -> Result<(), Error> {
         self.start_owned(turn, identity, memory, targets, None)
     }
-    pub fn start_owned(
-        &mut self,
-        turn: UserTurn,
-        identity: &str,
-        memory: &[String],
-        targets: BTreeSet<String>,
-        publisher: Option<Publisher>,
-    ) -> Result<(), Error> {
+    fn admit(&self) -> Result<(), Error> {
         if !self.config.enabled {
             return Err(Error::Disabled);
         }
@@ -272,15 +368,75 @@ impl Service {
         if self.requests >= self.config.max_requests_per_session {
             return Err(Error::Budget);
         }
+        Ok(())
+    }
+    pub fn start_owned(
+        &mut self,
+        turn: UserTurn,
+        identity: &str,
+        memory: &[String],
+        targets: BTreeSet<String>,
+        publisher: Option<Publisher>,
+    ) -> Result<(), Error> {
+        self.admit()?;
         let body = adapter::request(&self.config, &turn, identity, memory, &targets)?;
-        self.ledger
-            .begin_input(&turn, Route::TextResponses, publisher)?;
+        self.dispatch(turn, body, Parser::V1(targets), publisher)
+    }
+    /// One explicit v2 turn. The caller keeps the runtime envelope for this turn
+    /// and checks the decision against it in `poll`.
+    pub fn start_decision(
+        &mut self,
+        turn: UserTurn,
+        identity: &str,
+        snapshot: &Snapshot,
+        publisher: Option<Publisher>,
+    ) -> Result<(), Error> {
+        self.admit()?;
+        let body = adapter::request_v2(&self.config, &turn, identity, snapshot)?;
+        self.dispatch(turn, body, Parser::V2, publisher)
+    }
+    fn dispatch(
+        &mut self,
+        turn: UserTurn,
+        body: Vec<u8>,
+        parser: Parser,
+        publisher: Option<Publisher>,
+    ) -> Result<(), Error> {
+        // Reserve the upper bound before anything can leave: request bytes bound
+        // input tokens, and the output allowance includes billed reasoning.
+        let reserved = match self.config.price() {
+            Some(price) => {
+                self.budget
+                    .reserve(
+                        &turn.turn_id,
+                        Lane::User,
+                        &self.config.model,
+                        price,
+                        body.len() as u64,
+                        u64::from(self.config.max_output_tokens),
+                        &self.config.budget_limits(),
+                    )
+                    .map_err(|_| Error::Budget)?;
+                true
+            }
+            None => false,
+        };
+        if let Err(e) = self
+            .ledger
+            .begin_input(&turn, Route::TextResponses, publisher)
+        {
+            if reserved {
+                self.budget.release(&turn.turn_id);
+            }
+            return Err(e);
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.active = Some(Active {
             turn_id: turn.turn_id.clone(),
             context: turn.context.clone(),
             cancel: cancel.clone(),
             started: Instant::now(),
+            reserved,
         });
         self.requests += 1;
         let tx = self.tx.clone();
@@ -297,14 +453,22 @@ impl Service {
                         if cancel.load(Ordering::Acquire) {
                             Err(Error::Cancelled)
                         } else {
-                            let reply = adapter::response(&config, status, &bytes, &targets);
+                            let reply = match &parser {
+                                Parser::V1(targets) => {
+                                    adapter::response(&config, status, &bytes, targets)
+                                        .map(Parsed::Suggestion)
+                                }
+                                Parser::V2 => {
+                                    adapter::response_v2(status, &bytes).map(Parsed::Decision)
+                                }
+                            };
                             if (200..300).contains(&status) {
                                 usage = adapter::usage(&bytes).ok().flatten();
                             }
                             reply
                         }
                     });
-                let _ = tx.send(Completion {
+                let _ = tx.send(WorkerDone {
                     turn_id: turn.turn_id,
                     context: turn.context,
                     result,
@@ -313,6 +477,9 @@ impl Service {
             });
         if spawned.is_err() {
             self.active = None;
+            if reserved {
+                self.budget.release(&turn_id);
+            }
             let _ = self.ledger.finish(&turn_id, false);
             return Err(Error::Transport);
         }
@@ -328,18 +495,19 @@ impl Service {
         a.cancel.store(true, Ordering::Release);
         self.ledger.interrupt(id)
     }
-    pub fn poll(&mut self) -> Option<Completion> {
+    pub fn poll(&mut self, commit: &mut Commit<'_>) -> Option<Completion> {
         if let Some(a) = &self.active {
             if a.started.elapsed() > Duration::from_millis(self.config.timeout_ms) {
                 a.cancel.store(true, Ordering::Release);
             }
         }
-        let mut c = self.rx.try_recv().ok()?;
+        let done = self.rx.try_recv().ok()?;
         let a = self.active.take()?;
-        if c.turn_id != a.turn_id || c.context != a.context {
-            c.result = Err(Error::Stale)
+        let mut result = done.result;
+        if done.turn_id != a.turn_id || done.context != a.context {
+            result = Err(Error::Stale)
         } else if a.cancel.load(Ordering::Acquire) {
-            c.result = Err(
+            result = Err(
                 if a.started.elapsed() > Duration::from_millis(self.config.timeout_ms) {
                     Error::Timeout
                 } else {
@@ -347,19 +515,48 @@ impl Service {
                 },
             )
         }
-        let accounting =
-            self.ledger
-                .account(&c.turn_id, self.config.model.clone(), c.usage.clone());
-        let recorded = match &c.result {
-            Ok(reply) => self.ledger.finish_output(&c.turn_id, &reply.reply),
-            Err(_) => self.ledger.finish(&c.turn_id, false),
+        if a.reserved {
+            // A missing credential stops before curl runs; everything else may
+            // have reached the provider, so missing usage is charged in full.
+            if matches!(result, Err(Error::InvalidConfig)) && done.usage.is_none() {
+                self.budget.release(&a.turn_id);
+            } else {
+                self.budget.settle(
+                    &a.turn_id,
+                    done.usage
+                        .as_ref()
+                        .map(|u| (u.input_tokens, u.output_tokens)),
+                );
+            }
+        }
+        let mut result = match result {
+            Ok(Parsed::Suggestion(s)) => Ok(Outcome::Suggestion(s)),
+            Ok(Parsed::Decision(d)) => Ok(match commit(&a.turn_id, &d) {
+                Ok(c) => Outcome::Decision(c),
+                Err(r) => Outcome::Rejected(r),
+            }),
+            Err(e) => Err(e),
+        };
+        let accounting = self
+            .ledger
+            .account(&a.turn_id, self.config.model.clone(), done.usage);
+        let recorded = match &result {
+            Ok(Outcome::Suggestion(reply)) => self.ledger.finish_output(&a.turn_id, &reply.reply),
+            Ok(Outcome::Decision(c)) => self
+                .ledger
+                .finish_output(&a.turn_id, &cognition_turns::render(c)),
+            Ok(Outcome::Rejected(_)) | Err(_) => self.ledger.finish(&a.turn_id, false),
         };
         if accounting == Err(Error::LocalHistoryUnavailable)
             || recorded == Err(Error::LocalHistoryUnavailable)
         {
-            c.result = Err(Error::LocalHistoryUnavailable);
+            result = Err(Error::LocalHistoryUnavailable);
         }
-        Some(c)
+        Some(Completion {
+            turn_id: a.turn_id,
+            context: a.context,
+            result,
+        })
     }
     pub fn displayed(&mut self, id: &str, context: &ContextRef) -> Result<(), Error> {
         self.ledger.displayed(id, context)
@@ -401,6 +598,9 @@ mod tests {
             ..Config::default()
         }
     }
+    fn no_decision(_: &str, _: &DecisionProposal) -> Result<Committed, Reject> {
+        panic!("a v1 turn produced a v2 decision")
+    }
     fn turn(id: &str) -> UserTurn {
         UserTurn {
             turn_id: id.into(),
@@ -418,7 +618,7 @@ mod tests {
     fn finish(s: &mut Service) -> Completion {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            if let Some(c) = s.poll() {
+            if let Some(c) = s.poll(&mut no_decision) {
                 return c;
             }
             assert!(Instant::now() < deadline, "mock worker did not terminate");
@@ -433,7 +633,7 @@ mod tests {
             status: 200,
         });
         let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
-        assert!(s.poll().is_none());
+        assert!(s.poll(&mut no_decision).is_none());
         assert_eq!(m.calls.load(Ordering::SeqCst), 0);
         s.start(turn("1"), "Eva", &[], BTreeSet::new()).unwrap();
         assert_eq!(
@@ -573,5 +773,237 @@ mod privacy_tests {
             Err(Error::UnauthorizedContext)
         );
         assert!(s.active_turn().is_none());
+    }
+}
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use companion_cognition::{
+        validate::{self, EnvelopeHeader, RuntimeEnvelope, RuntimeView},
+        world::{Scope, TaskEvent, World},
+    };
+    use companion_core::behavior::Pose;
+    use companion_protocol::TaskStatus;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Labeled mock transport; no network, no credential.
+    struct Fixed {
+        calls: AtomicUsize,
+        body: Vec<u8>,
+        hang: bool,
+    }
+    impl Transport for Fixed {
+        fn send(&self, _: &Config, _: &[u8], cancel: &AtomicBool) -> Result<(u16, Vec<u8>), Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.hang {
+                while !cancel.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                return Err(Error::Cancelled);
+            }
+            Ok((200, self.body.clone()))
+        }
+    }
+    fn fixed(decision: serde_json::Value, hang: bool) -> Arc<Fixed> {
+        let body = serde_json::to_vec(&json!({
+            "status": "completed",
+            "output": [{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text": decision.to_string()}]}],
+            "usage": {"input_tokens": 1000, "output_tokens": 200, "total_tokens": 1200}
+        }))
+        .unwrap();
+        Arc::new(Fixed {
+            calls: AtomicUsize::new(0),
+            body,
+            hang,
+        })
+    }
+    fn cfg() -> Config {
+        Config {
+            enabled: true,
+            model: "gpt-6.1-sol".into(),
+            structured_outputs: true,
+            decision: DecisionVersion::V2,
+            timeout_ms: 200,
+            ..Config::default()
+        }
+    }
+    fn context() -> ContextRef {
+        ContextRef {
+            host_id: "frost".into(),
+            pane_id: "p".into(),
+            task_id: Some("build".into()),
+            project_id: Some("alpha".into()),
+            revision: 1,
+        }
+    }
+    fn world() -> World {
+        let mut w = World::default();
+        w.observe(TaskEvent {
+            task_id: "build".into(),
+            host_id: "frost".into(),
+            project_id: Some("alpha".into()),
+            revision: 3,
+            status: TaskStatus::Failed,
+            observed_at_ms: 1,
+        });
+        w
+    }
+    fn turn() -> UserTurn {
+        UserTurn {
+            turn_id: "t1".into(),
+            context: context(),
+            text: "哪里出错了？".into(),
+            approved_selection: None,
+        }
+    }
+    fn guard() -> serde_json::Value {
+        json!({
+            "mode": "report_status",
+            "utterance": "build 第 3 次运行失败了；我只拿到状态，没有错误输出。",
+            "gesture": "guard_task",
+            "attention_ref": "task:build",
+            "evidence_refs": ["evt:task:build:3:failed"],
+            "proposal": null,
+            "memory_candidates": [],
+            "explanation": "只有失败回执，缺少错误详情。"
+        })
+    }
+    fn run(s: &mut Service, w: &World, env: &RuntimeEnvelope) -> Completion {
+        let c = context();
+        let mut check = |_: &str, d: &DecisionProposal| {
+            validate::commit(
+                env,
+                d,
+                &RuntimeView {
+                    now_ms: 10,
+                    goal_generation: 0,
+                    policy_revision: 0,
+                    context: Some(&c),
+                    world: w,
+                    body_available: true,
+                },
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(done) = s.poll(&mut check) {
+                return done;
+            }
+            assert!(Instant::now() < deadline, "mock worker did not terminate");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn envelope(w: &World) -> (RuntimeEnvelope, Snapshot) {
+        let c = context();
+        let snap = w.snapshot(Scope::of(&c));
+        let env = RuntimeEnvelope::new(
+            EnvelopeHeader {
+                decision_id: "d".into(),
+                interaction_id: "t1".into(),
+                goal_generation: 0,
+                context: c,
+                policy_revision: 0,
+                model: "gpt-6.1-sol".into(),
+                price_version: "test".into(),
+                deadline_ms: 1000,
+            },
+            &snap,
+        );
+        (env, snap)
+    }
+
+    #[test]
+    fn grounded_decision_drives_local_behavior_and_settles_actual_usage() {
+        let w = world();
+        let (env, snap) = envelope(&w);
+        let m = fixed(guard(), false);
+        let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
+        s.start_decision(turn(), "Eva", &snap, None).unwrap();
+        let reserved = s.budget.ledger().reserved["t1"].micro_usd;
+        let done = run(&mut s, &w, &env);
+        let Ok(Outcome::Decision(c)) = done.result else {
+            panic!("expected a committed decision")
+        };
+        assert_eq!(c.behavior.unwrap().directed.pose, Pose::GuardFailure);
+        let entry = s.ledger.entry("t1").unwrap();
+        assert!(entry.generated && !entry.displayed);
+        assert!(entry
+            .model_output
+            .as_deref()
+            .unwrap()
+            .contains("依据：evt:task:build:3:failed"));
+        assert!(s.budget.ledger().reserved.is_empty());
+        let spent = s.budget.ledger().spent_micro_usd;
+        assert_eq!(spent, 1000 * 2 + 200 * 10);
+        assert!(spent < reserved);
+        assert_eq!(m.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A04 end to end: the rejected decision leaves no text in history.
+    #[test]
+    fn forged_evidence_decision_is_rejected_and_not_recorded_as_output() {
+        let w = world();
+        let (env, snap) = envelope(&w);
+        let mut forged = guard();
+        forged["evidence_refs"] = json!(["evt:task:build:4:succeeded"]);
+        forged["gesture"] = json!("celebrate_briefly");
+        let mut s = Service::with_transport(cfg(), fixed(forged, false)).unwrap();
+        s.start_decision(turn(), "Eva", &snap, None).unwrap();
+        let done = run(&mut s, &w, &env);
+        assert_eq!(
+            done.result,
+            Ok(Outcome::Rejected(validate::Reject::ForgedEvidence))
+        );
+        let entry = s.ledger.entry("t1").unwrap();
+        assert!(!entry.generated && entry.model_output.is_none());
+    }
+
+    #[test]
+    fn exhausted_budget_never_reaches_transport() {
+        let w = world();
+        let (_, snap) = envelope(&w);
+        let m = fixed(guard(), false);
+        let mut c = cfg();
+        c.daily_budget_usd = Some(0.000001);
+        let mut s = Service::with_transport(c, m.clone()).unwrap();
+        assert_eq!(
+            s.start_decision(turn(), "Eva", &snap, None),
+            Err(Error::Budget)
+        );
+        assert_eq!(m.calls.load(Ordering::SeqCst), 0);
+        assert!(s.active_turn().is_none());
+        assert!(s.ledger.entry("t1").is_none());
+        assert!(s.budget.ledger().reserved.is_empty());
+    }
+
+    /// Timeouts may still bill: the whole reservation is charged.
+    #[test]
+    fn timeout_after_dispatch_charges_the_full_reservation() {
+        let w = world();
+        let (env, snap) = envelope(&w);
+        let mut s = Service::with_transport(cfg(), fixed(guard(), true)).unwrap();
+        s.start_decision(turn(), "Eva", &snap, None).unwrap();
+        let reserved = s.budget.ledger().reserved["t1"].micro_usd;
+        let done = run(&mut s, &w, &env);
+        assert_eq!(done.result, Err(Error::Timeout));
+        assert_eq!(s.budget.ledger().spent_micro_usd, reserved);
+        assert_eq!(s.budget.ledger().unknown_billing, 1);
+    }
+
+    #[test]
+    fn v1_service_refuses_decision_turns() {
+        let w = world();
+        let (_, snap) = envelope(&w);
+        let mut c = cfg();
+        c.decision = DecisionVersion::V1;
+        let m = fixed(guard(), false);
+        let mut s = Service::with_transport(c, m.clone()).unwrap();
+        assert!(!s.decision_v2());
+        assert_eq!(
+            s.start_decision(turn(), "Eva", &snap, None),
+            Err(Error::InvalidConfig)
+        );
+        assert_eq!(m.calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -26,6 +26,7 @@ Before compositor-only launch, retire all native bodies with actual presentation
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.
 - `companion-client`: nonblocking bounded Unix transport, passive geometry/focus coalescing, peer/path checks.
+- `companion-cognition`: pure decision v2 contract, commit check, scoped task-fact world model, behaviour compilation, wake filter, money ledger and operation lifecycle ([cognition v2](docs/cognition-v2.md)).
 - `jcompaniond`: exclusive profile/runtime/socket authority, durable write-ahead residence checkpoint, singleton Eva observation role.
 
 See [protocol](docs/protocol-v1.md), [recovery](docs/recovery.md), and [verification](docs/verification.md). The reviewed SQLite memory store and optional Responses worker are connected through explicit cards/consent IPC; see [cards and consent](docs/cards-and-consent.md). Native controls and real API/audio/pixel evidence require their separate validation; this is not a claim of full hardware acceptance.

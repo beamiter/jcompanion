@@ -1,5 +1,14 @@
 # Eva Companion 落地与验收进度
 
+## 认知循环 decision v2（2026-11-04）
+
+按 2026-11-03 设计 v2.0 推进 P1 的模型驱动身体与 P2/P3 的纯逻辑基础，详见
+[cognition-v2](cognition-v2.md)。新增纯 crate `companion-cognition`；显式对话在
+`decision: "v2"` 时以作用域世界快照请求、按附录 B 本地校验，采纳的手势通过
+`Scheduler::direct` 驱动身体；任务回执进入世界模型；计价请求先预留再结算。
+证据为离线单元与 debug-only 模拟服务 IPC 契约（6 项，均经变异验证）；**未运行真实
+API**，P0 冒烟仍待显式授权。主动提示的送达需要宿主侧新协商能力，尚未实现。
+
 ## 默认启动策略（2026-11-01）
 
 按新的日常使用要求，四终端缺省启用 Shared Eva；显式 `eva_companion_enabled = false`

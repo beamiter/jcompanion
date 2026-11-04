@@ -270,6 +270,7 @@ name = "jcompaniond"
 version = "0.1.0"
 dependencies = [
  "companion-client",
+ "companion-cognition",
  "companion-core",
  "companion-memory",
  "companion-openai",
