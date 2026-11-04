@@ -55,6 +55,39 @@ impl RuntimeEnvelope {
     }
 }
 
+/// Evidence a turn may hold, including what its tools returned.
+pub const MAX_EVIDENCE: usize = 64;
+
+impl RuntimeEnvelope {
+    /// Add evidence a local tool returned during this turn, so the final
+    /// decision may cite it. Only the daemon's own executors call this.
+    pub fn add_evidence(&mut self, more: BTreeMap<String, Evidence>) -> bool {
+        let new = more
+            .keys()
+            .filter(|k| !self.evidence.contains_key(*k))
+            .count();
+        if self.evidence.len() + new > MAX_EVIDENCE {
+            return false;
+        }
+        for (k, v) in more {
+            if let Evidence::Task { task_id, .. } = &v {
+                self.targets.insert(task_ref(task_id));
+            }
+            self.evidence.entry(k).or_insert(v);
+        }
+        true
+    }
+    /// The next unused `mem:<n>` index for memory returned by a tool.
+    pub fn next_memory_index(&self) -> usize {
+        self.evidence
+            .keys()
+            .filter_map(|k| k.strip_prefix("mem:")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+}
+
 /// Runtime state when the response arrives.
 pub struct RuntimeView<'a> {
     pub now_ms: u64,

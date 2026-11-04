@@ -82,7 +82,7 @@ class CognitionContracts(legacy.DaemonContracts):
         with self.assertRaises((AssertionError, TimeoutError)):
             peer.until(kind, timeout=seconds)
 
-    def provider(self, responses, proactivity=None):
+    def provider(self, responses, proactivity=None, **extra):
         """Restart the daemon with a v2 provider served by the fixture transport."""
         self.stop()
         self.profile.mkdir(mode=0o700, exist_ok=True)
@@ -95,6 +95,7 @@ class CognitionContracts(legacy.DaemonContracts):
             "max_requests_per_session": 8, "decision": "v2",
             "reasoning_effort": "low", "daily_budget_usd": 0.5,
             **({"proactivity": proactivity} if proactivity else {}),
+            **extra,
         }))
         config.chmod(0o600)
         (self.profile / "provider-fixture-responses.json").write_text(json.dumps(responses))

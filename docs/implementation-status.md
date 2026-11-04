@@ -19,6 +19,11 @@ API**，P0 冒烟仍待显式授权。
 revision 原地替换所引用的条目；持久化目标跨重启、跨终端，完成时本地通知（不调用模型）。
 7 项 IPC 契约（变异验证）；四终端仅编译与 Eva 相关测试。
 
+同日第四轮（P3 前半）：只读工具循环。`tools: true` 时显式回合可调用 get_task_status /
+search_memory / list_goals，按附录 C 无状态续接、单调用、最多 4 次请求、最后一轮禁止调用；
+每次调用先记入 `operations.json`（只存摘要与状态），崩溃后为 unknown 不重跑；工具返回的证据
+可被引用。4 项 IPC 契约（变异验证）。未运行真实 API；有副作用的 Agent 委托留待下一轮。
+
 ## 默认启动策略（2026-11-01）
 
 按新的日常使用要求，四终端缺省启用 Shared Eva；显式 `eva_companion_enabled = false`

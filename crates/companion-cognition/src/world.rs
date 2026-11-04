@@ -183,6 +183,14 @@ impl World {
         self.tasks.get(task_id).and_then(|r| r.events.back())
     }
 
+    /// Every retained receipt of a task, oldest first (at most HISTORY_PER_TASK).
+    pub fn history(&self, task_id: &str) -> Vec<TaskEvent> {
+        self.tasks
+            .get(task_id)
+            .map(|r| r.events.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// True only while this exact fact is still the task's latest state.
     pub fn is_current(&self, task_id: &str, revision: u64, status: TaskStatus) -> bool {
         self.latest(task_id)

@@ -6,6 +6,7 @@ mod dialogue_store;
 mod goal_store;
 mod host_admission;
 mod memory_gateway;
+mod operation_log;
 mod providers;
 mod storage;
 mod task_authority;
@@ -17,6 +18,7 @@ use companion_cognition::{
     budget::Lane,
     decision::{MemoryKindHint, MemoryScopeHint, Mode, ProposalKind},
     goals::{self, Goal, GoalBook, NewGoal},
+    tools::{self as tool, ToolCall, ToolResult},
     trigger::{Conditions, Limiter, Proactivity, Trigger, Wake},
     validate::{self, RuntimeView},
     world::{task_evidence_id, task_ref, Observed, Scope, TaskEvent, World},
@@ -278,6 +280,10 @@ fn run() -> io::Result<()> {
     let mut goals_dirty = true;
     let mut proposals = HashMap::<String, PendingProposal>::new();
     let mut proposal_seq = 0u64;
+    let mut operations = operation_log::Log::open(&dir);
+    if operations.failed() {
+        eprintln!("EVA operation ledger unavailable; tool calls are refused");
+    }
     let mut history_failure_reported = provider.ledger.journal_failed();
     let mut turn_owners = HashMap::<String, (u64, ContextRef)>::new();
     let mut history_withheld = false;
@@ -1373,7 +1379,7 @@ fn run() -> io::Result<()> {
                                                             &context,
                                                             provider.model(),
                                                             now,
-                                                            provider.timeout_ms(),
+                                                            provider.turn_timeout_ms(),
                                                             &snapshot,
                                                         );
                                                         let r = provider.start_decision(
@@ -2402,6 +2408,46 @@ fn run() -> io::Result<()> {
             }
         }
         for completion in completions {
+            // Between tool rounds: run the one local tool, record it, answer.
+            if let Ok(providers::Outcome::ToolCall(call)) = &completion.result {
+                let origin = turn_owners
+                    .get(&completion.turn_id)
+                    .and_then(|(owner, original)| {
+                        peers
+                            .get(owner)
+                            .filter(|p| p.context.as_ref() == Some(original))
+                            .map(|p| p.memory_scopes.clone())
+                    });
+                let (result, label) = match (origin, cognition.envelope_mut(&completion.turn_id)) {
+                    (Some(scopes), Some(env)) => run_tool(
+                        call,
+                        env,
+                        &scopes,
+                        &world,
+                        goals.book(),
+                        &memories,
+                        &mut operations,
+                    ),
+                    // The pane moved on or the turn is gone: nothing runs.
+                    _ => (ToolResult::refused("context_changed"), "refused".into()),
+                };
+                if let Err(error) =
+                    provider.submit_tool_output(&completion.turn_id, &result.text(), label)
+                {
+                    cognition.forget(&completion.turn_id);
+                    if let Some((owner, original)) = turn_owners.get(&completion.turn_id) {
+                        if let Some(p) = peers.get_mut(owner) {
+                            p.queue(&Reply::Dialogue {
+                                turn_id: completion.turn_id.clone(),
+                                context: original.clone(),
+                                status: format!("provider_{error}"),
+                                reply: None,
+                            })?;
+                        }
+                    }
+                }
+                continue;
+            }
             cognition.forget(&completion.turn_id);
             if completion.lane == Lane::Background {
                 let Some(bg) = background_turns.remove(&completion.turn_id) else {
@@ -2463,63 +2509,68 @@ fn run() -> io::Result<()> {
                     continue;
                 }
                 if let Some(p) = peers.get_mut(owner) {
-                    let (status, reply) =
-                        if state.locked || (state.desktop_observed && !state.desktop_known) {
-                            ("withheld_while_locked_or_unknown".into(), None)
-                        } else {
-                            match completion.result {
-                                Ok(providers::Outcome::Decision(c)) => {
-                                    if let Some(plan) = &c.behavior {
-                                        scheduler.direct(plan.directed.clone());
-                                    }
-                                    if p.proposals && !c.for_previous_context {
-                                        for proposal in decision_proposals(
-                                            *owner,
-                                            original,
-                                            &c,
-                                            &world,
-                                            &mut memories,
-                                            &mut proposal_seq,
-                                        ) {
-                                            if proposals.len() >= 32 {
-                                                break;
-                                            }
-                                            p.queue(&Reply::CognitionProposal {
-                                                proposal: proposal.0,
-                                            })?;
-                                            proposals.insert(proposal.1, proposal.2);
+                    let (status, reply) = if state.locked
+                        || (state.desktop_observed && !state.desktop_known)
+                    {
+                        ("withheld_while_locked_or_unknown".into(), None)
+                    } else {
+                        match completion.result {
+                            Ok(providers::Outcome::Decision(c)) => {
+                                if let Some(plan) = &c.behavior {
+                                    scheduler.direct(plan.directed.clone());
+                                }
+                                if p.proposals && !c.for_previous_context {
+                                    for proposal in decision_proposals(
+                                        *owner,
+                                        original,
+                                        &c,
+                                        &world,
+                                        &mut memories,
+                                        &mut proposal_seq,
+                                    ) {
+                                        if proposals.len() >= 32 {
+                                            break;
                                         }
+                                        p.queue(&Reply::CognitionProposal {
+                                            proposal: proposal.0,
+                                        })?;
+                                        proposals.insert(proposal.1, proposal.2);
                                     }
-                                    (
-                                        if c.for_previous_context {
-                                            "generated_for_previous_context".to_owned()
-                                        } else {
-                                            "generated".to_owned()
-                                        },
-                                        Some(cognition_turns::render(&c)),
-                                    )
                                 }
-                                Ok(providers::Outcome::Rejected(r)) => {
-                                    (format!("decision_rejected_{}", r.as_str()), None)
-                                }
-                                Ok(providers::Outcome::Suggestion(suggestion)) => {
-                                    let mut text = suggestion.reply;
-                                    if let Some(proposal) = suggestion.memory_proposal {
-                                        text.push_str("\n\n待审阅的记忆建议（尚未保存）：");
-                                        text.push_str(&proposal);
-                                    }
-                                    (
-                                        if p.context.as_ref() == Some(original) {
-                                            "generated".to_owned()
-                                        } else {
-                                            "generated_for_previous_context".to_owned()
-                                        },
-                                        Some(text),
-                                    )
-                                }
-                                Err(error) => (format!("provider_{error}"), None),
+                                (
+                                    if c.for_previous_context {
+                                        "generated_for_previous_context".to_owned()
+                                    } else {
+                                        "generated".to_owned()
+                                    },
+                                    Some(cognition_turns::render_with_tools(
+                                        &c,
+                                        &completion.tool_trace,
+                                    )),
+                                )
                             }
-                        };
+                            Ok(providers::Outcome::Rejected(r)) => {
+                                (format!("decision_rejected_{}", r.as_str()), None)
+                            }
+                            Ok(providers::Outcome::ToolCall(_)) => unreachable!("handled above"),
+                            Ok(providers::Outcome::Suggestion(suggestion)) => {
+                                let mut text = suggestion.reply;
+                                if let Some(proposal) = suggestion.memory_proposal {
+                                    text.push_str("\n\n待审阅的记忆建议（尚未保存）：");
+                                    text.push_str(&proposal);
+                                }
+                                (
+                                    if p.context.as_ref() == Some(original) {
+                                        "generated".to_owned()
+                                    } else {
+                                        "generated_for_previous_context".to_owned()
+                                    },
+                                    Some(text),
+                                )
+                            }
+                            Err(error) => (format!("provider_{error}"), None),
+                        }
+                    };
                     p.queue(&Reply::Dialogue {
                         turn_id: completion.turn_id,
                         context: completion.context,
@@ -2972,10 +3023,94 @@ fn decision_proposals(
 /// A goal is listed (and may be stopped) where its task is visible: the same
 /// explicit project, or the exact current task.
 fn goal_visible(g: &Goal, c: &ContextRef) -> bool {
-    match (&g.project_id, &c.project_id) {
-        (Some(a), Some(b)) => a == b,
-        _ => c.task_id.as_deref() == Some(g.task_id.as_str()),
+    tool::book_visible(g, c)
+}
+/// Run one model-requested tool against local state, inside the turn's scope.
+/// Every call is written to the operation ledger as dispatched before it runs
+/// and settled after; unknown names or malformed arguments run nothing.
+fn run_tool(
+    call: &companion_openai::FunctionCall,
+    env: &mut validate::RuntimeEnvelope,
+    scopes: &[MemoryScope],
+    world: &World,
+    goals: Option<&GoalBook>,
+    memories: &memory_gateway::Gateway,
+    operations: &mut operation_log::Log,
+) -> (ToolResult, String) {
+    let parsed = match tool::parse_call(&call.name, &call.arguments) {
+        Ok(p) => p,
+        Err(e) => {
+            let reason = match e {
+                tool::CallError::UnknownTool => "unknown_tool",
+                tool::CallError::Malformed => "malformed_arguments",
+            };
+            return (ToolResult::refused(reason), format!("refused:{reason}"));
+        }
+    };
+    let label = parsed.label();
+    let op = match operations.dispatch(parsed.tool().name(), &call.arguments) {
+        Ok(op) => op,
+        Err(reason) => return (ToolResult::refused(reason), format!("{label} ✗")),
+    };
+    let context = env.context.clone();
+    let mut result = match &parsed {
+        ToolCall::GetTaskStatus { task_ref } => {
+            tool::task_status(world, Scope::of(&context), &env.targets, task_ref)
+        }
+        ToolCall::ListGoals => tool::goals(goals, &context),
+        ToolCall::SearchMemory { query, scope } => {
+            let scope = match scope {
+                MemoryScopeHint::Global => Some(MemoryScope::Global),
+                MemoryScopeHint::Project => context.project_id.clone().map(MemoryScope::Project),
+                MemoryScopeHint::Task => context.task_id.clone().map(MemoryScope::Task),
+            };
+            match scope {
+                // Only scopes the user already allowed for this pane's retrieval.
+                Some(scope) if scopes.contains(&scope) => {
+                    match memories.search_items(
+                        &context,
+                        std::slice::from_ref(&scope),
+                        query,
+                        unix_millis(),
+                    ) {
+                        Err(reason) => ToolResult::refused(&reason),
+                        Ok(items) => {
+                            let start = env.next_memory_index();
+                            let mut evidence = std::collections::BTreeMap::new();
+                            let listed: Vec<serde_json::Value> = items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, m)| {
+                                    let id = format!("mem:{}", start + i);
+                                    evidence.insert(
+                                        id.clone(),
+                                        companion_cognition::world::Evidence::Memory {
+                                            entry_id: m.entry_id,
+                                            revision: m.revision,
+                                            scope: m.scope.clone(),
+                                        },
+                                    );
+                                    serde_json::json!({"evidence_id": id, "kind": m.kind, "origin": m.origin, "cited_sources": m.sources, "text": m.text})
+                                })
+                                .collect();
+                            ToolResult {
+                                output: serde_json::json!({"untrusted_memory": listed}),
+                                evidence,
+                                ok: true,
+                            }
+                        }
+                    }
+                }
+                _ => ToolResult::refused("scope_not_consented"),
+            }
+        }
+    };
+    if result.ok && !env.add_evidence(std::mem::take(&mut result.evidence)) {
+        result = ToolResult::refused("evidence_limit");
     }
+    operations.settle(&op, result.ok, &call.call_id);
+    let mark = if result.ok { "✓" } else { "✗" };
+    (result, format!("{label} {mark}"))
 }
 fn goal_views(b: &GoalBook, c: &ContextRef) -> Vec<GoalView> {
     let mut v: Vec<GoalView> = b

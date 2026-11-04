@@ -34,6 +34,8 @@ All four fields are optional; a file without them keeps the v1 contract unchange
 
 `proactivity: "companion"` (v2 only; default `quiet`) lets an important change of a task visible to the body's context start one background turn through `request_event_v2`: no user text, the trigger and that task's id/status metadata as untrusted user-role data, and fixed rules that default to silence.
 
+`tools: true` (v2 only; default off) lets an explicit turn call the read-only local catalog from `companion-cognition::tools` through `start_tools` / `response_step` / `Conversation::continue_with`: strict function tools, `parallel_tool_calls: false`, at most one call per response, `store: false` with encrypted reasoning items and the model's own function_call items carried forward, and `tool_choice: "none"` on the last of at most 4 requests. Tool output goes back only as `function_call_output` data.
+
 `decision: "v2"` sends a scoped world snapshot and asks for the strict `eva_decision_v2` object from `companion-cognition`; it requires `structured_outputs: true` and a known price (built-in table for gpt-6-luna / gpt-6.1-sol / gpt-6-astra, or `price_usd_per_mtok`). `response_v2` only parses: evidence, targets and success/failure claims are checked by the daemon against the request envelope and current facts. Whenever a price is known (v1 included), every request reserves request bytes + the whole output allowance before dispatch and settles on reported usage; missing usage is charged in full. Default daily budget is 2.00 USD. See [cognition v2](../../docs/cognition-v2.md).
 
 ## Privacy and response contract

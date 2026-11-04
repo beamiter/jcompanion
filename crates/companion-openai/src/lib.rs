@@ -1,7 +1,7 @@
 //! Bounded sans-I/O Responses adapter. Outputs are review-only, never actions.
 pub use companion_cognition::decision::DecisionProposal;
 pub use companion_cognition::trigger::Proactivity;
-use companion_cognition::{budget, decision, world::Snapshot};
+use companion_cognition::{budget, decision, tools, world::Snapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -91,6 +91,9 @@ fn is_v1(v: &DecisionVersion) -> bool {
 fn is_quiet(p: &Proactivity) -> bool {
     *p == Proactivity::Quiet
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -117,6 +120,10 @@ pub struct Config {
     /// turn, which sends that task's id and status metadata to the provider.
     #[serde(default, skip_serializing_if = "is_quiet")]
     pub proactivity: Proactivity,
+    /// Explicit v2 turns may call the read-only local tool catalog
+    /// (companion-cognition::tools), at most `tools::MAX_ROUNDS` requests.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tools: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -134,6 +141,7 @@ impl Default for Config {
             daily_budget_usd: None,
             price_usd_per_mtok: None,
             proactivity: Proactivity::Quiet,
+            tools: false,
         }
     }
 }
@@ -178,6 +186,9 @@ impl Config {
         if self.decision == DecisionVersion::V2
             && (!self.structured_outputs || self.price().is_none())
         {
+            return Err(Error::InvalidConfig);
+        }
+        if self.tools && self.decision != DecisionVersion::V2 {
             return Err(Error::InvalidConfig);
         }
         // Proactive turns are v2 turns; the assistant/agent levels are not implemented.
@@ -265,6 +276,9 @@ pub enum Error {
     Duplicate,
     InvalidTarget,
     LocalHistoryUnavailable,
+    /// The tool loop broke its contract: round limit, repeated call id, or a
+    /// call where none was allowed.
+    ToolLoop,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -561,6 +575,224 @@ pub fn response_v2(status: u16, bytes: &[u8]) -> Result<DecisionProposal, Error>
             Error::Malformed
         }
     })
+}
+
+pub const MAX_TOOL_REQUEST: usize = 196_608;
+pub const MAX_CARRIED_ITEMS: usize = 24;
+const MAX_ENCRYPTED_REASONING: usize = 32_768;
+
+/// One function call the model asked for. Not executed by this crate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Final(DecisionProposal),
+    Call(FunctionCall),
+}
+
+/// A stateless (`store:false`) tool conversation: the fixed input, then every
+/// output item the model produced (encrypted reasoning, its function call) and
+/// each `function_call_output` returned. Nothing is kept on the provider.
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    input: Vec<Value>,
+    rounds: usize,
+    call_ids: BTreeSet<String>,
+}
+
+fn call_id_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+impl Conversation {
+    /// Requests sent so far.
+    pub fn rounds(&self) -> usize {
+        self.rounds
+    }
+    fn body(&self, config: &Config) -> Result<Vec<u8>, Error> {
+        let last = self.rounds + 1 >= tools::MAX_ROUNDS;
+        let mut body = json!({
+            "model": config.model,
+            "store": false,
+            "stream": false,
+            "max_output_tokens": config.max_output_tokens,
+            "input": self.input,
+            "text": {"format": {"type":"json_schema","name":decision::SCHEMA_NAME,"strict":true,"schema":decision::schema()}},
+            "tools": tools::catalog(),
+            // The last allowed request must answer: no further calls.
+            "tool_choice": if last { "none" } else { "auto" },
+            "parallel_tool_calls": false,
+            "include": ["reasoning.encrypted_content"],
+        });
+        if let Some(effort) = config.reasoning_effort {
+            body["reasoning"] = json!({"effort": effort.as_str()});
+        }
+        let bytes = serde_json::to_vec(&body).map_err(|_| Error::Malformed)?;
+        if bytes.len() > MAX_TOOL_REQUEST {
+            return Err(Error::TooLarge);
+        }
+        Ok(bytes)
+    }
+
+    /// Return the real output of the call the model made, and build the next request.
+    pub fn continue_with(
+        &mut self,
+        config: &Config,
+        carried: Vec<Value>,
+        call: &FunctionCall,
+        output: &str,
+    ) -> Result<Vec<u8>, Error> {
+        if self.rounds >= tools::MAX_ROUNDS
+            || !self.call_ids.insert(call.call_id.clone())
+            || output.len() > tools::MAX_OUTPUT
+            || self.input.len() + carried.len() + 1 > MAX_CARRIED_ITEMS + 3
+        {
+            return Err(Error::ToolLoop);
+        }
+        self.input.extend(carried);
+        self.input.push(json!({
+            "type": "function_call_output",
+            "call_id": call.call_id,
+            "output": output,
+        }));
+        let bytes = self.body(config)?;
+        self.rounds += 1;
+        Ok(bytes)
+    }
+}
+
+/// First request of an explicit v2 turn that may use tools.
+pub fn start_tools(
+    config: &Config,
+    turn: &UserTurn,
+    identity: &str,
+    snapshot: &Snapshot,
+) -> Result<(Vec<u8>, Conversation), Error> {
+    if !config.tools {
+        return Err(Error::InvalidConfig);
+    }
+    let first = request_v2(config, turn, identity, snapshot)?;
+    let v: Value = serde_json::from_slice(&first).map_err(|_| Error::Malformed)?;
+    let mut conv = Conversation {
+        input: v["input"].as_array().ok_or(Error::Malformed)?.clone(),
+        rounds: 0,
+        call_ids: BTreeSet::new(),
+    };
+    let bytes = conv.body(config)?;
+    conv.rounds = 1;
+    Ok((bytes, conv))
+}
+
+/// Parse one tool-mode response: either one function call (with the items to
+/// carry forward) or the final decision. Refusal, incomplete, several calls,
+/// a call next to a message, or any unknown item fail closed.
+pub fn response_step(status: u16, bytes: &[u8]) -> Result<(Step, Vec<Value>), Error> {
+    if status == 429 {
+        return Err(Error::RateLimited);
+    }
+    if !(200..300).contains(&status) {
+        return Err(Error::Http);
+    }
+    if bytes.len() > MAX_ENVELOPE {
+        return Err(Error::TooLarge);
+    }
+    jagent::validate_no_duplicate_members(bytes).map_err(|_| Error::Malformed)?;
+    let v: Value = serde_json::from_slice(bytes).map_err(|_| Error::Malformed)?;
+    if v["status"] != "completed" || !v["error"].is_null() || !v["incomplete_details"].is_null() {
+        return Err(Error::Incomplete);
+    }
+    let output = v["output"].as_array().ok_or(Error::Malformed)?;
+    if output.len() > 16 {
+        return Err(Error::TooLarge);
+    }
+    let mut carried = Vec::new();
+    let mut call: Option<FunctionCall> = None;
+    let mut text: Option<String> = None;
+    for item in output {
+        match item["type"].as_str() {
+            Some("reasoning") => {
+                // Only encrypted reasoning can be handed back statelessly.
+                if let Some(enc) = item["encrypted_content"].as_str() {
+                    if enc.len() > MAX_ENCRYPTED_REASONING {
+                        return Err(Error::TooLarge);
+                    }
+                    let id = item["id"]
+                        .as_str()
+                        .filter(|s| call_id_ok(s))
+                        .ok_or(Error::Malformed)?;
+                    let summary = item["summary"].as_array().cloned().unwrap_or_default();
+                    if summary.len() > 8 {
+                        return Err(Error::TooLarge);
+                    }
+                    carried.push(json!({"type":"reasoning","id":id,"summary":summary,"encrypted_content":enc}));
+                }
+            }
+            Some("function_call") => {
+                if call.is_some() || !(item["status"].is_null() || item["status"] == "completed") {
+                    return Err(Error::Malformed);
+                }
+                let call_id = item["call_id"]
+                    .as_str()
+                    .filter(|s| call_id_ok(s))
+                    .ok_or(Error::Malformed)?;
+                let name = item["name"].as_str().ok_or(Error::Malformed)?;
+                let arguments = item["arguments"].as_str().ok_or(Error::Malformed)?;
+                if name.len() > 64 || arguments.len() > tools::MAX_ARGUMENTS {
+                    return Err(Error::Malformed);
+                }
+                let mut carry = json!({"type":"function_call","call_id":call_id,"name":name,"arguments":arguments});
+                if let Some(id) = item["id"].as_str().filter(|s| call_id_ok(s)) {
+                    carry["id"] = json!(id);
+                }
+                carried.push(carry);
+                call = Some(FunctionCall {
+                    call_id: call_id.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                });
+            }
+            Some("message") => {
+                if text.is_some() || item["role"] != "assistant" || item["status"] != "completed" {
+                    return Err(Error::Malformed);
+                }
+                let parts = item["content"].as_array().ok_or(Error::Malformed)?;
+                let mut t = String::new();
+                for p in parts {
+                    match p["type"].as_str() {
+                        Some("refusal") => return Err(Error::Refused),
+                        Some("output_text") => {
+                            t.push_str(p["text"].as_str().ok_or(Error::Malformed)?)
+                        }
+                        _ => return Err(Error::Malformed),
+                    }
+                    if t.len() > MAX_REPLY {
+                        return Err(Error::TooLarge);
+                    }
+                }
+                text = Some(t);
+            }
+            _ => return Err(Error::Malformed),
+        }
+    }
+    match (call, text) {
+        (Some(c), None) => Ok((Step::Call(c), carried)),
+        (None, Some(t)) => {
+            let d = decision::parse(&t).map_err(|e| match e {
+                decision::ContractError::TooLarge => Error::TooLarge,
+                _ => Error::Malformed,
+            })?;
+            Ok((Step::Final(d), carried))
+        }
+        _ => Err(Error::Malformed),
+    }
 }
 
 /// Provider-reported accounting, not a cost estimate. Missing usage stays unknown.

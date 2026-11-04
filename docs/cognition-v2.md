@@ -103,11 +103,21 @@
 
 证据：memory 新增 4 项（含真实 schema-1 文件迁移）、cognition 新增 5 项、协议 2 项、宿主提议板 3 项；`tests/goal_memory_contracts.py` 7 项真实 daemon IPC 用例，8 个变异全部被抓到。四终端编译并通过各自的 Eva 相关测试（anvil 18、ember 6、frost 19、forge 16），未跑完整套件（磁盘空间不足），未做原生截图验收。本机真实 `memory.sqlite` 为 schema 1、0 条，迁移已在副本上演练。
 
+## P3：只读工具循环（2026-11-04 第四轮）
+
+- `provider.json` 设 `"tools": true`（需 decision v2，缺省关闭）后，显式对话回合可调用固定的本地只读工具：`get_task_status`、`search_memory`、`list_goals`。没有 shell、文件、剪贴板或网络工具。
+- 循环按附录 C：严格 function 工具、`parallel_tool_calls:false`、每次响应至多一个调用；`store:false` 下把模型自己的加密推理项和 function_call 项原样带回，再附上真实的 `function_call_output`；每回合最多 4 次请求，最后一次 `tool_choice:"none"`，仍调用则结束回合（`provider_ToolLoop`）；回合之间取消立即结束。
+- 每次调用先以 dispatched 写入 `operations.json` 再执行，执行后以本地回执结算；只存工具名、参数摘要、状态和 call id。账本不可写就拒绝调用；崩溃后遗留的 dispatched 变为 unknown，不重跑（A09）。
+- 工具输出只作为 `function_call_output` 数据进入下一请求，固定规则不变（A13）；它返回的任务回执和记忆条目加入本回合信封，最终决策可以引用，其余仍按伪造拒绝（A04）。越界目标、未知工具、畸形参数、未授权的记忆作用域都不执行，只把错误返回模型。
+- 每次请求单独预留与结算；卡片列出使用的工具。
+
+证据：cognition 新增 4 项、适配器 4 项、daemon 账本 3 项与回合槽位 3 项单元测试；`tests/tool_contracts.py` 4 项真实 daemon IPC（模拟服务），变异验证 6 项：去掉证据并入、记忆作用域同意、操作记录、推理项回传、两道可见性检查同时去掉均被抓到；只去掉其中一道可见性检查时另一道仍拦截。**未运行真实 API**；`include: ["reasoning.encrypted_content"]` 与无状态续接的真实服务端行为尚未验证。四终端无改动。
+
 ## 尚未实现
 
 - 经验提炼、持久化世界事实、记忆冲突的"待确认"状态与历史版本；目标目前只有"盯任务结束"一种。
 - 宿主的记忆页面还不显示来源与种类（wire `MemoryEntry` 未改）。
-- 工具网关与 function calling 循环（P3）；`operation` 生命周期目前只有纯逻辑。
+- 有副作用的工具（P3 后半）：Agent 委托（`agent.submit_task` / `agent.get_status`）、`session.open`、桌面动作——需要终端侧执行器回执、幂等键与 unknown 查询；首批只读工具已接入操作账本。
 - 语音认知委托（P4）。
 - 用户可调的主动程度 / 表达风格 / 动作幅度选项与"为什么提醒我"检查面板（提示卡片已显示理由与证据，但没有独立面板）。
 - 提示不持久化，也不进入对话历史。

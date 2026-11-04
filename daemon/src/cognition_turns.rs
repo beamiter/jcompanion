@@ -59,6 +59,10 @@ impl Turns {
         self.pending.insert(turn_id.into(), env.clone());
         env
     }
+    /// The envelope of a turn still in flight (tools add evidence to it).
+    pub fn envelope_mut(&mut self, turn_id: &str) -> Option<&mut RuntimeEnvelope> {
+        self.pending.get_mut(turn_id)
+    }
     pub fn take(&mut self, turn_id: &str) -> Option<RuntimeEnvelope> {
         self.pending.remove(turn_id)
     }
@@ -103,6 +107,16 @@ pub fn offer_text(o: &Proposal) -> String {
         o.target_ref,
         o.summary.trim()
     )
+}
+
+/// Card text plus the tools this turn used, in order (labels carry no free text).
+pub fn render_with_tools(c: &Committed, trace: &[String]) -> String {
+    let mut out = render(c);
+    if !trace.is_empty() {
+        out.push_str("\n使用的工具：");
+        out.push_str(&trace.join("，"));
+    }
+    out
 }
 
 /// Card text for a committed decision. Offers and memory candidates are

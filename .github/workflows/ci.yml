@@ -48,3 +48,6 @@ jobs:
       - name: Goals and evidenced memory IPC contracts
         # Durable goals across restart and terminals, approval-only proposals, corrections, decline/stale, cancel, lock.
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/goal_memory_contracts.py --binary target/debug/jcompaniond --report target/goal-memory-contracts.json
+      - name: Read-only tool loop IPC contracts
+        # Stateless continuation, scope refusal, unknown/malformed calls, operation ledger, citable tool evidence.
+        run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/tool_contracts.py --binary target/debug/jcompaniond --report target/tool-contracts.json

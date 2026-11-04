@@ -534,10 +534,11 @@ impl Store {
     pub fn retrieve_evidenced(
         &self,
         scope: &Scope,
+        query: &str,
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, Provenance)>> {
-        let entries = self.retrieve(scope, "", now, limit)?;
+        let entries = self.retrieve(scope, query, now, limit)?;
         entries
             .into_iter()
             .map(|e| {
@@ -760,7 +761,7 @@ mod tests {
         }
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         let s = Store::open(&path).unwrap();
-        let got = s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap();
+        let got = s.retrieve_evidenced(&Scope::Global, "", 10, 4).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].0.id, got[0].0.revision), (3, 2));
         assert_eq!(got[0].0.value, "short replies");
@@ -810,7 +811,7 @@ mod tests {
         s.cancel(plain.id);
         let a = s.approve(cited.id, &cited.digest).unwrap();
         s.commit(a, 10).unwrap();
-        let [(entry, prov)] = &s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap()[..] else {
+        let [(entry, prov)] = &s.retrieve_evidenced(&Scope::Global, "", 10, 4).unwrap()[..] else {
             panic!("one entry")
         };
         assert_eq!(prov, &suggested(&["evt:task:b:3:failed"]));
@@ -824,7 +825,8 @@ mod tests {
             expires_at: None,
         };
         save(&mut s, fix.clone());
-        let [(entry2, prov2)] = &s.retrieve_evidenced(&Scope::Global, 10, 4).unwrap()[..] else {
+        let [(entry2, prov2)] = &s.retrieve_evidenced(&Scope::Global, "", 10, 4).unwrap()[..]
+        else {
             panic!("still one entry")
         };
         assert_eq!((entry2.id, entry2.revision), (entry.id, 2));
@@ -857,7 +859,7 @@ mod tests {
             .is_err());
         s.set_paused(true).unwrap();
         assert!(matches!(
-            s.retrieve_evidenced(&Scope::Global, 1, 1),
+            s.retrieve_evidenced(&Scope::Global, "", 1, 1),
             Err(Error::Paused)
         ));
     }

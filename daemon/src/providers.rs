@@ -207,6 +207,9 @@ pub enum Outcome {
     Suggestion(Suggestion),
     Decision(Committed),
     Rejected(Reject),
+    /// The model asked for one tool. The turn keeps its slot until the caller
+    /// answers with `submit_tool_output` (or cancels).
+    ToolCall(adapter::FunctionCall),
 }
 /// Simulated provider for real-daemon IPC contracts. Compiled only into debug
 /// builds and enabled only by `EVA_COMPANION_FIXTURE_TRANSPORT=1`: it never opens
@@ -270,10 +273,13 @@ pub struct Completion {
     pub context: ContextRef,
     pub lane: Lane,
     pub result: Result<Outcome, Error>,
+    /// Tools this turn used, in order (labels only).
+    pub tool_trace: Vec<String>,
 }
 enum Parsed {
     Suggestion(Suggestion),
     Decision(DecisionProposal),
+    Step(adapter::Step, Vec<serde_json::Value>),
 }
 struct WorkerDone {
     turn_id: String,
@@ -284,6 +290,14 @@ struct WorkerDone {
 enum Parser {
     V1(BTreeSet<String>),
     V2,
+    V2Tools,
+}
+/// A turn between tool rounds: the stateless conversation so far, the call
+/// being answered with the items to carry forward, and the visible trace.
+struct ToolState {
+    conversation: adapter::Conversation,
+    awaiting: Option<(adapter::FunctionCall, Vec<serde_json::Value>)>,
+    trace: Vec<String>,
 }
 struct Active {
     turn_id: String,
@@ -291,7 +305,10 @@ struct Active {
     cancel: Arc<AtomicBool>,
     started: Instant,
     reserved: bool,
+    /// Budget reservation of the request in flight (one per round).
+    reservation: String,
     lane: Lane,
+    tools: Option<ToolState>,
 }
 /// Runs the local commit check for a parsed v2 decision before anything is
 /// recorded or shown: (turn id, proposal) -> committed or rejected.
@@ -309,8 +326,21 @@ pub struct Service {
     pub ledger: Ledger,
     pub budget: usage_ledger::Book,
     requests: u32,
+    /// Completions produced without a worker (cancel between tool rounds).
+    ready: std::collections::VecDeque<Completion>,
 }
 impl Service {
+    /// Overall deadline for one explicit turn: every allowed round may take
+    /// the full per-request timeout when tools are on.
+    pub fn turn_timeout_ms(&self) -> u64 {
+        if self.config.tools {
+            self.config
+                .timeout_ms
+                .saturating_mul(companion_cognition::tools::MAX_ROUNDS as u64)
+        } else {
+            self.config.timeout_ms
+        }
+    }
     /// The explicit (user) request in flight; background turns are separate.
     pub fn active_turn(&self) -> Option<&str> {
         self.active.as_ref().map(|a| a.turn_id.as_str())
@@ -370,6 +400,7 @@ impl Service {
             ledger: Ledger::default(),
             budget: usage_ledger::Book::memory(),
             requests: 0,
+            ready: std::collections::VecDeque::new(),
         }
     }
     /// Caller must authenticate host, exact current context, and one-use selection
@@ -428,6 +459,25 @@ impl Service {
         publisher: Option<Publisher>,
     ) -> Result<(), Error> {
         self.admit(Lane::User)?;
+        if self.config.tools {
+            let (body, conversation) =
+                adapter::start_tools(&self.config, &turn, identity, snapshot)?;
+            self.dispatch(
+                turn.turn_id.clone(),
+                turn.context.clone(),
+                body,
+                Parser::V2Tools,
+                Some((&turn, publisher)),
+            )?;
+            if let Some(a) = self.active.as_mut() {
+                a.tools = Some(ToolState {
+                    conversation,
+                    awaiting: None,
+                    trace: Vec::new(),
+                });
+            }
+            return Ok(());
+        }
         let body = adapter::request_v2(&self.config, &turn, identity, snapshot)?;
         self.dispatch(
             turn.turn_id.clone(),
@@ -436,6 +486,80 @@ impl Service {
             Parser::V2,
             Some((&turn, publisher)),
         )
+    }
+    /// Answer the call the model made in this turn with the tool's real output
+    /// and send the next round. Any failure ends the turn (the ledger records
+    /// it); the caller then shows `Error`.
+    pub fn submit_tool_output(
+        &mut self,
+        turn_id: &str,
+        output: &str,
+        label: String,
+    ) -> Result<(), Error> {
+        let a = self
+            .active
+            .as_mut()
+            .filter(|a| a.turn_id == turn_id)
+            .ok_or(Error::Stale)?;
+        let tools = a.tools.as_mut().ok_or(Error::Stale)?;
+        let (call, carried) = tools.awaiting.take().ok_or(Error::Stale)?;
+        let next = if self.requests >= self.config.max_requests_per_session {
+            Err(Error::Budget)
+        } else {
+            tools
+                .conversation
+                .continue_with(&self.config, carried, &call, output)
+        };
+        tools.trace.push(label);
+        let round = tools.conversation.rounds();
+        let body = match next {
+            Ok(body) => body,
+            Err(e) => {
+                self.active = None;
+                let _ = self.ledger.finish(turn_id, false);
+                return Err(e);
+            }
+        };
+        let reservation = format!("{turn_id}-r{round}");
+        let reserved = match self.config.price() {
+            Some(price) => {
+                if self
+                    .budget
+                    .reserve(
+                        &reservation,
+                        Lane::User,
+                        &self.config.model,
+                        price,
+                        body.len() as u64,
+                        u64::from(self.config.max_output_tokens),
+                        &self.config.budget_limits(),
+                    )
+                    .is_err()
+                {
+                    self.active = None;
+                    let _ = self.ledger.finish(turn_id, false);
+                    return Err(Error::Budget);
+                }
+                true
+            }
+            None => false,
+        };
+        let a = self.active.as_mut().expect("checked above");
+        a.reserved = reserved;
+        a.reservation = reservation.clone();
+        a.started = Instant::now();
+        let cancel = a.cancel.clone();
+        let context = a.context.clone();
+        self.requests += 1;
+        if !self.spawn_worker(turn_id.into(), context, body, Parser::V2Tools, cancel) {
+            self.active = None;
+            if reserved {
+                self.budget.release(&reservation);
+            }
+            let _ = self.ledger.finish(turn_id, false);
+            return Err(Error::Transport);
+        }
+        Ok(())
     }
     /// One event-started background turn. It is not a dialogue turn: nothing is
     /// added to dialogue history; money is reserved on the background lane.
@@ -502,17 +626,42 @@ impl Service {
             cancel: cancel.clone(),
             started: Instant::now(),
             reserved,
+            reservation: turn_id.clone(),
             lane,
+            tools: None,
         };
         match lane {
             Lane::User => self.active = Some(active),
             Lane::Background => self.background = Some(active),
         }
         self.requests += 1;
+        if !self.spawn_worker(turn_id.clone(), context, body, parser, cancel) {
+            match lane {
+                Lane::User => {
+                    self.active = None;
+                    let _ = self.ledger.finish(&turn_id, false);
+                }
+                Lane::Background => self.background = None,
+            }
+            if reserved {
+                self.budget.release(&turn_id);
+            }
+            return Err(Error::Transport);
+        }
+        Ok(())
+    }
+    fn spawn_worker(
+        &mut self,
+        turn_id: String,
+        context: ContextRef,
+        body: Vec<u8>,
+        parser: Parser,
+        cancel: Arc<AtomicBool>,
+    ) -> bool {
         let tx = self.tx.clone();
         let config = self.config.clone();
         let transport = self.transport.clone();
-        let worker_turn = turn_id.clone();
+        let worker_turn = turn_id;
         let spawned = thread::Builder::new()
             .name("eva-responses".into())
             .spawn(move || {
@@ -531,6 +680,8 @@ impl Service {
                                 Parser::V2 => {
                                     adapter::response_v2(status, &bytes).map(Parsed::Decision)
                                 }
+                                Parser::V2Tools => adapter::response_step(status, &bytes)
+                                    .map(|(step, carried)| Parsed::Step(step, carried)),
                             };
                             if (200..300).contains(&status) {
                                 usage = adapter::usage(&bytes).ok().flatten();
@@ -545,20 +696,7 @@ impl Service {
                     usage,
                 });
             });
-        if spawned.is_err() {
-            match lane {
-                Lane::User => {
-                    self.active = None;
-                    let _ = self.ledger.finish(&turn_id, false);
-                }
-                Lane::Background => self.background = None,
-            }
-            if reserved {
-                self.budget.release(&turn_id);
-            }
-            return Err(Error::Transport);
-        }
-        Ok(())
+        spawned.is_ok()
     }
     /// Cancellation keeps the inflight slot until the bounded worker exits; never
     /// spawn unbounded orphan requests or automatically retry 429/unknown outcomes.
@@ -572,16 +710,33 @@ impl Service {
             return Err(Error::Stale);
         }
         a.cancel.store(true, Ordering::Release);
+        // Between tool rounds no worker is running: end the turn now.
+        if a.tools.as_ref().is_some_and(|t| t.awaiting.is_some()) {
+            let a = self.active.take().expect("checked");
+            self.ready.push_back(Completion {
+                turn_id: a.turn_id,
+                context: a.context,
+                lane: a.lane,
+                result: Err(Error::Cancelled),
+                tool_trace: Vec::new(),
+            });
+        }
         self.ledger.interrupt(id)
     }
     pub fn poll(&mut self, commit: &mut Commit<'_>) -> Option<Completion> {
+        if let Some(c) = self.ready.pop_front() {
+            return Some(c);
+        }
         for a in [&self.active, &self.background].into_iter().flatten() {
-            if a.started.elapsed() > Duration::from_millis(self.config.timeout_ms) {
+            let between_rounds = a.tools.as_ref().is_some_and(|t| t.awaiting.is_some());
+            if !between_rounds
+                && a.started.elapsed() > Duration::from_millis(self.config.timeout_ms)
+            {
                 a.cancel.store(true, Ordering::Release);
             }
         }
         let done = self.rx.try_recv().ok()?;
-        let a = if self
+        let mut a = if self
             .active
             .as_ref()
             .is_some_and(|a| a.turn_id == done.turn_id)
@@ -613,22 +768,43 @@ impl Service {
             // A missing credential stops before curl runs; everything else may
             // have reached the provider, so missing usage is charged in full.
             if matches!(result, Err(Error::InvalidConfig)) && done.usage.is_none() {
-                self.budget.release(&a.turn_id);
+                self.budget.release(&a.reservation);
             } else {
                 self.budget.settle(
-                    &a.turn_id,
+                    &a.reservation,
                     done.usage
                         .as_ref()
                         .map(|u| (u.input_tokens, u.output_tokens)),
                 );
             }
         }
+        // A tool call keeps the slot (and the ledger turn) open for the answer.
+        if let Ok(Parsed::Step(adapter::Step::Call(call), carried)) = &result {
+            if let Some(tools) = a.tools.as_mut() {
+                tools.awaiting = Some((call.clone(), carried.clone()));
+                let call = call.clone();
+                let completion = Completion {
+                    turn_id: a.turn_id.clone(),
+                    context: a.context.clone(),
+                    lane: a.lane,
+                    result: Ok(Outcome::ToolCall(call)),
+                    tool_trace: Vec::new(),
+                };
+                self.active = Some(a);
+                return Some(completion);
+            }
+        }
+        let trace = a.tools.take().map(|t| t.trace).unwrap_or_default();
         let mut result = match result {
             Ok(Parsed::Suggestion(s)) => Ok(Outcome::Suggestion(s)),
-            Ok(Parsed::Decision(d)) => Ok(match commit(&a.turn_id, &d) {
-                Ok(c) => Outcome::Decision(c),
-                Err(r) => Outcome::Rejected(r),
-            }),
+            Ok(Parsed::Decision(d)) | Ok(Parsed::Step(adapter::Step::Final(d), _)) => {
+                Ok(match commit(&a.turn_id, &d) {
+                    Ok(c) => Outcome::Decision(c),
+                    Err(r) => Outcome::Rejected(r),
+                })
+            }
+            // A call outside tool mode is a contract break.
+            Ok(Parsed::Step(adapter::Step::Call(_), _)) => Err(Error::ToolLoop),
             Err(e) => Err(e),
         };
         if a.lane == Lane::User {
@@ -641,8 +817,10 @@ impl Service {
                 }
                 Ok(Outcome::Decision(c)) => self
                     .ledger
-                    .finish_output(&a.turn_id, &cognition_turns::render(c)),
-                Ok(Outcome::Rejected(_)) | Err(_) => self.ledger.finish(&a.turn_id, false),
+                    .finish_output(&a.turn_id, &cognition_turns::render_with_tools(c, &trace)),
+                Ok(Outcome::Rejected(_)) | Ok(Outcome::ToolCall(_)) | Err(_) => {
+                    self.ledger.finish(&a.turn_id, false)
+                }
             };
             if accounting == Err(Error::LocalHistoryUnavailable)
                 || recorded == Err(Error::LocalHistoryUnavailable)
@@ -655,6 +833,7 @@ impl Service {
             context: a.context,
             lane: a.lane,
             result,
+            tool_trace: trace,
         })
     }
     pub fn displayed(&mut self, id: &str, context: &ContextRef) -> Result<(), Error> {
@@ -1272,5 +1451,194 @@ mod background_tests {
             Err(Error::InvalidConfig)
         );
         assert!(s.budget.ledger().reserved.is_empty());
+    }
+}
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+    use companion_cognition::validate::{self, EnvelopeHeader, RuntimeEnvelope, RuntimeView};
+    use companion_cognition::world::{Scope, World};
+    use serde_json::json;
+    use std::sync::{atomic::AtomicUsize, Mutex};
+
+    /// Labeled mock: serves scripted bodies in order and keeps every request.
+    struct Script {
+        bodies: Mutex<Vec<serde_json::Value>>,
+        seen: Mutex<Vec<serde_json::Value>>,
+        calls: AtomicUsize,
+    }
+    impl Transport for Script {
+        fn send(&self, _: &Config, body: &[u8], _: &AtomicBool) -> Result<(u16, Vec<u8>), Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(body).unwrap());
+            let next = self.bodies.lock().unwrap().remove(0);
+            Ok((200, serde_json::to_vec(&next).unwrap()))
+        }
+    }
+    fn call(id: &str) -> serde_json::Value {
+        json!({"status":"completed","output":[
+            {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"E"},
+            {"type":"function_call","call_id":id,"name":"list_goals","arguments":"{}"}],
+            "usage":{"input_tokens":100,"output_tokens":10,"total_tokens":110}})
+    }
+    fn fin() -> serde_json::Value {
+        let d = json!({"mode":"reply","utterance":"没有正在盯的任务。","gesture":null,"attention_ref":null,
+            "evidence_refs":[],"proposal":null,"memory_candidates":[],"explanation":"列表为空。"});
+        json!({"status":"completed","output":[{"type":"message","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":d.to_string()}]}],
+            "usage":{"input_tokens":200,"output_tokens":20,"total_tokens":220}})
+    }
+    fn script(bodies: Vec<serde_json::Value>) -> Arc<Script> {
+        Arc::new(Script {
+            bodies: Mutex::new(bodies),
+            seen: Mutex::new(vec![]),
+            calls: AtomicUsize::new(0),
+        })
+    }
+    fn cfg() -> Config {
+        Config {
+            enabled: true,
+            model: "gpt-6.1-sol".into(),
+            structured_outputs: true,
+            decision: DecisionVersion::V2,
+            tools: true,
+            ..Config::default()
+        }
+    }
+    fn ctx() -> ContextRef {
+        ContextRef {
+            host_id: "frost".into(),
+            pane_id: "p".into(),
+            task_id: None,
+            project_id: None,
+            revision: 1,
+        }
+    }
+    fn turn() -> UserTurn {
+        UserTurn {
+            turn_id: "t1".into(),
+            context: ctx(),
+            text: "我在盯什么？".into(),
+            approved_selection: None,
+        }
+    }
+    fn envelope(w: &World) -> RuntimeEnvelope {
+        RuntimeEnvelope::new(
+            EnvelopeHeader {
+                decision_id: "d".into(),
+                interaction_id: "t1".into(),
+                goal_generation: 0,
+                context: ctx(),
+                policy_revision: 0,
+                model: "m".into(),
+                price_version: "p".into(),
+                deadline_ms: 1000,
+            },
+            &w.snapshot(Scope::of(&ctx())),
+        )
+    }
+    fn next(s: &mut Service, w: &World) -> Completion {
+        let env = envelope(w);
+        let c = ctx();
+        let mut check = |_: &str, d: &DecisionProposal| {
+            validate::commit(
+                &env,
+                d,
+                &RuntimeView {
+                    now_ms: 1,
+                    goal_generation: 0,
+                    policy_revision: 0,
+                    context: Some(&c),
+                    world: w,
+                    body_available: false,
+                },
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(done) = s.poll(&mut check) {
+                return done;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_call_keeps_the_slot_and_the_answer_finishes_the_turn() {
+        let w = World::default();
+        let m = script(vec![call("call_1"), fin()]);
+        let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
+        s.start_decision(turn(), "Eva", &w.snapshot(Scope::of(&ctx())), None)
+            .unwrap();
+        let first = next(&mut s, &w);
+        assert!(matches!(first.result, Ok(Outcome::ToolCall(ref c)) if c.call_id == "call_1"));
+        // The slot and the dialogue turn stay open between rounds.
+        assert_eq!(s.active_turn(), Some("t1"));
+        assert!(!s.ledger.entry("t1").unwrap().finished);
+        s.submit_tool_output("t1", r#"{"active_goals":[]}"#, "list_goals() ✓".into())
+            .unwrap();
+        let done = next(&mut s, &w);
+        assert!(matches!(done.result, Ok(Outcome::Decision(_))));
+        assert!(s.active_turn().is_none());
+        let text = s.ledger.entry("t1").unwrap().model_output.clone().unwrap();
+        assert!(text.contains("使用的工具：list_goals() ✓"));
+        // Each round reserved and settled on its own usage.
+        let l = s.budget.ledger();
+        assert!(l.reserved.is_empty());
+        assert_eq!(l.spent_micro_usd, (100 * 2 + 10 * 10) + (200 * 2 + 20 * 10));
+        let seen = m.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[1]["input"].as_array().unwrap().last().unwrap()["call_id"],
+            "call_1"
+        );
+    }
+
+    #[test]
+    fn cancel_between_rounds_ends_the_turn_without_a_worker() {
+        let w = World::default();
+        let m = script(vec![call("call_1")]);
+        let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
+        s.start_decision(turn(), "Eva", &w.snapshot(Scope::of(&ctx())), None)
+            .unwrap();
+        next(&mut s, &w);
+        s.cancel("t1").unwrap();
+        assert_eq!(next(&mut s, &w).result, Err(Error::Cancelled));
+        assert!(s.active_turn().is_none());
+        assert!(s.ledger.entry("t1").unwrap().interrupted);
+        assert_eq!(
+            s.submit_tool_output("t1", "{}", "x".into()),
+            Err(Error::Stale)
+        );
+        assert_eq!(m.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_model_that_keeps_calling_is_stopped_at_the_round_limit() {
+        let w = World::default();
+        let rounds = companion_cognition::tools::MAX_ROUNDS;
+        let m = script((0..rounds).map(|i| call(&format!("call_{i}"))).collect());
+        let mut s = Service::with_transport(cfg(), m.clone()).unwrap();
+        s.start_decision(turn(), "Eva", &w.snapshot(Scope::of(&ctx())), None)
+            .unwrap();
+        for _ in 1..rounds {
+            assert!(matches!(next(&mut s, &w).result, Ok(Outcome::ToolCall(_))));
+            s.submit_tool_output("t1", "{}", "list_goals() ✓".into())
+                .unwrap();
+        }
+        // The last round asked for no calls; a call anyway ends the turn.
+        assert!(matches!(next(&mut s, &w).result, Ok(Outcome::ToolCall(_))));
+        assert_eq!(
+            s.submit_tool_output("t1", "{}", "x".into()),
+            Err(Error::ToolLoop)
+        );
+        assert!(s.active_turn().is_none());
+        assert!(s.ledger.entry("t1").unwrap().finished);
+        assert_eq!(m.calls.load(Ordering::SeqCst), rounds);
+        assert_eq!(m.seen.lock().unwrap()[rounds - 1]["tool_choice"], "none");
     }
 }

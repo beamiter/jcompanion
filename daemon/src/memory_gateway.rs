@@ -261,6 +261,16 @@ impl Gateway {
         scopes: &[MemoryScope],
         now: u64,
     ) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
+        self.search_items(context, scopes, "", now)
+    }
+    /// Literal search across already-consented scopes (the `search_memory` tool).
+    pub fn search_items(
+        &self,
+        context: &ContextRef,
+        scopes: &[MemoryScope],
+        query: &str,
+        now: u64,
+    ) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
         if scopes.is_empty() {
             return Ok(vec![]);
         }
@@ -272,7 +282,7 @@ impl Gateway {
                 return Err("memory_scope_denied".into());
             }
             for (entry, prov) in s
-                .retrieve_evidenced(&convert(scope)?, now, 4)
+                .retrieve_evidenced(&convert(scope)?, query, now, 4)
                 .map_err(error)?
             {
                 let text = format!("{}: {}", entry.key, entry.value);
