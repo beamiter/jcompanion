@@ -23,13 +23,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "provider_acceptance.rs"]
+mod acceptance;
+
 const SMOKE_LIMIT_MICRO_USD: u64 = 10_000;
 const MAX_SMOKE_REQUESTS: u32 = 4;
 
 pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let invalid = || {
         io::Error::other(
-            "usage: jcompaniond --provider-check PRIVATE_PROFILE [--role fast|work|deep] [--live [--connection-fixture | --cancel-after-ms 1..10000]]",
+            "usage: jcompaniond --provider-check PRIVATE_PROFILE [--role fast|work|deep] [--plan|--live [--acceptance-fixture text|grounded|tools | --connection-fixture | --cancel-after-ms 1..10000]]",
     )
     };
     let mut arguments = arguments.peekable();
@@ -45,14 +48,27 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     } else {
         ModelRole::Work
     };
-    let live = match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
-        None => false,
-        Some("--live") => true,
+    let (live, plan) = match arguments.next().as_deref().and_then(|arg| arg.to_str()) {
+        None => (false, false),
+        Some("--live") => (true, false),
+        Some("--plan") => (false, true),
         _ => return Err(invalid()),
     };
-    let (connection_fixture, cancel_after) = match arguments.next() {
-        None => (false, None),
-        Some(flag) if live && flag == "--connection-fixture" => (true, None),
+    let (connection_fixture, cancel_after, acceptance_fixture) = match arguments.next() {
+        None => (false, None, None),
+        Some(flag) if (live || plan) && flag == "--acceptance-fixture" => (
+            false,
+            None,
+            Some(
+                arguments
+                    .next()
+                    .as_deref()
+                    .and_then(|v| v.to_str())
+                    .and_then(acceptance::Fixture::parse)
+                    .ok_or_else(invalid)?,
+            ),
+        ),
+        Some(flag) if live && flag == "--connection-fixture" => (true, None, None),
         Some(flag) if live && flag == "--cancel-after-ms" => (
             false,
             Some(
@@ -62,6 +78,7 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
                     .filter(|ms| (1..=10_000).contains(ms))
                     .ok_or_else(invalid)?,
             ),
+            None,
         ),
         _ => return Err(invalid()),
     };
@@ -75,6 +92,15 @@ pub fn run(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let config = crate::read_provider_config(&dir).map_err(io::Error::other)?;
     config.validate().map_err(io::Error::other)?;
     let mut config = config.resolve_role(role).map_err(io::Error::other)?;
+    // The plan path deliberately branches before any credential resolution.
+    if plan || acceptance_fixture.is_some() {
+        return acceptance::run(
+            &dir,
+            config,
+            acceptance_fixture.unwrap_or(acceptance::Fixture::Grounded),
+            live,
+        );
+    }
     if connection_fixture {
         config.max_output_tokens = config.max_output_tokens.min(64);
         config.timeout_ms = config.timeout_ms.min(15_000);

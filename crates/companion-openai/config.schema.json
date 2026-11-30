@@ -1,1 +1,439 @@
-{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"Eva explicit Responses provider configuration","type":"object","additionalProperties":false,"required":["enabled","provider","endpoint","model","structured_outputs","max_output_tokens","timeout_ms","max_requests_per_session"],"properties":{"enabled":{"type":"boolean","default":false},"provider":{"const":"openai_responses"},"endpoint":{"const":"https://api.openai.com/v1/responses"},"model":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.:-]+$"},"structured_outputs":{"type":"boolean","default":false},"max_output_tokens":{"type":"integer","minimum":16,"maximum":4096,"default":768},"timeout_ms":{"type":"integer","minimum":100,"maximum":120000,"default":30000},"max_requests_per_session":{"type":"integer","minimum":0,"maximum":1000,"default":32},"decision":{"enum":["v1","v2"],"default":"v1","description":"v2 requires structured_outputs and a known price"},"reasoning_effort":{"enum":["low","medium","high"]},"daily_budget_usd":{"type":"number","exclusiveMinimum":0,"maximum":1000,"default":2.0},"price_usd_per_mtok":{"type":"object","additionalProperties":false,"required":["input_usd_per_mtok","output_usd_per_mtok"],"properties":{"input_usd_per_mtok":{"type":"number","minimum":0,"maximum":1000},"output_usd_per_mtok":{"type":"number","minimum":0,"maximum":1000}}},"proactivity":{"enum":["quiet","companion"],"default":"quiet","description":"companion requires decision v2; assistant/agent are not implemented"},"tools":{"type":"boolean","default":false,"description":"explicit v2 turns may call the read-only local tool catalog; requires decision v2"}}}
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Eva explicit Responses provider configuration",
+  "description": "Structural provider configuration, including nullable Rust Option fields. Config::from_json additionally rejects duplicate members and inputs over 8192 bytes. Config::validate resolves roles, validates effective profiles, requires known prices where applicable, checks model capabilities and enforces decision/tool/proactivity compatibility. Schema validation is not a provider capability or credential check.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "enabled",
+    "provider",
+    "endpoint",
+    "structured_outputs",
+    "max_output_tokens",
+    "timeout_ms",
+    "max_requests_per_session"
+  ],
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "default": false
+    },
+    "provider": {
+      "const": "openai_responses"
+    },
+    "endpoint": {
+      "const": "https://api.openai.com/v1/responses"
+    },
+    "model": {
+      "type": "string",
+      "default": "",
+      "description": "Work model when roles.work is absent. May be omitted or empty when roles.work supplies the model. Availability is not restricted to a hard-coded model list."
+    },
+    "structured_outputs": {
+      "type": "boolean",
+      "default": false
+    },
+    "max_output_tokens": {
+      "$ref": "#/$defs/u32",
+      "default": 768,
+      "description": "Effective profiles require 16 through 4096. Each configured role replaces this field."
+    },
+    "timeout_ms": {
+      "$ref": "#/$defs/u64",
+      "default": 30000,
+      "description": "Effective profiles require 100 through 120000 milliseconds. A role may override this value."
+    },
+    "max_requests_per_session": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000,
+      "default": 32
+    },
+    "decision": {
+      "enum": [
+        "v1",
+        "v2"
+      ],
+      "default": "v1",
+      "description": "v2 requires structured_outputs=true and a known price in every effective profile."
+    },
+    "reasoning_effort": {
+      "$ref": "#/$defs/reasoningEffort",
+      "description": "Omitted/null sends no explicit effort. Runtime applies model-specific support checks."
+    },
+    "daily_budget_usd": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 5e-7,
+      "maximum": 1000,
+      "default": 2,
+      "description": "Omitted/null uses the default. An explicit amount must round to at least one micro-USD."
+    },
+    "monthly_budget_usd": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": 5e-7,
+      "maximum": 30000,
+      "description": "Omitted/null adds no monthly limit. An explicit amount must round to at least one micro-USD."
+    },
+    "price_usd_per_mtok": {
+      "$ref": "#/$defs/nullablePrice"
+    },
+    "proactivity": {
+      "enum": [
+        "quiet",
+        "companion"
+      ],
+      "default": "quiet",
+      "description": "companion requires decision v2; assistant and agent levels are not supported."
+    },
+    "tools": {
+      "type": "boolean",
+      "default": false,
+      "description": "Effective profiles may enable the read-only tool catalog only with decision v2, with at most four model requests per tool turn."
+    },
+    "credential": {
+      "$ref": "#/$defs/credential",
+      "default": {
+        "source": "env"
+      },
+      "description": "A reference only, never a key value. The worker validates and resolves credentials; --plan does not resolve them."
+    },
+    "stream": {
+      "type": "boolean",
+      "default": false
+    },
+    "disable_prompt_cache": {
+      "type": "boolean",
+      "default": false,
+      "description": "Requests explicit caching mode without breakpoints on compatible Responses models."
+    },
+    "roles": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/roles"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Endpoint, decision version, budgets, credentials and cache policy remain at the root."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": [
+          "roles"
+        ],
+        "properties": {
+          "roles": {
+            "type": "object",
+            "required": [
+              "work"
+            ],
+            "properties": {
+              "work": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "required": [
+          "model"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/$defs/model"
+          },
+          "max_output_tokens": {
+            "$ref": "#/$defs/outputTokens"
+          },
+          "timeout_ms": {
+            "$ref": "#/$defs/timeout"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "proactivity"
+        ],
+        "properties": {
+          "proactivity": {
+            "const": "companion"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "const": "v2"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "u32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "u64": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 18446744073709551615
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9_.:-]+$"
+    },
+    "outputTokens": {
+      "type": "integer",
+      "minimum": 16,
+      "maximum": 4096
+    },
+    "timeout": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 120000
+    },
+    "reasoningEffort": {
+      "enum": [
+        null,
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    "price": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "input_usd_per_mtok",
+        "output_usd_per_mtok"
+      ],
+      "properties": {
+        "input_usd_per_mtok": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "output_usd_per_mtok": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/cachePrice"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "nullablePrice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/price"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "cachePrice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "read_usd_per_mtok",
+        "write_30m_usd_per_mtok",
+        "write_12h_usd_per_mtok"
+      ],
+      "properties": {
+        "read_usd_per_mtok": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2500
+        },
+        "write_30m_usd_per_mtok": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2500
+        },
+        "write_12h_usd_per_mtok": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2500
+        }
+      }
+    },
+    "credential": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "const": "env"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source"
+          ],
+          "properties": {
+            "source": {
+              "const": "secret_service"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "path"
+          ],
+          "properties": {
+            "source": {
+              "const": "file"
+            },
+            "path": {
+              "type": "string",
+              "pattern": "^/",
+              "maxLength": 4096,
+              "description": "Absolute Linux path. Runtime also enforces a 4096-byte path limit and a bounded, owned, mode-0600 regular file without a final symlink."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "fd"
+          ],
+          "properties": {
+            "source": {
+              "const": "fd"
+            },
+            "fd": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 2147483647,
+              "description": "Launcher-inherited anonymous Linux memfd. Runtime requires ownership, mode 0600, bounded size, no links and all write/size seals, then sets close-on-exec."
+            }
+          }
+        }
+      ]
+    },
+    "modelProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "max_output_tokens"
+      ],
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/model"
+        },
+        "max_output_tokens": {
+          "$ref": "#/$defs/outputTokens"
+        },
+        "reasoning_effort": {
+          "$ref": "#/$defs/reasoningEffort",
+          "description": "Omitted/null removes the explicit effort; it does not inherit the root effort."
+        },
+        "timeout_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/timeout"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omitted/null inherits the root timeout."
+        },
+        "structured_outputs": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Omitted/null inherits the root setting."
+        },
+        "stream": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Omitted/null inherits the root setting."
+        },
+        "tools": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Omitted/null inherits the root setting."
+        },
+        "price_usd_per_mtok": {
+          "$ref": "#/$defs/nullablePrice",
+          "description": "Omitted/null looks up this model's built-in price; it does not inherit the root override."
+        }
+      }
+    },
+    "nullableModelProfile": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/modelProfile"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "roles": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fast": {
+          "$ref": "#/$defs/nullableModelProfile"
+        },
+        "work": {
+          "$ref": "#/$defs/nullableModelProfile"
+        },
+        "deep": {
+          "$ref": "#/$defs/nullableModelProfile"
+        }
+      }
+    }
+  }
+}

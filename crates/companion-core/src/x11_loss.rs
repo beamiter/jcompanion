@@ -188,7 +188,10 @@ mod tests {
             recycled.binding.window_generation,
             old.binding.window_generation
         );
-        assert_eq!(newer.retired_tokens, [old.binding.token.clone()]);
+        assert_eq!(
+            newer.retired_tokens.as_slice(),
+            std::slice::from_ref(&old.binding.token)
+        );
         assert!(recycled.binding.token.epoch > old.binding.token.epoch);
 
         let blocked_again = reload(&newer.disconnected(&b.id));

@@ -4,8 +4,8 @@ use companion_openai::{CredentialReference, Error};
 use std::{
     fs::OpenOptions,
     io::{self, Read},
-    os::fd::{AsRawFd, BorrowedFd},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::fd::{AsRawFd, BorrowedFd, FromRawFd},
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -26,6 +26,7 @@ pub fn resolve(reference: &CredentialReference, cancel: &AtomicBool) -> Result<S
             .into_encoded_bytes(),
         CredentialReference::File { path } => private_file(path)?,
         CredentialReference::SecretService => secret_service(cancel)?,
+        CredentialReference::Fd { fd } => sealed_memory_fd(*fd)?,
     };
     if bytes.len() as u64 > MAX_CREDENTIAL {
         return Err(Error::CredentialUnsafe);
@@ -37,6 +38,52 @@ pub fn resolve(reference: &CredentialReference, cancel: &AtomicBool) -> Result<S
         return Err(Error::CredentialUnsafe);
     }
     Ok(key.to_owned())
+}
+
+/// A launcher may hand off a key in a sealed anonymous memfd. No disk path,
+/// argv or environment value contains the key. Positional reads allow several
+/// bounded requests to use the same fd without sharing a mutable seek offset.
+fn sealed_memory_fd(fd: i32) -> Result<Vec<u8>, Error> {
+    if fd < 3 {
+        return Err(Error::CredentialUnsafe);
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(Error::CredentialMissing);
+    }
+    // The launcher explicitly inherited it into this process, but curl and
+    // every subsequently exec'd program must never inherit the descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(Error::CredentialUnsafe);
+    }
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(Error::CredentialUnavailable);
+    }
+    let file = unsafe { std::fs::File::from_raw_fd(copy) };
+    let meta = file.metadata().map_err(|_| Error::CredentialUnavailable)?;
+    let needed = libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+    let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
+    let target = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| Error::CredentialUnsafe)?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o7777 != 0o600
+        || meta.nlink() != 0
+        || !(1..=MAX_CREDENTIAL).contains(&meta.len())
+        || seals < 0
+        || seals & needed != needed
+        || !target
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"/memfd:")
+    {
+        return Err(Error::CredentialUnsafe);
+    }
+    let mut bytes = vec![0; meta.len() as usize];
+    file.read_exact_at(&mut bytes, 0)
+        .map_err(|_| Error::CredentialUnavailable)?;
+    Ok(bytes)
 }
 
 fn private_file(path: &Path) -> Result<Vec<u8>, Error> {
@@ -171,5 +218,45 @@ mod tests {
         fs::write(&key, vec![b'x'; MAX_CREDENTIAL as usize + 1]).unwrap();
         assert_eq!(read(key), Err(Error::CredentialUnsafe));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_anonymous_credentials_are_repeatable_and_never_inherited_by_curl() {
+        use std::io::Write;
+        let raw =
+            unsafe { libc::memfd_create(c"eva-credential-test".as_ptr(), libc::MFD_ALLOW_SEALING) };
+        assert!(raw >= 3);
+        let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        file.write_all(b"fixture-only-not-a-key").unwrap();
+        let reference = CredentialReference::Fd { fd: raw };
+        let cancel = AtomicBool::new(false);
+        assert_eq!(resolve(&reference, &cancel), Err(Error::CredentialUnsafe));
+        let needed =
+            libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
+        assert_eq!(unsafe { libc::fcntl(raw, libc::F_ADD_SEALS, needed) }, 0);
+        assert_eq!(
+            resolve(&reference, &cancel).unwrap(),
+            "fixture-only-not-a-key"
+        );
+        assert_eq!(
+            resolve(&reference, &cancel).unwrap(),
+            "fixture-only-not-a-key"
+        );
+        assert_ne!(
+            unsafe { libc::fcntl(raw, libc::F_GETFD) } & libc::FD_CLOEXEC,
+            0
+        );
+        assert_eq!(
+            resolve(&CredentialReference::Fd { fd: 0 }, &cancel),
+            Err(Error::CredentialUnsafe)
+        );
+        drop(file);
+        // Do not race another parallel test reusing the just-closed fd number.
+        assert_eq!(
+            resolve(&CredentialReference::Fd { fd: i32::MAX }, &cancel),
+            Err(Error::CredentialMissing)
+        );
     }
 }

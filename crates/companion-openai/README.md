@@ -28,6 +28,7 @@ The daemon resolves its credential reference on the worker:
 | Private file | `{"source":"file","path":"/absolute/path/to/openai.key"}` | Owned by your user, regular file, mode 0600, at most 4 KiB. The file already used by JWM Eva can be selected here. |
 | Secret Service | `{"source":"secret_service"}` | `secret-tool` from `libsecret-tools` and a session D-Bus connection. Uses the JWM Eva item `service=jwm-eva`, `provider=openai`. |
 | Development environment | `{"source":"env"}` | `EVA_COMPANION_OPENAI_API_KEY`, then `OPENAI_API_KEY`. This is the default for existing configurations launched manually. |
+| Ephemeral acceptance credential | `{"source":"fd","fd":3}` | Acceptance runner only: inherited, owned 0600 anonymous Linux memfd with all write/size seals. Repeatable positioned reads; close-on-exec before curl. Never put a key in this JSON. |
 
 JWM's graphical startup passes the session bus address and keeps credential variables out of the coordinator environment. Curl receives Authorization over stdin, uses the fixed HTTPS endpoint, and drops the credential environment. Diagnostics return fixed status labels and the configured source. Responses use `store: false`; provider data-retention rules still apply.
 
@@ -80,6 +81,43 @@ Ledger states distinguish generated, displayed, actual audibly-played duration a
 ## Verification / opt-in live smoke
 
 `cargo test -p companion-openai --offline` tests **synthetic frozen fixtures, not live API behavior**. Daemon provider tests use an explicitly labeled mock transport and cover idle zero requests, one inflight, cancellation, deduplication, timeout, 429, budget exhaustion and stale-context display rejection. No test normally reads a real key or sends a request.
+
+### Reviewable acceptance plan (recommended for a new paid run)
+
+The [Responses acceptance guide](../../docs/responses-acceptance.md) provides a
+key-free preparation and verification phase, followed by a separately approved,
+one-shot live phase through this same daemon. It freezes the daemon, runner,
+configuration, exact initial request bodies, synthetic task/memory/tool data,
+continuation policy, request count and cumulative local reservation cap.
+
+```sh
+python3 scripts/eva-responses-acceptance.py prepare \
+  --binary target/release/jcompaniond --out target/eva-responses-approval
+python3 scripts/eva-responses-acceptance.py verify --plan target/eva-responses-approval
+```
+
+These commands never resolve credentials or contact OpenAI. The new daemon
+`--provider-check PRIVATE_PROFILE --plan --acceptance-fixture text|grounded|tools`
+path constructs the real request before credential resolution. Live requires
+the separately approved manifest SHA-256 and ephemeral credential injection;
+there is no automatic retry or resume. The ordinary legacy local check below
+**does resolve the configured credential**, even without `--live`.
+
+The fixed model is the officially documented `gpt-6-luna`, with Standard tier,
+`reasoning: none`, `store: false` and explicit caching without breakpoints.
+At most six requests cover text, grounded decision v2, and three read-only
+synthetic tool calls followed by a final decision. This does not test enabled
+reasoning, actual user memory consent, native UI or audio. Provider usage is
+independently priced and reconciled with the ledger; unknown billing retains
+the full reserve. The reservation cap is local admission control, not an
+account-level billing guarantee.
+
+Historical live results from earlier binaries are recorded in
+[the 2026-11-30 release evidence](../../docs/evidence/eva-plan-2026-11-30.md).
+The new acceptance plan remains unexecuted against the real API until its own
+explicit approval and recorded run.
+
+### Existing local check and legacy smoke scripts
 
 Run a local credential and configuration check with:
 

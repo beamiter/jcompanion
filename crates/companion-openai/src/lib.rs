@@ -193,6 +193,11 @@ pub enum CredentialReference {
     File {
         path: std::path::PathBuf,
     },
+    /// Inherited, sealed anonymous memory file. The daemon owns validation;
+    /// this reference contains an fd number, never credential material.
+    Fd {
+        fd: i32,
+    },
 }
 impl CredentialReference {
     fn is_env(&self) -> bool {
@@ -203,6 +208,7 @@ impl CredentialReference {
             Self::Env => "env",
             Self::SecretService => "secret_service",
             Self::File { .. } => "file",
+            Self::Fd { .. } => "fd",
         }
     }
 }
@@ -352,6 +358,7 @@ impl Config {
             || self.max_requests_per_session > 1000
             || matches!(&self.credential, CredentialReference::File { path }
                 if !path.is_absolute() || path.as_os_str().len() > 4096)
+            || matches!(&self.credential, CredentialReference::Fd { fd } if *fd < 3)
             || self
                 .daily_budget_usd
                 .is_some_and(|b| !usd_ok(b, 1000.0) || micro_usd(b) == 0)
@@ -1153,6 +1160,9 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub total_tokens: u64,
+    /// Already included in output_tokens; never billed a second time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     #[serde(default)]
     pub cache_read_tokens: u64,
     #[serde(default)]
@@ -1192,7 +1202,11 @@ pub fn usage(bytes: &[u8]) -> Result<Option<Usage>, Error> {
     let u = &v["usage"];
     let details = &u["input_tokens_details"];
     let writes = &details["cache_write_tokens_details"];
-    if (!details.is_null() && !details.is_object()) || (!writes.is_null() && !writes.is_object()) {
+    let output_details = &u["output_tokens_details"];
+    if (!details.is_null() && !details.is_object())
+        || (!writes.is_null() && !writes.is_object())
+        || (!output_details.is_null() && !output_details.is_object())
+    {
         return Err(Error::Malformed);
     }
     let optional_count = |value: &Value| {
@@ -1206,6 +1220,15 @@ pub fn usage(bytes: &[u8]) -> Result<Option<Usage>, Error> {
         input_tokens: u["input_tokens"].as_u64().ok_or(Error::Malformed)?,
         output_tokens: u["output_tokens"].as_u64().ok_or(Error::Malformed)?,
         total_tokens: u["total_tokens"].as_u64().ok_or(Error::Malformed)?,
+        reasoning_tokens: if output_details["reasoning_tokens"].is_null() {
+            None
+        } else {
+            Some(
+                output_details["reasoning_tokens"]
+                    .as_u64()
+                    .ok_or(Error::Malformed)?,
+            )
+        },
         cache_read_tokens: optional_count(&details["cached_tokens"])?,
         cache_write_30m_tokens: optional_count(&writes["ttl_30m_tokens"])?,
         cache_write_12h_tokens: optional_count(&writes["ttl_12h_tokens"])?,
@@ -1216,6 +1239,8 @@ pub fn usage(bytes: &[u8]) -> Result<Option<Usage>, Error> {
     };
     let cached_writes = optional_count(&details["cache_write_tokens"])?;
     if n.input_tokens.checked_add(n.output_tokens) != Some(n.total_tokens)
+        || n.reasoning_tokens
+            .is_some_and(|tokens| tokens > n.output_tokens)
         || n.cache_write_30m_tokens
             .checked_add(n.cache_write_12h_tokens)
             != Some(cached_writes)

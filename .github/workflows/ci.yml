@@ -22,6 +22,13 @@ jobs:
         run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
       - name: Build coordinator
         run: cargo +stable build --locked -p jcompaniond
+      - name: Responses approval and offline acceptance contracts
+        # No credentials or provider calls. Exercise the same request builder
+        # that a separately approved live run will use.
+        run: |
+          python3 -m unittest discover -s tests -p test_responses_acceptance.py -v
+          python3 scripts/eva-responses-acceptance.py prepare --binary target/debug/jcompaniond --out target/eva-responses-ci-plan
+          python3 scripts/eva-responses-acceptance.py verify --plan target/eva-responses-ci-plan
       - name: Default Cat screenshot-oracle regressions
         # Real native crop plus explicitly synthetic two-body image fixtures.
         # This tests the image oracle, not GPU/native/physical uniqueness.

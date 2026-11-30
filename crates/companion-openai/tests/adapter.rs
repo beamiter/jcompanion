@@ -201,6 +201,7 @@ fn accounting_is_reported_not_guessed() {
     assert_eq!(
         usage(include_bytes!("fixtures/completed.json")).unwrap(),
         Some(Usage {
+            reasoning_tokens: None,
             input_tokens: 12,
             output_tokens: 24,
             total_tokens: 36,
@@ -231,6 +232,24 @@ fn usage_validates_cache_write_breakdown_and_tier() {
         .standard_billing()
         .is_none());
     report["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(7001);
+    assert_eq!(parse(&report), Err(Error::Malformed));
+}
+#[test]
+fn reasoning_usage_is_an_optional_validated_subset_of_output() {
+    let mut report = json!({
+        "service_tier":"default",
+        "usage":{"input_tokens":120,"output_tokens":80,"total_tokens":200,
+            "output_tokens_details":{"reasoning_tokens":60}}
+    });
+    let parse = |report: &Value| usage(&serde_json::to_vec(report).unwrap());
+    let parsed = parse(&report).unwrap().unwrap();
+    assert_eq!(parsed.reasoning_tokens, Some(60));
+    assert_eq!(parsed.standard_billing().unwrap().output, 80);
+    for invalid in [json!(81), json!(-1), json!("60"), json!(1.5)] {
+        report["usage"]["output_tokens_details"]["reasoning_tokens"] = invalid;
+        assert_eq!(parse(&report), Err(Error::Malformed));
+    }
+    report["usage"]["output_tokens_details"] = json!("malformed");
     assert_eq!(parse(&report), Err(Error::Malformed));
 }
 #[test]

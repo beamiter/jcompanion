@@ -1,0 +1,129 @@
+{
+  "binary_sha256": "7f430ec2a4a2570fdf46e1308a917a84b87e66a330ab9f75e72e20d18a7967a0",
+  "checks": [
+    {
+      "command": "cargo test -p companion-openai -p companion-cognition -p jcompaniond --locked --offline --quiet",
+      "failed": 0,
+      "name": "targeted_cognition_openai_daemon",
+      "passed": 171
+    },
+    {
+      "command": "python3 -m unittest discover -s tests -p test_responses_acceptance.py -v",
+      "failed": 0,
+      "name": "runner_contracts",
+      "passed": 29,
+      "provider": "stubbed_no_network"
+    },
+    {
+      "command": "cargo test --workspace --locked --offline --quiet -- --skip tests::clock_only_acceptance_cannot_enable_dialogue_records --skip tests::old_acceptance_cannot_negotiate_clocked_audio --skip tests::text_pushes_need_a_version_three_acceptance",
+      "failed": 0,
+      "filtered": 3,
+      "name": "workspace_environment_compatible_tests",
+      "passed": 320
+    },
+    {
+      "command": "cargo clippy --workspace --all-targets --locked --offline -- -D warnings",
+      "name": "strict_clippy",
+      "status": "passed"
+    },
+    {
+      "command": "cargo build --release --locked --offline -p jcompaniond",
+      "name": "release_build",
+      "rustc": "1.100.1 (20ddd0171 2026-11-25)",
+      "status": "passed"
+    },
+    {
+      "approval_consumed": false,
+      "live_requests": 0,
+      "name": "release_prepare_verify",
+      "status": "passed"
+    },
+    {
+      "draft": "2020-12",
+      "generated_profiles_validated": 3,
+      "name": "json_schema",
+      "status": "passed"
+    }
+  ],
+  "environment_blocked": {
+    "daemon_socket_ipc": "Not re-run locally because Unix socket binding is denied; unchanged IPC suites remain in CI.",
+    "full_workspace_attempt": "Three pre-existing companion-voice tests failed at UnixListener::bind with EPERM in this execution environment. Remaining tests passed with exactly these three excluded; this is not a full local-workspace pass.",
+    "tests": [
+      "tests::clock_only_acceptance_cannot_enable_dialogue_records",
+      "tests::old_acceptance_cannot_negotiate_clocked_audio",
+      "tests::text_pushes_need_a_version_three_acceptance"
+    ]
+  },
+  "incidental_verified_fix": "One existing companion-core test assertion used an unnecessary clone rejected by current stable Clippy; changed only that assertion to slice::from_ref.",
+  "limits": {
+    "bounded_maximum_reservation_micro_usd": 28818,
+    "budget_micro_usd": 30000,
+    "endpoint": "https://api.openai.com/v1/responses",
+    "max_requests": 6,
+    "model": "gpt-6-luna",
+    "timeout_ms": 20000
+  },
+  "live_api": {
+    "invoice_verified": false,
+    "real_credential_accessed": false,
+    "requests": 0,
+    "status": "not_run_awaiting_explicit_approval"
+  },
+  "log_digests": {
+    "responses-clippy.log": {
+      "bytes": 578,
+      "sha256": "42f648c893109864d8e9790a39479b816695309cf7ca2c53d207299baf3c2f23"
+    },
+    "responses-prepare.json": {
+      "bytes": 269,
+      "sha256": "9f5bf4860b604431a3e7f29cd27ad6912b94732694f4877fd123c931ace71853"
+    },
+    "responses-python-tests.log": {
+      "bytes": 4746,
+      "sha256": "059ecd36809fa2cd77db415eaa39739fff4141cc81a3666a85dd12c09dca72e9"
+    },
+    "responses-release-build.log": {
+      "bytes": 2228,
+      "sha256": "f237ba69f30546211cef2768f3c4f73c6fb0580642eb9d8cf942f7da3c67b8c6"
+    },
+    "responses-rust-tests.log": {
+      "bytes": 1091,
+      "sha256": "2d347adef7432521b3479f6851ae800de3a1d2ded4aba5cf5ebb8496ac500a6f"
+    },
+    "responses-verify.json": {
+      "bytes": 166,
+      "sha256": "6208c2adfd145f1223d0266887b80f1e6f26c224380ed4f8412c2fb5c248d7a6"
+    },
+    "responses-workspace-tests.log": {
+      "bytes": 2832,
+      "sha256": "fddc97869a87739b77b6b03ad959065b922bde7a4860e1684169ced959ed72d1"
+    }
+  },
+  "not_covered": [
+    "real OpenAI API/account model permission",
+    "provider-side schema acceptance",
+    "enabled reasoning continuation",
+    "autonomous tool selection",
+    "organization invoice reconciliation",
+    "native UI",
+    "physical audio"
+  ],
+  "private_manifest_sha256": "4f61646437c2a6cca74e98ab0140d682de593eb15631c8c7673e5112bdaf5145",
+  "review_file": "responses-acceptance-review-2026-11-30.json",
+  "runner_sha256": "b5036ac696f6c3109a2eb1333988d02daae296918da55676e7fe8a35113a7d6c",
+  "schema": "eva-responses-offline-evidence/v1",
+  "scope": "local_offline_and_simulated_only",
+  "source_base_commit": "cc5ab9ae889c0927b6382e6166d3f84453b730a9",
+  "source_note": "New files and changes are in the commit containing this report. Source hashes and frozen binary identify the tested candidate independently of commit time.",
+  "source_sha256": {
+    "Cargo.lock": "7654d8b1d37d5effeee32e8b3b16fecc54cd9f043ae90713e28855726517809d",
+    "Cargo.toml": "360c3c75c4a359f175ebeb8b5795d0c3561bee1df6ce2d1020ef7b04e87374f1",
+    "crates/companion-openai/config.schema.json": "1bd12b30de4e63a576458c5218a8f1083cdf2317464c42cf5a2ad2d7064668bb",
+    "crates/companion-openai/src/lib.rs": "ff4c81433ce0d2588fbe744df9feb6fd34d448f59e9e3e4f233550e55573ec27",
+    "daemon/src/credentials.rs": "55412a059eed9e9fda9cb97bdc88d1707ab80a8a480f8eb887ef82e7c5330856",
+    "daemon/src/provider_acceptance.rs": "be81797cb9721d5c9e9823996277be13829a06b2509c6fbdf8560b0e9812b7a7",
+    "daemon/src/provider_check.rs": "72bc3bf7f9b84bcff0108405d5ee5281cf6477e37662d08e1c7ab09f3c273794",
+    "scripts/eva-responses-acceptance.py": "b5036ac696f6c3109a2eb1333988d02daae296918da55676e7fe8a35113a7d6c",
+    "tests/test_responses_acceptance.py": "e564a07444f391a8e1c42899e191be719196aafcb3facf989932e7c330830a2c"
+  }
+}

@@ -80,7 +80,10 @@ impl Controls {
             None
         } else {
             Some(match config.credential {
-                CredentialReference::Env => CredentialSource::Environment,
+                // Both are supplied by the launching process, not a saved key.
+                CredentialReference::Env | CredentialReference::Fd { .. } => {
+                    CredentialSource::Environment
+                }
                 CredentialReference::SecretService => CredentialSource::SecretService,
                 CredentialReference::File { .. } => CredentialSource::File,
             })
