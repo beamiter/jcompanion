@@ -26,6 +26,20 @@ base='9aa569540091524d637a7115b64c587b9177a55b'
 remote='https://github.com/beamiter/jcompanion.git'
 def git_dep(name):return f'{name} = {{ version = "0.1.0", git = "{remote}", rev = "{base}" }}\n'
 def digest(value):return hashlib.sha256(value).hexdigest()
+
+
+def core_provenance(path, core_revision):
+    if path.is_file():
+        previous = json.loads(path.read_text())
+        if 'frontend_core_revision' in previous or 'adapter_source_core_base' in previous:
+            # These revisions describe the original export, independently of the consumer pin.
+            provenance = {field: previous[field] for field in ('public_core_base', 'adapter_source_core_base')}
+            if 'core_pin_verification' in previous:
+                provenance['core_pin_verification'] = previous['core_pin_verification']
+            return dict(provenance, frontend_core_revision=core_revision)
+    return dict(public_core_base=core_revision)
+
+
 packages=['companion-host','companion-protocol','companion-client']
 inputs={}
 for package in packages:
@@ -76,8 +90,9 @@ for app in args.only or frontends:
   files['src/gtk_clock_fixture.rs']=(root/'adapters/gtk_clock_fixture.rs').read_bytes()
  target=args.workspace/app
  cargo='src-tauri/Cargo.toml' if app=='aether' else 'Cargo.toml'
- core_base=tomllib.loads((target/cargo).read_text())['dependencies']['jterm_core']['rev']
- local_manifest=dict(manifest,public_core_base=core_base,files_sha256={name:digest(data) for name,data in sorted(files.items())})
+ core_revision=tomllib.loads((target/cargo).read_text())['dependencies']['jterm_core']['rev']
+ provenance=core_provenance(target/'vendor/host-adapter-bundle.json',core_revision)
+ local_manifest=dict(manifest,**provenance,files_sha256={name:digest(data) for name,data in sorted(files.items())})
  if app=='aether':
   local_manifest['cargo_manifest']=cargo
  files['vendor/host-adapter-bundle.json']=(json.dumps(local_manifest,sort_keys=True,indent=2)+'\n').encode()
