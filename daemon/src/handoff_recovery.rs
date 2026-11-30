@@ -1,0 +1,301 @@
+//! Read-only recovery through the same-UID workspace host. A local peer can
+//! only prove the task whose durable origin is already in Eva's operation log.
+use crate::operation_log::RecoveryCandidate;
+use companion_cognition::operation::{Receipt, State};
+use companion_protocol::{strict_json, AgentTaskState, AgentValidation, TaskStatus};
+use serde::Deserialize;
+use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
+
+const MAX_REPLY_BYTES: usize = 16 * 1024;
+const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+const SOCKET_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    workspace_id: String,
+    task_id: String,
+    incarnation: String,
+    sequence: u64,
+    pub status: Option<AgentTaskState>,
+    pub validation: Option<AgentValidation>,
+}
+
+#[derive(Deserialize)]
+enum Response {
+    Reply(Result<WorkspaceReply, String>),
+}
+
+#[derive(Deserialize)]
+enum WorkspaceReply {
+    EvaHandoff { evidence: Option<Evidence> },
+}
+
+type ProbeResult = (RecoveryCandidate, Option<Evidence>);
+
+pub fn classify(state: AgentTaskState, validation: AgentValidation) -> (Option<TaskStatus>, State) {
+    match state {
+        AgentTaskState::Created => (Some(TaskStatus::Unknown), State::Running),
+        AgentTaskState::Starting
+        | AgentTaskState::Working
+        | AgentTaskState::WaitingForApproval
+        | AgentTaskState::WaitingForHuman => (Some(TaskStatus::Running), State::Running),
+        AgentTaskState::ReadyForReview => (Some(TaskStatus::NeedsReview), State::Running),
+        AgentTaskState::Completed if validation == AgentValidation::Passed => {
+            (Some(TaskStatus::Succeeded), State::Succeeded)
+        }
+        AgentTaskState::Completed => (Some(TaskStatus::Unknown), State::Succeeded),
+        AgentTaskState::Failed => (Some(TaskStatus::Failed), State::Failed),
+        AgentTaskState::Cancelled => (Some(TaskStatus::Unknown), State::Cancelled),
+        AgentTaskState::Archived => (None, State::Running),
+    }
+}
+
+pub fn apply(
+    operations: &mut crate::operation_log::Log,
+    candidate: &RecoveryCandidate,
+    evidence: Option<Evidence>,
+) -> Option<(crate::operation_log::Binding, TaskStatus, State)> {
+    if !operations.recovery_current(candidate) {
+        return None;
+    }
+    let detail = evidence
+        .and_then(|proof| proof.status.zip(proof.validation))
+        .filter(|(state, _)| !matches!(state, AgentTaskState::Created | AgentTaskState::Archived));
+    let Some((task_state, validation)) = detail else {
+        return operations
+            .recovery_unverified(candidate)
+            .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
+    };
+    let (fact, state) = classify(task_state, validation);
+    let receipt = matches!(state, State::Succeeded | State::Failed).then(|| Receipt {
+        executor: candidate.binding.host_id.clone(),
+        reference: candidate.task_id.clone(),
+        verified: validation == AgentValidation::Passed,
+    });
+    let binding = operations
+        .report(
+            &candidate.operation_id,
+            &candidate.binding.host_id,
+            state,
+            receipt,
+            Some(&candidate.task_id),
+            Some((task_state, validation)),
+        )
+        .ok()??;
+    Some((binding, fact?, state))
+}
+
+pub struct Worker {
+    requests: SyncSender<RecoveryCandidate>,
+    results: Receiver<ProbeResult>,
+    next_probe: Instant,
+    cursor: usize,
+    pending: bool,
+}
+
+impl Worker {
+    pub fn new() -> Option<Self> {
+        let socket = workspace_socket()?;
+        let (requests, pending) = mpsc::sync_channel(1);
+        let (settled, results) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("eva-workspace-read".into())
+            .spawn(move || {
+                while let Ok(candidate) = pending.recv() {
+                    let evidence = inspect(&socket, &candidate);
+                    if settled.send((candidate, evidence)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            requests,
+            results,
+            next_probe: Instant::now(),
+            cursor: 0,
+            pending: false,
+        })
+    }
+
+    pub fn poll(&mut self) -> Option<ProbeResult> {
+        let result = self.results.try_recv().ok()?;
+        self.pending = false;
+        Some(result)
+    }
+
+    pub fn refresh(&mut self, candidates: impl FnOnce() -> Vec<RecoveryCandidate>) {
+        let now = Instant::now();
+        if self.pending || self.next_probe > now {
+            return;
+        }
+        self.next_probe = now + PROBE_INTERVAL;
+        let entries = candidates();
+        if entries.is_empty() {
+            return;
+        }
+        let index = self.cursor % entries.len();
+        if let Some(candidate) = entries.into_iter().nth(index) {
+            self.pending = self.requests.try_send(candidate).is_ok();
+            self.cursor = self.cursor.wrapping_add(1);
+        }
+    }
+}
+
+fn workspace_socket() -> Option<PathBuf> {
+    let state = std::env::var_os("JTERM_WORKSPACE_STATE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_STATE_HOME")
+                .map(|path| PathBuf::from(path).join("jterm/agent-workspace"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|path| PathBuf::from(path).join(".local/state/jterm/agent-workspace"))
+        })?;
+    if !state.is_absolute() {
+        return None;
+    }
+    // Matches jterm_core::agent_workspace's socket locator. Long state paths
+    // use the existing bounded temporary socket name. The exact binding is
+    // always verified by the workspace, including after a path hash collision.
+    let runtime = if state.as_os_str().len() < 70 {
+        state.join("run")
+    } else {
+        let mut a = 0xcbf29ce484222325u64;
+        let mut b = 0x84222325cbf29ce4u64;
+        for byte in state.to_string_lossy().bytes() {
+            a = (a ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            b = (b ^ u64::from(byte))
+                .rotate_left(7)
+                .wrapping_mul(0x9e3779b185ebca87);
+        }
+        std::env::temp_dir().join(format!("jterm-session-{}-{a:016x}{b:016x}", unsafe {
+            libc::geteuid()
+        }))
+    };
+    Some(runtime.join("host.sock"))
+}
+
+fn connect(socket: &std::path::Path) -> Option<UnixStream> {
+    let uid = unsafe { libc::geteuid() };
+    let parent = fs::symlink_metadata(socket.parent()?).ok()?;
+    let endpoint = fs::symlink_metadata(socket).ok()?;
+    if !parent.is_dir()
+        || parent.uid() != uid
+        || parent.mode() & 0o077 != 0
+        || !endpoint.file_type().is_socket()
+        || endpoint.uid() != uid
+        || endpoint.mode() & 0o077 != 0
+    {
+        return None;
+    }
+    let bytes = socket.as_os_str().as_bytes();
+    let mut address = unsafe { std::mem::zeroed::<libc::sockaddr_un>() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return None;
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *target = *byte as libc::c_char;
+    }
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // A full local accept queue can block connect. A later probe gets a new
+    // connection, while this one never waits for the peer to become ready.
+    if unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&address as *const libc::sockaddr_un).cast(),
+            std::mem::size_of_val(&address) as libc::socklen_t,
+        )
+    } != 0
+    {
+        return None;
+    }
+    let stream = UnixStream::from(fd);
+    let mut peer = unsafe { std::mem::zeroed::<libc::ucred>() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut peer as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    } != 0
+        || peer.uid != uid
+        || peer.pid <= 0
+    {
+        return None;
+    }
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).ok()?;
+    Some(stream)
+}
+
+fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Evidence> {
+    let mut stream = connect(socket)?;
+    let request = json!({ "Command": {"version": 2, "command": {"InspectEvaHandoff": {
+        "id": null, "task_id": candidate.task_id,
+        "binding": {
+            "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
+            "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
+        },
+    }}}});
+    let mut request = serde_json::to_vec(&request).ok()?;
+    request.push(b'\n');
+    stream.write_all(&request).ok()?;
+    let mut bytes = Vec::new();
+    let deadline = Instant::now() + SOCKET_TIMEOUT;
+    let mut chunk = [0; 1024];
+    loop {
+        let time_left = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(time_left)).ok()?;
+        let length = stream.read(&mut chunk).ok()?;
+        if length == 0 || bytes.len() + length > MAX_REPLY_BYTES {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk[..length]);
+        if bytes.contains(&b'\n') {
+            if bytes.last() != Some(&b'\n') {
+                return None;
+            }
+            break;
+        }
+    }
+    let parsed = strict_json::parse(&bytes).ok()?;
+    let Response::Reply(Ok(WorkspaceReply::EvaHandoff {
+        evidence: Some(evidence),
+    })) = serde_json::from_value(parsed).ok()?
+    else {
+        return None;
+    };
+    (evidence.task_id == candidate.task_id
+        && !evidence.workspace_id.is_empty()
+        && !evidence.incarnation.is_empty()
+        && evidence.sequence > 0
+        && evidence.status.is_some() == evidence.validation.is_some())
+    .then_some(evidence)
+}

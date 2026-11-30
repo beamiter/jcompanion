@@ -2,7 +2,7 @@
 //! A reservation is persisted before the request leaves, so a crash cannot
 //! forget a request that may have been billed: on reopen every outstanding
 //! reservation is charged in full. A failed write disables new requests.
-use companion_cognition::budget::{self, BudgetError, Lane, Limits, Price, Settled};
+use companion_cognition::budget::{self, BudgetError, Lane, Limits, Price, Settled, TokenUsage};
 use companion_protocol::strict_json;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -36,10 +36,18 @@ impl Book {
         let loaded = (|| -> Result<budget::Ledger, ()> {
             match OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
             {
                 Ok(f) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = f.metadata().map_err(|_| ())?;
+                    if !meta.is_file()
+                        || meta.uid() != unsafe { libc::geteuid() }
+                        || meta.mode() & 0o077 != 0
+                    {
+                        return Err(());
+                    }
                     let mut b = vec![];
                     f.take(LIMIT + 1).read_to_end(&mut b).map_err(|_| ())?;
                     if b.len() as u64 > LIMIT {
@@ -72,6 +80,7 @@ impl Book {
             },
         };
         if !book.failed && !book.ledger.reserved.is_empty() {
+            book.ledger.roll(today());
             book.ledger.recover();
             book.persist();
         }
@@ -87,6 +96,21 @@ impl Book {
             return budget::State::Exhausted;
         }
         self.ledger.state(today(), limits)
+    }
+
+    pub fn remaining(&self, limits: &Limits) -> (u64, Option<u64>, u32) {
+        if self.failed {
+            return (0, limits.monthly_micro_usd.map(|_| 0), 0);
+        }
+        let mut ledger = self.ledger.clone();
+        ledger.roll(today());
+        (
+            limits.daily_micro_usd.saturating_sub(ledger.committed()),
+            limits
+                .monthly_micro_usd
+                .map(|limit| limit.saturating_sub(ledger.monthly_committed())),
+            ledger.unknown_billing,
+        )
     }
 
     fn persist(&mut self) {
@@ -143,8 +167,9 @@ impl Book {
         Ok(amount)
     }
 
-    pub fn settle(&mut self, id: &str, usage: Option<(u64, u64)>) -> Option<Settled> {
-        let s = self.ledger.settle(id, usage);
+    pub fn settle(&mut self, id: &str, usage: Option<TokenUsage>) -> Option<Settled> {
+        self.ledger.roll(today());
+        let s = self.ledger.settle_usage(id, usage);
         if s.is_some() {
             self.persist();
         }

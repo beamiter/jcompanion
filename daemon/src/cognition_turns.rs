@@ -60,8 +60,14 @@ impl Turns {
         env
     }
     /// The envelope of a turn still in flight (tools add evidence to it).
-    pub fn envelope_mut(&mut self, turn_id: &str) -> Option<&mut RuntimeEnvelope> {
-        self.pending.get_mut(turn_id)
+    pub fn envelope_mut(&mut self, turn_id: &str, now_ms: u64) -> Option<&mut RuntimeEnvelope> {
+        let generation = self.generation;
+        let policy = self.policy_revision;
+        self.pending.get_mut(turn_id).filter(|env| {
+            now_ms <= env.deadline_ms
+                && env.goal_generation == generation
+                && env.policy_revision == policy
+        })
     }
     pub fn take(&mut self, turn_id: &str) -> Option<RuntimeEnvelope> {
         self.pending.remove(turn_id)

@@ -19,16 +19,24 @@ Place `provider.json` in the private daemon profile directory (0600 recommended)
 }
 ```
 
-There is deliberately no default model. Enable only after choosing a model/capability combination supported by your account. `structured_outputs: false` means literal plain text **without extracted gestures, action suggestions, or memory proposals**, even when the text looks like JSON. No automatic fallback retries or proactive requests are performed. The maximum is one inflight request; cancellation retains the slot until the bounded worker exits. Request count is a session budget, not a monetary estimate.
+Choose a model and capability combination supported by your account before enabling the provider. `structured_outputs: false` treats the response as literal text. The coordinator admits a single explicit turn and, when configured, a separate limited background turn. Cancellation retains the slot until its worker exits. Each request contributes to both the session request limit and the local money budget.
 
-Credentials belong only to the daemon. The existing Eva environment strategy `OPENAI_API_KEY` is reused; an optional daemon-only `EVA_COMPANION_OPENAI_API_KEY` override is available. Eva Secret Service/file resolution is not silently imported by this transport; deployments using those sources should inject a trusted daemon credential resolver instead of copying keys into GUI config. Eva's existing voice/model selection is not changed. Do not put a key in this config, shell history, frontend configuration, issue, or logs. Curl receives Authorization through stdin rather than process arguments; error output is suppressed and application errors are fixed categories. The endpoint is validated exactly; redirects are disabled; trusted proxy/TLS environment policy is preserved. Both credential variables are removed from the curl child environment. `store:false` is not a promise of zero provider logging or ZDR.
+The daemon resolves its credential reference on the worker:
+
+| Source | `credential` value | Setup |
+| --- | --- | --- |
+| Private file | `{"source":"file","path":"/absolute/path/to/openai.key"}` | Owned by your user, regular file, mode 0600, at most 4 KiB. The file already used by JWM Eva can be selected here. |
+| Secret Service | `{"source":"secret_service"}` | `secret-tool` from `libsecret-tools` and a session D-Bus connection. Uses the JWM Eva item `service=jwm-eva`, `provider=openai`. |
+| Development environment | `{"source":"env"}` | `EVA_COMPANION_OPENAI_API_KEY`, then `OPENAI_API_KEY`. This is the default for existing configurations launched manually. |
+
+JWM's graphical startup passes the session bus address and keeps credential variables out of the coordinator environment. Curl receives Authorization over stdin, uses the fixed HTTPS endpoint, and drops the credential environment. Diagnostics return fixed status labels and the configured source. Responses use `store: false`; provider data-retention rules still apply.
 
 ## Decision v2 and money budget (optional)
 
-All four fields are optional; a file without them keeps the v1 contract unchanged.
+Optional fields preserve the v1 decision contract for existing files.
 
 ```json
-{ "decision": "v2", "reasoning_effort": "low", "daily_budget_usd": 0.5,
+{ "decision": "v2", "reasoning_effort": "low", "daily_budget_usd": 0.5, "monthly_budget_usd": 10,
   "price_usd_per_mtok": { "input_usd_per_mtok": 2.0, "output_usd_per_mtok": 10.0 } }
 ```
 
@@ -36,7 +44,30 @@ All four fields are optional; a file without them keeps the v1 contract unchange
 
 `tools: true` (v2 only; default off) lets an explicit turn call the read-only local catalog from `companion-cognition::tools` through `start_tools` / `response_step` / `Conversation::continue_with`: strict function tools, `parallel_tool_calls: false`, at most one call per response, `store: false` with encrypted reasoning items and the model's own function_call items carried forward, and `tool_choice: "none"` on the last of at most 4 requests. Tool output goes back only as `function_call_output` data.
 
-`decision: "v2"` sends a scoped world snapshot and asks for the strict `eva_decision_v2` object from `companion-cognition`; it requires `structured_outputs: true` and a known price (built-in table for gpt-6-luna / gpt-6.1-sol / gpt-6-astra, or `price_usd_per_mtok`). `response_v2` only parses: evidence, targets and success/failure claims are checked by the daemon against the request envelope and current facts. Whenever a price is known (v1 included), every request reserves request bytes + the whole output allowance before dispatch and settles on reported usage; missing usage is charged in full. Default daily budget is 2.00 USD. See [cognition v2](../../docs/cognition-v2.md).
+
+`decision: "v2"` sends a scoped world snapshot and requests the strict decision schema. It requires `structured_outputs: true` and a known price. The daemon validates evidence, targets and task claims against current facts.
+
+The daemon requires a built-in Standard short-context price or a `price_usd_per_mtok` override whenever network access is enabled. Overrides can supply a `cache` object with `read_usd_per_mtok`, `write_30m_usd_per_mtok` and `write_12h_usd_per_mtok`. The local ledger reserves for the most expensive configured input category and all allowed output before dispatch. Settlement uses the disjoint ordinary input, cache read, 30-minute write, 12-hour write and output counts. Missing or unusable usage retains the full reservation. The ledger supports UTC daily and monthly limits. Monthly accounting starts with the spend available in the existing ledger. The default daily cap is USD 2.
+
+Use `stream: true` for bounded Responses SSE. Eva uses the final event and validates the complete result before displaying it or offering actions. `disable_prompt_cache: true` requests explicit caching mode without breakpoints on supported models. Both settings default off for compatibility.
+
+## Model choices and cloud mode
+
+The optional `roles` object sets per-turn model choices. Apply it alongside the top-level configuration shown above. The root model remains the Work profile when no `roles.work` entry exists.
+
+```json
+{
+  "roles": {
+    "fast": { "model": "gpt-6-luna", "reasoning_effort": "none", "max_output_tokens": 256 },
+    "work": { "model": "gpt-6.2-sol", "reasoning_effort": "medium", "max_output_tokens": 768 },
+    "deep": { "model": "gpt-6.2-astra", "reasoning_effort": "high", "max_output_tokens": 2048 }
+  }
+}
+```
+
+Each role may override streaming, structured responses, read-only tools, timeout, and its own price. The endpoint, Standard processing and shared budget come from the profile. Work is the default on each turn. Quick and Deep require a choice for that turn. A limited proactive turn uses Quick when provisioned. GPT-6.2 Sol and GPT-6.2 Astra require a supported nonempty reasoning effort when you explicitly supply one. [Reasoning model capabilities](https://developers.openai.com/api/docs/guides/reasoning)
+
+The work card offers Local companion, Cloud on demand, and Limited proactive suggestions according to the profile configuration. The saved mode applies to all connected hosts. Pausing stops newly admitted cloud work and cancels pending text requests. Local credential checks inspect only the configured reference. A live test sends a fixed short fixture with a USD 0.01 reservation cap and shows the local estimate or unknown usage.
 
 ## Privacy and response contract
 
@@ -50,7 +81,27 @@ Ledger states distinguish generated, displayed, actual audibly-played duration a
 
 `cargo test -p companion-openai --offline` tests **synthetic frozen fixtures, not live API behavior**. Daemon provider tests use an explicitly labeled mock transport and cover idle zero requests, one inflight, cancellation, deduplication, timeout, 429, budget exhaustion and stale-context display rejection. No test normally reads a real key or sends a request.
 
-A real smoke has **not** been run. To verify a configured model after explicitly authorizing network and its billed usage: use a private test profile, set a small request/output budget, configure the model and capability, provide the daemon-only key securely, launch the daemon, then send exactly one non-sensitive native Companion Card question. Check the origin-bound reply and actual provider usage; test plain and structured modes separately. Do not enable automatically just to run tests. Stop/delete the temporary credential environment afterward. No cost claim or live-capability claim follows from fixtures.
+Run a local credential and configuration check with:
+
+```sh
+jcompaniond --provider-check "$HOME/.local/state/jcompanion-eva"
+```
+
+Select a profile role with `--role fast`, `--role work`, or `--role deep` before the optional `--live` argument. Use live mode with a private, inactive test profile. The CLI sends a fixed prompt through the same HTTPS transport and adds a USD 0.01 cap. With `tools: true` it checks `list_goals` against an empty fixture and verifies the final decision schema. Use `--cancel-after-ms 300` for local cancellation. The provider may bill a cancelled request.
+
+Append `--connection-fixture` to the live check to use the work card's smaller strict connection request regardless of the role's dialogue configuration. `first_output_text_ms` measures arrival of the first nonempty Responses text delta. `elapsed_ms` measures transport completion. Local schema validation still precedes all display of the result.
+
+Run the exact-binary provider acceptance checks from the repository root.
+
+```sh
+python3 tests/live_provider_acceptance.py \
+  --binary DAEMON --expected-sha256 DAEMON_SHA256 \
+  --profile PRIVATE_TEST_PROFILE --report REPORT.json
+```
+
+The command above performs a local preflight. Append `--live` to run the fixed plain-text, strict SSE, read-only tool, and cancellation probes. The four probes make at most five requests through one temporary profile and reconcile provider usage with its ledger. The cumulative reservations are limited to USD 0.01 by default. Use `--budget-micro-usd` to set a lower cap. Cancellation records the full reserve as unknown billing when the provider returns no usage.
+
+For three consecutive follow-ups and project isolation through a real daemon, run `XDG_SESSION_ID=eva-fault-test python3 tests/live_responses.py --binary DAEMON --profile PRIVATE_TEST_PROFILE --live`. This probe has its own temporary profile and a USD 0.01 cap.
 
 Official protocol references checked for implementation:
 - https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses

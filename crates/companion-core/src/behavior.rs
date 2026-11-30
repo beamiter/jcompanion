@@ -225,7 +225,7 @@ impl Scheduler {
 pub struct FocusPolicy {
     pub stable_ms: u64,
     pub dwell_ms: u64,
-    candidate: Option<(String, u64)>,
+    candidates: Vec<(String, u64)>,
     last_grant: u64,
 }
 impl Default for FocusPolicy {
@@ -233,25 +233,25 @@ impl Default for FocusPolicy {
         Self {
             stable_ms: 200,
             dwell_ms: 2000,
-            candidate: None,
+            candidates: Vec::new(),
             last_grant: 0,
         }
     }
 }
 impl FocusPolicy {
     pub fn clear(&mut self, id: &str) {
-        if self.candidate.as_ref().is_some_and(|c| c.0 == id) {
-            self.candidate = None
-        }
+        self.candidates.retain(|(host, _)| host != id);
     }
     pub fn observe(&mut self, id: String, now: u64) {
-        if self.candidate.as_ref().map(|x| &x.0) != Some(&id) {
-            self.candidate = Some((id, now))
+        // Each host socket preserves its own focus order. A late focus and
+        // blur from another socket must not erase the still-focused host.
+        if !self.candidates.iter().any(|(host, _)| host == &id) {
+            self.candidates.push((id, now));
         }
     }
     pub fn eligible(&self, now: u64) -> Option<&str> {
-        self.candidate
-            .as_ref()
+        self.candidates
+            .last()
             .filter(|(_, t)| {
                 now.saturating_sub(*t) >= self.stable_ms
                     && now.saturating_sub(self.last_grant) >= self.dwell_ms
@@ -264,7 +264,7 @@ impl FocusPolicy {
         self.last_grant = now;
     }
     pub fn resume(&mut self, now: u64) {
-        self.candidate = None;
+        self.candidates.clear();
         self.last_grant = now
     }
 }
@@ -296,6 +296,21 @@ pub fn select_candidate(candidates: &[Candidate], seed: u64) -> Option<Pose> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interleaved_peer_blur_keeps_the_other_focused_host() {
+        let mut policy = FocusPolicy::default();
+        policy.observe("forge".into(), 2_000);
+        policy.observe("anvil".into(), 2_020);
+        policy.observe("forge".into(), 2_030);
+        assert_eq!(policy.eligible(2_210), None);
+        policy.clear("anvil");
+        assert_eq!(policy.eligible(2_210), Some("forge"));
+        policy.granted(2_210);
+        assert_eq!(policy.eligible(4_209), None);
+        assert_eq!(policy.eligible(4_210), Some("forge"));
+        policy.resume(4_210);
+        assert_eq!(policy.eligible(6_211), None);
+    }
     #[test]
     fn hard_priority() {
         let mut s = Scheduler::new(9);

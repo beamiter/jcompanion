@@ -1,6 +1,6 @@
 //! One ledger for text and authenticated Eva voice observations. Turn metadata
 //! and result references are durable; optional dialogue text is session-only.
-//! Selection evidence, PCM, credentials and execution permits are never retained.
+//! Selection evidence, PCM, credentials and execution permits never enter the ledger.
 use crate::dialogue_store::Journal;
 use companion_openai::{ContextRef, Error, Usage};
 use companion_protocol::{AudioState, Host, TaskStatus, VoiceLease};
@@ -129,7 +129,7 @@ pub struct Ledger {
     journal_failed: bool,
     voice_events: Option<crate::dialogue_events::Journal>,
 }
-fn same_context(a: &ContextRef, b: &ContextRef) -> bool {
+pub(crate) fn same_context(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id
         && a.pane_id == b.pane_id
         && a.task_id == b.task_id
@@ -538,6 +538,27 @@ impl Ledger {
         entry.model = Some(model);
         entry.usage = usage;
         self.checkpoint(&Key::Text(id.into()))
+    }
+    pub(crate) fn history_pair(
+        &self,
+        id: &str,
+        origin: &ContextRef,
+    ) -> Option<companion_openai::HistoryTurn> {
+        let entry = self.entries.get(&Key::Text(id.into()))?;
+        if self.journal_failed
+            || !entry.finished
+            || !entry.generated
+            || entry.interrupted
+            || entry.route != Route::TextResponses
+            || entry.origin != Origin::Text(origin.clone())
+        {
+            return None;
+        }
+        Some(companion_openai::HistoryTurn {
+            turn_id: id.into(),
+            user: entry.user_input.clone()?,
+            assistant: entry.model_output.clone()?,
+        })
     }
     /// Do not open another primary activation if its first observed turn could
     /// not be recorded. An existing lease can still reconnect for cleanup.

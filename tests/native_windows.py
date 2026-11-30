@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Sample actual X11 frontend windows in an isolated Xvfb/DBus session.
 
-Requires Xvfb, metacity, dbus-daemon, xdotool, ImageMagick import and Pillow.
+Requires Xvfb, a window manager, dbus-daemon, xdotool, ImageMagick import and Pillow.
+Five-host mode uses JWM with frame feedback and Aether through WebKitWebDriver.
 Exit 0 requires visible body pixels AND successful native-host handoffs. A
 missing retirement/presentation proof is a failed acceptance gate, not a skip.
 Screenshots sample frames; this does not certify physical scanout, GPU timing,
@@ -16,18 +17,22 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
+import termios
 import time
 from xml.sax.saxutils import escape
 
 from PIL import Image, ImageChops
 
 SESSION = "eva-native-test"
+FAMILY = {"anvil", "forge", "ember", "frost", "aether"}
 
 
 def cat_ink(color):
@@ -39,6 +44,13 @@ def cat_ink(color):
     return (r >= 60 and g >= 110 and b >= 100 and g - r >= 20 and g - b >= 4
             and 20 * (g - b) >= 3 * (g - r)
             and 2 * (g - b) <= g - r)
+
+
+def anvil_cat_ink(color):
+    # The native GTK overlay over Anvil's blue rail has lower green-minus-blue
+    # contrast after compositing. Use this only in the bottom rail crop.
+    r, g, b = color
+    return r >= 60 and g >= 110 and b >= 100 and g - r >= 20 and 1 <= g - b and 2 * (g - b) <= g - r
 
 
 def cat_components(area):
@@ -69,7 +81,7 @@ def cat_components(area):
     mask = ImageChops.multiply(mask, mint.point([0]+[255]*255))
     width, height = area.size
     cols, rows = (width + 5) // 6, (height + 5) // 6
-    coarse = mask.resize((cols, rows), Image.Resampling.BOX)
+    coarse = mask.resize((cols, rows), getattr(Image, "Resampling", Image).BOX)
     occupied = {i: value for i, value in enumerate(coarse.getdata()) if value}
     groups = []
     while occupied:
@@ -112,10 +124,47 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def private_shell_ttys(shell, runtime, terminal_programs=()):
+    runtime_env = b"XDG_RUNTIME_DIR=" + os.fsencode(runtime)
+    programs = tuple(b"TERM_PROGRAM=" + program.encode() for program in terminal_programs)
+    for proc in Path("/proc").iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if Path(os.readlink(proc / "exe")) != shell:
+                continue
+            environment = (proc / "environ").read_bytes().split(b"\0")
+            if runtime_env not in environment or programs and not any(program in environment for program in programs):
+                continue
+            descriptor = proc / "fd/0"
+            tty = Path(os.readlink(descriptor))
+            if tty.parent == Path("/dev/pts") and tty.name.isdecimal():
+                yield descriptor
+        except OSError:
+            continue
+
+
+def ember_editor_ready(shell, runtime):
+    for tty in private_shell_ttys(shell, runtime, ("ember", "ember-kitty")):
+        try:
+            fd = os.open(tty, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+            try:
+                flags = termios.tcgetattr(fd)[3]
+                if not flags & (termios.ICANON | termios.ECHO):
+                    return True
+            finally:
+                os.close(fd)
+        except (OSError, termios.error):
+            continue
+    return False
+
+
 class NativeSession:
     def __init__(self, args):
         self.args = args
-        self.root = Path(tempfile.mkdtemp(prefix="eva-native-"))
+        archive = os.environ.get("EVA_NATIVE_ARCHIVE_DIR")
+        directory = Path(archive).expanduser().resolve(strict=True) if archive else None
+        self.root = Path(tempfile.mkdtemp(prefix="eva-native-", dir=directory))
         # Use private immutable copies: a simultaneous caller build must not
         # change the executable or the checksum halfway through acceptance.
         (self.root / "bin").mkdir(mode=0o700)
@@ -130,6 +179,9 @@ class NativeSession:
             self.binary_hashes[name] = sha(path)
         self.processes, self.logs, self.windows, self.samples = [], [], {}, []
         self.host_processes = {}
+        self.window_pids = {}
+        self.aether_driver = None
+        self.aether_runtime = None
         self.task_canvas_completed = False
         self.shell_programs = {}
         self.started = time.monotonic()
@@ -152,6 +204,12 @@ class NativeSession:
         test_home = self.root / 'user'
         test_home.mkdir(mode=0o700)
         self.env['HOME'] = str(test_home)
+        if any(name == "aether" for name, _ in args.host):
+            self.env = {k: v for k, v in self.env.items() if not k.startswith("AETHER_")}
+            self.env.pop("TAURI_CONFIG", None)
+            self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
+            self.env["TAURI_WEBVIEW_AUTOMATION"] = "true"
+        self.env["JTERM_WORKSPACE_STATE_DIR"] = str(self.root / "workspace-state")
         self.env.pop('JSH_REAL_HOME', None)
         for name, _ in args.host:
             path = self.root / "config" / name
@@ -174,9 +232,9 @@ class NativeSession:
         self.processes.append(process)
         return process
 
-    def command(self, *argv, check=True):
+    def command(self, *argv, check=True, timeout=5):
         return subprocess.run(argv, env=self.env, capture_output=True, text=True,
-                              timeout=5, check=check)
+                              timeout=timeout, check=check)
 
     def start_display(self):
         rd, wr = os.pipe()
@@ -214,6 +272,10 @@ class NativeSession:
             self.env.update(JWM_COMPOSITOR="1", JWM_COMPOSITOR_API="glx",
                             JWM_X11_FRAME_SYNC="1" if self.args.frame_sync else "0",
                             LIBGL_ALWAYS_SOFTWARE="1", RUST_LOG="info,jwm::backend::x11::compositor::frame_sync=debug,eva_native_publication=debug")
+            if getattr(self.args, 'restart', False) or getattr(self.args, 'restart_only', False):
+                self.env['RUST_LOG'] += ',eva_native_host=debug'
+            if getattr(self.args, 'performance_run', False):
+                self.env['LP_NUM_THREADS'] = '2'
             (self.root / 'config' / 'jwm').mkdir(mode=0o700)
             self.command(str(self.binaries['jwm']), '--backend', 'x11rb', '--gen-config')
             configs = list((self.root / 'config' / 'jwm').glob('config_*.toml'))
@@ -222,6 +284,11 @@ class NativeSession:
             for config in configs:
                 text = config.read_text()
                 text = edit_setting(text, 'status_bar', 'show_bar', 'false')
+                if getattr(self.args, 'performance_run', False):
+                    # JWM starts a separate bar even when its monitor layout
+                    # hides it. Keep its independent software renderer out
+                    # of paired terminal measurements on this private seat.
+                    text = edit_setting(text, 'status_bar', 'name', '"/bin/false"')
                 shell_enabled = 'true' if getattr(self.args, 'desktop_shell', False) else 'false'
                 if '[desktop_shell]' in text:
                     text = edit_setting(text, 'desktop_shell', 'enabled', shell_enabled)
@@ -241,21 +308,27 @@ class NativeSession:
             self.launch("metacity", ["metacity", "--sm-disable", "--compositor=" + self.args.compositor])
         time.sleep(0.3)
 
-    def launch_host(self, index, instance=None):
+    def launch_host(self, index, instance=None, *, place_window=None):
         frontend, _ = self.args.host[index]
         name = instance or frontend
         argv = [str(self.binaries[frontend])]
         if frontend in ("forge", "anvil"):
             argv += ["--no-restore", "--mode", "block"]
-        process = self.launch(name, argv)
+        aether = frontend == "aether"
+        if aether:
+            process, pid = self.open_aether()
+        else:
+            process = self.launch(name, argv)
+            pid = process.pid
         self.host_processes[name] = process
+        self.window_pids[name] = pid
         deadline = time.monotonic() + 30
         window = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise RuntimeError(f"{name} exited {process.returncode}; inspect {name}.log")
             found = self.command("xdotool", "search", "--onlyvisible", "--pid",
-                                 str(process.pid), check=False)
+                                 str(pid), check=False)
             if found.returncode == 0:
                 for candidate in found.stdout.splitlines():
                     size = self.command("xdotool", "getwindowgeometry", "--shell", candidate)
@@ -268,39 +341,102 @@ class NativeSession:
             time.sleep(0.05)
         if window is None:
             raise RuntimeError(f"{name} did not map a window")
-        self.command("xdotool", "windowsize", window, "1400", "1000")
-        self.command("xdotool", "windowmove", window, str(index * 1450), "0")
         self.windows[name] = window
-        self.focus(name)
+        if place_window:
+            place_window(index, name, window)
+        elif getattr(self.args, "family", False):
+            self.focus(name)
+            self.jwm_command("toggle_floating")
+            self.command("xdotool", "windowsize", window, "1250", "820")
+            self.command("xdotool", "windowmove", window, str(20 + (index % 3) * 1300), str(25 + (index // 3) * 880))
+        else:
+            self.command("xdotool", "windowsize", window, "1400", "1000")
+            self.command("xdotool", "windowmove", window, str(index * 1450), "0")
+            self.focus(name)
         if frontend == 'ember' and self.args.task_canvas:
-            deadline = time.monotonic() + 20
-            while 'Shell session started successfully' not in (self.root / (name + '.log')).read_text(errors='replace'):
-                if process.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError('Ember task fixture shell did not become ready')
-                time.sleep(.05)
-            time.sleep(.4)
-            geometry = self.command('xdotool', 'getwindowgeometry', '--shell', window)
-            info = dict(line.split('=', 1) for line in geometry.stdout.splitlines() if '=' in line)
-            x, y = int(info['WIDTH']) // 2, int(info['HEIGHT']) - 80
-            self.command('xdotool', 'mousemove', '--window', window, str(x), str(y), 'click', '1')
             # A real harmless local command builds an actual completed task
             # canvas. Its private marker verifies execution; no coordinator
             # task facts or retirement events are injected.
             marker = self.root / ('task-canvas-' + name + '-complete')
-            command = "printf 'EVA_NATIVE_CANVAS_OK\\n' > " + shlex.quote(str(marker)) + "; printf 'EVA_NATIVE_CANVAS_OK\\n'"
-            self.command('xdotool', 'type', '--clearmodifiers', '--delay', '5', '--', command)
-            time.sleep(.2)
-            self.command('xdotool', 'key', '--clearmodifiers', 'Return')
+            command = "printf 'EVA_NATIVE_CANVAS_OK\\n' | tee -a " + shlex.quote(str(marker))
+            self.submit_ember_shell(name, command)
             deadline = time.monotonic() + 10
             while not marker.exists():
                 if process.poll() is not None or time.monotonic() >= deadline:
                     self.capture('task-canvas-not-executed')
                     raise RuntimeError('real Ember task command was not executed')
                 time.sleep(.05)
+            time.sleep(2)
             self.task_canvas_completed = marker.read_text() == 'EVA_NATIVE_CANVAS_OK\n'
             if not self.task_canvas_completed:
                 raise RuntimeError('unexpected real Ember task result')
-            time.sleep(2)
+
+    def submit_ember_shell(self, name, command):
+        process = self.host_processes[name]
+        deadline = time.monotonic() + 20
+        while not ember_editor_ready(self.binaries["jsh"], self.root):
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError('Ember fixture jsh did not enter interactive input mode')
+            time.sleep(.1)
+        window = self.windows[name]
+        self.focus(name)
+        time.sleep(.6)
+        geometry = self.command('xdotool', 'getwindowgeometry', '--shell', window)
+        info = dict(line.split('=', 1) for line in geometry.stdout.splitlines() if '=' in line)
+        width, height = int(info['WIDTH']), int(info['HEIGHT'])
+        self.command('xdotool', 'mousemove', '--window', window, str(width // 2), str(height - 80),
+                     'sleep', '.18', 'mousedown', '1', 'sleep', '.09', 'mouseup', '1')
+        time.sleep(.3)
+        self.command('xdotool', 'type', '--clearmodifiers', '--delay', '25', '--', command, timeout=10)
+        time.sleep(.4)
+        # The real Block composer checks shell ownership at its submit button.
+        self.command('xdotool', 'mousemove', '--window', window, str(width - 49), str(height - 28),
+                     'sleep', '.18', 'mousedown', '1', 'sleep', '.09', 'mouseup', '1')
+
+    def open_aether(self):
+        fixtures = runpy.run_path(str(self.args.aether_fixtures))
+        with socket.socket() as slot:
+            slot.bind(("127.0.0.1", 0))
+            port = slot.getsockname()[1]
+        process = self.launch("aether-webdriver", ["WebKitWebDriver", "--host=127.0.0.1", f"--port={port}"])
+        driver = fixtures["Driver"](port)
+
+        def ready():
+            try:
+                return driver.request("GET", "/status", timeout=1).get("ready")
+            except OSError:
+                return False
+
+        fixtures["wait_for"](ready, "the private WebKitWebDriver did not listen")
+        self.aether_driver = driver
+        driver.open(self.binaries["aether"])
+        driver.click("#open-integrated")
+        def local_channel():
+            terminal = driver.execute(fixtures["READ"])
+            return terminal["writable"] and terminal["transport"] == "channel"
+
+        fixtures["wait_for"](local_channel, "Aether's real integrated shell channel did not activate")
+        self.aether_runtime = driver.execute("""
+            return {
+                page: location.href,
+                module_entries: Array.from(document.querySelectorAll('script[type=module][src]'), entry => entry.src),
+            };
+        """)
+        self.aether_runtime["local_shell_transport"] = "channel"
+        window = self.command("xdotool", "getactivewindow").stdout.strip()
+        pid = int(self.command("xdotool", "getwindowpid", window).stdout)
+        if Path(f"/proc/{pid}/exe").resolve() != self.binaries["aether"].resolve():
+            raise RuntimeError("a different process owns Aether's focused X11 window")
+        return process, pid
+
+    def jwm_command(self, command):
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(5)
+            peer.connect(str(self.root / "jwm-ipc.sock"))
+            peer.sendall((json.dumps({"command": command, "args": {}}) + "\n").encode())
+            with peer.makefile("rb") as reply:
+                if not json.loads(reply.readline(65536))["success"]:
+                    raise RuntimeError(f"JWM declined {command}")
 
     def focus(self, name):
         self.command("xdotool", "windowactivate", "--sync", self.windows[name])
@@ -309,7 +445,7 @@ class NativeSession:
     def journal(self):
         try:
             state = json.loads((self.root / "profile" / "residence.json").read_text())
-            return {k: state[k] for k in ("phase", "possible_body", "revoke_intent", "target")}
+            return {k: state[k] for k in ("phase", "possible_body", "revoke_intent", "target", "retired_tokens")}
         except FileNotFoundError:
             return None
 
@@ -325,7 +461,22 @@ class NativeSession:
                 x, y, w, h = (int(info[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
                 geometries[name] = dict(x=x, y=y, width=w, height=h)
                 area = pixels.crop((x, y, x + w, y + h))
-                counts[name] = sum(n for n, color in area.getcolors(w * h) if cat_ink(color))
+                classifier = cat_ink
+                if name == "aether":
+                    # Aether paints its body in the bottom GTK strip. Its
+                    # WebView's mint shell tab is visually distinct from that
+                    # slot and must not be classified as a second body.
+                    area = area.crop((0, max(0, h - 80), min(w, 250), h))
+                elif name == "anvil" and (getattr(self.args, "family", False)
+                                          or getattr(self.args, "anvil_rail_palette", False)):
+                    area = area.crop((0, max(0, h - 135), min(w, 500), h))
+                    classifier = anvil_cat_ink
+                elif name == "anvil" and getattr(self.args, "anvil_block_palette", False):
+                    # Default JWM starts the certified jsh block canvas. Its
+                    # low-contrast glyph sits above the right input gutter.
+                    area = area.crop((max(0, w - 400), max(0, h - 420), w, max(1, h - 110)))
+                    classifier = anvil_cat_ink
+                counts[name] = sum(n for n, color in area.getcolors(w * h) if classifier(color))
                 if getattr(self.args, 'components', False):
                     components[name] = cat_components(area)
         bodies = [name for name, count in counts.items() if count >= 20]
@@ -339,6 +490,77 @@ class NativeSession:
         if any(len(groups) > 1 for groups in components.values()):
             raise AssertionError('sample contains separated body ink groups inside one native window')
         return sample
+
+    def verify_tiling(self, sample):
+        width, height = (int(value) for value in self.args.screen.split("x"))
+        areas = list(sample["window_geometries"].items())
+        for i, (name, box) in enumerate(areas):
+            x, y, w, h = (box[key] for key in ("x", "y", "width", "height"))
+            if x < 0 or y < 0 or x + w > width or y + h > height:
+                raise AssertionError(f"{name}'s window is clipped in the joint screenshot")
+            for other, region in areas[:i]:
+                if (x < region["x"] + region["width"] and region["x"] < x + w
+                        and y < region["y"] + region["height"] and region["y"] < y + h):
+                    raise AssertionError(f"{name} overlaps {other} in the joint screenshot")
+
+    def wait_transfer(self, name, previous=None):
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            sample = self.capture("waiting-" + name)
+            self.verify_tiling(sample)
+            state = sample["journal"]
+            token = state and state["possible_body"]
+            if (token and state["phase"] == "active" and token["host_id"].startswith(name + "-")
+                    and sample["visible_body_windows"] == [name]):
+                if previous is not None and (previous not in state["retired_tokens"]
+                        or token["companion_id"] != previous["companion_id"] or token == previous):
+                    raise AssertionError(f"{name} acquired Eva without the exact prior retirement and shared identity")
+                return token
+            time.sleep(.15)
+        raise AssertionError(f"{name} did not acquire and visibly present the native body")
+
+    def run_family(self):
+        self.start_display()
+        advertised = self.command("xprop", "-root", "_NET_SUPPORTED").stdout
+        if "_NET_WM_FRAME_TIMINGS" not in advertised:
+            raise RuntimeError("JWM did not offer the X11 native frame-timing protocol")
+        names = [name for name, _ in self.args.host]
+        self.launch_host(0)
+        if self.capture("daemon-absent")["visible_body_windows"]:
+            raise AssertionError("body appeared before coordinator authority")
+        self.daemon = self.launch("daemon", [str(self.binaries["jcompaniond"]), str(self.root / "profile")])
+        first = self.wait_transfer(names[0])
+        frozen_pid = self.window_pids[names[0]]
+        os.kill(frozen_pid, signal.SIGSTOP)
+        try:
+            self.launch_host(1)
+            freeze_blocked = False
+            until = time.monotonic() + 4
+            while time.monotonic() < until:
+                sample = self.capture("frozen-" + names[0])
+                self.verify_tiling(sample)
+                state = sample["journal"]
+                if state["possible_body"] != first or names[1] in sample["visible_body_windows"]:
+                    raise AssertionError("replacement body granted while the original owner is stopped")
+                freeze_blocked |= state["phase"] == "awaiting_removal_proof"
+                time.sleep(.15)
+            if not freeze_blocked:
+                raise AssertionError("the coordinator never awaited removal proof from the stopped owner")
+        finally:
+            os.kill(frozen_pid, signal.SIGCONT)
+        self.focus(names[1])
+        token = self.wait_transfer(names[1], first)
+        tokens = [first, token]
+        for index, name in enumerate(names[2:], 2):
+            self.launch_host(index)
+            token = self.wait_transfer(name, token)
+            tokens.append(token)
+        self.focus(names[0])
+        final = self.wait_transfer(names[0], token)
+        if final["host_id"] != first["host_id"]:
+            raise AssertionError("the return used a different original host identity")
+        return dict(passed=True, visiting_order=[*names, names[0]], tokens=[*tokens, final],
+                    freeze_blocked=True, presentation_protocol="_NET_WM_FRAME_TIMINGS")
 
     def wait_for(self, name, seconds=6):
         deadline = time.monotonic() + seconds
@@ -419,6 +641,11 @@ class NativeSession:
                     (not self.args.restart_daemon or recovered))
 
     def close(self):
+        if self.aether_driver is not None:
+            try:
+                self.aether_driver.close()
+            except (OSError, RuntimeError):
+                pass
         for process in reversed(self.processes):
             if process.poll() is None:
                 try:
@@ -428,14 +655,43 @@ class NativeSession:
                 except (ProcessLookupError, subprocess.TimeoutExpired):
                     process.kill()
                     process.wait(3)
+        self.close_workspace_hosts()
         for log in self.logs:
             log.close()
+
+    def close_workspace_hosts(self):
+        # A frontend deliberately launches its workspace service in a detached
+        # process group. Stop only copies of our native fixture executables,
+        # running as the Workspace host for this private desktop and state.
+        fixture_bin = self.root / "bin"
+        runtime = f"XDG_RUNTIME_DIR={self.root}".encode()
+        workspace = f"JTERM_WORKSPACE_STATE_DIR={self.root}/".encode()
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal():
+                continue
+            try:
+                if (entry / "exe").readlink().parent != fixture_bin:
+                    continue
+                fd = os.pidfd_open(int(entry.name))
+                try:
+                    if (entry / "exe").readlink().parent != fixture_bin:
+                        continue
+                    if b"--jterm-session-host" not in (entry / "cmdline").read_bytes().split(b"\0"):
+                        continue
+                    env = (entry / "environ").read_bytes().split(b"\0")
+                    if runtime in env and any(value.startswith(workspace) for value in env):
+                        signal.pidfd_send_signal(fd, signal.SIGTERM)
+                finally:
+                    os.close(fd)
+            except OSError:
+                # Process exited, or another account owns the /proc entry.
+                continue
 
 
 def host(value):
     try:
         name, path = value.split("=", 1)
-        if name not in ("forge", "anvil", "ember", "frost"):
+        if name not in FAMILY:
             raise ValueError("unsupported frontend")
         return name, Path(path).resolve(strict=True)
     except (ValueError, OSError) as error:
@@ -454,8 +710,18 @@ if __name__ == "__main__":
     parser.add_argument("--restart-daemon", action="store_true", help="Verify native retirement recovery after SIGKILL")
     parser.add_argument("--shell", type=Path, help="Snapshot this real jsh for Ember/Frost; Ember task-canvas requires it")
     parser.add_argument("--task-canvas", action="store_true", help="Run and verify a local printf task in the isolated Ember window")
+    parser.add_argument("--family", action="store_true", help="run a five-host native round trip with a stopped owner")
+    parser.add_argument("--aether-fixtures", type=Path, default=Path(__file__).resolve().parents[2] / "aether/scripts/test-two-local-webkit.py")
     args = parser.parse_args()
-    if len(args.host) != 2 or args.host[0][0] == args.host[1][0]:
+    names = {name for name, _ in args.host}
+    if args.family:
+        if names != FAMILY or len(args.host) != len(FAMILY) or not (args.wm and args.frame_sync and args.shell):
+            parser.error("--family requires all five hosts, JWM with --frame-sync, and a real jsh --shell")
+        if args.restart_daemon:
+            parser.error("use the two-host mode for --restart-daemon")
+        args.aether_fixtures = args.aether_fixtures.resolve(strict=True)
+        args.screen = "4000x1850"
+    elif len(args.host) != 2 or len(names) != 2 or "aether" in names:
         parser.error("provide two distinct native frontends for a round-trip handoff")
     if f"XDG_SESSION_ID={SESSION}".encode() not in Path("/proc/self/environ").read_bytes().split(b"\0"):
         parser.error(f"launch with XDG_SESSION_ID={SESSION}")
@@ -471,7 +737,7 @@ if __name__ == "__main__":
     session = NativeSession(args)
     result = {"passed": False}
     try:
-        result = session.run()
+        result = session.run_family() if args.family else session.run()
     except Exception as error:
         result["error"] = str(error)
     finally:
@@ -482,6 +748,10 @@ if __name__ == "__main__":
                       task_canvas_fixture=args.task_canvas,
                       task_canvas_completed=session.task_canvas_completed,
                       binary_sha256=session.binary_hashes, samples=session.samples)
+        if args.family:
+            result.update(schema="eva-candidate-probe/v1", scope="native_desktop",
+                          aether_runtime=session.aether_runtime,
+                          cases={"native.five_hosts_unique_body_and_frozen_owner": "passed" if result["passed"] else "failed"})
         (session.root / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps({"passed": result["passed"], "report": str(session.root / "report.json"),
                       "error": result.get("error")}))

@@ -3,6 +3,7 @@ use companion_protocol::*;
 use serde::{Deserialize, Serialize};
 pub mod behavior;
 pub mod geometry;
+mod x11_loss;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
@@ -54,6 +55,10 @@ pub struct State {
     pub phase: Phase,
     /// Every grant is recorded before transmission; this token remains possibly visible until proof.
     pub possible_body: Option<Token>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x11_loss_binding: Option<companion_protocol::x11_loss::X11SurfaceBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_x11_loss_receipt: Option<companion_protocol::x11_loss::X11LossReceipt>,
     pub target: Option<Host>,
     pub revoke_intent: bool,
 }
@@ -73,6 +78,7 @@ fn default_motion() -> String {
 }
 impl State {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_x11_loss()?;
         if self
             .retired_tokens
             .windows(2)
@@ -206,6 +212,8 @@ impl State {
             mode: Presence::FollowMe,
             phase: Phase::Unplaced,
             possible_body: None,
+            x11_loss_binding: None,
+            last_x11_loss_receipt: None,
             target: None,
             revoke_intent: false,
         }
@@ -230,6 +238,26 @@ impl State {
             Phase::Unplaced
         };
         self
+    }
+    pub fn rebind_retired_session(mut self, session: String, boot: String) -> Result<Self, String> {
+        self.validate()?;
+        if !identifier(&session) || !identifier(&boot) || session == self.session_id {
+            return Err("invalid_graphical_session_transition".into());
+        }
+        if !matches!(self.phase, Phase::Unplaced | Phase::Suppressed)
+            || self.possible_body.is_some()
+            || self.revoke_intent
+            || self.target.is_some()
+            || self.pending_recall.is_some()
+        {
+            return Err("old_graphical_surface_not_retired".into());
+        }
+        // Even a fully retired profile must wait for the new authenticated
+        // desktop observer to supply its lock state before restoring presence.
+        self.session_id = session;
+        self.desktop_observed = true;
+        self.voice_lease = None;
+        Ok(self.recover(boot))
     }
     pub fn request(&self, host: Host) -> Result<(Self, Vec<Effect>), String> {
         if self.locked
@@ -363,15 +391,25 @@ impl State {
         {
             return Err("invalid_retirement_proof".into());
         }
-        let mut n = self.clone();
-        n.possible_body = None;
-        if n.retired_tokens.len() == 64 {
-            n.retired_tokens.remove(0);
+        self.clone().finish_retirement(token)
+    }
+    fn finish_retirement(mut self, token: &Token) -> Result<(Self, Vec<Effect>), String> {
+        self.possible_body = None;
+        self.x11_loss_binding = None;
+        if self.retired_tokens.len() == 64 {
+            let evicted = self.retired_tokens.remove(0);
+            if self
+                .last_x11_loss_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.binding.token == evicted)
+            {
+                self.last_x11_loss_receipt = None;
+            }
         }
-        n.retired_tokens.push(token.clone());
-        n.revoke_intent = false;
-        n.revision += 1;
-        n.grant()
+        self.retired_tokens.push(token.clone());
+        self.revoke_intent = false;
+        self.revision += 1;
+        self.grant()
     }
     /// The latest durable retirement covers all *issued* earlier epochs: a
     /// newer body cannot be granted until the previous possible body retires.
@@ -619,6 +657,44 @@ mod tests {
         assert!(e.is_empty());
         assert!(s.possible_body.is_none());
         assert!(s.request(host("b")).is_ok());
+    }
+    #[test]
+    fn rebind_fences_the_new_desktop_and_preserves_durable_identity() {
+        let old = active();
+        let token = old.possible_body.clone().unwrap();
+        let (withdrawing, _) = old.withdraw(&host("a")).unwrap();
+        let (mut retired, _) = withdrawing.retired(&host("a"), &token, 7).unwrap();
+        retired.voice_lease = Some(VoiceLease {
+            source_id: "old-voice".into(),
+            session_id: "old-voice-session".into(),
+        });
+        // This epoch was prepared and abandoned without granting a body.
+        let (preparing, _) = retired.request(host("b")).unwrap();
+        let settled = preparing.disconnected("b");
+        let fresh = settled
+            .rebind_retired_session("new-graphical".into(), "new-boot".into())
+            .unwrap();
+        assert_eq!(fresh.companion_id, old.companion_id);
+        assert_eq!(fresh.session_id, "new-graphical");
+        assert_eq!(fresh.boot_id, "new-boot");
+        assert_eq!(fresh.epoch, token.epoch + 1);
+        assert_eq!(fresh.retired_tokens, vec![token]);
+        assert!(fresh.desktop_observed && !fresh.desktop_known && fresh.voice_lease.is_none());
+        assert!(fresh.request(host("b")).is_err());
+        assert!(fresh.desktop_status(false, true).0.request(host("b")).is_ok());
+    }
+    #[test]
+    fn rebind_refuses_unretired_or_preparing_state() {
+        for state in [
+            active(),
+            active().disconnected("a"),
+            initial().request(host("a")).unwrap().0,
+            initial().recall(host("a")).0,
+        ] {
+            assert!(state
+                .rebind_retired_session("new-graphical".into(), "new-boot".into())
+                .is_err());
+        }
     }
     #[test]
     fn hidden_revokes_not_forgets() {

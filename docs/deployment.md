@@ -24,11 +24,12 @@ chmod 700 "$HOME/.local/state/jcompanion-eva"
 
 The manual commands above do not install/enable a service or configure a provider.
 JWM startup uses a private profile and coordinator log in the XDG state directory,
-passes only session variables and the trusted desktop executable, and does not
-import model credentials. Existing served sockets are reused across JWM restarts.
+passes a narrow environment including the session bus address and the trusted desktop executable,
+and resolves credentials in the daemon. Existing served sockets are reused across JWM restarts.
 An explicit `EVA_COMPANION_SOCKET` stays externally managed; SSH sessions never
-auto-start the coordinator. Startup preserves authority journals, including
-session mismatch and recovery blocks; it never resets a journal to force startup. Keep existing settings and private profile data when upgrading. For
+auto-start the coordinator. After a completed graphical logout, JWM can rebind a retired profile
+to the new session and restore its identity after the new desktop observer authenticates.
+Profiles with possible old bodies stay bound for recovery. Keep existing settings and private profile data when upgrading. For
 custom XDG state paths pass the actual private profile explicitly. Provider
 configuration is described in [companion-openai](../crates/companion-openai/README.md).
 No key belongs in version control, frontend config, diagnostics or command arguments.
@@ -53,7 +54,7 @@ Review those paths, copy it to `~/.config/systemd/user/`, then from that session
 import only the required session variables and explicitly start it:
 
 ```sh
-systemctl --user import-environment XDG_SESSION_ID XDG_RUNTIME_DIR
+systemctl --user import-environment XDG_SESSION_ID XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 systemctl --user daemon-reload
 systemctl --user start jcompanion.service
 ```
@@ -71,15 +72,40 @@ automatic restart or enable target, so persisted recovery uncertainty is visible
   profile mode 0700, socket mode 0600, and no second daemon/profile owner.
 - No body after crash/disconnect: see [recovery](recovery.md). A missing/frozen
   former owner blocks replacement. **Do not delete residence.json to force a grant.**
-- No reply: offline is the default; check explicit provider enable/model settings,
-  private daemon credential availability and bounded request budget. Synthetic tests
-  do not establish live model compatibility or paid API behavior.
+- No reply: run `jcompaniond --provider-check PRIVATE_PROFILE` to inspect local configuration, model pricing and credential availability. See [the Responses adapter](../crates/companion-openai/README.md#verification--opt-in-live-smoke) for the fixture-based live probe.
 - Run `cargo test --workspace --locked` for deterministic unit coverage. Run
   `tests/fault_processes.py` only in an environment permitting Unix sockets; this
   fixture does not verify real pixels or compositor fences.
 
+To replay the fixed text collaboration scenarios and write JSON evidence:
+
+```sh
+cargo build --locked -p jcompaniond
+python3 tests/eva_plan_evaluation.py --binary target/debug/jcompaniond \
+  --report target/eva-plan-evaluation.json
+```
+
+The catalog exercises scoped follow-ups, selection grant revocation, tool
+calls, cancellation, budget, memory correction and task recovery against local
+fixtures. The report records the exact daemon binary and leaves live API and
+native desktop acceptance for their respective probes.
+
+The workspace recovery probe drives two real local services using a fixture
+provider. Pass a `jterm-sessiond` built from the updated `jterm_core` checkout.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/handoff_workspace_recovery.py \
+  --binary target/debug/jcompaniond \
+  --workspace-binary ../jterm_core/target/debug/jterm-sessiond \
+  --report target/eva-workspace-recovery.json
+```
+
+It checks GUI loss, coordinator restart, workspace restart and refusal of a
+mismatched creator revision. After a workspace crash with no outcome proof,
+the operation stays unknown and the provider is not launched again.
+
 Known limits: real multiwindow IPC faults, GPU/scanout, IME, monitor transitions,
-physical audio and live provider behavior remain unverified. Native submission is
+and physical audio require separate acceptance runs. Native submission is
 not proof of physical scanout removal. General recovery from permanently lost
 ownership evidence is intentionally fail-closed, not a completed recovery UI.
 

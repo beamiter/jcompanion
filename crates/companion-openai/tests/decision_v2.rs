@@ -130,7 +130,7 @@ fn frozen_v2_fixture_parses_with_reasoning_item() {
 #[test]
 fn v2_faults_fail_closed() {
     assert_eq!(response_v2(429, b"{}"), Err(Error::RateLimited));
-    assert_eq!(response_v2(500, b"{}"), Err(Error::Http));
+    assert_eq!(response_v2(500, b"{}"), Err(Error::Server));
     assert_eq!(
         response_v2(
             200,
@@ -171,6 +171,7 @@ fn v2_config_is_optional_backward_compatible_and_validated() {
     c.price_usd_per_mtok = Some(PriceOverride {
         input_usd_per_mtok: 1.25,
         output_usd_per_mtok: 5.0,
+        cache: None,
     });
     assert!(c.validate().is_ok());
     assert_eq!(c.price().unwrap().input_micro_usd_per_mtok, 1_250_000);
@@ -238,4 +239,51 @@ fn event_turn_requires_opt_in_and_a_fact_from_the_snapshot() {
         c.proactivity = level;
         assert_eq!(c.validate(), Err(Error::InvalidConfig));
     }
+}
+
+#[test]
+fn model_roles_validate_effective_capabilities_and_prices() {
+    use companion_openai::Config;
+    use companion_protocol::provider::ModelRole;
+
+    let base = serde_json::to_value(config()).unwrap();
+    let mut configured = base.clone();
+    configured["roles"] = json!({
+        "fast": {
+            "model": "gpt-6-luna",
+            "max_output_tokens": 128,
+            "reasoning_effort": "none",
+            "stream": true
+        },
+        "work": {
+            "model": "gpt-6.2-sol",
+            "max_output_tokens": 512,
+            "reasoning_effort": "medium"
+        }
+    });
+    let load = |value: &Value| Config::from_json(&serde_json::to_vec(value).unwrap());
+    let config = load(&configured).unwrap();
+    let fast = config.resolve_role(ModelRole::Fast).unwrap();
+    assert!(fast.stream);
+    assert_eq!(fast.max_output_tokens, 128);
+    assert_eq!(fast.price().unwrap().input_micro_usd_per_mtok, 100_000);
+    assert_eq!(
+        config.resolve_role(ModelRole::Work).unwrap().model,
+        "gpt-6.2-sol"
+    );
+    assert!(matches!(
+        config.resolve_role(ModelRole::Deep),
+        Err(Error::RoleUnavailable)
+    ));
+    configured["roles"]["work"]["reasoning_effort"] = json!("none");
+    assert!(matches!(
+        load(&configured),
+        Err(Error::UnsupportedCapability)
+    ));
+    configured["roles"]["work"]["reasoning_effort"] = json!("medium");
+    configured["roles"]["fast"]["structured_outputs"] = json!(false);
+    assert!(matches!(load(&configured), Err(Error::InvalidConfig)));
+    configured["roles"]["fast"]["structured_outputs"] = json!(true);
+    configured.as_object_mut().unwrap().remove("model");
+    assert!(load(&configured).is_ok());
 }

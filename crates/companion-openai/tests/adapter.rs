@@ -94,13 +94,40 @@ fn duplicate_unknown_missing_enum_target_rejected() {
 }
 #[test]
 fn faults_fail_closed() {
+    for (status, body, error) in [
+        (401, "{}", "Authentication"),
+        (403, "{}", "Permission"),
+        (
+            404,
+            r#"{"error":{"code":"model_not_found"}}"#,
+            "ModelUnavailable",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"insufficient_quota"}}"#,
+            "InsufficientQuota",
+        ),
+        (
+            400,
+            r#"{"error":{"param":"text.format.schema"}}"#,
+            "UnsupportedCapability",
+        ),
+        (407, "{}", "Proxy"),
+    ] {
+        assert_eq!(
+            response(&config(), status, body.as_bytes(), &targets())
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+    }
     assert_eq!(
         response(&config(), 429, b"secret-provider-error", &targets()),
         Err(Error::RateLimited)
     );
     assert_eq!(
         response(&config(), 503, b"secret-provider-error", &targets()),
-        Err(Error::Http)
+        Err(Error::Server)
     );
     assert_eq!(
         response(
@@ -176,11 +203,35 @@ fn accounting_is_reported_not_guessed() {
         Some(Usage {
             input_tokens: 12,
             output_tokens: 24,
-            total_tokens: 36
+            total_tokens: 36,
+            cache_read_tokens: 0,
+            cache_write_30m_tokens: 0,
+            cache_write_12h_tokens: 0,
+            service_tier: None,
         })
     );
     assert_eq!(usage(br#"{}"#).unwrap(), None);
     assert!(usage(br#"{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":1}}"#).is_err());
+}
+#[test]
+fn usage_validates_cache_write_breakdown_and_tier() {
+    let mut report = json!({
+        "service_tier":"default",
+        "usage": {"input_tokens":12000,"output_tokens":400,"total_tokens":12400,
+            "input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000,
+                "cache_write_tokens_details":{"ttl_30m_tokens":3000,"ttl_12h_tokens":4000}}}
+    });
+    let parse = |report: &Value| usage(&serde_json::to_vec(report).unwrap());
+    let raw = parse(&report).unwrap().unwrap();
+    assert_eq!(raw.standard_billing().unwrap().cache_write_12h, 4000);
+    report["service_tier"] = json!("fast");
+    assert!(parse(&report)
+        .unwrap()
+        .unwrap()
+        .standard_billing()
+        .is_none());
+    report["usage"]["input_tokens_details"]["cache_write_tokens"] = json!(7001);
+    assert_eq!(parse(&report), Err(Error::Malformed));
 }
 #[test]
 fn config_unknown_duplicate_missing_rejected() {

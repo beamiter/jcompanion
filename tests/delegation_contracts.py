@@ -151,6 +151,10 @@ class DelegationContracts(cog.CognitionContracts):
         self.status(other, op, "t-1", "completed", "passed")
         self.assertEqual(other.until("operation_error", timeout=3)["reason"],
                          "handoff_unknown_operation")
+        other.context(op, "alpha")
+        other.task(op, 1, "succeeded")
+        self.assertEqual(other.until("operation_error", timeout=3)["reason"],
+                         "handoff_requires_bound_receipt")
         self.status(host, op, "t-2", "completed", "passed")
         self.assertEqual(host.until("operation_error", timeout=3)["reason"],
                          "handoff_task_mismatch")
@@ -189,6 +193,26 @@ class DelegationContracts(cog.CognitionContracts):
         self.assertEqual(again.until("operation_error", timeout=3)["reason"],
                          "handoff_unknown_operation", "another host id cannot settle it")
         self.wait_op(op, "unknown")
+
+    def test_lost_host_socket_retires_outcome_until_exact_task_reports_again(self):
+        host, ctx, handoff = self.handed_off(body=False)
+        op = handoff["operation_id"]
+        self.receipt(host, op, {"outcome": "task_created", "agent_task_id": "task-one"})
+        submitted = self.wait_op(op, "running")
+        self.receipt(host, op, {"outcome": "task_created", "agent_task_id": "task-one"})
+        self.latest_goals(host, ctx)
+        self.assertEqual(self.wait_op(op, "running")["binding"]["reports"],
+                         submitted["binding"]["reports"])
+        host.close()
+        self.peers.remove(host)
+        lost = self.wait_op(op, "unknown")
+        self.assertEqual(lost["binding"]["created"], "task-one")
+        again = self.host("anvil")
+        self.status(again, op, "task-other", "completed", "passed")
+        self.assertEqual(again.until("operation_error")["reason"], "handoff_task_mismatch")
+        self.wait_op(op, "unknown")
+        self.status(again, op, "task-one", "completed", "passed")
+        self.assertTrue(self.wait_op(op, "succeeded")["op"]["receipt"]["verified"])
 
 
 class RestartContracts(DelegationContracts):

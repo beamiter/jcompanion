@@ -147,7 +147,10 @@ class GoalMemoryContracts(cog.CognitionContracts):
         self.assertEqual((scope, value, rev, origin, kind),
                          ("task:build", "工作时少聊天，完成再说", 1, "eva_suggestion", "preference"))
         self.assertEqual(json.loads(refs), ["evt:task:build:3:running"])
-        # The next turn cites it with its provenance.
+        frost.send(dict(type="memory_use", context=ctx,
+                        scopes=[dict(kind="task", id="build")]))
+        self.assertEqual(frost.until("memory_result")["status"], "retrieval_scopes_updated")
+        # The authorized turn cites it with its provenance.
         self.ask(frost, ctx, "t2")
         data = self.requests()[1]["input"][2]["content"][0]["text"]
         self.assertIn("工作时少聊天，完成再说", data)
@@ -210,6 +213,9 @@ class GoalMemoryContracts(cog.CognitionContracts):
         self.ask(frost, ctx, "t1")
         [p1] = self.proposals(frost, 1)
         self.assertEqual(self.approve(frost, p1), "remembered")
+        frost.send(dict(type="memory_use", context=ctx,
+                        scopes=[dict(kind="task", id="build")]))
+        self.assertEqual(frost.until("memory_result")["status"], "retrieval_scopes_updated")
         self.ask(frost, ctx, "t2")
         self.assertIn("完成和失败都提醒我", self.requests()[1]["input"][2]["content"][0]["text"])
         [fix] = self.proposals(frost, 1)

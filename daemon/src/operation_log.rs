@@ -4,7 +4,7 @@
 //! returns. On reopen anything still dispatched becomes unknown (to be queried,
 //! never re-sent). Only metadata is kept: no arguments, outputs or content.
 use companion_cognition::operation::{Operation, Receipt, State};
-use companion_protocol::strict_json;
+use companion_protocol::{strict_json, AgentTaskState, AgentValidation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -22,10 +22,19 @@ pub const MAX_OPERATIONS: usize = 128;
 pub struct Binding {
     pub host_id: String,
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_revision: Option<u64>,
     /// The executor's own id for what it created (e.g. the agent task id).
     pub created: Option<String>,
     /// Monotonic counter of reported states, used as the world-fact revision.
     pub reports: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RecoveryCandidate {
+    pub operation_id: String,
+    pub binding: Binding,
+    pub task_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -53,7 +62,16 @@ pub struct Log {
     path: Option<PathBuf>,
     ops: VecDeque<Operation>,
     bindings: std::collections::HashMap<String, Binding>,
+    last_reports: std::collections::HashMap<String, Report>,
     failed: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Report {
+    state: State,
+    receipt: Option<Receipt>,
+    created: Option<String>,
+    detail: Option<(AgentTaskState, AgentValidation)>,
 }
 
 impl Log {
@@ -63,6 +81,7 @@ impl Log {
             path: None,
             ops: VecDeque::new(),
             bindings: Default::default(),
+            last_reports: Default::default(),
             failed: false,
         }
     }
@@ -121,6 +140,7 @@ impl Log {
                     path: Some(path),
                     ops,
                     bindings,
+                    last_reports: Default::default(),
                     failed: false,
                 }
             }
@@ -128,6 +148,7 @@ impl Log {
                 path: Some(path),
                 ops: VecDeque::new(),
                 bindings: Default::default(),
+                last_reports: Default::default(),
                 failed: true,
             },
         };
@@ -199,6 +220,7 @@ impl Log {
                 Some(i) => {
                     if let Some(old) = self.ops.remove(i) {
                         self.bindings.remove(&old.operation_id);
+                        self.last_reports.remove(&old.operation_id);
                     }
                 }
                 None => return Err("operation_log_full"),
@@ -232,6 +254,58 @@ impl Log {
         self.ops.iter().find(|o| o.operation_id == id)
     }
 
+    pub fn recovery_candidates(&self, active: impl Fn(&str) -> bool) -> Vec<RecoveryCandidate> {
+        if self.failed {
+            return Vec::new();
+        }
+        self.ops
+            .iter()
+            .filter_map(|operation| {
+                let binding = self.bindings.get(&operation.operation_id)?;
+                if !matches!(operation.state, State::Unknown | State::Running)
+                    || active(&binding.host_id)
+                    || binding.origin_revision.is_none()
+                {
+                    return None;
+                }
+                Some(RecoveryCandidate {
+                    operation_id: operation.operation_id.clone(),
+                    task_id: binding.created.clone()?,
+                    binding: binding.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// A delayed workspace read may only affect the operation revision it
+    /// inspected. An original host can reconnect and publish newer evidence.
+    pub fn recovery_current(&self, candidate: &RecoveryCandidate) -> bool {
+        self.bindings.get(&candidate.operation_id) == Some(&candidate.binding)
+            && self
+                .get(&candidate.operation_id)
+                .is_some_and(|operation| matches!(operation.state, State::Unknown | State::Running))
+    }
+
+    pub fn recovery_unverified(&mut self, candidate: &RecoveryCandidate) -> Option<Binding> {
+        if !self.recovery_current(candidate) {
+            return None;
+        }
+        let operation = self
+            .ops
+            .iter_mut()
+            .find(|operation| operation.operation_id == candidate.operation_id)?;
+        if operation.state == State::Unknown {
+            return None;
+        }
+        operation.recover();
+        self.last_reports.remove(&candidate.operation_id);
+        let binding = self.bindings.get_mut(&candidate.operation_id)?;
+        binding.reports = binding.reports.saturating_add(1);
+        let result = binding.clone();
+        self.persist();
+        Some(result)
+    }
+
     #[cfg(test)]
     pub fn binding(&self, id: &str) -> Option<&Binding> {
         self.bindings.get(id)
@@ -253,8 +327,8 @@ impl Log {
         Ok(id)
     }
 
-    /// Apply an executor report: a legal transition (or the same state) for the
-    /// bound host only. Returns the binding after the report.
+    /// Apply a report from the bound executor. Replayed receipts do not
+    /// advance the task's world-fact revision or re-notify its watchers.
     pub fn report(
         &mut self,
         id: &str,
@@ -262,7 +336,11 @@ impl Log {
         to: State,
         receipt: Option<Receipt>,
         created: Option<&str>,
-    ) -> Result<Binding, &'static str> {
+        detail: Option<(AgentTaskState, AgentValidation)>,
+    ) -> Result<Option<Binding>, &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
         let binding = self.bindings.get(id).ok_or("handoff_unknown_operation")?;
         if binding.host_id != host_id {
             return Err("handoff_unknown_operation");
@@ -277,6 +355,31 @@ impl Log {
             .iter_mut()
             .find(|o| o.operation_id == id)
             .ok_or("handoff_unknown_operation")?;
+        // A reconnecting host always sends TaskCreated before the current
+        // status. An identical settled association has already accepted it.
+        if (op.state.terminal() || op.state == State::Running)
+            && to == State::Running
+            && detail.is_none()
+            && created.is_some()
+            && binding.created.as_deref() == created
+        {
+            return Ok(None);
+        }
+        if op.state.terminal() && op.state == to && op.receipt != receipt {
+            return Err("handoff_receipt_mismatch");
+        }
+        if detail.is_some() && binding.created.is_none() {
+            return Err("handoff_task_not_created");
+        }
+        let report = Report {
+            state: to,
+            receipt: receipt.clone(),
+            created: created.map(str::to_owned),
+            detail,
+        };
+        if self.last_reports.get(id) == Some(&report) {
+            return Ok(None);
+        }
         if op.state != to {
             op.advance(to, receipt)
                 .map_err(|_| "handoff_illegal_transition")?;
@@ -288,7 +391,33 @@ impl Log {
         binding.reports = binding.reports.saturating_add(1);
         let out = binding.clone();
         self.persist();
-        Ok(out)
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        self.last_reports.insert(id.into(), report);
+        Ok(Some(out))
+    }
+
+    /// A lost socket cannot prove whether a launched task is still running.
+    /// Keep the original binding, but expose unknown until its host reports.
+    pub fn host_disconnected(&mut self, host_id: &str) -> Vec<(String, Binding)> {
+        let mut lost = vec![];
+        for op in &mut self.ops {
+            let Some(binding) = self.bindings.get_mut(&op.operation_id) else {
+                continue;
+            };
+            if binding.host_id == host_id && matches!(op.state, State::Dispatched | State::Running)
+            {
+                op.recover();
+                binding.reports = binding.reports.saturating_add(1);
+                self.last_reports.remove(&op.operation_id);
+                lost.push((op.operation_id.clone(), binding.clone()));
+            }
+        }
+        if !lost.is_empty() {
+            self.persist();
+        }
+        lost
     }
 }
 
@@ -358,15 +487,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            log.report(&id, "ember-1", State::Running, None, Some("t-1")),
+            log.report(&id, "ember-1", State::Running, None, Some("t-1"), None),
             Err("handoff_unknown_operation")
         );
         let b = log
-            .report(&id, "anvil-1", State::Running, None, Some("t-1"))
+            .report(&id, "anvil-1", State::Running, None, Some("t-1"), None)
+            .unwrap()
             .unwrap();
         assert_eq!((b.created.as_deref(), b.reports), (Some("t-1"), 1));
         assert_eq!(
-            log.report(&id, "anvil-1", State::Running, None, Some("t-2")),
+            log.report(&id, "anvil-1", State::Running, None, Some("t-2"), None),
             Err("handoff_task_mismatch")
         );
         drop(log);
@@ -379,15 +509,114 @@ mod tests {
             reference: "t-1".into(),
             verified: true,
         };
-        log.report(&id, "anvil-1", State::Succeeded, Some(receipt), Some("t-1"))
-            .unwrap();
+        log.report(
+            &id,
+            "anvil-1",
+            State::Succeeded,
+            Some(receipt),
+            Some("t-1"),
+            None,
+        )
+        .unwrap();
         assert!(log.get(&id).unwrap().verified_success());
         assert_eq!(
-            log.report(&id, "anvil-1", State::Running, None, None),
+            log.report(&id, "anvil-1", State::Running, None, None, None),
             Err("handoff_illegal_transition"),
             "a finished operation stays finished"
         );
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn disconnect_marks_only_unsettled_host_operations_unknown_and_deduplicates_receipts() {
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "goal",
+                Binding {
+                    host_id: "owner".into(),
+                    ..Binding::default()
+                },
+            )
+            .unwrap();
+        log.report(&id, "owner", State::Running, None, Some("task-id"), None)
+            .unwrap();
+        let detail = Some((AgentTaskState::Working, AgentValidation::NotRun));
+        let first = log
+            .report(&id, "owner", State::Running, None, Some("task-id"), detail)
+            .unwrap()
+            .unwrap();
+        assert!(log
+            .report(&id, "owner", State::Running, None, Some("task-id"), None)
+            .unwrap()
+            .is_none());
+        assert!(log
+            .report(&id, "owner", State::Running, None, Some("task-id"), detail)
+            .unwrap()
+            .is_none());
+        assert!(log.host_disconnected("other-host").is_empty());
+        assert_eq!(
+            log.host_disconnected("owner")[0].1.reports,
+            first.reports + 1
+        );
+        assert_eq!(log.get(&id).unwrap().state, State::Unknown);
+        assert_eq!(
+            log.binding(&id).unwrap().created.as_deref(),
+            Some("task-id")
+        );
+        assert!(log.host_disconnected("owner").is_empty());
+        assert!(log
+            .report(
+                &id,
+                "other-host",
+                State::Running,
+                None,
+                Some("task-id"),
+                detail
+            )
+            .is_err());
+        assert!(log
+            .report(
+                &id,
+                "owner",
+                State::Running,
+                None,
+                Some("wrong-task"),
+                detail
+            )
+            .is_err());
+        log.report(&id, "owner", State::Running, None, Some("task-id"), detail)
+            .unwrap();
+        let receipt = Receipt {
+            executor: "owner".into(),
+            reference: "task-id".into(),
+            verified: false,
+        };
+        log.report(
+            &id,
+            "owner",
+            State::Succeeded,
+            Some(receipt.clone()),
+            Some("task-id"),
+            None,
+        )
+        .unwrap();
+        assert!(log.host_disconnected("owner").is_empty());
+        assert!(log
+            .report(
+                &id,
+                "owner",
+                State::Succeeded,
+                Some(Receipt {
+                    verified: true,
+                    ..receipt
+                }),
+                Some("task-id"),
+                None
+            )
+            .is_err());
+        assert!(!log.get(&id).unwrap().verified_success());
     }
 
     #[test]

@@ -2,20 +2,21 @@
 //! travel through stdin, not arguments, frontend payloads, Debug, or logs.
 //! No transport is invoked except by a successful explicit start().
 use crate::dialogue::{Ledger, Publisher, Route};
-use crate::{cognition_turns, usage_ledger};
+use crate::{cognition_turns, credentials, usage_ledger};
 use companion_cognition::{
     budget::Lane,
     decision::DecisionProposal,
     validate::{Committed, Reject},
     world::Snapshot,
 };
-use companion_openai::{
-    self as adapter, Config, ContextRef, DecisionVersion, Error, Suggestion, UserTurn,
-};
+#[cfg(test)]
+use companion_openai::DecisionVersion;
+use companion_openai::{self as adapter, Config, ContextRef, Error, Suggestion, UserTurn};
+use companion_protocol::provider::{CloudMode, ModelRole};
 use std::{
     collections::BTreeSet,
     io::{Read, Write},
-    os::unix::io::AsRawFd,
+    os::fd::AsFd,
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -50,25 +51,30 @@ impl Transport for CurlTransport {
         body: &[u8],
         cancel: &AtomicBool,
     ) -> Result<(u16, Vec<u8>), Error> {
+        self.send_observed(config, body, cancel, || {})
+    }
+}
+
+impl CurlTransport {
+    pub fn send_observed(
+        &self,
+        config: &Config,
+        body: &[u8],
+        cancel: &AtomicBool,
+        on_first_output: impl FnOnce(),
+    ) -> Result<(u16, Vec<u8>), Error> {
         config.validate()?;
         if cancel.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        // Reuse Eva's existing environment credential strategy. An optional
-        // daemon-only override does not alter Eva's configured model or voice.
-        let key = std::env::var("EVA_COMPANION_OPENAI_API_KEY")
-            .or_else(|_| std::env::var("OPENAI_API_KEY"))
-            .map_err(|_| Error::InvalidConfig)?;
-        if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::InvalidConfig);
-        }
+        let key = credentials::resolve(&config.credential, cancel)?;
         let config_stdin=format!("url = {}\nrequest = \"POST\"\nheader = {}\nheader = \"Content-Type: application/json\"\ndata-binary = {}\n",quote(&config.endpoint),quote(&format!("Authorization: Bearer {key}")),quote(std::str::from_utf8(body).map_err(|_|Error::Malformed)?));
         // -q must be first: never read ambient curlrc. No redirects or custom URL. Trusted proxy/TLS policy is preserved.
         let mut child = Command::new("/usr/bin/curl")
             .args([
                 "-q",
                 "--silent",
-                "--show-error",
+                "--no-buffer",
                 "--proto",
                 "=https",
                 "--max-redirs",
@@ -90,107 +96,107 @@ impl Transport for CurlTransport {
             .spawn()
             .map_err(|_| Error::Transport)?;
         let start = Instant::now();
-        let mut input = child.stdin.take().ok_or(Error::Transport)?;
-        // Both credential upload and download are nonblocking and cancellation-bound.
-        let fd = input.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Transport);
-        }
-        let mut sent = 0;
-        while sent < config_stdin.len() {
-            let failure = if cancel.load(Ordering::Acquire) {
-                Some(Error::Cancelled)
-            } else if start.elapsed() >= Duration::from_millis(config.timeout_ms) {
-                Some(Error::Timeout)
+        let deadline = Duration::from_millis(config.timeout_ms);
+        let check = || {
+            if cancel.load(Ordering::Acquire) {
+                Err(Error::Cancelled)
+            } else if start.elapsed() >= deadline {
+                Err(Error::Timeout)
             } else {
-                None
-            };
-            if let Some(e) = failure {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
+                Ok(())
             }
-            match input.write(&config_stdin.as_bytes()[sent..]) {
-                Ok(0) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Transport);
-                }
-                Ok(n) => sent += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Transport);
-                }
-            }
-        }
-        drop(input);
-        let mut out = child.stdout.take().ok_or(Error::Transport)?;
-        let fd = out.as_raw_fd();
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::Transport);
-        }
+        };
         let result = (|| {
+            let mut input = child.stdin.take().ok_or(Error::Transport)?;
+            credentials::nonblocking(input.as_fd()).map_err(|_| Error::Transport)?;
+            let mut pending = config_stdin.as_bytes();
+            while !pending.is_empty() {
+                check()?;
+                match input.write(pending) {
+                    Ok(0) => return Err(Error::Transport),
+                    Ok(n) => pending = &pending[n..],
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => return Err(Error::Transport),
+                }
+            }
+            drop(input);
+            let mut out = child.stdout.take().ok_or(Error::Transport)?;
+            credentials::nonblocking(out.as_fd()).map_err(|_| Error::Transport)?;
             let mut bytes = Vec::new();
+            let mut decoder = config.stream.then(adapter::sse::ResponseStream::default);
+            let mut on_first_output = Some(on_first_output);
+            let mut stream_error = None;
+            let limit = if config.stream {
+                adapter::sse::MAX_STREAM_BYTES
+            } else {
+                adapter::MAX_ENVELOPE
+            };
             let mut buf = [0u8; 8192];
             loop {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(Error::Cancelled);
-                }
-                if start.elapsed() >= Duration::from_millis(config.timeout_ms) {
-                    return Err(Error::Timeout);
-                }
+                check()?;
                 match out.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if bytes.len() + n > adapter::MAX_ENVELOPE + 4 {
+                        if bytes.len() + n > limit + 4 {
                             return Err(Error::TooLarge);
                         }
+                        // curl's last four bytes are the local HTTP-status trailer.
+                        // Feed preceding bytes as they arrive. A JSON HTTP error
+                        // can arrive instead of SSE, so defer framing errors
+                        // until the real HTTP status is available.
+                        let fed = bytes.len().saturating_sub(4);
                         bytes.extend_from_slice(&buf[..n]);
+                        if let Some(decoder) = decoder.as_mut().filter(|_| stream_error.is_none()) {
+                            stream_error = decoder
+                                .feed(&bytes[fed..bytes.len().saturating_sub(4)])
+                                .err();
+                            if let Some(observe) = on_first_output
+                                .take_if(|_| stream_error.is_none() && decoder.saw_output_text())
+                            {
+                                observe();
+                            }
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5))
                     }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => return Err(Error::Transport),
                 }
             }
             let status = loop {
-                if cancel.load(Ordering::Acquire) {
-                    return Err(Error::Cancelled);
-                }
-                if start.elapsed() >= Duration::from_millis(config.timeout_ms) {
-                    return Err(Error::Timeout);
-                }
+                check()?;
                 if let Some(status) = child.try_wait().map_err(|_| Error::Transport)? {
                     break status;
                 }
                 thread::sleep(Duration::from_millis(5));
             };
             if !status.success() {
-                return Err(if status.code() == Some(28) {
-                    Error::Timeout
-                } else {
-                    Error::Transport
+                return Err(match status.code() {
+                    Some(5 | 97) => Error::Proxy,
+                    Some(6 | 7 | 35 | 51 | 60) => Error::Connection,
+                    Some(28) => Error::Timeout,
+                    _ => Error::Transport,
                 });
             }
-            let split = bytes
+            let split = bytes.len().checked_sub(4).ok_or(Error::Transport)?;
+            let trailer = &bytes[split..];
+            if trailer[0] != b'\n' || !trailer[1..].iter().all(u8::is_ascii_digit) {
+                return Err(Error::Transport);
+            }
+            let status = trailer[1..]
                 .iter()
-                .rposition(|b| *b == b'\n')
-                .ok_or(Error::Transport)?;
-            let status = std::str::from_utf8(&bytes[split + 1..])
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .ok_or(Error::Transport)?;
+                .fold(0u16, |http, digit| http * 10 + u16::from(digit - b'0'));
             bytes.truncate(split);
+            if let Some(decoder) = decoder.filter(|_| (200..300).contains(&status)) {
+                if let Some(error) = stream_error {
+                    return Err(error);
+                }
+                bytes = decoder.finish()?;
+            }
             Ok((status, bytes))
         })();
         if result.is_err() {
@@ -229,6 +235,32 @@ impl FixtureTransport {
             dir: dir.to_owned(),
             served: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Hold an already parsed worker success. Unlike delaying a fixture
+    /// response, this exercises delivery after the worker's cancel check.
+    fn hold_parsed(
+        &self,
+        turn_id: &str,
+        cancel: &AtomicBool,
+    ) -> Option<(std::path::PathBuf, bool)> {
+        use std::fs;
+
+        let gate = self.dir.join("provider-fixture-completion");
+        fs::remove_file(gate.join("hold")).ok()?;
+        fs::write(gate.join("parsed"), turn_id).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut cancellation_recorded = false;
+        while Instant::now() < deadline {
+            if !cancellation_recorded && cancel.load(Ordering::Acquire) {
+                cancellation_recorded = fs::write(gate.join("cancelled"), turn_id).is_ok();
+            }
+            if gate.join("release").is_file() {
+                return Some((gate, true));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Some((gate, false))
     }
 }
 #[cfg(debug_assertions)]
@@ -300,6 +332,7 @@ struct ToolState {
     trace: Vec<String>,
 }
 struct Active {
+    config: Config,
     turn_id: String,
     context: ContextRef,
     cancel: Arc<AtomicBool>,
@@ -318,7 +351,10 @@ pub type Commit<'a> = dyn FnMut(&str, &DecisionProposal) -> Result<Committed, Re
 /// an explicit question or a voice preflight.
 pub struct Service {
     config: Config,
+    mode: CloudMode,
     transport: Arc<dyn Transport>,
+    #[cfg(debug_assertions)]
+    completion_fixture: Option<Arc<FixtureTransport>>,
     active: Option<Active>,
     background: Option<Active>,
     tx: mpsc::SyncSender<WorkerDone>,
@@ -329,16 +365,26 @@ pub struct Service {
     /// Completions produced without a worker (cancel between tool rounds).
     ready: std::collections::VecDeque<Completion>,
 }
+fn maximum_mode(config: &Config) -> CloudMode {
+    if !config.enabled {
+        CloudMode::Local
+    } else if config.proactivity == adapter::Proactivity::Companion {
+        CloudMode::Limited
+    } else {
+        CloudMode::OnDemand
+    }
+}
+
 impl Service {
     /// Overall deadline for one explicit turn: every allowed round may take
     /// the full per-request timeout when tools are on.
-    pub fn turn_timeout_ms(&self) -> u64 {
-        if self.config.tools {
-            self.config
+    pub fn turn_timeout_ms(config: &Config) -> u64 {
+        if config.tools {
+            config
                 .timeout_ms
                 .saturating_mul(companion_cognition::tools::MAX_ROUNDS as u64)
         } else {
-            self.config.timeout_ms
+            config.timeout_ms
         }
     }
     /// The explicit (user) request in flight; background turns are separate.
@@ -348,35 +394,90 @@ impl Service {
     pub fn background_turn(&self) -> Option<&str> {
         self.background.as_ref().map(|a| a.turn_id.as_str())
     }
-    /// Explicit turns use the v2 decision contract.
+    #[cfg(test)]
     pub fn decision_v2(&self) -> bool {
         self.config.enabled && self.config.decision == DecisionVersion::V2
     }
+    pub fn role(&self, role: ModelRole) -> Result<Config, Error> {
+        self.config.resolve_role(role)
+    }
+    pub fn background_profile(&self) -> Config {
+        self.role(ModelRole::Fast)
+            .unwrap_or_else(|_| self.role(ModelRole::Work).expect("always configured"))
+    }
+    pub fn maximum_mode(&self) -> CloudMode {
+        maximum_mode(&self.config)
+    }
     pub fn proactivity(&self) -> adapter::Proactivity {
-        if self.decision_v2() {
-            self.config.proactivity
+        if self.mode == CloudMode::Limited {
+            adapter::Proactivity::Companion
         } else {
             adapter::Proactivity::Quiet
         }
     }
+    /// The user can pause provider activity and cancel queued work at any time.
+    pub fn set_mode(&mut self, mode: CloudMode) {
+        self.mode = mode.min(self.maximum_mode());
+        if self.mode == CloudMode::Local {
+            if let Some(id) = self.active_turn().map(str::to_owned) {
+                let _ = self.cancel(&id);
+            }
+        }
+        if self.mode < CloudMode::Limited {
+            if let Some(id) = self.background_turn().map(str::to_owned) {
+                let _ = self.cancel(&id);
+            }
+        }
+    }
+    pub fn mode(&self) -> CloudMode {
+        self.mode
+    }
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+    pub fn transport(&self) -> Arc<dyn Transport> {
+        Arc::clone(&self.transport)
+    }
+    pub fn reserve_probe(&mut self, id: &str, config: &Config, body: &[u8]) -> Result<(), Error> {
+        self.admit(Lane::User)?;
+        if self.background.is_some() {
+            return Err(Error::Busy);
+        }
+        let price = config.price().ok_or(Error::InvalidConfig)?;
+        let output = u64::from(config.max_output_tokens);
+        let input = body.len() as u64;
+        if price.upper_bound(input, output) > crate::provider_controls::TEST_LIMIT_MICRO_USD {
+            return Err(Error::Budget);
+        }
+        self.budget
+            .reserve(
+                id,
+                Lane::User,
+                &config.model,
+                price,
+                input,
+                output,
+                &config.budget_limits(),
+            )
+            .map_err(|_| Error::Budget)?;
+        self.requests += 1;
+        Ok(())
+    }
     /// Budget state for background requests (explicit turns use the hard limit).
     pub fn budget_state(&self) -> companion_cognition::budget::State {
-        if self.config.price().is_none() {
+        if self.background_profile().price().is_none() {
             return companion_cognition::budget::State::Exhausted;
         }
         self.budget.state(&self.config.budget_limits())
-    }
-    pub fn model(&self) -> &str {
-        &self.config.model
-    }
-    pub fn timeout_ms(&self) -> u64 {
-        self.config.timeout_ms
     }
     pub fn disabled() -> Self {
         Self::with_transport_unchecked(Config::default(), Arc::new(CurlTransport))
     }
     pub fn from_config(config: Config) -> Result<Self, Error> {
         config.validate()?;
+        if config.enabled && config.resolve_role(ModelRole::Work)?.price().is_none() {
+            return Err(Error::InvalidConfig);
+        }
         Ok(Self::with_transport_unchecked(
             config,
             Arc::new(CurlTransport),
@@ -387,12 +488,22 @@ impl Service {
         config.validate()?;
         Ok(Self::with_transport_unchecked(config, transport))
     }
+    #[cfg(debug_assertions)]
+    pub fn with_fixture(config: Config, directory: &std::path::Path) -> Result<Self, Error> {
+        let fixture = Arc::new(FixtureTransport::new(directory));
+        let mut service = Self::with_transport(config, fixture.clone())?;
+        service.completion_fixture = Some(fixture);
+        Ok(service)
+    }
     fn with_transport_unchecked(config: Config, transport: Arc<dyn Transport>) -> Self {
         // One result per slot can be waiting.
         let (tx, rx) = mpsc::sync_channel(2);
         Self {
+            mode: maximum_mode(&config),
             config,
             transport,
+            #[cfg(debug_assertions)]
+            completion_fixture: None,
             active: None,
             background: None,
             tx,
@@ -416,7 +527,9 @@ impl Service {
         self.start_owned(turn, identity, memory, targets, None)
     }
     fn admit(&self, lane: Lane) -> Result<(), Error> {
-        if !self.config.enabled {
+        if self.mode == CloudMode::Local
+            || lane == Lane::Background && self.mode != CloudMode::Limited
+        {
             return Err(Error::Disabled);
         }
         let slot = match lane {
@@ -431,6 +544,7 @@ impl Service {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn start_owned(
         &mut self,
         turn: UserTurn,
@@ -439,9 +553,33 @@ impl Service {
         targets: BTreeSet<String>,
         publisher: Option<Publisher>,
     ) -> Result<(), Error> {
+        self.start_owned_with_context(
+            self.role(ModelRole::Work)?,
+            turn,
+            identity,
+            memory,
+            targets,
+            publisher,
+            &mut Vec::new(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_owned_with_context(
+        &mut self,
+        config: Config,
+        turn: UserTurn,
+        identity: &str,
+        memory: &[String],
+        targets: BTreeSet<String>,
+        publisher: Option<Publisher>,
+        history: &mut Vec<adapter::HistoryTurn>,
+    ) -> Result<(), Error> {
         self.admit(Lane::User)?;
-        let body = adapter::request(&self.config, &turn, identity, memory, &targets)?;
+        let body = bounded_request(history, |history| {
+            adapter::request_with_context(&config, &turn, identity, memory, &targets, history)
+        })?;
         self.dispatch(
+            config,
             turn.turn_id.clone(),
             turn.context.clone(),
             body,
@@ -451,6 +589,7 @@ impl Service {
     }
     /// One explicit v2 turn. The caller keeps the runtime envelope for this turn
     /// and checks the decision against it in `poll`.
+    #[cfg(test)]
     pub fn start_decision(
         &mut self,
         turn: UserTurn,
@@ -458,11 +597,32 @@ impl Service {
         snapshot: &Snapshot,
         publisher: Option<Publisher>,
     ) -> Result<(), Error> {
+        self.start_decision_with_context(
+            self.role(ModelRole::Work)?,
+            turn,
+            identity,
+            snapshot,
+            publisher,
+            &mut Vec::new(),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_decision_with_context(
+        &mut self,
+        config: Config,
+        turn: UserTurn,
+        identity: &str,
+        snapshot: &Snapshot,
+        publisher: Option<Publisher>,
+        history: &mut Vec<adapter::HistoryTurn>,
+    ) -> Result<(), Error> {
         self.admit(Lane::User)?;
-        if self.config.tools {
-            let (body, conversation) =
-                adapter::start_tools(&self.config, &turn, identity, snapshot)?;
+        if config.tools {
+            let (body, conversation) = bounded_request(history, |history| {
+                adapter::start_tools_with_context(&config, &turn, identity, snapshot, history)
+            })?;
             self.dispatch(
+                config,
                 turn.turn_id.clone(),
                 turn.context.clone(),
                 body,
@@ -478,8 +638,11 @@ impl Service {
             }
             return Ok(());
         }
-        let body = adapter::request_v2(&self.config, &turn, identity, snapshot)?;
+        let body = bounded_request(history, |history| {
+            adapter::request_v2_with_context(&config, &turn, identity, snapshot, history)
+        })?;
         self.dispatch(
+            config,
             turn.turn_id.clone(),
             turn.context.clone(),
             body,
@@ -501,6 +664,7 @@ impl Service {
             .as_mut()
             .filter(|a| a.turn_id == turn_id)
             .ok_or(Error::Stale)?;
+        let config = a.config.clone();
         let tools = a.tools.as_mut().ok_or(Error::Stale)?;
         let (call, carried) = tools.awaiting.take().ok_or(Error::Stale)?;
         let next = if self.requests >= self.config.max_requests_per_session {
@@ -508,7 +672,7 @@ impl Service {
         } else {
             tools
                 .conversation
-                .continue_with(&self.config, carried, &call, output)
+                .continue_with(&config, carried, &call, output)
         };
         tools.trace.push(label);
         let round = tools.conversation.rounds();
@@ -521,18 +685,18 @@ impl Service {
             }
         };
         let reservation = format!("{turn_id}-r{round}");
-        let reserved = match self.config.price() {
+        let reserved = match config.price() {
             Some(price) => {
                 if self
                     .budget
                     .reserve(
                         &reservation,
                         Lane::User,
-                        &self.config.model,
+                        &config.model,
                         price,
                         body.len() as u64,
-                        u64::from(self.config.max_output_tokens),
-                        &self.config.budget_limits(),
+                        u64::from(config.max_output_tokens),
+                        &config.budget_limits(),
                     )
                     .is_err()
                 {
@@ -551,7 +715,14 @@ impl Service {
         let cancel = a.cancel.clone();
         let context = a.context.clone();
         self.requests += 1;
-        if !self.spawn_worker(turn_id.into(), context, body, Parser::V2Tools, cancel) {
+        if !self.spawn_worker(
+            config,
+            turn_id.into(),
+            context,
+            body,
+            Parser::V2Tools,
+            cancel,
+        ) {
             self.active = None;
             if reserved {
                 self.budget.release(&reservation);
@@ -572,11 +743,20 @@ impl Service {
         snapshot: &Snapshot,
     ) -> Result<(), Error> {
         self.admit(Lane::Background)?;
-        let body = adapter::request_event_v2(&self.config, identity, event, snapshot)?;
-        self.dispatch(turn_id.into(), context.clone(), body, Parser::V2, None)
+        let config = self.background_profile();
+        let body = adapter::request_event_v2(&config, identity, event, snapshot)?;
+        self.dispatch(
+            config,
+            turn_id.into(),
+            context.clone(),
+            body,
+            Parser::V2,
+            None,
+        )
     }
     fn dispatch(
         &mut self,
+        config: Config,
         turn_id: String,
         context: ContextRef,
         body: Vec<u8>,
@@ -590,17 +770,17 @@ impl Service {
         };
         // Reserve the upper bound before anything can leave: request bytes bound
         // input tokens, and the output allowance includes billed reasoning.
-        let reserved = match self.config.price() {
+        let reserved = match config.price() {
             Some(price) => {
                 self.budget
                     .reserve(
                         &turn_id,
                         lane,
-                        &self.config.model,
+                        &config.model,
                         price,
                         body.len() as u64,
-                        u64::from(self.config.max_output_tokens),
-                        &self.config.budget_limits(),
+                        u64::from(config.max_output_tokens),
+                        &config.budget_limits(),
                     )
                     .map_err(|_| Error::Budget)?;
                 true
@@ -621,6 +801,7 @@ impl Service {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let active = Active {
+            config: config.clone(),
             turn_id: turn_id.clone(),
             context: context.clone(),
             cancel: cancel.clone(),
@@ -635,7 +816,7 @@ impl Service {
             Lane::Background => self.background = Some(active),
         }
         self.requests += 1;
-        if !self.spawn_worker(turn_id.clone(), context, body, parser, cancel) {
+        if !self.spawn_worker(config, turn_id.clone(), context, body, parser, cancel) {
             match lane {
                 Lane::User => {
                     self.active = None;
@@ -652,6 +833,7 @@ impl Service {
     }
     fn spawn_worker(
         &mut self,
+        config: Config,
         turn_id: String,
         context: ContextRef,
         body: Vec<u8>,
@@ -659,8 +841,9 @@ impl Service {
         cancel: Arc<AtomicBool>,
     ) -> bool {
         let tx = self.tx.clone();
-        let config = self.config.clone();
         let transport = self.transport.clone();
+        #[cfg(debug_assertions)]
+        let completion_fixture = self.completion_fixture.clone();
         let worker_turn = turn_id;
         let spawned = thread::Builder::new()
             .name("eva-responses".into())
@@ -689,12 +872,28 @@ impl Service {
                             reply
                         }
                     });
-                let _ = tx.send(WorkerDone {
+                let done = WorkerDone {
                     turn_id: worker_turn,
                     context,
                     result,
                     usage,
-                });
+                };
+                #[cfg(debug_assertions)]
+                if let Some((gate, released)) = completion_fixture
+                    .filter(|_| done.result.is_ok())
+                    .and_then(|fixture| fixture.hold_parsed(&done.turn_id, &cancel))
+                {
+                    let mut done = done;
+                    if !released {
+                        done.result = Err(Error::Timeout);
+                    }
+                    let turn_id = done.turn_id.clone();
+                    if tx.send(done).is_ok() && released {
+                        let _ = std::fs::write(gate.join("delivered"), turn_id);
+                    }
+                    return;
+                }
+                let _ = tx.send(done);
             });
         spawned.is_ok()
     }
@@ -729,9 +928,7 @@ impl Service {
         }
         for a in [&self.active, &self.background].into_iter().flatten() {
             let between_rounds = a.tools.as_ref().is_some_and(|t| t.awaiting.is_some());
-            if !between_rounds
-                && a.started.elapsed() > Duration::from_millis(self.config.timeout_ms)
-            {
+            if !between_rounds && a.started.elapsed() > Duration::from_millis(a.config.timeout_ms) {
                 a.cancel.store(true, Ordering::Release);
             }
         }
@@ -752,12 +949,17 @@ impl Service {
             // Only slot workers send; an unmatched result cannot be attributed.
             return None;
         };
+        let never_dispatched = done
+            .result
+            .as_ref()
+            .err()
+            .is_some_and(Error::before_dispatch);
         let mut result = done.result;
         if done.context != a.context {
             result = Err(Error::Stale)
         } else if a.cancel.load(Ordering::Acquire) {
             result = Err(
-                if a.started.elapsed() > Duration::from_millis(self.config.timeout_ms) {
+                if a.started.elapsed() > Duration::from_millis(a.config.timeout_ms) {
                     Error::Timeout
                 } else {
                     Error::Cancelled
@@ -767,14 +969,14 @@ impl Service {
         if a.reserved {
             // A missing credential stops before curl runs; everything else may
             // have reached the provider, so missing usage is charged in full.
-            if matches!(result, Err(Error::InvalidConfig)) && done.usage.is_none() {
+            if never_dispatched {
                 self.budget.release(&a.reservation);
             } else {
                 self.budget.settle(
                     &a.reservation,
                     done.usage
                         .as_ref()
-                        .map(|u| (u.input_tokens, u.output_tokens)),
+                        .and_then(adapter::Usage::standard_billing),
                 );
             }
         }
@@ -808,9 +1010,7 @@ impl Service {
             Err(e) => Err(e),
         };
         if a.lane == Lane::User {
-            let accounting = self
-                .ledger
-                .account(&a.turn_id, self.config.model.clone(), done.usage);
+            let accounting = self.ledger.account(&a.turn_id, a.config.model, done.usage);
             let recorded = match &result {
                 Ok(Outcome::Suggestion(reply)) => {
                     self.ledger.finish_output(&a.turn_id, &reply.reply)
@@ -844,6 +1044,20 @@ impl Drop for Service {
     fn drop(&mut self) {
         for a in [&self.active, &self.background].into_iter().flatten() {
             a.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn bounded_request<T>(
+    history: &mut Vec<adapter::HistoryTurn>,
+    encode: impl Fn(&[adapter::HistoryTurn]) -> Result<T, Error>,
+) -> Result<T, Error> {
+    loop {
+        match encode(history) {
+            Err(Error::TooLarge) if !history.is_empty() => {
+                history.remove(0);
+            }
+            result => return result,
         }
     }
 }
@@ -1448,7 +1662,7 @@ mod background_tests {
         assert_eq!(s.proactivity(), adapter::Proactivity::Quiet);
         assert_eq!(
             s.start_background("bg-1", &context(), "Eva", &event(), &snapshot()),
-            Err(Error::InvalidConfig)
+            Err(Error::Disabled)
         );
         assert!(s.budget.ledger().reserved.is_empty());
     }

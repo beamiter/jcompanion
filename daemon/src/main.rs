@@ -1,18 +1,25 @@
 //! Single-threaded authority. Durable state is committed BEFORE any revoke/grant is enqueued.
 mod cognition_turns;
+mod conversation_context;
+mod credentials;
 mod dialogue;
 mod dialogue_events;
 mod dialogue_store;
 mod goal_store;
+mod handoff_recovery;
 mod host_admission;
 mod memory_gateway;
 mod operation_log;
+mod proactivity_policy;
+mod provider_check;
+mod provider_controls;
 mod providers;
 mod storage;
 mod task_authority;
 mod task_facts;
 mod usage_ledger;
 mod voice_text;
+mod x11_loss;
 use companion_client::Framed;
 use companion_cognition::{
     budget::Lane,
@@ -45,11 +52,21 @@ struct Peer {
     admission: host_admission::Admission,
     desktop: Option<String>,
     desktop_authorized: bool,
+    native_owner: Option<x11_loss::Owner>,
+    native_x11_loss: bool,
+    native_xid: Option<u32>,
     delivery_failed: bool,
     last_activity: u64,
     context: Option<ContextRef>,
     memory_scopes: Vec<MemoryScope>,
+    memory_grant_until: Option<Instant>,
     selection: Option<(SelectionEvidence, bool, Instant)>,
+    conversations: conversation_context::Conversations,
+    conversation_context: bool,
+    dialogue_progress: bool,
+    provider_controls: bool,
+    proactivity_controls: bool,
+    conversation_transfer: bool,
     compositor: bool,
     focused: bool,
     geometry_revision: u64,
@@ -71,6 +88,8 @@ struct Peer {
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
     voice_retention: Option<bool>,
+    // The descriptor is borrowed from the live Framed transport.
+    socket_fd: std::os::fd::RawFd,
     io: Framed,
     host: Option<Host>,
     seq: u64,
@@ -87,6 +106,19 @@ fn isolate_delivery(failed: &mut bool, result: io::Result<()>) {
     }
 }
 impl Peer {
+    fn memory_sources(&self, now: Instant) -> &[MemoryScope] {
+        if self.memory_grant_until.is_none_or(|until| until <= now) {
+            &[]
+        } else {
+            &self.memory_scopes
+        }
+    }
+
+    fn clear_memory_grant(&mut self) -> bool {
+        self.memory_scopes.clear();
+        self.memory_grant_until.take().is_some()
+    }
+
     // Uniform call sites retain Result for storage/encoding workflow; wire failure is
     // recorded for connection-local teardown, never escalated to authority failure.
     fn queue<T: serde::Serialize>(&mut self, reply: &T) -> io::Result<()> {
@@ -97,7 +129,125 @@ impl Peer {
         Ok(())
     }
 }
-fn peer_session(s: &UnixStream, session: &str) -> io::Result<PathBuf> {
+
+const MEMORY_GRANT_TTL: Duration = Duration::from_secs(30 * 60);
+
+fn active_dialogue_for(
+    peer: u64,
+    provider: &providers::Service,
+    owners: &HashMap<String, (u64, ContextRef)>,
+) -> Option<String> {
+    let turn = provider.active_turn()?;
+    owners
+        .get(turn)
+        .filter(|(owner, _)| *owner == peer)
+        .map(|_| turn.to_owned())
+}
+
+fn cancel_context_turn(
+    provider: &mut providers::Service,
+    cognition: &mut cognition_turns::Turns,
+    turn: Option<String>,
+) {
+    if let Some(turn) = turn {
+        let _ = provider.cancel(&turn);
+        cognition.forget(&turn);
+    }
+}
+fn conversation_task_visible(
+    authority: &task_authority::Authority,
+    host: &Host,
+    context: &ContextRef,
+) -> bool {
+    context.task_id.as_ref().is_none_or(|task| {
+        authority.project_for(host, task).as_ref().ok() == Some(&context.project_id)
+    })
+}
+
+fn conversation_transfer_reply(
+    peer: &mut Peer,
+    context: ContextRef,
+    status: &'static str,
+    code: Option<String>,
+) -> io::Result<()> {
+    peer.queue(&Reply::ConversationTransfer {
+        context,
+        status: status.into(),
+        code,
+    })
+}
+
+fn import_conversation(
+    peers: &mut HashMap<u64, Peer>,
+    transfers: &mut conversation_context::Transfers,
+    authority: &task_authority::Authority,
+    id: u64,
+    context: ContextRef,
+    code: &str,
+) -> io::Result<()> {
+    let now = Instant::now();
+    let allowed = peers.get(&id).and_then(|destination| {
+        let host = destination.host.as_ref()?;
+        let transfer = transfers.get(code, now)?;
+        if destination.withdrawing
+            || !destination.conversation_transfer
+            || !destination.admission.admitted
+            || destination.context.as_ref() != Some(&context)
+            || !transfer.matches_destination(host, &context)
+            || !conversation_task_visible(authority, host, &context)
+            || !conversation_task_visible(authority, &transfer.host, &transfer.context)
+            || peers.get(&transfer.source).is_some_and(|source| {
+                source.host.as_ref() != Some(&transfer.host)
+                    || (!source.withdrawing
+                        && (!source.admission.admitted
+                            || source.context.as_ref() != Some(&transfer.context)))
+            })
+        {
+            return None;
+        }
+        Some(if transfer.source == id {
+            Err("transfer_already_here")
+        } else if !destination.conversations.can_receive(&context) {
+            Err("transfer_destination_has_history")
+        } else {
+            Ok(())
+        })
+    });
+    let Some(status) = allowed else {
+        return if let Some(destination) = peers.get_mut(&id) {
+            conversation_transfer_reply(destination, context, "transfer_unavailable", None)
+        } else {
+            Ok(())
+        };
+    };
+    if let Err(status) = status {
+        let destination = peers.get_mut(&id).expect("validated destination");
+        return conversation_transfer_reply(destination, context, status, None);
+    }
+
+    let transfer = transfers.take(code, now).expect("validated code");
+    if let Some(source) = peers.get_mut(&transfer.source) {
+        source.conversations.move_out(&transfer.conversation);
+        source.selection = None;
+        source.clear_memory_grant();
+        if !source.withdrawing {
+            conversation_transfer_reply(source, transfer.context, "moved", None)?;
+        }
+    }
+    let destination = peers.get_mut(&id).expect("validated destination");
+    destination.selection = None;
+    destination.clear_memory_grant();
+    destination
+        .conversations
+        .import(context.clone(), transfer.conversation);
+    conversation_transfer_reply(destination, context.clone(), "imported", None)?;
+    if let Some(state) = destination.conversations.status(&context, None, now) {
+        destination.queue(&state)?;
+    }
+    Ok(())
+}
+
+fn peer_session(s: &UnixStream, session: &str) -> io::Result<(PathBuf, libc::pid_t)> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut n = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     if unsafe {
@@ -115,7 +265,10 @@ fn peer_session(s: &UnixStream, session: &str) -> io::Result<PathBuf> {
     if cred.uid != unsafe { libc::geteuid() } {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong_uid"));
     }
-    let bytes = fs::read(format!("/proc/{}/environ", cred.pid))?;
+    Ok((graphical_process(cred.pid, session)?, cred.pid))
+}
+fn graphical_process(pid: libc::pid_t, session: &str) -> io::Result<PathBuf> {
+    let bytes = fs::read(format!("/proc/{pid}/environ"))?;
     let entries: Vec<_> = bytes.split(|b| *b == 0).collect();
     let expected = format!("XDG_SESSION_ID={session}");
     if !entries.contains(&expected.as_bytes())
@@ -128,16 +281,27 @@ fn peer_session(s: &UnixStream, session: &str) -> io::Result<PathBuf> {
             "graphical_session_mismatch_or_ssh",
         ));
     }
-    fs::read_link(format!("/proc/{}/exe", cred.pid))
+    fs::read_link(format!("/proc/{pid}/exe"))
+}
+fn trusted_session_launcher(desktop: Option<&std::path::Path>, session: &str) -> bool {
+    env::var("EVA_COMPANION_REBIND_RETIRED_SESSION").as_deref() == Ok("1")
+        && desktop.is_some_and(|desktop| {
+            graphical_process(unsafe { libc::getppid() }, session)
+                .is_ok_and(|parent| parent == desktop)
+        })
 }
 fn commit(
     store: &Store,
     state: &mut State,
     change: (State, Vec<Effect>),
     peers: &mut HashMap<u64, Peer>,
+    native_loss: &mut x11_loss::Authority,
 ) -> io::Result<()> {
+    let change = native_loss.attach(change)?;
+    let previous = state.x11_loss_binding.clone();
     store.commit(&change.0)?;
     *state = change.0;
+    native_loss.committed(previous.as_ref(), state, &change.1, peers)?;
     for e in change.1 {
         for p in peers
             .values_mut()
@@ -158,7 +322,13 @@ fn snapshot(s: &State, pose: &str) -> Reply {
     }
 }
 fn main() {
-    if let Err(e) = run() {
+    let mut arguments = env::args_os().skip(1);
+    let result = if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--provider-check")) {
+        provider_check::run(arguments)
+    } else {
+        run()
+    };
+    if let Err(e) = result {
         eprintln!("jcompaniond fail-closed: {e}");
         std::process::exit(1)
     }
@@ -184,14 +354,18 @@ fn run() -> io::Result<()> {
             fs::canonicalize(path)
         })
         .transpose()?;
+    let mut native_loss = x11_loss::Authority::new(
+        desktop_exe.is_some() && env::var("EVA_COMPANION_X11_LOSS").as_deref() == Ok("1"),
+    );
     let store = Store::open(&dir)?;
     let boot = random_id()?;
     let mut state = match store.load()? {
+        Some(s) if s.session_id == session => s.recover(boot),
         Some(s) => {
-            if s.session_id != session {
-                return Err(io::Error::other("profile bound to another session; retire old surface before explicit session migration"));
+            if !trusted_session_launcher(desktop_exe.as_deref(), &session) {
+                return Err(io::Error::other("profile bound to another session; trusted desktop migration required"));
             }
-            s.recover(boot)
+            s.rebind_retired_session(session.clone(), boot).map_err(io::Error::other)?
         }
         None => State::new(random_id()?, boot, session.clone()),
     };
@@ -203,7 +377,6 @@ fn run() -> io::Result<()> {
     {
         state.compositor_only = true;
     }
-    store.commit(&state)?;
     let mut runtime_lock = None;
     let socket = if let Some(path) = env::var_os("EVA_COMPANION_SOCKET") {
         PathBuf::from(path)
@@ -245,6 +418,7 @@ fn run() -> io::Result<()> {
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    store.commit(&state)?;
     let mut peers = HashMap::<u64, Peer>::new();
     let mut next_id = 0u64;
     let start = Instant::now();
@@ -262,13 +436,20 @@ fn run() -> io::Result<()> {
             dialogue::Ledger::unavailable()
         });
     provider.budget = usage_ledger::Book::open(&dir);
+    let mut cloud = provider_controls::Controls::open(&dir, &mut provider);
+    let mut provider_probe: Option<provider_controls::PendingProbe> = None;
+    let mut provider_view_dirty = false;
     if provider.budget.failed() {
         eprintln!("EVA usage ledger unavailable; priced provider turns are disabled");
     }
     let mut world = World::default();
     let mut cognition = cognition_turns::Turns::default();
+    let mut conversation_transfers = conversation_context::Transfers::default();
     // Proactive cognition (provider `proactivity: "companion"` only).
     let mut limiter = Limiter::default();
+    let mut proactivity = proactivity_policy::Policy::default();
+    let mut proactivity_dirty = false;
+    let mut proactive_revoked = Vec::new();
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
@@ -283,6 +464,7 @@ fn run() -> io::Result<()> {
     let mut proposals = HashMap::<String, PendingProposal>::new();
     let mut proposal_seq = 0u64;
     let mut operations = operation_log::Log::open(&dir);
+    let mut recovery_worker = handoff_recovery::Worker::new();
     // Session-only labels for handoff notices; the ledger keeps no content.
     let mut handoff_titles = HashMap::<String, String>::new();
     if operations.failed() {
@@ -293,11 +475,16 @@ fn run() -> io::Result<()> {
     let mut history_withheld = false;
     let mut voice_pending: Option<voice_text::Pending> = None;
     let mut voice_ids = 0u64;
+    let mut ready_sockets = Vec::new();
     loop {
         // Every path that locks the desktop or loses its observer converges
         // here; negotiated hosts clear any history page they show.
         let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
         if withheld && !history_withheld {
+            if let Some(probe) = &provider_probe {
+                probe.cancel(None);
+            }
+            conversation_transfers.clear();
             for p in peers.values_mut().filter(|p| p.history) {
                 p.queue(&Reply::DialogueHistoryWithdrawn {
                     reason: "desktop_locked_or_unknown".into(),
@@ -310,12 +497,16 @@ fn run() -> io::Result<()> {
             }
             delivered.clear();
             wakes.clear();
+            for (turn, _) in background_turns.drain() {
+                cancel_context_turn(&mut provider, &mut cognition, Some(turn));
+            }
             for (_, pp) in proposals.drain() {
                 if let ProposalAction::Remember { review_id, .. } = pp.action {
                     memories.cancel_candidate(pp.peer, review_id);
                 }
             }
         }
+        proactivity_dirty |= history_withheld != withheld;
         history_withheld = withheld;
         // Eva may hold recent spoken text only while memory accepts writes
         // and the desktop is unlocked and known; otherwise it keeps nothing.
@@ -344,8 +535,8 @@ fn run() -> io::Result<()> {
                     if peers.len() >= 32 {
                         continue;
                     }
-                    let executable = match peer_session(&s, &session) {
-                        Ok(exe) => exe,
+                    let (executable, pid) = match peer_session(&s, &session) {
+                        Ok(peer) => peer,
                         Err(_) => continue,
                     };
                     next_id += 1;
@@ -356,11 +547,21 @@ fn run() -> io::Result<()> {
                             admission: host_admission::Admission::default(),
                             desktop: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
+                            native_owner: native_loss.enabled.then(|| x11_loss::Owner::observe(pid)).flatten(),
+                            native_x11_loss: false,
+                            native_xid: None,
                             delivery_failed: false,
                             last_activity: start.elapsed().as_millis() as u64,
                             context: None,
                             memory_scopes: vec![],
+                            memory_grant_until: None,
                             selection: None,
+                            conversations: conversation_context::Conversations::default(),
+                            conversation_context: false,
+                            dialogue_progress: false,
+                            provider_controls: false,
+                            proactivity_controls: false,
+                            conversation_transfer: false,
                             compositor: false,
                             focused: false,
                             geometry_revision: 0,
@@ -375,6 +576,7 @@ fn run() -> io::Result<()> {
                             delegation: false,
                             voice_text: false,
                             voice_retention: None,
+                            socket_fd: s.as_raw_fd(),
                             io: Framed::new(s)?,
                             host: None,
                             seq: 0,
@@ -419,6 +621,7 @@ fn run() -> io::Result<()> {
         }
         let mut voice_answers = Vec::new();
         let mut voice_pushes = Vec::new();
+        let mut incoming_transfers = Vec::new();
         for (id, bytes) in incoming {
             let live_hosts: Vec<Host> = peers.values().filter_map(|p| p.host.clone()).collect();
             let voice_peer = peers
@@ -482,8 +685,9 @@ fn run() -> io::Result<()> {
                                 companion_id: state.companion_id.clone(),
                                 session_id: session.clone(),
                             })?;
+                            native_loss.offer_desktop_handshake(p)?;
                             let change = state.desktop_status(state.locked, false);
-                            commit(&store, &mut state, change, &mut peers)?;
+                            commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                         }
                     } else if matches!(e.body, Request::EvaHello) {
                         let dialogue_version = match extension.as_ref() {
@@ -562,18 +766,33 @@ fn run() -> io::Result<()> {
                                 // decode() admits only supported ordered sets;
                                 // accept exactly what this host requested.
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
+                                p.conversation_context =
+                                    features.contains(&HostFeature::ConversationContextV1);
+                                p.dialogue_progress =
+                                    features.contains(&HostFeature::DialogueProgressV1);
+                                p.provider_controls =
+                                    features.contains(&HostFeature::ProviderControlsV1);
+                                p.conversation_transfer =
+                                    features.contains(&HostFeature::ConversationTransferV1);
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
                                 p.notices = features.contains(&HostFeature::CognitionNoticeV1);
                                 p.proposals = features.contains(&HostFeature::CognitionProposalV1);
+                                p.proactivity_controls =
+                                    features.contains(&HostFeature::ProactivityControlsV1);
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
+                                p.native_x11_loss = native_loss.enabled && p.native_owner.is_some()
+                                    && features.contains(&HostFeature::X11LossV1);
+                                let features = features.iter().copied().filter(|feature| {
+                                    *feature != HostFeature::X11LossV1 || p.native_x11_loss
+                                }).collect();
                                 let nonce = random_id()?;
                                 p.admission.negotiate(nonce.clone());
                                 p.queue(&Reply::HostAccepted {
                                     boot_id: state.boot_id.clone(),
                                     companion_id: state.companion_id.clone(),
                                     session_id: session.clone(),
-                                    features: features.clone(),
+                                    features,
                                     connection_nonce: nonce,
                                 })?;
                             } else {
@@ -592,6 +811,9 @@ fn run() -> io::Result<()> {
                                 },
                                 motion: state.motion.clone(),
                             })?;
+                            if p.provider_controls {
+                                p.queue(&cloud.view(&provider))?;
+                            }
                             if let Some(reason) = &provider_diagnostic {
                                 p.queue(&Reply::OperationError {
                                     operation: "provider_configuration".into(),
@@ -625,15 +847,21 @@ fn run() -> io::Result<()> {
                             match e.body {
                                 Request::SessionLock { locked } => {
                                     if locked {
+                                        conversation_transfers.clear();
                                         if let Some(turn) =
                                             provider.active_turn().map(str::to_owned)
                                         {
                                             let _ = provider.cancel(&turn);
                                         }
                                         cognition.cancel_all();
+                                        for p in peers.values_mut() {
+                                            p.selection = None;
+                                            p.conversations.revoke();
+                                            p.clear_memory_grant();
+                                        }
                                     }
                                     let change = state.desktop_status(locked, true);
-                                    commit(&store, &mut state, change, &mut peers)?;
+                                    commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                                 }
                                 Request::Resume => {
                                     let now = start.elapsed().as_millis() as u64;
@@ -642,6 +870,36 @@ fn run() -> io::Result<()> {
                                     for p in peers.values_mut() {
                                         p.last_activity = now;
                                         p.selection = None;
+                                        cancel_context_turn(
+                                            &mut provider,
+                                            &mut cognition,
+                                            p.conversations.revoke(),
+                                        );
+                                    }
+                                }
+                                Request::X11LossObserver { observer_generation } => {
+                                    native_loss.register_observer(id, observer_generation, p, &state)?;
+                                }
+                                Request::X11LossEnrollment { challenge, binding } => {
+                                    native_loss.enrollment(id, &challenge, binding, &state, p)?;
+                                }
+                                Request::X11LossConfirmation { receipt } => {
+                                    if native_loss.authorized_confirmation(id, &receipt, &peers) {
+                                        if let Ok(change) = state.retire_x11_loss(&receipt) {
+                                            let granted = change.1.iter().any(|effect| matches!(effect.reply, Reply::Grant { .. }));
+                                            let had_current_binding = state.x11_loss_binding.as_ref() == Some(&receipt.binding);
+                                            commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
+                                            if !had_current_binding {
+                                                if let Some(peer) = peers.get_mut(&id) {
+                                                    peer.queue(&Reply::X11LossDisarm { binding_id: receipt.binding.binding_id })?;
+                                                }
+                                            }
+                                            if granted {
+                                                let now = start.elapsed().as_millis() as u64;
+                                                focus.granted(now);
+                                                scheduler.transfer_started(now);
+                                            }
+                                        }
                                     }
                                 }
                                 _ => rejection = Some("desktop_observer_role_only".into()),
@@ -934,6 +1192,7 @@ fn run() -> io::Result<()> {
                                     | Request::WithdrawIntent { .. }
                                     | Request::ResumeWithdrawal { .. }
                                     | Request::Retired { .. }
+                                    | Request::X11LossClaim { .. }
                                     | Request::Resync
                             )
                         {
@@ -943,13 +1202,66 @@ fn run() -> io::Result<()> {
                             })?;
                             continue;
                         }
+                        let mut dialogue_role = provider::ModelRole::Work;
+                        if let Request::DialogueStartRouted {
+                            turn_id,
+                            context,
+                            text,
+                            approved_selection,
+                            role,
+                        } = body
+                        {
+                            if !p.provider_controls {
+                                p.queue(&Reply::Dialogue {
+                                    turn_id,
+                                    context,
+                                    status: "provider_RoleUnavailable".into(),
+                                    reply: None,
+                                })?;
+                                continue;
+                            }
+                            dialogue_role = role;
+                            body = Request::DialogueStart {
+                                turn_id,
+                                context,
+                                text,
+                                approved_selection,
+                            };
+                        }
+                        if matches!(
+                            body,
+                            Request::ProviderInspect { .. }
+                                | Request::ProviderSetMode { .. }
+                                | Request::ProviderCheck { .. }
+                        ) && !p.provider_controls
+                        {
+                            p.queue(&Reply::OperationError {
+                                operation: "provider_controls".into(),
+                                reason: "provider_controls_not_negotiated".into(),
+                            })?;
+                            continue;
+                        }
                         if (unix_millis() == 0
                             || state.locked
                             || (state.desktop_observed && !state.desktop_known))
                             && matches!(
                                 body,
-                                Request::ContextAccessRequested { .. }
+                                Request::ProviderCheck { .. }
+                                    | Request::ProviderSetMode {
+                                        mode: provider::CloudMode::OnDemand
+                                            | provider::CloudMode::Limited
+                                    }
+                                    | Request::ContextAccessRequested { .. }
                                     | Request::ContextAccessGranted { .. }
+                                    | Request::ConversationSelectionGrant { .. }
+                                    | Request::ConversationTransferExport { .. }
+                                    | Request::ConversationTransferImport { .. }
+                                    | Request::ConversationControl {
+                                        action: ConversationAction::Inspect
+                                            | ConversationAction::New
+                                            | ConversationAction::Resume,
+                                        ..
+                                    }
                                     | Request::MemoryScopeReviewRequested { .. }
                                     | Request::MemoryScopeApprove { .. }
                                     | Request::TaskScopes { .. }
@@ -963,10 +1275,22 @@ fn run() -> io::Result<()> {
                                     | Request::DialogueStart { .. }
                             )
                         {
-                            p.queue(&Reply::OperationError {
-                                operation: "privacy".into(),
-                                reason: "desktop_locked_or_unknown".into(),
-                            })?;
+                            if let Request::DialogueStart {
+                                turn_id, context, ..
+                            } = body
+                            {
+                                p.queue(&Reply::Dialogue {
+                                    turn_id,
+                                    context,
+                                    status: "desktop_locked_or_unknown".into(),
+                                    reply: None,
+                                })?;
+                            } else {
+                                p.queue(&Reply::OperationError {
+                                    operation: "privacy".into(),
+                                    reason: "desktop_locked_or_unknown".into(),
+                                })?;
+                            }
                             continue;
                         }
                         if matches!(
@@ -991,6 +1315,78 @@ fn run() -> io::Result<()> {
                         }
                         let now = start.elapsed().as_millis() as u64;
                         let change = match body {
+                            Request::ProactivityControl { context, action } => {
+                                if !p.proactivity_controls {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "proactivity".into(),
+                                        reason: "proactivity_controls_not_negotiated".into(),
+                                    })?;
+                                } else {
+                                    let now = proactivity_now(start);
+                                    proactivity_dirty |= proactivity.expire(now);
+                                    let task =
+                                        proactivity_task(&context, &h, &world, &task_authority);
+                                    let (status, changed) = if p.context.as_ref() != Some(&context)
+                                    {
+                                        (ProactivityStatus::StaleContext, false)
+                                    } else if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        (ProactivityStatus::DesktopUnusable, false)
+                                    } else {
+                                        proactivity.change(action, task, now)
+                                    };
+                                    if changed
+                                        && matches!(
+                                            action,
+                                            ProactivityAction::FocusTwoHours
+                                                | ProactivityAction::PauseTask
+                                        )
+                                    {
+                                        // Apply restrictive requests before processing later IPC, even
+                                        // if an explicit resume is already queued on this connection.
+                                        wakes.retain(|wake| {
+                                            !proactivity.suppresses(&wake.event.task_id, now)
+                                        });
+                                        background_turns.retain(|turn, background| {
+                                            if proactivity.suppresses(&background.task_id, now) {
+                                                cancel_context_turn(
+                                                    &mut provider,
+                                                    &mut cognition,
+                                                    Some(turn.clone()),
+                                                );
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                        delivered.retain(|notice, delivery| {
+                                            if delivery.proactive_task.as_deref().is_some_and(
+                                                |task| proactivity.suppresses(task, now),
+                                            ) {
+                                                proactive_revoked
+                                                    .push((delivery.peer, notice.clone()));
+                                                false
+                                            } else {
+                                                true
+                                            }
+                                        });
+                                    }
+                                    proactivity_dirty |= changed;
+                                    let view = if matches!(
+                                        status,
+                                        ProactivityStatus::DesktopUnusable
+                                            | ProactivityStatus::StaleContext
+                                    ) {
+                                        proactivity_policy::Policy::default()
+                                            .view(None, now, status)
+                                    } else {
+                                        proactivity.view(task, now, status)
+                                    };
+                                    p.queue(&Reply::ProactivityState { context, view })?;
+                                }
+                                None
+                            }
                             Request::ContextObserved { context } => {
                                 if context.host_id != h.id
                                     || p.context.as_ref().is_some_and(|old| {
@@ -1018,6 +1414,7 @@ fn run() -> io::Result<()> {
                                     }
                                     memories.invalidate(id);
                                     task_authority.invalidate(id);
+                                    conversation_transfers.invalidate_context(id, &context);
                                     if p.context.is_some() {
                                         let n = state.cancel_recall(&h.id);
                                         if n.revision != state.revision {
@@ -1027,11 +1424,16 @@ fn run() -> io::Result<()> {
                                     }
 
                                     p.selection = None;
-                                    p.memory_scopes = context
-                                        .task_id
-                                        .as_ref()
-                                        .map(|t| vec![MemoryScope::Task(t.clone())])
-                                        .unwrap_or_default();
+                                    let memory_turn = if p.clear_memory_grant() {
+                                        active_dialogue_for(id, &provider, &turn_owners)
+                                    } else {
+                                        None
+                                    };
+                                    let turn = p
+                                        .conversations
+                                        .invalidate_if(Some(&context), Instant::now())
+                                        .or(memory_turn);
+                                    cancel_context_turn(&mut provider, &mut cognition, turn);
                                     if p.proposals {
                                         p.queue(&Reply::Goals {
                                             context: context.clone(),
@@ -1040,6 +1442,9 @@ fn run() -> io::Result<()> {
                                                 .map(|b| goal_views(b, &context))
                                                 .unwrap_or_default(),
                                         })?;
+                                    }
+                                    if p.proactivity_controls {
+                                        proactivity_dirty = true;
                                     }
                                     p.context = Some(context);
                                     p.last_activity = now;
@@ -1068,6 +1473,12 @@ fn run() -> io::Result<()> {
                                         reason: "stale_context_or_capture".into(),
                                     })?;
                                 } else {
+                                    conversation_transfers.invalidate(id);
+                                    cancel_context_turn(
+                                        &mut provider,
+                                        &mut cognition,
+                                        p.conversations.revoke(),
+                                    );
                                     let evidence = SelectionEvidence {
                                         context,
                                         text,
@@ -1091,6 +1502,12 @@ fn run() -> io::Result<()> {
                                             && t.elapsed() < Duration::from_secs(60)
                                     })
                                 {
+                                    conversation_transfers.invalidate(id);
+                                    cancel_context_turn(
+                                        &mut provider,
+                                        &mut cognition,
+                                        p.conversations.revoke(),
+                                    );
                                     p.selection.as_mut().unwrap().1 = true;
                                     p.queue(&Reply::Ack)?;
                                 } else {
@@ -1101,12 +1518,159 @@ fn run() -> io::Result<()> {
                                 }
                                 None
                             }
+                            Request::ConversationControl { context, action } => {
+                                if !p.conversation_context || p.context.as_ref() != Some(&context) {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "conversation_context".into(),
+                                        reason: "conversation_not_negotiated_or_stale".into(),
+                                    })?;
+                                } else {
+                                    if action != ConversationAction::Inspect {
+                                        conversation_transfers.invalidate(id);
+                                    }
+                                    let turn = p.conversations.control(&context, action)?;
+                                    if matches!(
+                                        action,
+                                        ConversationAction::New
+                                            | ConversationAction::Clear
+                                            | ConversationAction::Pause
+                                            | ConversationAction::RevokeSelection
+                                    ) {
+                                        p.selection = None;
+                                    }
+                                    if matches!(
+                                        action,
+                                        ConversationAction::New | ConversationAction::Clear
+                                    ) {
+                                        p.clear_memory_grant();
+                                    }
+                                    cancel_context_turn(&mut provider, &mut cognition, turn);
+                                    if let Some(status) =
+                                        p.conversations.status(&context, None, Instant::now())
+                                    {
+                                        p.queue(&status)?;
+                                    }
+                                }
+                                None
+                            }
+                            Request::ConversationSelectionGrant {
+                                context,
+                                consent_id,
+                            } => {
+                                let evidence = p.selection.as_ref().filter(|(e, _, t)| {
+                                    e.context == context
+                                        && e.consent_id == consent_id
+                                        && t.elapsed() < Duration::from_secs(60)
+                                });
+                                if !p.conversation_context
+                                    || p.context.as_ref() != Some(&context)
+                                    || evidence.is_none()
+                                {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "conversation_selection".into(),
+                                        reason: "conversation_not_negotiated_or_stale_review"
+                                            .into(),
+                                    })?;
+                                } else if let Some((evidence, approved, _)) = p.selection.as_mut() {
+                                    conversation_transfers.invalidate(id);
+                                    let now = Instant::now();
+                                    cancel_context_turn(
+                                        &mut provider,
+                                        &mut cognition,
+                                        p.conversations.revoke(),
+                                    );
+                                    p.conversations.grant(evidence.clone(), now)?;
+                                    *approved = true;
+                                    // Existing hosts expect Ack after explicit selection approval.
+                                    p.queue(&Reply::Ack)?;
+                                    if let Some(status) =
+                                        p.conversations.status(&context, None, now)
+                                    {
+                                        p.queue(&status)?;
+                                    }
+                                }
+                                None
+                            }
+                            request @ (Request::ConversationTransferExport { .. }
+                            | Request::ConversationTransferImport { .. }
+                            | Request::ConversationTransferRevoke { .. }) => {
+                                if !p.conversation_transfer {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "conversation_transfer".into(),
+                                        reason: "transfer_not_negotiated".into(),
+                                    })?;
+                                    continue;
+                                }
+                                match request {
+                                    Request::ConversationTransferExport { context } => {
+                                        let now = Instant::now();
+                                        let code = if p.context.as_ref() != Some(&context)
+                                            || p.withdrawing
+                                            || !conversation_task_visible(
+                                                &task_authority,
+                                                &h,
+                                                &context,
+                                            ) {
+                                            Err("transfer_unavailable")
+                                        } else {
+                                            p.conversations
+                                                .export(&context, &provider.ledger, now)
+                                                .and_then(|conversation| {
+                                                    conversation_transfers.issue(
+                                                        id,
+                                                        h.clone(),
+                                                        context.clone(),
+                                                        conversation,
+                                                        now,
+                                                    )
+                                                })
+                                        };
+                                        let (status, code) = match code {
+                                            Ok(code) => ("exported", Some(code)),
+                                            Err(status) => (status, None),
+                                        };
+                                        conversation_transfer_reply(p, context, status, code)?;
+                                    }
+                                    Request::ConversationTransferImport { context, code } => {
+                                        if incoming_transfers.len() < 32 {
+                                            incoming_transfers.push((id, context, code));
+                                        } else {
+                                            conversation_transfer_reply(
+                                                p,
+                                                context,
+                                                "transfer_busy",
+                                                None,
+                                            )?;
+                                        }
+                                    }
+                                    Request::ConversationTransferRevoke { context } => {
+                                        let status = if p.context.as_ref() == Some(&context) {
+                                            conversation_transfers.revoke(&h, &context);
+                                            "revoked"
+                                        } else {
+                                            "transfer_unavailable"
+                                        };
+                                        conversation_transfer_reply(p, context, status, None)?;
+                                    }
+                                    _ => unreachable!("transfer requests only"),
+                                }
+                                None
+                            }
                             Request::MemoryUse { context, scopes } => {
                                 if p.context.as_ref() == Some(&context)
                                     && memory_gateway::Gateway::scopes_allowed(&context, &scopes)
                                 {
+                                    conversation_transfers.invalidate(id);
+                                    let now = Instant::now();
+                                    if p.memory_scopes != scopes
+                                        || p.memory_grant_until.is_some_and(|until| until <= now)
+                                    {
+                                        let turn = active_dialogue_for(id, &provider, &turn_owners);
+                                        cancel_context_turn(&mut provider, &mut cognition, turn);
+                                    }
+                                    p.memory_grant_until =
+                                        (!scopes.is_empty()).then_some(now + MEMORY_GRANT_TTL);
                                     p.memory_scopes = scopes;
-                                    cognition.policy_changed();
                                     p.queue(&Reply::MemoryResult {
                                         review_id: None,
                                         status: "retrieval_scopes_updated".into(),
@@ -1292,6 +1856,64 @@ fn run() -> io::Result<()> {
                                 }
                                 None
                             }
+                            Request::ProviderInspect {} => {
+                                p.queue(&cloud.view(&provider))?;
+                                None
+                            }
+                            Request::ProviderSetMode { mode } => {
+                                let previous = provider.mode();
+                                if let Err(reason) = cloud.set_mode(&mut provider, mode) {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "provider_mode".into(),
+                                        reason: reason.into(),
+                                    })?;
+                                }
+                                if provider.mode() < previous {
+                                    wakes.clear();
+                                    if provider.mode() == provider::CloudMode::Local {
+                                        cognition.cancel_dialogue();
+                                        if let Some(probe) = &provider_probe {
+                                            probe.cancel(None);
+                                        }
+                                    }
+                                }
+                                provider_view_dirty = true;
+                                None
+                            }
+                            Request::ProviderCheck { role, live } => {
+                                let started = if provider_probe.is_some()
+                                    || live && state.voice_lease.is_some()
+                                {
+                                    Err(companion_openai::Error::Busy)
+                                } else {
+                                    cloud.start_probe(&mut provider, id, role, live)
+                                };
+                                let reply = match started {
+                                    Ok(probe) => {
+                                        provider_probe = Some(probe);
+                                        provider_view_dirty = true;
+                                        provider_controls::connection_reply(
+                                            role,
+                                            provider::ConnectionPhase::Checking,
+                                            "checking".into(),
+                                            None,
+                                            false,
+                                        )
+                                    }
+                                    Err(error) => provider_controls::connection_reply(
+                                        role,
+                                        provider::ConnectionPhase::Finished,
+                                        format!("provider_{error}"),
+                                        None,
+                                        false,
+                                    ),
+                                };
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::DialogueStartRouted { .. } => {
+                                unreachable!("normalized after host admission")
+                            }
                             Request::DialogueStart {
                                 turn_id,
                                 context,
@@ -1306,7 +1928,15 @@ fn run() -> io::Result<()> {
                                                 && t.elapsed() < Duration::from_secs(60)
                                         })
                                     });
-                                let error = if p.context.as_ref() != Some(&context) {
+                                let role = provider.role(dialogue_role);
+                                let error = if let Err(error) = &role {
+                                    Some(format!("provider_{error}"))
+                                } else if provider_probe
+                                    .as_ref()
+                                    .is_some_and(|probe| probe.has_reservation())
+                                {
+                                    Some("provider_Busy".into())
+                                } else if p.context.as_ref() != Some(&context) {
                                     Some("stale_context".into())
                                 } else if !consent_ok {
                                     Some("selection_review_required".into())
@@ -1327,9 +1957,10 @@ fn run() -> io::Result<()> {
                                         reply: None,
                                     })?;
                                 } else {
+                                    let retrieval_now = Instant::now();
                                     let memory = memories.retrieve(
                                         &context,
-                                        &p.memory_scopes,
+                                        p.memory_sources(retrieval_now),
                                         unix_millis(),
                                     );
                                     match memory {
@@ -1343,17 +1974,36 @@ fn run() -> io::Result<()> {
                                             if approved_selection.is_some() {
                                                 p.selection = None;
                                             }
-                                            let turn = companion_openai::UserTurn {
+                                            let mut turn = companion_openai::UserTurn {
                                                 turn_id: turn_id.clone(),
                                                 context: context.clone(),
                                                 text,
                                                 approved_selection,
                                             };
+                                            let mut prepared = if p.conversation_context {
+                                                Some(p.conversations.prepare(
+                                                    &mut turn,
+                                                    &provider.ledger,
+                                                    Instant::now(),
+                                                )?)
+                                            } else {
+                                                None
+                                            };
+                                            if !memory.is_empty() {
+                                                if let Some(prepared) = prepared.as_mut() {
+                                                    prepared.withhold();
+                                                }
+                                            }
+                                            let mut empty_history = Vec::new();
                                             let publisher = Some(dialogue::Publisher {
                                                 source_id: e.source_id.clone(),
                                                 host_incarnation: h.incarnation,
                                             });
-                                            let started = if provider.decision_v2() {
+                                            let profile = role.expect("checked route");
+                                            let started = if profile.enabled
+                                                && profile.decision
+                                                    == companion_openai::DecisionVersion::V2
+                                            {
                                                 // Decision v2: a scoped snapshot of
                                                 // verified facts, consented memory and
                                                 // the reviewed selection; the envelope
@@ -1361,10 +2011,15 @@ fn run() -> io::Result<()> {
                                                 let items = memories
                                                     .retrieve_items(
                                                         &context,
-                                                        &p.memory_scopes,
+                                                        p.memory_sources(retrieval_now),
                                                         unix_millis(),
                                                     )
                                                     .unwrap_or_default();
+                                                if !items.is_empty() {
+                                                    if let Some(prepared) = prepared.as_mut() {
+                                                        prepared.withhold();
+                                                    }
+                                                }
                                                 let snapshot = world
                                                     .snapshot(Scope::of(&context))
                                                     .with_memories(&items)
@@ -1384,17 +2039,25 @@ fn run() -> io::Result<()> {
                                                             Lane::User,
                                                             &turn_id,
                                                             &context,
-                                                            provider.model(),
+                                                            &profile.model,
                                                             now,
-                                                            provider.turn_timeout_ms(),
+                                                            providers::Service::turn_timeout_ms(
+                                                                &profile,
+                                                            ),
                                                             &snapshot,
                                                         );
-                                                        let r = provider.start_decision(
-                                                            turn.clone(),
-                                                            &state.name,
-                                                            &snapshot,
-                                                            publisher.clone(),
-                                                        );
+                                                        let r = provider
+                                                            .start_decision_with_context(
+                                                                profile,
+                                                                turn.clone(),
+                                                                &state.name,
+                                                                &snapshot,
+                                                                publisher.clone(),
+                                                                prepared
+                                                                    .as_mut()
+                                                                    .map(|p| &mut p.history)
+                                                                    .unwrap_or(&mut empty_history),
+                                                            );
                                                         if r.is_err() {
                                                             cognition.forget(&turn_id);
                                                         }
@@ -1404,26 +2067,51 @@ fn run() -> io::Result<()> {
                                             } else {
                                                 let targets =
                                                     context.task_id.iter().cloned().collect();
-                                                provider.start_owned(
+                                                provider.start_owned_with_context(
+                                                    profile,
                                                     turn.clone(),
                                                     &state.name,
                                                     &memory,
                                                     targets,
                                                     publisher.clone(),
+                                                    prepared
+                                                        .as_mut()
+                                                        .map(|p| &mut p.history)
+                                                        .unwrap_or(&mut empty_history),
                                                 )
                                             };
                                             match started {
                                                 Ok(()) => {
+                                                    conversation_transfers.invalidate(id);
                                                     turn_owners.insert(
                                                         turn_id.clone(),
                                                         (id, context.clone()),
                                                     );
+                                                    if let Some(prepared) = prepared {
+                                                        if let Some(status) =
+                                                            p.conversations.status(
+                                                                &context,
+                                                                Some((&turn_id, &prepared.history)),
+                                                                Instant::now(),
+                                                            )
+                                                        {
+                                                            p.queue(&status)?;
+                                                        }
+                                                        p.conversations.started(prepared);
+                                                    }
                                                     p.queue(&Reply::Dialogue {
-                                                        turn_id,
-                                                        context,
+                                                        turn_id: turn_id.clone(),
+                                                        context: context.clone(),
                                                         status: "generating".into(),
                                                         reply: None,
                                                     })?;
+                                                    if p.dialogue_progress {
+                                                        p.queue(&Reply::DialogueProgress {
+                                                            turn_id,
+                                                            context,
+                                                            phase: companion_protocol::DialoguePhase::WaitingProvider,
+                                                        })?;
+                                                    }
                                                 }
                                                 Err(companion_openai::Error::Disabled) => {
                                                     let offline = provider
@@ -1544,7 +2232,15 @@ fn run() -> io::Result<()> {
                                         focus.clear(&h.id);
                                         p.context = None;
                                         p.selection = None;
-                                        p.memory_scopes.clear();
+                                        if p.clear_memory_grant() {
+                                            let turn =
+                                                active_dialogue_for(id, &provider, &turn_owners);
+                                            cancel_context_turn(
+                                                &mut provider,
+                                                &mut cognition,
+                                                turn,
+                                            );
+                                        }
                                         memories.invalidate(id);
                                         task_authority.invalidate(id);
                                         Some(state.cancel_recall(&h.id).withdraw(&h).map(
@@ -1595,7 +2291,7 @@ fn run() -> io::Result<()> {
                                             focus.clear(&h.id);
                                             p.context = None;
                                             p.selection = None;
-                                            p.memory_scopes.clear();
+                                            p.clear_memory_grant();
                                             memories.invalidate(id);
                                             task_authority.invalidate(id);
                                         }
@@ -1616,6 +2312,10 @@ fn run() -> io::Result<()> {
                                 p.geometry = false;
                                 p.focused = false;
                                 focus.clear(&h.id);
+                                if p.clear_memory_grant() {
+                                    let turn = active_dialogue_for(id, &provider, &turn_owners);
+                                    cancel_context_turn(&mut provider, &mut cognition, turn);
+                                }
                                 Some(state.withdraw(&h).map(|(n, mut effects)| {
                                     if n.possible_body.as_ref().is_none_or(|t| {
                                         t.host_id != h.id || t.incarnation != h.incarnation
@@ -1678,11 +2378,23 @@ fn run() -> io::Result<()> {
                                 )?;
                                 None
                             }
-                            Request::Prepared { epoch } => Some(if p.geometry {
-                                state.prepared(&h, epoch)
-                            } else {
-                                Err("safe_geometry_required".into())
-                            }),
+                            Request::X11LossClaim { window_xid } => {
+                                if p.native_x11_loss && p.native_xid.is_none_or(|first| first == window_xid) {
+                                    p.native_xid = Some(window_xid);
+                                } else {
+                                    p.queue(&Reply::OperationError { operation: "x11_loss".into(), reason: "native_x11_loss_claim_not_negotiated_or_changed".into() })?;
+                                }
+                                None
+                            }
+                            Request::Prepared { epoch } => {
+                                if !p.geometry {
+                                    Some(Err("safe_geometry_required".into()))
+                                } else if native_loss.defer_prepared(id, epoch, &state, Instant::now()) {
+                                    None
+                                } else {
+                                    Some(state.prepared(&h, epoch))
+                                }
+                            }
                             Request::Retired {
                                 token,
                                 presentation_serial,
@@ -1882,7 +2594,15 @@ fn run() -> io::Result<()> {
                                     .as_ref()
                                     .filter(|c| c.task_id.as_ref() == Some(&task_id))
                                     .and_then(|c| c.project_id.as_deref());
-                                if let Err(reason) = task_authority.bind(&h, &task_id, project) {
+                                if operations.get(&task_id).is_some() {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "task_observation".into(),
+                                        reason: "handoff_requires_bound_receipt".into(),
+                                    })?;
+                                    continue;
+                                } else if let Err(reason) =
+                                    task_authority.bind(&h, &task_id, project)
+                                {
                                     p.queue(&Reply::OperationError {
                                         operation: "task_observation".into(),
                                         reason,
@@ -1917,6 +2637,9 @@ fn run() -> io::Result<()> {
                                             observed_at_ms: unix_millis(),
                                         };
                                         let observed = world.observe(event.clone());
+                                        if p.proactivity_controls && observed == Observed::New {
+                                            proactivity_dirty = true;
+                                        }
                                         let fulfilled = if observed == Observed::New {
                                             goals.update(|b| b.observe(&event)).unwrap_or_default()
                                         } else {
@@ -1938,6 +2661,8 @@ fn run() -> io::Result<()> {
                                             observed == Observed::New
                                                 && fulfilled.is_empty()
                                                 && provider.proactivity() != Proactivity::Quiet
+                                                && !proactivity
+                                                    .suppresses(&task_id, proactivity_now(start))
                                         }) {
                                             if wakes.len() >= 8 {
                                                 wakes.pop_front();
@@ -2036,6 +2761,7 @@ fn run() -> io::Result<()> {
                                                     operation_log::Binding {
                                                         host_id: h.id.clone(),
                                                         project_id: context.project_id.clone(),
+                                                        origin_revision: Some(context.revision),
                                                         ..Default::default()
                                                     },
                                                 ) {
@@ -2250,9 +2976,14 @@ fn run() -> io::Result<()> {
                                     // Opening is informational once anything later happened.
                                     Ok(None)
                                 } else {
-                                    operations
-                                        .report(&operation_id, &h.id, to, receipt, created)
-                                        .map(Some)
+                                    operations.report(
+                                        &operation_id,
+                                        &h.id,
+                                        to,
+                                        receipt,
+                                        created,
+                                        None,
+                                    )
                                 };
                                 match result {
                                     Err(reason) => p.queue(&Reply::OperationError {
@@ -2277,7 +3008,7 @@ fn run() -> io::Result<()> {
                                                 host_id: h.id.clone(),
                                                 project_id: binding.project_id.clone(),
                                                 revision: binding.reports,
-                                                status: TaskStatus::Running,
+                                                status: TaskStatus::Unknown,
                                                 observed_at_ms: unix_millis(),
                                             });
                                         }
@@ -2296,26 +3027,7 @@ fn run() -> io::Result<()> {
                                 // The host's own lifecycle, mapped to a world fact and
                                 // the operation. "Completed" is verified success only
                                 // when the task's validation passed.
-                                let (fact, op) = match task_state {
-                                    AgentTaskState::Created
-                                    | AgentTaskState::Starting
-                                    | AgentTaskState::Working
-                                    | AgentTaskState::WaitingForApproval
-                                    | AgentTaskState::WaitingForHuman => {
-                                        (Some(TaskStatus::Running), Op::Running)
-                                    }
-                                    AgentTaskState::ReadyForReview => {
-                                        (Some(TaskStatus::NeedsReview), Op::Running)
-                                    }
-                                    AgentTaskState::Completed => {
-                                        (Some(TaskStatus::Succeeded), Op::Succeeded)
-                                    }
-                                    AgentTaskState::Failed => {
-                                        (Some(TaskStatus::Failed), Op::Failed)
-                                    }
-                                    AgentTaskState::Cancelled => (None, Op::Cancelled),
-                                    AgentTaskState::Archived => (None, Op::Running),
-                                };
+                                let (fact, op) = handoff_recovery::classify(task_state, validation);
                                 let receipt =
                                     matches!(op, Op::Succeeded | Op::Failed).then(|| Receipt {
                                         executor: h.id.clone(),
@@ -2327,15 +3039,14 @@ fn run() -> io::Result<()> {
                                 } else if task_state == AgentTaskState::Archived {
                                     Ok(None)
                                 } else {
-                                    operations
-                                        .report(
-                                            &operation_id,
-                                            &h.id,
-                                            op,
-                                            receipt,
-                                            Some(&agent_task_id),
-                                        )
-                                        .map(Some)
+                                    operations.report(
+                                        &operation_id,
+                                        &h.id,
+                                        op,
+                                        receipt,
+                                        Some(&agent_task_id),
+                                        Some((task_state, validation)),
+                                    )
                                 };
                                 match result {
                                     Err(reason) => p.queue(&Reply::OperationError {
@@ -2431,6 +3142,15 @@ fn run() -> io::Result<()> {
                             | Request::HostMetadata { .. } => {
                                 unreachable!()
                             }
+                            Request::X11LossObserver { .. }
+                            | Request::X11LossEnrollment { .. }
+                            | Request::X11LossConfirmation { .. } => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "x11_loss".into(),
+                                    reason: "desktop_observer_required".into(),
+                                })?;
+                                None
+                            }
                             Request::DesktopHello
                             | Request::EvaHello
                             | Request::Audio { .. }
@@ -2449,7 +3169,7 @@ fn run() -> io::Result<()> {
                                 Ok(c) => {
                                     let grants =
                                         c.1.iter().any(|e| matches!(e.reply, Reply::Grant { .. }));
-                                    commit(&store, &mut state, c, &mut peers)?;
+                                    commit(&store, &mut state, c, &mut peers, &mut native_loss)?;
                                     if grants {
                                         focus.granted(now);
                                         scheduler.transfer_started(now)
@@ -2570,14 +3290,18 @@ fn run() -> io::Result<()> {
                 voice_pending = Some(pending);
             }
         }
-        for id in dead {
+        for &id in &dead {
+            if let Some(probe) = &provider_probe {
+                probe.cancel(Some(id));
+            }
             if let Some(p) = peers.remove(&id) {
+                native_loss.disconnected(id);
                 proposals.retain(|_, pp| pp.peer != id);
                 memories.invalidate(id);
                 task_authority.invalidate(id);
                 if p.desktop.is_some() {
                     let change = state.desktop_status(state.locked, false);
-                    commit(&store, &mut state, change, &mut peers)?;
+                    commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                 }
                 if let Some(turn) = provider.active_turn().map(str::to_owned) {
                     if turn_owners
@@ -2591,10 +3315,88 @@ fn run() -> io::Result<()> {
                     trace_voice(debug_voice, provider.ledger.disconnect_voice(&source));
                 }
                 if let Some(h) = p.host {
+                    if !peers
+                        .values()
+                        .any(|peer| peer.host.as_ref().is_some_and(|host| host.id == h.id))
+                    {
+                        focus.clear(&h.id);
+                        for (operation_id, binding) in operations.host_disconnected(&h.id) {
+                            world.observe(TaskEvent {
+                                task_id: operation_id,
+                                host_id: h.id.clone(),
+                                project_id: binding.project_id,
+                                revision: binding.reports,
+                                status: TaskStatus::Unknown,
+                                observed_at_ms: unix_millis(),
+                            });
+                        }
+                    }
                     let s = state.disconnected(&h.id);
-                    store.commit(&s)?;
-                    state = s;
+                    commit(&store, &mut state, (s, vec![]), &mut peers, &mut native_loss)?;
                 }
+            }
+        }
+        if state.locked || (state.desktop_observed && !state.desktop_known) {
+            conversation_transfers.clear();
+        }
+        for (id, context, code) in incoming_transfers {
+            if !dead.contains(&id) {
+                import_conversation(
+                    &mut peers,
+                    &mut conversation_transfers,
+                    &task_authority,
+                    id,
+                    context,
+                    &code,
+                )?;
+            }
+        }
+        if let Some(worker) = &mut recovery_worker {
+            let active = |host_id: &str| {
+                peers
+                    .values()
+                    .any(|peer| peer.host.as_ref().is_some_and(|host| host.id == host_id))
+            };
+            if let Some((candidate, evidence)) = worker.poll() {
+                if !active(&candidate.binding.host_id) {
+                    if let Some((binding, status, operation_state)) =
+                        handoff_recovery::apply(&mut operations, &candidate, evidence)
+                    {
+                        let event = TaskEvent {
+                            task_id: candidate.operation_id.clone(),
+                            host_id: binding.host_id,
+                            project_id: binding.project_id,
+                            revision: binding.reports,
+                            status,
+                            observed_at_ms: unix_millis(),
+                        };
+                        if world.observe(event.clone()) == Observed::New {
+                            if let Ok(done) = goals.update(|book| book.observe(&event)) {
+                                goals_dirty |= !done.is_empty();
+                            }
+                        }
+                        if operation_state == companion_cognition::operation::State::Cancelled {
+                            if let Ok(true) = goals.update(|book| {
+                                let id = book
+                                    .active()
+                                    .find(|goal| goal.task_id == candidate.operation_id)
+                                    .map(|goal| goal.goal_id.clone());
+                                id.is_some_and(|id| book.cancel(&id))
+                            }) {
+                                goals_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            worker.refresh(|| operations.recovery_candidates(active));
+        }
+        for (peer_id, notice_id) in proactive_revoked.drain(..) {
+            if let Some(peer) = peers
+                .get_mut(&peer_id)
+                .filter(|peer| peer.proactivity_controls)
+            {
+                peer.queue(&Reply::CognitionNoticeRevoked { notice_id })?;
             }
         }
         let mut completions = Vec::new();
@@ -2604,6 +3406,33 @@ fn run() -> io::Result<()> {
             let now_ms = start.elapsed().as_millis() as u64;
             let desktop_usable =
                 !(state.locked || (state.desktop_observed && !state.desktop_known));
+            if !desktop_usable {
+                let turn = provider.active_turn().map(str::to_owned);
+                cancel_context_turn(&mut provider, &mut cognition, turn);
+                for (turn, _) in background_turns.drain() {
+                    cancel_context_turn(&mut provider, &mut cognition, Some(turn));
+                }
+            }
+            let now = Instant::now();
+            for (&id, p) in &mut peers {
+                if p.memory_grant_until
+                    .is_some_and(|until| !desktop_usable || until <= now)
+                {
+                    p.clear_memory_grant();
+                    let turn = active_dialogue_for(id, &provider, &turn_owners);
+                    cancel_context_turn(&mut provider, &mut cognition, turn);
+                }
+                let context = if desktop_usable {
+                    p.context.as_ref()
+                } else {
+                    None
+                };
+                cancel_context_turn(
+                    &mut provider,
+                    &mut cognition,
+                    p.conversations.invalidate_if(context, now),
+                );
+            }
             let body_host = state.possible_body.as_ref().map(|t| t.host_id.as_str());
             let mut check = |turn_id: &str, d: &companion_openai::DecisionProposal| {
                 let env = cognition.take(turn_id).ok_or(validate::Reject::Expired)?;
@@ -2636,36 +3465,59 @@ fn run() -> io::Result<()> {
                 completions.push(c);
             }
         }
+        if !completions.is_empty() {
+            provider_view_dirty = true;
+        }
         for completion in completions {
             // Between tool rounds: run the one local tool, record it, answer.
             if let Ok(providers::Outcome::ToolCall(call)) = &completion.result {
                 let origin = turn_owners
                     .get(&completion.turn_id)
                     .and_then(|(owner, original)| {
-                        peers
-                            .get(owner)
-                            .filter(|p| p.context.as_ref() == Some(original))
-                            .map(|p| p.memory_scopes.clone())
+                        peers.get_mut(owner).filter(|p| {
+                            !state.locked
+                                && (!state.desktop_observed || state.desktop_known)
+                                && p.context.as_ref() == Some(original)
+                        })
                     });
-                let (result, label) = match (origin, cognition.envelope_mut(&completion.turn_id)) {
-                    (Some(scopes), Some(env)) => run_tool(
-                        call,
-                        env,
-                        &scopes,
-                        &world,
-                        goals.book(),
-                        &memories,
-                        &mut operations,
-                    ),
-                    // The pane moved on or the turn is gone: nothing runs.
-                    _ => (ToolResult::refused("context_changed"), "refused".into()),
+                let (Some(origin), Some(env)) = (
+                    origin,
+                    cognition.envelope_mut(&completion.turn_id, start.elapsed().as_millis() as u64),
+                ) else {
+                    // Do not send another provider request carrying stale input.
+                    cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
+                    continue;
                 };
+                if call.name == tool::Tool::SearchMemory.name() {
+                    origin.conversations.withhold(&completion.turn_id);
+                }
+                if origin.dialogue_progress {
+                    if let Ok(parsed) = tool::parse_call(&call.name, &call.arguments) {
+                        origin.queue(&Reply::DialogueProgress {
+                            turn_id: completion.turn_id.clone(),
+                            context: completion.context.clone(),
+                            phase: companion_protocol::DialoguePhase::UsingTool {
+                                name: parsed.tool().name().into(),
+                            },
+                        })?;
+                    }
+                }
+                let (result, label) = run_tool(
+                    call,
+                    env,
+                    origin.memory_sources(Instant::now()),
+                    &world,
+                    goals.book(),
+                    &memories,
+                    &mut operations,
+                );
                 if let Err(error) =
                     provider.submit_tool_output(&completion.turn_id, &result.text(), label)
                 {
                     cognition.forget(&completion.turn_id);
                     if let Some((owner, original)) = turn_owners.get(&completion.turn_id) {
                         if let Some(p) = peers.get_mut(owner) {
+                            p.conversations.finished(&completion.turn_id);
                             p.queue(&Reply::Dialogue {
                                 turn_id: completion.turn_id.clone(),
                                 context: original.clone(),
@@ -2688,7 +3540,7 @@ fn run() -> io::Result<()> {
                 let Ok(providers::Outcome::Decision(c)) = completion.result else {
                     continue;
                 };
-                if !desktop_usable {
+                if !desktop_usable || proactivity.suppresses(&bg.task_id, proactivity_now(start)) {
                     continue;
                 }
                 if let Some(plan) = &c.behavior {
@@ -2726,6 +3578,7 @@ fn run() -> io::Result<()> {
                                 peer: bg.peer,
                                 cause: bg.cause.clone(),
                                 displayed: false,
+                                proactive_task: Some(bg.task_id),
                             },
                         );
                         p.queue(&Reply::CognitionNotice { notice })?;
@@ -2738,6 +3591,7 @@ fn run() -> io::Result<()> {
                     continue;
                 }
                 if let Some(p) = peers.get_mut(owner) {
+                    p.conversations.finished(&completion.turn_id);
                     let (status, reply) = if state.locked
                         || (state.desktop_observed && !state.desktop_known)
                     {
@@ -2815,6 +3669,16 @@ fn run() -> io::Result<()> {
             eprintln!("EVA dialogue history write failed; new provider turns are disabled");
         }
         let now = start.elapsed().as_millis() as u64;
+        if let Some(host) = native_loss.deferred_ready(&state, &peers, Instant::now()) {
+            if let Ok(change) = state.prepared(&host, state.epoch) {
+                let granted = change.1.iter().any(|effect| matches!(effect.reply, Reply::Grant { .. }));
+                commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
+                if granted {
+                    focus.granted(now);
+                    scheduler.transfer_started(now);
+                }
+            }
+        }
         if let Some(wanted) = state.pending_recall.clone() {
             if peers.values().any(|p| {
                 p.geometry
@@ -2824,7 +3688,7 @@ fn run() -> io::Result<()> {
                     && p.host.as_ref() == Some(&wanted)
             }) {
                 if let Ok(change) = state.drive_recall(&wanted) {
-                    commit(&store, &mut state, change, &mut peers)?;
+                    commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                 }
             }
         }
@@ -2844,7 +3708,7 @@ fn run() -> io::Result<()> {
                 {
                     if let Ok(c) = state.request(h) {
                         if !c.1.is_empty() {
-                            commit(&store, &mut state, c, &mut peers)?;
+                            commit(&store, &mut state, c, &mut peers, &mut native_loss)?;
                         }
                     }
                 }
@@ -2889,6 +3753,7 @@ fn run() -> io::Result<()> {
                                     peer: *peer_id,
                                     cause: format!("goal:{}", g.goal_id),
                                     displayed: false,
+                                    proactive_task: None,
                                 },
                             );
                             p.queue(&Reply::CognitionNotice { notice })?;
@@ -2930,6 +3795,7 @@ fn run() -> io::Result<()> {
                 let e = &w.event;
                 if now.saturating_sub(w.first_seen) > WAKE_PATIENCE_MS
                     || !world.is_current(&e.task_id, e.revision, e.status)
+                    || proactivity.suppresses(&e.task_id, proactivity_now(start))
                 {
                     continue;
                 }
@@ -2944,7 +3810,10 @@ fn run() -> io::Result<()> {
                     desktop_usable,
                     voice_active: state.voice_lease.is_some(),
                     inflight: provider.active_turn().is_some()
-                        || provider.background_turn().is_some(),
+                        || provider.background_turn().is_some()
+                        || provider_probe
+                            .as_ref()
+                            .is_some_and(|probe| probe.has_reservation()),
                     budget: provider.budget_state(),
                     last_input_ms: body.filter(|(_, p)| p.input || p.selecting).map(|_| now),
                     focus_mode: state.quiet,
@@ -2959,20 +3828,8 @@ fn run() -> io::Result<()> {
                         keep.push_back(w);
                     }
                     Wake::Cognize { .. } => {
-                        // The body host's own consented retrieval scopes only.
-                        let items = body
-                            .map(|(_, p)| p.memory_scopes.clone())
-                            .and_then(|scopes| {
-                                memories
-                                    .retrieve_items(&context, &scopes, unix_millis())
-                                    .ok()
-                            })
-                            .unwrap_or_default();
-                        let Ok(snapshot) =
-                            world.snapshot(Scope::of(&context)).with_memories(&items)
-                        else {
-                            continue;
-                        };
+                        // Conversation memory access does not apply to proactive prompts.
+                        let snapshot = world.snapshot(Scope::of(&context));
                         let event = companion_openai::EventTrigger {
                             trigger: trigger_name(w.trigger).into(),
                             task_ref: task_ref(&e.task_id),
@@ -2980,13 +3837,14 @@ fn run() -> io::Result<()> {
                         };
                         background_seq += 1;
                         let turn_id = format!("bg-{background_seq}");
+                        let profile = provider.background_profile();
                         cognition.begin(
                             Lane::Background,
                             &turn_id,
                             &context,
-                            provider.model(),
+                            &profile.model,
                             now,
-                            provider.timeout_ms(),
+                            profile.timeout_ms,
                             &snapshot,
                         );
                         match provider.start_background(
@@ -2997,6 +3855,7 @@ fn run() -> io::Result<()> {
                             &snapshot,
                         ) {
                             Ok(()) => {
+                                provider_view_dirty = true;
                                 limiter.dispatched(&w.cause, now);
                                 background_turns.insert(
                                     turn_id,
@@ -3004,6 +3863,7 @@ fn run() -> io::Result<()> {
                                         peer: body_peer,
                                         context,
                                         cause: w.cause.clone(),
+                                        task_id: e.task_id.clone(),
                                         task_ref: event.task_ref,
                                         evidence_id: event.evidence_id,
                                     },
@@ -3078,7 +3938,96 @@ fn run() -> io::Result<()> {
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if let Some((owner, reply)) = cloud.poll_probe(&mut provider, &mut provider_probe) {
+            provider_view_dirty = true;
+            if let Some(peer) = peers.get_mut(&owner).filter(|p| p.provider_controls) {
+                peer.queue(&reply)?;
+            }
+        }
+        if std::mem::take(&mut provider_view_dirty) {
+            let view = cloud.view(&provider);
+            for peer in peers
+                .values_mut()
+                .filter(|p| p.provider_controls && p.admission.admitted)
+            {
+                peer.queue(&view)?;
+            }
+        }
+        let policy_now = proactivity_now(start);
+        proactivity_dirty |= proactivity.expire(policy_now);
+        if std::mem::take(&mut proactivity_dirty) {
+            let usable = !(state.locked || (state.desktop_observed && !state.desktop_known));
+            for peer in peers
+                .values_mut()
+                .filter(|p| p.proactivity_controls && p.admission.admitted && !p.withdrawing)
+            {
+                let Some((context, host)) = peer.context.clone().zip(peer.host.as_ref()) else {
+                    continue;
+                };
+                let view = if usable {
+                    proactivity.view(
+                        proactivity_task(&context, host, &world, &task_authority),
+                        policy_now,
+                        ProactivityStatus::Ready,
+                    )
+                } else {
+                    proactivity_policy::Policy::default().view(
+                        None,
+                        policy_now,
+                        ProactivityStatus::DesktopUnusable,
+                    )
+                };
+                peer.queue(&Reply::ProactivityState { context, view })?;
+            }
+        }
+        let after_work = start.elapsed().as_millis() as u64;
+        let mut next = last_tick.saturating_add(100);
+        if let Some(deadline) = proactivity.deadline() {
+            next = next.min(after_work.saturating_add(deadline.saturating_sub(policy_now)));
+        }
+        if let Some(wake) = wakes.iter().map(|wake| wake.due).min() {
+            next = next.min(wake);
+        }
+        if provider.active_turn().is_some()
+            || provider.background_turn().is_some()
+            || voice_pending.is_some()
+            || provider_probe.is_some()
+        {
+            next = next.min(after_work.saturating_add(10));
+        }
+        ready_sockets.clear();
+        ready_sockets.push(libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for peer in peers.values() {
+            ready_sockets.push(libc::pollfd {
+                fd: peer.socket_fd,
+                events: if peer.io.pending() == 0 {
+                    libc::POLLIN
+                } else {
+                    libc::POLLIN | libc::POLLOUT
+                },
+                revents: 0,
+            });
+        }
+        // Readable sockets and queued replies wake immediately. The deadline
+        // keeps scheduler, expiry, and worker checks independent of I/O.
+        let timeout = next.saturating_sub(after_work).min(100) as libc::c_int;
+        let ready = unsafe {
+            libc::poll(
+                ready_sockets.as_mut_ptr(),
+                ready_sockets.len() as libc::nfds_t,
+                timeout,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -3495,6 +4444,7 @@ struct BackgroundTurn {
     peer: u64,
     context: ContextRef,
     cause: String,
+    task_id: String,
     task_ref: String,
     evidence_id: String,
 }
@@ -3502,6 +4452,25 @@ struct Delivered {
     peer: u64,
     cause: String,
     displayed: bool,
+    proactive_task: Option<String>,
+}
+
+fn proactivity_now(start: Instant) -> u64 {
+    companion_voice::boottime_ns()
+        .map(|ns| ns / 1_000_000)
+        .unwrap_or_else(|| start.elapsed().as_millis() as u64)
+}
+
+fn proactivity_task<'a>(
+    context: &'a ContextRef,
+    host: &Host,
+    world: &World,
+    authority: &task_authority::Authority,
+) -> Option<&'a str> {
+    let task = context.task_id.as_deref()?;
+    let project = authority.project_for(host, task).ok()?;
+    let event = world.latest(task)?;
+    (context.project_id == project && event.project_id == project).then_some(task)
 }
 fn trigger_name(t: Trigger) -> &'static str {
     match t {
@@ -3519,43 +4488,43 @@ fn unix_millis() -> u64 {
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
 }
-fn load_provider(dir: &std::path::Path) -> (providers::Service, Option<String>) {
+fn read_provider_config(dir: &std::path::Path) -> Result<companion_openai::Config, &'static str> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("provider.json"))
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "provider_absent"
+            } else {
+                "provider_config_read"
+            }
+        })?;
+    let m = file.metadata().map_err(|_| "provider_metadata")?;
+    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err("provider_config_not_private");
+    }
+    let mut bytes = vec![];
+    file.take(8193)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "provider_read")?;
+    if bytes.len() > 8192 {
+        return Err("provider_config_limit");
+    }
+    companion_protocol::strict_json::parse(&bytes).map_err(|_| "provider_duplicate_or_json")?;
+    serde_json::from_slice(&bytes).map_err(|_| "provider_schema")
+}
+
+fn load_provider(dir: &std::path::Path) -> (providers::Service, Option<String>) {
     let result = (|| -> Result<providers::Service, String> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("provider.json"))
-            .map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    "provider_absent"
-                } else {
-                    "provider_config_read"
-                }
-            })?;
-        let m = file.metadata().map_err(|_| "provider_metadata")?;
-        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-            return Err("provider_config_not_private".into());
-        }
-        let mut bytes = vec![];
-        file.take(8193)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "provider_read")?;
-        if bytes.len() > 8192 {
-            return Err("provider_config_limit".into());
-        }
-        companion_protocol::strict_json::parse(&bytes).map_err(|_| "provider_duplicate_or_json")?;
-        let config: companion_openai::Config =
-            serde_json::from_slice(&bytes).map_err(|_| "provider_schema")?;
+        let config = read_provider_config(dir)?;
         #[cfg(debug_assertions)]
         if env::var("EVA_COMPANION_FIXTURE_TRANSPORT").as_deref() == Ok("1") {
             eprintln!("EVA provider uses the SIMULATED fixture transport (debug build only)");
-            return providers::Service::with_transport(
-                config,
-                std::sync::Arc::new(providers::FixtureTransport::new(dir)),
-            )
-            .map_err(|_| "provider_invalid".into());
+            return providers::Service::with_fixture(config, dir)
+                .map_err(|_| "provider_invalid".into());
         }
         providers::Service::from_config(config).map_err(|_| "provider_invalid".into())
     })();

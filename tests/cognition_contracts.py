@@ -19,6 +19,8 @@ import history_contracts
 import ipc_contracts as legacy
 
 FULL = ["withdrawal_resume_v1", "dialogue_history_v1", "voice_text_v1", "cognition_notice_v1"]
+CONTINUOUS = FULL + ["cognition_proposal_v1", "conversation_context_v1"]
+TRANSFER = CONTINUOUS + ["conversation_transfer_v1"]
 
 OBSERVATIONS = []
 
@@ -155,6 +157,20 @@ class CognitionContracts(legacy.DaemonContracts):
         OBSERVATIONS.append(dict(test="grounded", status=reply["status"],
                                  pose="sit", spent_micro_usd=ledger["spent_micro_usd"]))
 
+    def test_locked_desktop_refuses_before_provider_dispatch(self):
+        self.provider([{"status": 200, "body": envelope(decision())}])
+        host = self.host("forge", CONTINUOUS)
+        context = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(dict(type="dialogue_start", turn_id="locked", context=context,
+                       text="Explain the fixture failure", approved_selection=None))
+        reply = host.until("dialogue", lambda r: r["turn_id"] == "locked")
+        self.assertEqual(reply["status"], "desktop_locked_or_unknown")
+        self.assertEqual(self.requests(), [])
+
     def test_forged_success_is_rejected_whole_and_body_keeps_local_fact(self):
         forged = decision(mode="reply", utterance="修好了！", gesture="celebrate_briefly",
                           evidence_refs=["evt:task:build:4:succeeded"], proposal=None)
@@ -189,6 +205,262 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(reply["context"], context)
         self.assertNotEqual(host.reply_pose(), "sit")
 
+    def dialogue_fixture(self, message, **options):
+        d = decision(mode="reply", utterance=message, gesture=None, attention_ref=None,
+                     evidence_refs=[], proposal=None, explanation="按这次对话。")
+        return {"status": 200, "body": envelope(d), **options}
+
+    def conversation_control(self, host, context, action):
+        host.send(dict(type="conversation_control", context=context, action=action))
+        return host.until("conversation_context", lambda r: r["turn_id"] is None)
+
+    def review_selection(self, host, context, text, conversation=False):
+        host.send(dict(type="context_access_requested", context=context, text=text,
+                       source_event_id="reported-selection",
+                       captured_at_ms=int(time.time() * 1000)))
+        evidence = host.until("context_access_review")["evidence"]
+        host.send(dict(type="conversation_selection_grant" if conversation else
+                       "context_access_granted", context=context,
+                       consent_id=evidence["consent_id"]))
+        host.until("ack")
+        if conversation:
+            state = host.until("conversation_context", lambda r: r["turn_id"] is None)
+            self.assertGreater(state["selection_expires_in_ms"], 0)
+        return evidence
+
+    def export_conversation(self, host, context):
+        host.send(dict(type="conversation_transfer_export", context=context))
+        reply = host.until("conversation_transfer")
+        self.assertEqual(reply["status"], "exported")
+        self.assertRegex(reply["code"], r"^[0-9a-f]{32}$")
+        return reply["code"]
+
+    def import_conversation(self, host, context, code, expected="imported"):
+        host.send(dict(type="conversation_transfer_import", context=context, code=code))
+        reply = host.until("conversation_transfer")
+        self.assertEqual(reply["status"], expected)
+        self.assertIsNone(reply["code"])
+        return reply
+
+    def test_recent_history_uses_roles_and_stays_in_its_project(self):
+        self.provider([self.dialogue_fixture(f"选项 {n}") for n in range(7)])
+        host = self.host("continuing", CONTINUOUS)
+        alpha = host.context(project="alpha")
+        initial = self.conversation_control(host, alpha, "inspect")
+        for n in range(3):
+            reply = self.ask(host, alpha, f"alpha-{n}", f"第 {n} 个问题")
+            self.assertEqual(reply["status"], "generated")
+            used = host.until("conversation_context", lambda r: r["turn_id"] == f"alpha-{n}")
+            self.assertEqual(used["conversation_id"], initial["conversation_id"])
+            self.assertEqual(used["used_turn_ids"], [f"alpha-{i}" for i in range(n)])
+        latest = self.requests()[2]["input"]
+        self.assertEqual([m["role"] for m in latest], [
+            "developer", "user", "assistant", "user", "assistant", "user", "user"])
+        self.assertEqual(latest[3]["content"], "第 1 个问题")
+        self.assertIn("选项 1", latest[4]["content"])
+
+        beta = host.context(project="beta", revision=2)
+        self.assertEqual(self.ask(host, beta, "beta-0")["status"], "generated")
+        beta_state = host.until("conversation_context", lambda r: r["turn_id"] == "beta-0")
+        self.assertNotEqual(beta_state["conversation_id"], initial["conversation_id"])
+        self.assertEqual(beta_state["used_turn_ids"], [])
+        self.assertNotIn("第 1 个问题", json.dumps(self.requests()[3], ensure_ascii=False))
+
+        alpha = host.context(project="alpha", revision=3)
+        self.assertTrue(self.conversation_control(host, alpha, "pause")["paused"])
+        self.assertEqual(self.ask(host, alpha, "paused", "暂停期间的问题")["status"], "generated")
+        self.assertEqual(len(self.requests()[4]["input"]), 3)
+        state = self.conversation_control(host, alpha, "resume")
+        self.assertFalse(state["paused"])
+        self.assertEqual(state["conversation_id"], initial["conversation_id"])
+        self.assertEqual(self.ask(host, alpha, "resumed")["status"], "generated")
+        resumed = self.requests()[5]["input"]
+        self.assertIn("第 2 个问题", json.dumps(resumed, ensure_ascii=False))
+        self.assertNotIn("暂停期间的问题", json.dumps(resumed, ensure_ascii=False))
+        cleared = self.conversation_control(host, alpha, "clear")
+        self.assertNotEqual(cleared["conversation_id"], initial["conversation_id"])
+        self.assertEqual(self.ask(host, alpha, "cleared")["status"], "generated")
+        self.assertEqual(len(self.requests()[6]["input"]), 3)
+
+    def test_selection_dependency_revoke_cancels_late_reply_and_history_replay(self):
+        self.provider([
+            self.dialogue_fixture("one-shot-derived"),
+            self.dialogue_fixture("ordinary-reply"),
+            self.dialogue_fixture("grant-derived"),
+            self.dialogue_fixture("late-secret-reply", delay_ms=1500),
+            self.dialogue_fixture("clean-after-revocation"),
+        ])
+        host = self.host("selected", CONTINUOUS)
+        context = host.context(project="alpha")
+        evidence = self.review_selection(host, context, "one-shot-log")
+        host.send(dict(type="dialogue_start", turn_id="single", context=context,
+                       text="one-shot-question", approved_selection=evidence))
+        self.assertEqual(host.until("dialogue")["status"], "generating")
+        self.assertEqual(host.until("dialogue")["status"], "generated")
+        self.assertEqual(self.ask(host, context, "ordinary")["status"], "generated")
+        plain = json.dumps(self.requests()[1])
+        for secret in ("one-shot-log", "one-shot-derived", "one-shot-question"):
+            self.assertNotIn(secret, plain)
+
+        self.review_selection(host, context, "grant-log", conversation=True)
+        self.assertEqual(self.ask(host, context, "granted")["status"], "generated")
+        host.send(dict(type="dialogue_start", turn_id="late", context=context,
+                       text="grant-follow-up", approved_selection=None))
+        self.assertEqual(host.until("dialogue")["status"], "generating")
+        deadline = time.monotonic() + 2
+        while len(self.requests()) < 4 and time.monotonic() < deadline:
+            time.sleep(.01)
+        carried = json.dumps(self.requests()[3])
+        self.assertIn("grant-log", carried)
+        self.assertIn("grant-derived", carried)
+        self.assertIsNone(
+            self.conversation_control(host, context, "revoke_selection")["selection_expires_in_ms"])
+        cancelled = host.until("dialogue", lambda r: r["turn_id"] == "late")
+        self.assertEqual(cancelled["status"], "provider_Cancelled")
+        self.assertIsNone(cancelled["reply"])
+        self.assertEqual(self.ask(host, context, "after")["status"], "generated")
+        clean = json.dumps(self.requests()[4])
+        self.assertIn("ordinary-reply", clean)
+        for secret in ("grant-log", "grant-derived", "grant-follow-up", "late-secret-reply"):
+            self.assertNotIn(secret, clean)
+
+    def test_explicit_cross_host_move_transfers_only_the_clean_conversation(self):
+        self.provider([self.dialogue_fixture(text) for text in [
+            "ordinary-answer", "one-use-derived", "grant-derived", "continued-answer", "source-separate",
+        ]])
+        origin = self.host("origin", TRANSFER)
+        target = self.host("target", TRANSFER)
+        oc = origin.context(project="project-alpha")
+        tc = target.context(project="same-directory-different-project")
+        self.assertEqual(self.ask(origin, oc, "clean", "ordinary-question")["status"], "generated")
+        original = origin.until("conversation_context", lambda r: r["turn_id"] == "clean")
+
+        one_use = self.review_selection(origin, oc, "one-use-selection")
+        origin.send(dict(type="dialogue_start", turn_id="one", context=oc,
+                         text="one-use-question", approved_selection=one_use))
+        self.assertEqual(origin.until("dialogue")["status"], "generating")
+        self.assertEqual(origin.until("dialogue")["status"], "generated")
+        self.review_selection(origin, oc, "grant-selection", conversation=True)
+        self.assertEqual(self.ask(origin, oc, "grant", "grant-question")["status"], "generated")
+
+        # Explicit export leaves current selection authorized locally. A move
+        # can never carry that grant or either derived exchange.
+        code = self.export_conversation(origin, oc)
+        self.import_conversation(target, tc, code, "transfer_unavailable")
+        tc = target.context(project="project-alpha", revision=2)
+        self.import_conversation(target, tc, "0" * 32, "transfer_unavailable")
+        self.import_conversation(target, tc, code)
+        self.assertEqual(origin.until("conversation_transfer")["status"], "moved")
+        attached = target.until("conversation_context", lambda r: r["turn_id"] is None)
+        self.assertEqual(attached["conversation_id"], original["conversation_id"])
+        self.assertIsNone(attached["selection_expires_in_ms"])
+        self.import_conversation(target, tc, code, "transfer_unavailable")
+
+        self.assertEqual(self.ask(target, tc, "continued")["status"], "generated")
+        continued = target.until("conversation_context", lambda r: r["turn_id"] == "continued")
+        self.assertEqual(continued["used_turn_ids"], ["clean"])
+        forwarded = json.dumps(self.requests()[3])
+        self.assertIn("ordinary-answer", forwarded)
+        for forbidden in ("one-use-selection", "one-use-derived", "one-use-question",
+                          "grant-selection", "grant-derived", "grant-question", code):
+            self.assertNotIn(forbidden, forwarded)
+        self.assertEqual(self.ask(origin, oc, "after-move")["status"], "generated")
+        fresh = origin.until("conversation_context", lambda r: r["turn_id"] == "after-move")
+        self.assertNotEqual(fresh["conversation_id"], original["conversation_id"])
+        self.assertEqual(fresh["used_turn_ids"], [])
+
+    def test_revocation_scope_change_and_lock_invalidate_unredeemed_codes(self):
+        self.provider([self.dialogue_fixture("transfer-answer")])
+        source = self.host("source", TRANSFER)
+        target = self.host("target", TRANSFER)
+        oc = source.context(project="alpha")
+        tc = target.context(project="alpha")
+        self.assertEqual(self.ask(source, oc, "plain")["status"], "generated")
+        code = self.export_conversation(source, oc)
+        source.send(dict(type="conversation_transfer_revoke", context=oc))
+        self.assertEqual(source.until("conversation_transfer")["status"], "revoked")
+        self.import_conversation(target, tc, code, "transfer_unavailable")
+
+        stale = self.export_conversation(source, oc)
+        unrelated = source.context(project="beta", revision=2)
+        # A same-connection barrier applies the context change before import.
+        self.conversation_control(source, unrelated, "inspect")
+        self.import_conversation(target, tc, stale, "transfer_unavailable")
+
+        oc = source.context(project="alpha", revision=3)
+        locked = self.export_conversation(source, oc)
+        desktop = history_contracts.DesktopPeer(self.path, "transfer-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        target.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        deadline = time.monotonic() + 3
+        while True:
+            state = json.loads((self.profile / "residence.json").read_text())
+            if not state["locked"] and state["desktop_known"]:
+                break
+            if time.monotonic() >= deadline:
+                self.fail("desktop unlock did not reach the coordinator")
+            time.sleep(.01)
+        self.import_conversation(target, tc, locked, "transfer_unavailable")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_unscoped_code_reconnects_only_the_same_authenticated_host_and_pane(self):
+        self.provider([self.dialogue_fixture("reconnect-only"), self.dialogue_fixture("continued")])
+        before = self.host("stable-host", TRANSFER)
+        origin = before.context(pane="stable-pane")
+        self.assertEqual(self.ask(before, origin, "before-reconnect")["status"], "generated")
+        initial = before.until("conversation_context", lambda r: r["turn_id"] == "before-reconnect")
+        code = self.export_conversation(before, origin)
+        before.close()
+        other = self.host("other-host", TRANSFER)
+        elsewhere = other.context(pane="stable-pane")
+        self.import_conversation(other, elsewhere, code, "transfer_unavailable")
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                after = self.host("stable-host", TRANSFER)
+                break
+            except legacy.PeerRejected as error:
+                if str(error) != "host_already_connected" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+        wrong_pane = after.context(pane="different-pane")
+        self.import_conversation(after, wrong_pane, code, "transfer_unavailable")
+        restored_pane = after.context(pane="stable-pane", revision=2)
+        self.import_conversation(after, restored_pane, code)
+        attached = after.until("conversation_context", lambda r: r["turn_id"] is None)
+        self.assertEqual(attached["conversation_id"], initial["conversation_id"])
+        self.assertEqual(self.ask(after, restored_pane, "after-reconnect")["status"], "generated")
+        self.assertIn("reconnect-only", json.dumps(self.requests()[1]))
+
+    def test_task_scope_move_needs_registry_grant_and_does_not_replace_history(self):
+        self.provider([self.dialogue_fixture(question) for question in [
+            "source-task-answer", "destination-own-answer", "task-continuation",
+        ]])
+        source = self.host("task-origin", TRANSFER)
+        target = self.host("task-target", TRANSFER)
+        oc = source.context(task="stable-task", project="alpha")
+        self.assertEqual(self.ask(source, oc, "task-origin-turn")["status"], "generated")
+        tc = target.context(task="stable-task", project="alpha")
+        self.assertEqual(target.until("operation_error")["reason"],
+                         "task_scope_owned_by_other_host_review_required")
+        code = self.export_conversation(source, oc)
+        self.import_conversation(target, tc, code, "transfer_unavailable")
+        source.send(dict(type="task_share_propose", task_id="stable-task", target_host_id="task-target"))
+        review = source.until("task_share_review")
+        source.send(dict(type="task_share_approve", review_id=review["review_id"], digest=review["digest"]))
+        self.assertEqual(source.until("operation_result")["status"], "committed")
+        tc = target.context(task="stable-task", project="alpha")
+        self.assertEqual(self.ask(target, tc, "target-before")["status"], "generated")
+        self.import_conversation(target, tc, code, "transfer_destination_has_history")
+        self.conversation_control(target, tc, "new")
+        self.import_conversation(target, tc, code)
+        self.assertEqual(self.ask(target, tc, "target-after")["status"], "generated")
+        forwarded = json.dumps(self.requests()[2])
+        self.assertIn("source-task-answer", forwarded)
+        self.assertNotIn("destination-own-answer", forwarded)
+
     def test_cancel_and_provider_faults_apply_nothing(self):
         self.provider([
             {"status": 200, "body": envelope(decision()), "delay_ms": 3000},
@@ -200,6 +472,14 @@ class CognitionContracts(legacy.DaemonContracts):
         host.send(dict(type="dialogue_start", turn_id="t1", context=context,
                        text="哪里出错了？", approved_selection=None))
         self.assertEqual(host.until("dialogue")["status"], "generating")
+        # Generating is published before transport dispatch. Wait for the fixture
+        # to record the request so this exercises cancellation after dispatch.
+        request_log = self.profile / "provider-fixture-requests.jsonl"
+        deadline = time.monotonic() + 2
+        while not request_log.exists() or not request_log.read_bytes().endswith(b"\n"):
+            if time.monotonic() >= deadline:
+                self.fail("the cancellable request never reached the fixture")
+            time.sleep(.01)
         host.send(dict(type="dialogue_cancel", turn_id="t1"))
         self.assertEqual(host.until("dialogue", lambda r: r["turn_id"] == "t1",
                                     timeout=8)["status"], "provider_Cancelled")
