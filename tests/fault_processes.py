@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Real local IPC/process faults; mock hosts do NOT establish native pixel removal."""
 import os, sys, json, socket, struct, subprocess, tempfile, time, signal, multiprocessing
+# This Linux fault harness relies on an inherited process image. Python 3.14's
+# forkserver default would re-import its executable test body in the child.
+MP=multiprocessing.get_context('fork')
 BIN=sys.argv[1] if len(sys.argv)>1 else 'target/debug/jcompaniond'
 os.environ['XDG_SESSION_ID']='eva-fault-test'
 os.environ.pop('SSH_CONNECTION',None)
@@ -55,7 +58,7 @@ def launch(profile,path):
  raise AssertionError('daemon startup')
 with tempfile.TemporaryDirectory() as d:
  profile=d+'/profile';path=d+'/eva.sock';os.chmod(d,0o700)
- daemon=launch(profile,path);parent,pipe=multiprocessing.Pipe();old=multiprocessing.Process(target=child,args=(path,pipe));old.start();token=parent.recv()
+ daemon=launch(profile,path);parent,pipe=MP.Pipe();old=MP.Process(target=child,args=(path,pipe));old.start();token=parent.recv()
  try:
   # Exclusive profile lock must reject another daemon, never unlink socket.
   duplicate=subprocess.run([BIN,profile],env={**os.environ,'EVA_COMPANION_SOCKET':path},capture_output=True);assert duplicate.returncode!=0
