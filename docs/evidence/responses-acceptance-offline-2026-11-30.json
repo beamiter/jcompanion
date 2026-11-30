@@ -11,7 +11,7 @@
       "command": "python3 -m unittest discover -s tests -p test_responses_acceptance.py -v",
       "failed": 0,
       "name": "runner_contracts",
-      "passed": 29,
+      "passed": 35,
       "provider": "stubbed_no_network"
     },
     {
@@ -34,8 +34,11 @@
     },
     {
       "approval_consumed": false,
+      "initial_request_fixtures_unchanged": true,
       "live_requests": 0,
       "name": "release_prepare_verify",
+      "proxy_policy": "managed-loopback",
+      "separate_exec_calls": true,
       "status": "passed"
     },
     {
@@ -46,7 +49,7 @@
     }
   ],
   "environment_blocked": {
-    "daemon_socket_ipc": "Not re-run locally because Unix socket binding is denied; unchanged IPC suites remain in CI.",
+    "daemon_socket_ipc": "Not re-run locally because Unix socket binding is denied; all existing IPC suites passed in the linked preceding CI run.",
     "full_workspace_attempt": "Three pre-existing companion-voice tests failed at UnixListener::bind with EPERM in this execution environment. Remaining tests passed with exactly these three excluded; this is not a full local-workspace pass.",
     "tests": [
       "tests::clock_only_acceptance_cannot_enable_dialogue_records",
@@ -54,7 +57,7 @@
       "tests::text_pushes_need_a_version_three_acceptance"
     ]
   },
-  "incidental_verified_fix": "One existing companion-core test assertion used an unnecessary clone rejected by current stable Clippy; changed only that assertion to slice::from_ref.",
+  "incidental_verified_fix": "One existing companion-core test assertion changed to slice::from_ref for current stable Clippy. Existing Linux process-fault tests now explicitly use multiprocessing fork so Python 3.14 forkserver does not re-import the top-level fault driver. Neither changes daemon runtime behavior.",
   "limits": {
     "bounded_maximum_reservation_micro_usd": 28818,
     "budget_micro_usd": 30000,
@@ -75,12 +78,12 @@
       "sha256": "42f648c893109864d8e9790a39479b816695309cf7ca2c53d207299baf3c2f23"
     },
     "responses-prepare.json": {
-      "bytes": 269,
-      "sha256": "9f5bf4860b604431a3e7f29cd27ad6912b94732694f4877fd123c931ace71853"
+      "bytes": 305,
+      "sha256": "716e65ee7cbef62e243878d344d6bb1acae41bc32a4610c7c6313357f99f1104"
     },
     "responses-python-tests.log": {
-      "bytes": 4746,
-      "sha256": "059ecd36809fa2cd77db415eaa39739fff4141cc81a3666a85dd12c09dca72e9"
+      "bytes": 5822,
+      "sha256": "7386e15e01ee959267334bc5b0f933e44b6cad1708b9bd4a992f6cd95e8deb59"
     },
     "responses-release-build.log": {
       "bytes": 2228,
@@ -92,12 +95,17 @@
     },
     "responses-verify.json": {
       "bytes": 166,
-      "sha256": "6208c2adfd145f1223d0266887b80f1e6f26c224380ed4f8412c2fb5c248d7a6"
+      "sha256": "af58afde026d5157652c13a038629d71676048b94d10142533d40457d8d30e46"
     },
     "responses-workspace-tests.log": {
       "bytes": 2832,
       "sha256": "fddc97869a87739b77b6b03ad959065b922bde7a4860e1684169ced959ed72d1"
     }
+  },
+  "network_policy_observation": {
+    "changed_fields": "Only HTTP/HTTPS/ALL proxy port digits; scheme/host, variable presence, NO_PROXY and CA settings/content remained unchanged.",
+    "default_exact_plan": "Rejected on later exec because managed runtime reassigned literal-loopback proxy ports. No approval consumed and no API request dispatched.",
+    "selected_policy": "Explicit managed-loopback: permits only those between-run port changes. Runtime still binds complete proxy values and TLS trust before credential access and before each paid fixture."
   },
   "not_covered": [
     "real OpenAI API/account model permission",
@@ -108,13 +116,26 @@
     "native UI",
     "physical audio"
   ],
-  "private_manifest_sha256": "4f61646437c2a6cca74e98ab0140d682de593eb15631c8c7673e5112bdaf5145",
+  "preceding_full_ci": {
+    "all_ipc_contract_groups_passed": true,
+    "commit": "5832762b3f883491aea7df1635a82e1a3d6475f9",
+    "conclusion": "success",
+    "run_id": 46451485103,
+    "runner_passed": 29,
+    "rust_workspace_filtered": 0,
+    "rust_workspace_passed": 323,
+    "scope_note": "This run verifies the unchanged Rust daemon and the runner before the later managed-loopback option; the current runner has 35 local offline tests. Final commit CI is independently linked by its GitHub commit status.",
+    "strict_clippy": "passed",
+    "url": "https://github.com/beamiter/jcompanion/actions/runs/46451485103"
+  },
+  "private_manifest_sha256": "3bc6e54b3958624218089cfa9594956091605240118593aee8478d566190443a",
+  "proxy_policy": "managed-loopback",
   "review_file": "responses-acceptance-review-2026-11-30.json",
-  "runner_sha256": "b5036ac696f6c3109a2eb1333988d02daae296918da55676e7fe8a35113a7d6c",
+  "runner_sha256": "64339066f8d9e8cc19635674b6a05e14db25ff252a89a953f895d516bbaa5530",
   "schema": "eva-responses-offline-evidence/v1",
   "scope": "local_offline_and_simulated_only",
   "source_base_commit": "cc5ab9ae889c0927b6382e6166d3f84453b730a9",
-  "source_note": "New files and changes are in the commit containing this report. Source hashes and frozen binary identify the tested candidate independently of commit time.",
+  "source_note": "Initial implementation is commit 80845287edc50fe213e5add1415ef8e328a12f20; the process-test compatibility fix is 5832762b3f883491aea7df1635a82e1a3d6475f9. This report also records the later managed-loopback runner revision by source hash. The frozen release daemon and fixed API requests are unchanged.",
   "source_sha256": {
     "Cargo.lock": "7654d8b1d37d5effeee32e8b3b16fecc54cd9f043ae90713e28855726517809d",
     "Cargo.toml": "360c3c75c4a359f175ebeb8b5795d0c3561bee1df6ce2d1020ef7b04e87374f1",
@@ -123,7 +144,8 @@
     "daemon/src/credentials.rs": "55412a059eed9e9fda9cb97bdc88d1707ab80a8a480f8eb887ef82e7c5330856",
     "daemon/src/provider_acceptance.rs": "be81797cb9721d5c9e9823996277be13829a06b2509c6fbdf8560b0e9812b7a7",
     "daemon/src/provider_check.rs": "72bc3bf7f9b84bcff0108405d5ee5281cf6477e37662d08e1c7ab09f3c273794",
-    "scripts/eva-responses-acceptance.py": "b5036ac696f6c3109a2eb1333988d02daae296918da55676e7fe8a35113a7d6c",
-    "tests/test_responses_acceptance.py": "e564a07444f391a8e1c42899e191be719196aafcb3facf989932e7c330830a2c"
+    "scripts/eva-responses-acceptance.py": "64339066f8d9e8cc19635674b6a05e14db25ff252a89a953f895d516bbaa5530",
+    "tests/fault_processes.py": "9938a3060712c6991cac3e6dbd1864fff5d7512ff9118147d1d44331ed05d65b",
+    "tests/test_responses_acceptance.py": "17d97f8fcb0798f117641c7e90a90e6c4e3205389949a91274f68bf88edb99cd"
   }
 }

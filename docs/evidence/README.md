@@ -7,7 +7,7 @@
 旧二进制的真实 API 结果见 [2026-11-30 历史记录](eva-plan-2026-11-30.md)，
 不作为新计划已经获得批准或已经执行的证明。
 
-- [新工具离线验证结果](responses-acceptance-offline-2026-11-30.json)：171 项相关 Rust 测试、29 项 runner 测试、320 项环境可执行的工作区测试、严格 Clippy、release 构建及无凭据计划复核通过；3 项既有语音 Unix socket 测试受本地 EPERM 限制，未记作通过。
+- [新工具离线验证结果](responses-acceptance-offline-2026-11-30.json)：171 项相关 Rust 测试、35 项 runner 测试、320 项环境可执行的工作区测试、严格 Clippy、release 构建及无凭据计划复核通过；3 项既有语音 Unix socket 测试受本地 EPERM 限制。随后 [CI 完整工作区及 IPC 验收](https://github.com/beamiter/jcompanion/actions/runs/46451485103)通过全部 323 项 Rust 测试和各 IPC 合同；本机临时代理端口策略另有跨命令离线复核。
 - [待批准的完整请求数据](responses-acceptance-review-2026-11-30.json)：公开的审阅副本，包括三个首请求、固定工具参数/返回值、动态续接边界和 USD 0.03 累计本地预留上限。它不能直接执行，也不代表已批准；本轮真实 API 请求为零。
 
 最近一次默认启动检查点：

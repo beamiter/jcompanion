@@ -76,14 +76,14 @@ class AcceptanceTests(unittest.TestCase):
         self.binary.write_bytes(b"synthetic-binary-never-executed")
         self.plan_dir = self.root / "plan"
 
-    def plan_invoke(self, binary, profile, config, fixture, live=False, credential_fd=None):
+    def plan_invoke(self, binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
         self.assertFalse(live)
         self.assertIsNone(credential_fd)
         return [fixture_plan(fixture, round(config["daily_budget_usd"] * 1_000_000))], None, 0
 
-    def prepare(self, budget=runner.DEFAULT_BUDGET):
+    def prepare(self, budget=runner.DEFAULT_BUDGET, proxy_policy="exact"):
         with mock.patch.object(runner, "invoke", side_effect=self.plan_invoke):
-            result = runner.prepare(self.binary, self.plan_dir, budget)
+            result = runner.prepare(self.binary, self.plan_dir, budget, proxy_policy=proxy_policy)
         self.assertEqual(result["live_requests"], 0)
         return result["manifest_sha256"]
 
@@ -182,7 +182,7 @@ class AcceptanceTests(unittest.TestCase):
         approved = self.prepare(budget=30_000)
         fake_key = b"synthetic-credential-never-real"
         calls = []
-        def invoke(binary, profile, config, fixture, live=False, credential_fd=None):
+        def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
             if not live:
                 return self.plan_invoke(binary, profile, config, fixture)
             self.assertEqual(os.pread(credential_fd, 4096, 0), fake_key)
@@ -214,7 +214,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_transport_interruption_preserves_entire_unobserved_allowance_and_stops(self):
         approved = self.prepare()
         calls = []
-        def invoke(binary, profile, config, fixture, live=False, credential_fd=None):
+        def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
             if not live:
                 return self.plan_invoke(binary, profile, config, fixture)
             calls.append(fixture)
@@ -230,7 +230,7 @@ class AcceptanceTests(unittest.TestCase):
 
     def test_failed_receipt_preserves_reported_overrun_cost_and_unknown_request_count(self):
         approved = self.prepare()
-        def invoke(binary, profile, config, fixture, live=False, credential_fd=None):
+        def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
             if not live:
                 return self.plan_invoke(binary, profile, config, fixture)
             event = receipt(fixture_plan(fixture))
@@ -280,7 +280,7 @@ class AcceptanceTests(unittest.TestCase):
     def test_transport_policy_is_rechecked_after_hidden_key_entry(self):
         approved = self.prepare()
         calls = []
-        def invoke(binary, profile, config, fixture, live=False, credential_fd=None):
+        def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
             calls.append(live)
             return self.plan_invoke(binary, profile, config, fixture, live, credential_fd)
         def key(_):
@@ -294,6 +294,101 @@ class AcceptanceTests(unittest.TestCase):
         self.assertFalse(result["requests_dispatched_unknown"])
         report = json.loads((self.plan_dir / "run-report.json").read_text())
         self.assertEqual(report["stopped"], "network_policy_changed")
+
+    def test_default_exact_policy_rejects_proxy_port_change(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:12345"}, clear=True):
+            approved = self.prepare()
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:23456"
+            with self.assertRaisesRegex(runner.Rejected, "network_policy_changed"):
+                runner.load_manifest(self.plan_dir, approved)
+
+    def test_managed_loopback_allows_only_ports_across_prepare_and_verify(self):
+        policy = {"HTTPS_PROXY": "http://127.0.0.1:12345", "ALL_PROXY": "socks5h://[::1]:23456",
+                  "NO_PROXY": "localhost"}
+        with mock.patch.dict(os.environ, policy, clear=True):
+            before = runner.network_policy_snapshot("managed-loopback")
+            approved = self.prepare(proxy_policy="managed-loopback")
+            os.environ.update(HTTPS_PROXY="http://127.0.0.1:34567", ALL_PROXY="socks5h://[::1]:45678")
+            after = runner.network_policy_snapshot("managed-loopback")
+            actual_environment = dict(os.environ)
+            self.assertEqual(before["approved_sha256"], after["approved_sha256"])
+            self.assertNotEqual(before["exact_sha256"], after["exact_sha256"])
+            with mock.patch.object(runner, "invoke", side_effect=self.plan_invoke):
+                result = runner.verify(self.plan_dir)
+            self.assertEqual(result["status"], "verified_offline")
+            self.assertEqual(result["manifest_sha256"], approved)
+            self.assertEqual(dict(os.environ), actual_environment)
+
+    def test_managed_loopback_rejects_host_scheme_auth_presence_no_proxy_and_ca_changes(self):
+        certificate = self.root / "synthetic-ca"
+        certificate.write_bytes(b"synthetic CA contents, never used for network")
+        policy = {"HTTPS_PROXY": "http://127.0.0.1:12345", "NO_PROXY": "localhost",
+                  "SSL_CERT_FILE": str(certificate)}
+        with mock.patch.dict(os.environ, policy, clear=True):
+            approved = self.prepare(proxy_policy="managed-loopback")
+            changes = ({"HTTPS_PROXY": "http://127.0.0.2:12345"},
+                       {"HTTPS_PROXY": "https://127.0.0.1:12345"},
+                       {"HTTPS_PROXY": "http://user:synthetic-secret@127.0.0.1:12345"},
+                       {"HTTP_PROXY": "http://127.0.0.1:12345"},
+                       {"NO_PROXY": "api.openai.com"},
+                       {"CURL_CA_BUNDLE": str(certificate)})
+            for change in changes:
+                with self.subTest(change=list(change)), mock.patch.dict(os.environ, change):
+                    with self.assertRaises(runner.Rejected):
+                        runner.load_manifest(self.plan_dir, approved)
+            with mock.patch.dict(os.environ, policy, clear=True):
+                del os.environ["HTTPS_PROXY"]
+                with self.assertRaisesRegex(runner.Rejected, "network_policy_changed"):
+                    runner.load_manifest(self.plan_dir, approved)
+            certificate.write_bytes(b"changed CA contents")
+            with self.assertRaisesRegex(runner.Rejected, "network_policy_changed"):
+                runner.load_manifest(self.plan_dir, approved)
+        manifest_bytes = (self.plan_dir / "manifest.json").read_bytes()
+        self.assertNotIn(b"synthetic-secret", manifest_bytes)
+        self.assertNotIn(str(certificate).encode(), manifest_bytes)
+
+    def test_managed_loopback_rejects_nonliteral_or_nonminimal_urls(self):
+        invalid = ("http://localhost:12345", "http://192.0.2.1:12345", "http://127.0.0.1",
+                   "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:12345/",
+                   "http://127.0.0.1:12345?", "http://127.0.0.1:12345#", "http://127.0.0.1:12345\n",
+                   "http://[::1%lo]:12345", "http://127.0.0.1:abc", "http://user@127.0.0.1:12345")
+        for value in invalid:
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"HTTPS_PROXY": value}, clear=True):
+                with self.assertRaisesRegex(runner.Rejected, "managed_proxy_url_unsupported"):
+                    runner.network_policy_snapshot("managed-loopback")
+
+    def test_managed_loopback_exact_runtime_port_change_during_key_entry_is_rejected(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:12345"}, clear=True):
+            approved = self.prepare(proxy_policy="managed-loopback")
+            # A different execution may use a newly assigned port before live.
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:23456"
+            expected = runner.network_policy_snapshot("managed-loopback")
+            calls = []
+            def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
+                calls.append(live)
+                return self.plan_invoke(binary, profile, config, fixture, live, credential_fd)
+            def key(_):
+                os.environ["HTTPS_PROXY"] = "http://127.0.0.1:34567"
+                return bytearray(b"synthetic-credential-only")
+            with mock.patch.object(runner, "invoke", side_effect=invoke), mock.patch.object(runner, "read_key", side_effect=key):
+                result = runner.live(self.plan_dir, approved)
+        self.assertFalse(result["passed"])
+        self.assertEqual(calls, [False, False, False])
+        self.assertEqual(result["actual_requests"], 0)
+        report = json.loads((self.plan_dir / "run-report.json").read_text())
+        self.assertEqual(report["runtime_network_exact_sha256"], expected["exact_sha256"])
+        self.assertEqual(report["approved_network_policy_sha256"], expected["approved_sha256"])
+        self.assertEqual(report["proxy_policy"], "managed-loopback")
+        self.assertEqual(report["stopped"], "network_policy_changed")
+        self.assertNotIn("http://", json.dumps(report))
+
+    def test_transport_environment_uses_captured_snapshot(self):
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:12345"}, clear=True):
+            snapshot = runner.network_policy_snapshot("managed-loopback")
+            os.environ["HTTPS_PROXY"] = "http://127.0.0.1:23456"
+            child = runner.clean_environment(self.root, snapshot["environment"])
+            self.assertEqual(child["HTTPS_PROXY"], "http://127.0.0.1:12345")
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:23456")
 
     def test_env_is_allowlisted_and_profile_home_is_isolated(self):
         with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "synthetic", "EVA_COMPANION_FIXTURE_TRANSPORT": "1",

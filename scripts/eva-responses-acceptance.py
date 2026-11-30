@@ -11,6 +11,7 @@ import contextlib
 import fcntl
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -55,6 +56,9 @@ SEALS = (getattr(fcntl, "F_SEAL_SEAL", 1) | getattr(fcntl, "F_SEAL_SHRINK", 2)
 NETWORK_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
                "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
                "CURL_CA_BUNDLE")
+PROXY_ENV = {key for key in NETWORK_ENV if key.lower() in ("http_proxy", "https_proxy", "all_proxy")}
+PROXY_POLICIES = ("exact", "managed-loopback")
+LOOPBACK_PROXY = re.compile(r"(?P<scheme>http|https|socks5|socks5h)://(?P<host>\[[0-9A-Fa-f:.]+\]|[0-9.]+):(?P<port>[0-9]{1,5})")
 DISCLOSURE = {
     "data": "Only fixed fictional task, memory, and goal fixtures; no existing profile or user data.",
     "approval": "This exact manifest authorizes one execution in its original directory, at most six POSTs, with no retries. Deleting or rewriting local approval state is outside this guard's trust boundary.",
@@ -62,7 +66,7 @@ DISCLOSURE = {
     "credentials": "Read only after approval; sealed anonymous memfd; never argv, environment, or a key file.",
     "cost": "Local reservation limit using current Standard prices and request-byte token bounds plus margin; not an OpenAI account billing limit.",
     "unknown_billing": "Missing or unusable usage retains the full reservation; an incomplete or failed answer may still have usable billed usage. No automatic retry.",
-    "transport": "The existing proxy and TLS trust policy is retained and bound by a hash; changing it requires a fresh plan. Proxy credentials and certificate paths are not written into the manifest.",
+    "transport": "The existing proxy and TLS policy is retained. Exact is the default; explicit managed-loopback policy allows only port changes on existing credential-free literal-loopback proxy URLs between prepare and live. Scheme, host, variable presence, NO_PROXY, and CA settings/content remain bound. The full actual policy is frozen within live. Proxy URLs and certificate paths are not written into the manifest or report.",
     "invoice": "Usage reconciliation is not invoice verification. Compare returned response IDs, UTC times, model, and totals with your project usage/billing separately.",
     "storage": "store:false; provider retention policy still applies. No raw provider text is saved by this runner.",
     "excluded": "No cancellation probe, account discovery, input-token-count endpoint, native UI, audio, real memory write, or agent task execution.",
@@ -158,18 +162,35 @@ def copy_binary(source, destination, expected=None):
     return actual
 
 
-def clean_environment(profile):
+def clean_environment(profile, network_environment=None):
     # Proxy and CA policy belongs to the execution environment. No account,
     # session-bus, debug-transport, loader, or credential variables are inherited.
-    env = {key: os.environ[key] for key in NETWORK_ENV if key in os.environ}
+    source = os.environ if network_environment is None else network_environment
+    env = {key: source[key] for key in NETWORK_ENV if key in source}
     env.update(PATH="/usr/bin:/bin", LANG="C.UTF-8", LC_ALL="C.UTF-8", HOME=str(profile),
                XDG_CONFIG_HOME=str(profile / "config"), XDG_STATE_HOME=str(profile / "state"),
                XDG_CACHE_HOME=str(profile / "cache"), XDG_RUNTIME_DIR=str(profile))
     return env
 
 
-def network_policy_digest():
+def network_policy_snapshot(proxy_policy="exact"):
+    require(proxy_policy in PROXY_POLICIES, "invalid_proxy_policy")
     values = {key: os.environ[key] for key in NETWORK_ENV if key in os.environ}
+    approved_values = dict(values)
+    if proxy_policy == "managed-loopback":
+        for key in PROXY_ENV & values.keys():
+            value = values[key]
+            match = LOOPBACK_PROXY.fullmatch(value)
+            require(match is not None, "managed_proxy_url_unsupported")
+            host, port = match["host"], int(match["port"])
+            try:
+                loopback = ipaddress.ip_address(host[1:-1] if host.startswith("[") else host).is_loopback
+            except ValueError:
+                loopback = False
+            require(loopback and 1 <= port <= 65535, "managed_proxy_url_unsupported")
+            # Preserve every byte except the final port digits. No URL parser
+            # may lowercase hosts/schemes or silently strip control characters.
+            approved_values[key] = value[:match.start("port")] + "<runtime-port>"
     trust = {}
     # Bind both configured file names and their contents without disclosing
     # paths or proxy authentication values in the approval artifact.
@@ -191,7 +212,15 @@ def network_policy_digest():
             content = stream.read(8 * MAX_FILE_BYTES + 1)
             require(len(content) <= 8 * MAX_FILE_BYTES, "tls_policy_file_too_large")
         trust[str(path)] = digest(content)
-    return digest(canonical(dict(environment=values, trust_files=trust)))
+    # Both hashes use the same captured values and certificate contents. The
+    # raw environment stays in memory for dispatch and is never serialized.
+    return dict(environment=values,
+                exact_sha256=digest(canonical(dict(environment=values, trust_files=trust))),
+                approved_sha256=digest(canonical(dict(environment=approved_values, trust_files=trust))))
+
+
+def network_policy_digest():
+    return network_policy_snapshot()["exact_sha256"]
 
 
 def config_for(fixture, budget, timeout_ms):
@@ -205,11 +234,11 @@ def config_for(fixture, budget, timeout_ms):
                 disable_prompt_cache=True, credential={"source": "fd", "fd": 3})
 
 
-def invoke(binary, profile, config, fixture, live=False, credential_fd=None):
+def invoke(binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
     replace_private(profile / "provider.json", canonical(config))
     command = [str(binary), "--provider-check", str(profile), "--live" if live else "--plan",
                "--acceptance-fixture", fixture]
-    with subprocess.Popen(command, env=clean_environment(profile), stdin=subprocess.DEVNULL,
+    with subprocess.Popen(command, env=clean_environment(profile, network_environment), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                           pass_fds=(() if credential_fd is None else (credential_fd,))) as process:
         try:
@@ -275,8 +304,9 @@ def plans(binary, directory, budget, timeout_ms):
     return rows
 
 
-def prepare(binary, directory, budget=DEFAULT_BUDGET, timeout_ms=20_000):
+def prepare(binary, directory, budget=DEFAULT_BUDGET, timeout_ms=20_000, proxy_policy="exact"):
     require(integer(budget, 1, MAX_BUDGET) and integer(timeout_ms, 1000, 25_000), "invalid_bounds")
+    require(proxy_policy in PROXY_POLICIES, "invalid_proxy_policy")
     directory.mkdir(mode=0o700)
     private_directory(directory)
     copied = directory / "jcompaniond"
@@ -284,11 +314,14 @@ def prepare(binary, directory, budget=DEFAULT_BUDGET, timeout_ms=20_000):
     with tempfile.TemporaryDirectory(prefix="eva-responses-plan-") as temporary:
         fixtures = plans(copied.resolve(), Path(temporary), budget, timeout_ms)
     now = int(time.time())
+    network = network_policy_snapshot(proxy_policy)
     worst = sum(row["plan"]["per_request_upper_micro_usd"] * dict(FIXTURES)[row["name"]] for row in fixtures)
     manifest = dict(schema=SCHEMA, run_id=uuid.uuid4().hex, created_at_unix=now,
                     expires_at_unix=now + PLAN_LIFETIME_SECONDS, runner_sha256=digest(Path(__file__).read_bytes()),
                     binary_sha256=binary_hash, model=MODEL, endpoint=ENDPOINT,
-                    plan_directory=str(directory.resolve()), network_policy_sha256=network_policy_digest(),
+                    plan_directory=str(directory.resolve()), proxy_policy=proxy_policy,
+                    network_policy_sha256=network["approved_sha256"],
+                    prepared_network_exact_sha256=network["exact_sha256"],
                     budget_micro_usd=budget, max_requests=sum(n for _, n in FIXTURES),
                     timeout_ms=timeout_ms, fixtures=fixtures, disclosure=DISCLOSURE,
                     bounded_maximum_reservation_micro_usd=worst,
@@ -296,11 +329,12 @@ def prepare(binary, directory, budget=DEFAULT_BUDGET, timeout_ms=20_000):
     encoded = canonical(manifest)
     write_new(directory / "manifest.json", encoded)
     return dict(status="prepared_offline", manifest_sha256=digest(encoded), budget_micro_usd=budget,
+                proxy_policy=proxy_policy,
                 max_requests=manifest["max_requests"], bounded_maximum_reservation_micro_usd=worst,
                 full_worst_case_fits_budget=worst <= budget, live_requests=0)
 
 
-def load_manifest(directory, approved=None):
+def load_manifest(directory, approved=None, *, with_network_snapshot=False):
     private_directory(directory)
     encoded = private_read(directory / "manifest.json")
     actual = digest(encoded)
@@ -310,7 +344,12 @@ def load_manifest(directory, approved=None):
     require(type(manifest) is dict and manifest.get("schema") == SCHEMA, "invalid_manifest")
     require(manifest.get("runner_sha256") == digest(Path(__file__).read_bytes()), "runner_changed")
     require(manifest.get("plan_directory") == str(directory.resolve()), "plan_directory_changed")
-    require(manifest.get("network_policy_sha256") == network_policy_digest(), "network_policy_changed")
+    network = network_policy_snapshot(manifest.get("proxy_policy", "exact"))
+    require(manifest.get("network_policy_sha256") == network["approved_sha256"], "network_policy_changed")
+    prepared_exact = manifest.get("prepared_network_exact_sha256", manifest.get("network_policy_sha256"))
+    require(isinstance(prepared_exact, str) and HEX.fullmatch(prepared_exact), "invalid_network_policy_hash")
+    require(manifest.get("proxy_policy", "exact") != "exact"
+            or prepared_exact == manifest["network_policy_sha256"], "invalid_network_policy_hash")
     require(manifest.get("model") == MODEL and manifest.get("endpoint") == ENDPOINT
             and manifest.get("disclosure") == DISCLOSURE and manifest.get("max_requests") == 6,
             "manifest_policy_changed")
@@ -330,7 +369,7 @@ def load_manifest(directory, approved=None):
     worst = sum(row["plan"]["per_request_upper_micro_usd"] * dict(FIXTURES)[row["name"]] for row in manifest["fixtures"])
     require(manifest.get("bounded_maximum_reservation_micro_usd") == worst
             and manifest.get("full_worst_case_fits_budget") is (worst <= budget), "budget_summary_changed")
-    return manifest, actual
+    return (manifest, actual, network) if with_network_snapshot else (manifest, actual)
 
 
 @contextlib.contextmanager
@@ -534,12 +573,16 @@ def reconcile(ledger, rows, cap):
 def live(directory, approved, credential_fd=None):
     # Missing approval fails before even starting offline daemon inspection.
     require(isinstance(approved, str) and HEX.fullmatch(approved), "approval_missing_or_mismatched")
-    manifest, actual = load_manifest(directory, approved)
+    manifest, actual, network = load_manifest(directory, approved, with_network_snapshot=True)
     require(not (directory / "approval-used.json").exists(), "approval_already_consumed")
     with verified_copy(directory, manifest) as (binary, root):
+        require(network_policy_digest() == network["exact_sha256"], "network_policy_changed")
         consume_approval(directory, actual, manifest["run_id"])
         report = dict(schema="eva-responses-acceptance-report/v1", scope="openai_live",
                       manifest_sha256=actual, binary_sha256=manifest["binary_sha256"], model=MODEL,
+                      proxy_policy=manifest.get("proxy_policy", "exact"),
+                      approved_network_policy_sha256=network["approved_sha256"],
+                      runtime_network_exact_sha256=network["exact_sha256"],
                       started_at_unix=int(time.time()), budget_micro_usd=manifest["budget_micro_usd"],
                       passed=False, cases=[], cumulative_reserved_micro_usd=0,
                       estimated_micro_usd=0, unknown_billing=0, actual_requests=0,
@@ -554,7 +597,7 @@ def live(directory, approved, credential_fd=None):
                 for entry in manifest["fixtures"]:
                     # Trust files can change while a human enters a key. Check
                     # again before each process that may perform a paid POST.
-                    require(network_policy_digest() == manifest["network_policy_sha256"], "network_policy_changed")
+                    require(network_policy_digest() == network["exact_sha256"], "network_policy_changed")
                     fixture, plan = entry["name"], entry["plan"]
                     remaining = manifest["budget_micro_usd"] - report["cumulative_reserved_micro_usd"]
                     require(remaining >= plan["initial_reserved_micro_usd"], "reservation_cap_reached")
@@ -567,7 +610,8 @@ def live(directory, approved, credential_fd=None):
                     report.update(active_fixture=fixture, unobserved_reservation_allowance_micro_usd=remaining,
                                   actual_requests=None, requests_dispatched_unknown=True)
                     replace_private(report_path, canonical(report))
-                    events, error, status = invoke(binary, current_profile, config, fixture, live=True, credential_fd=fd)
+                    events, error, status = invoke(binary, current_profile, config, fixture, live=True,
+                                                 credential_fd=fd, network_environment=network["environment"])
                     observed = dict(fixture=fixture, receipt_observations=safe_receipt_observations(events, plan),
                                     exit_code=status, error=error, accounting_verified=False, passed=False)
                     report["cases"].append(observed)
@@ -624,6 +668,8 @@ def main(argv=None):
     prepare_parser.add_argument("--out", required=True, type=Path, help="new private directory; must not exist")
     prepare_parser.add_argument("--budget-micro-usd", type=int, default=DEFAULT_BUDGET)
     prepare_parser.add_argument("--timeout-ms", type=int, default=20_000)
+    prepare_parser.add_argument("--proxy-policy", choices=PROXY_POLICIES, default="exact",
+                                help="exact by default; managed-loopback explicitly permits runtime-assigned loopback proxy ports")
     for name in ("verify", "live"):
         mode = modes.add_parser(name, help="offline verification" if name == "verify" else "one explicitly approved paid execution")
         mode.add_argument("--plan", required=True, type=Path)
@@ -634,7 +680,7 @@ def main(argv=None):
     os.umask(0o077)
     try:
         if args.mode == "prepare":
-            outcome = prepare(args.binary, args.out, args.budget_micro_usd, args.timeout_ms)
+            outcome = prepare(args.binary, args.out, args.budget_micro_usd, args.timeout_ms, args.proxy_policy)
         elif args.mode == "verify":
             outcome = verify(args.plan)
         else:
