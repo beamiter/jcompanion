@@ -16,6 +16,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Official stable Rust toolchain
         run: rustup toolchain install stable --profile minimal --component clippy
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev
       - name: Workspace unit and contract tests
         run: cargo +stable test --workspace --locked
       - name: Strict workspace lint
