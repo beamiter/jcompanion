@@ -245,7 +245,11 @@ class NativeSession:
         finally:
             os.close(wr)
         with os.fdopen(rd) as stream:
-            if not select.select([stream], [], [], 5)[0]:
+            # A fresh CI runner may still be compiling its XKB keymap after
+            # five seconds. Keep the private displayfd reader alive for the
+            # same bounded startup budget as the native window; closing it
+            # early makes Xvfb fail with "Cannot write display number".
+            if not select.select([stream], [], [], 30)[0]:
                 raise RuntimeError("Xvfb startup deadline")
             display = stream.readline().strip()
             if not display.isdigit():
