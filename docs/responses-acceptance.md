@@ -4,8 +4,14 @@
 `companion-cognition` 的提交校验及 daemon 的持久费用账本。
 它不启动用户的桌面会话，不使用日常 profile，不读取已有记忆或终端内容。
 
-**本次新增验收的真实 API 状态：未运行，等待用户批准具体 manifest。**
-`prepare` 和 `verify` 不读取 API key，不访问 OpenAI，也不以“配置可解析”冒充真实服务通过。
+**2026-12-01 真实 API 验收已通过。** 冻结候选 R2 的生产协调器
+`f93f72d92a80ca64cdb568b310289ad97cc599f6b092f0dc28d9f5fecc399754` 以 `gpt-6-luna`
+完成普通文本、严格结构化回复及四请求只读工具流程，共 6 次 HTTP 200。
+本地账本估算 USD 0.000665，未知费用记账笔数为 0。联合校验器接受了文本、严格结构、工具和用量四项回执。
+取消、多轮项目隔离、三个模型角色的延迟和原生图形启动使用另行限定的验收计划。
+[本次真实运行报告](../../target/eva-closeout-hCXfB0/responses-approval-fd/run-report.json)
+
+`prepare` 和 `verify` 在本地重算计划和请求指纹。这两个命令省略 API 凭据与网络调用。
 
 已生成[本次完整请求审阅副本](evidence/responses-acceptance-review-2026-11-30.json)
 和[离线验证记录](evidence/responses-acceptance-offline-2026-11-30.json)。
@@ -17,7 +23,7 @@
 最新 master 的 [11 月 30 日联合验收记录](evidence/eva-plan-2026-11-30.md)
 已记载旧二进制的文本、严格 SSE、两请求工具 smoke、取消与连续对话结果。
 其中一些原始报告保存在当时的 `target/` 运行目录，不包含在 Git 仓库中。
-历史记载不等于本次重新运行，也不能证明新工具、当前二进制或四请求的合成证据用例已经通过。
+上方 12 月 1 日报告提供当前冻结二进制及四请求合成证据流程的独立记录。
 
 ## 官方模型与 API 核对
 
@@ -129,7 +135,7 @@ python3 scripts/eva-responses-acceptance.py live \
   --approve-manifest-sha256 APPROVED_MANIFEST_SHA256
 ```
 
-runner 在验证批准、runner、二进制、请求计划与私有目录后，写入并同步一次性运行标记，
+runner 在验证批准、runner、二进制、请求计划、私有目录与凭据输入通道后，写入并同步一次性运行标记，
 然后才允许从真实终端隐藏输入凭据，或从调用者指定的凭据 fd 接收。
 重复执行已消费的计划会被拒绝；中断、失败或超时也不会自动恢复并继续消费额度。
 确实需要重跑时，创建新计划并重新批准，先核对上次可能产生的费用。

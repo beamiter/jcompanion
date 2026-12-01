@@ -58,11 +58,13 @@ struct Peer {
     delivery_failed: bool,
     last_activity: u64,
     context: Option<ContextRef>,
+    memory_management_metadata: bool,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
     selection: Option<(SelectionEvidence, bool, Instant)>,
     conversations: conversation_context::Conversations,
     conversation_context: bool,
+    conversation_sources: bool,
     dialogue_progress: bool,
     provider_controls: bool,
     proactivity_controls: bool,
@@ -117,6 +119,20 @@ impl Peer {
     fn clear_memory_grant(&mut self) -> bool {
         self.memory_scopes.clear();
         self.memory_grant_until.take().is_some()
+    }
+
+    fn clear_conversation_sources(&mut self, now: Instant) -> io::Result<()> {
+        if !self.conversation_sources {
+            return Ok(());
+        }
+        if let Some(status) = self
+            .context
+            .as_ref()
+            .and_then(|context| self.conversations.status(context, None, now))
+        {
+            self.queue(&status)?;
+        }
+        Ok(())
     }
 
     // Uniform call sites retain Result for storage/encoding workflow; wire failure is
@@ -363,9 +379,12 @@ fn run() -> io::Result<()> {
         Some(s) if s.session_id == session => s.recover(boot),
         Some(s) => {
             if !trusted_session_launcher(desktop_exe.as_deref(), &session) {
-                return Err(io::Error::other("profile bound to another session; trusted desktop migration required"));
+                return Err(io::Error::other(
+                    "profile bound to another session; trusted desktop migration required",
+                ));
             }
-            s.rebind_retired_session(session.clone(), boot).map_err(io::Error::other)?
+            s.rebind_retired_session(session.clone(), boot)
+                .map_err(io::Error::other)?
         }
         None => State::new(random_id()?, boot, session.clone()),
     };
@@ -547,17 +566,22 @@ fn run() -> io::Result<()> {
                             admission: host_admission::Admission::default(),
                             desktop: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
-                            native_owner: native_loss.enabled.then(|| x11_loss::Owner::observe(pid)).flatten(),
+                            native_owner: native_loss
+                                .enabled
+                                .then(|| x11_loss::Owner::observe(pid))
+                                .flatten(),
                             native_x11_loss: false,
                             native_xid: None,
                             delivery_failed: false,
                             last_activity: start.elapsed().as_millis() as u64,
                             context: None,
+                            memory_management_metadata: false,
                             memory_scopes: vec![],
                             memory_grant_until: None,
                             selection: None,
                             conversations: conversation_context::Conversations::default(),
                             conversation_context: false,
+                            conversation_sources: false,
                             dialogue_progress: false,
                             provider_controls: false,
                             proactivity_controls: false,
@@ -768,6 +792,10 @@ fn run() -> io::Result<()> {
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
                                 p.conversation_context =
                                     features.contains(&HostFeature::ConversationContextV1);
+                                p.conversation_sources =
+                                    features.contains(&HostFeature::ConversationSourcesV1);
+                                p.memory_management_metadata =
+                                    features.contains(&HostFeature::MemoryManagementMetadataV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -781,11 +809,16 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProactivityControlsV1);
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
-                                p.native_x11_loss = native_loss.enabled && p.native_owner.is_some()
+                                p.native_x11_loss = native_loss.enabled
+                                    && p.native_owner.is_some()
                                     && features.contains(&HostFeature::X11LossV1);
-                                let features = features.iter().copied().filter(|feature| {
-                                    *feature != HostFeature::X11LossV1 || p.native_x11_loss
-                                }).collect();
+                                let features = features
+                                    .iter()
+                                    .copied()
+                                    .filter(|feature| {
+                                        *feature != HostFeature::X11LossV1 || p.native_x11_loss
+                                    })
+                                    .collect();
                                 let nonce = random_id()?;
                                 p.admission.negotiate(nonce.clone());
                                 p.queue(&Reply::HostAccepted {
@@ -861,7 +894,13 @@ fn run() -> io::Result<()> {
                                         }
                                     }
                                     let change = state.desktop_status(locked, true);
-                                    commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
+                                    commit(
+                                        &store,
+                                        &mut state,
+                                        change,
+                                        &mut peers,
+                                        &mut native_loss,
+                                    )?;
                                 }
                                 Request::Resume => {
                                     let now = start.elapsed().as_millis() as u64;
@@ -870,15 +909,26 @@ fn run() -> io::Result<()> {
                                     for p in peers.values_mut() {
                                         p.last_activity = now;
                                         p.selection = None;
+                                        let had_grant = p.conversations.has_selection_grant();
                                         cancel_context_turn(
                                             &mut provider,
                                             &mut cognition,
                                             p.conversations.revoke(),
                                         );
+                                        if had_grant {
+                                            p.clear_conversation_sources(Instant::now())?;
+                                        }
                                     }
                                 }
-                                Request::X11LossObserver { observer_generation } => {
-                                    native_loss.register_observer(id, observer_generation, p, &state)?;
+                                Request::X11LossObserver {
+                                    observer_generation,
+                                } => {
+                                    native_loss.register_observer(
+                                        id,
+                                        observer_generation,
+                                        p,
+                                        &state,
+                                    )?;
                                 }
                                 Request::X11LossEnrollment { challenge, binding } => {
                                     native_loss.enrollment(id, &challenge, binding, &state, p)?;
@@ -886,12 +936,24 @@ fn run() -> io::Result<()> {
                                 Request::X11LossConfirmation { receipt } => {
                                     if native_loss.authorized_confirmation(id, &receipt, &peers) {
                                         if let Ok(change) = state.retire_x11_loss(&receipt) {
-                                            let granted = change.1.iter().any(|effect| matches!(effect.reply, Reply::Grant { .. }));
-                                            let had_current_binding = state.x11_loss_binding.as_ref() == Some(&receipt.binding);
-                                            commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
+                                            let granted = change.1.iter().any(|effect| {
+                                                matches!(effect.reply, Reply::Grant { .. })
+                                            });
+                                            let had_current_binding =
+                                                state.x11_loss_binding.as_ref()
+                                                    == Some(&receipt.binding);
+                                            commit(
+                                                &store,
+                                                &mut state,
+                                                change,
+                                                &mut peers,
+                                                &mut native_loss,
+                                            )?;
                                             if !had_current_binding {
                                                 if let Some(peer) = peers.get_mut(&id) {
-                                                    peer.queue(&Reply::X11LossDisarm { binding_id: receipt.binding.binding_id })?;
+                                                    peer.queue(&Reply::X11LossDisarm {
+                                                        binding_id: receipt.binding.binding_id,
+                                                    })?;
                                                 }
                                             }
                                             if granted {
@@ -1474,11 +1536,15 @@ fn run() -> io::Result<()> {
                                     })?;
                                 } else {
                                     conversation_transfers.invalidate(id);
+                                    let had_grant = p.conversations.has_selection_grant();
                                     cancel_context_turn(
                                         &mut provider,
                                         &mut cognition,
                                         p.conversations.revoke(),
                                     );
+                                    if had_grant {
+                                        p.clear_conversation_sources(Instant::now())?;
+                                    }
                                     let evidence = SelectionEvidence {
                                         context,
                                         text,
@@ -1695,7 +1761,13 @@ fn run() -> io::Result<()> {
                                     cognition.policy_changed();
                                 }
                                 let reply = memories
-                                    .handle(id, p.context.as_ref(), &request, unix_millis())
+                                    .handle_for_host(
+                                        id,
+                                        p.context.as_ref(),
+                                        &request,
+                                        unix_millis(),
+                                        p.memory_management_metadata,
+                                    )
                                     .unwrap_or_else(|error| Reply::MemoryResult {
                                         review_id: None,
                                         status: error,
@@ -2091,7 +2163,11 @@ fn run() -> io::Result<()> {
                                                         if let Some(status) =
                                                             p.conversations.status(
                                                                 &context,
-                                                                Some((&turn_id, &prepared.history)),
+                                                                Some((
+                                                                    &turn_id,
+                                                                    &prepared.history,
+                                                                    p.conversation_sources,
+                                                                )),
                                                                 Instant::now(),
                                                             )
                                                         {
@@ -2379,17 +2455,28 @@ fn run() -> io::Result<()> {
                                 None
                             }
                             Request::X11LossClaim { window_xid } => {
-                                if p.native_x11_loss && p.native_xid.is_none_or(|first| first == window_xid) {
+                                if p.native_x11_loss
+                                    && p.native_xid.is_none_or(|first| first == window_xid)
+                                {
                                     p.native_xid = Some(window_xid);
                                 } else {
-                                    p.queue(&Reply::OperationError { operation: "x11_loss".into(), reason: "native_x11_loss_claim_not_negotiated_or_changed".into() })?;
+                                    p.queue(&Reply::OperationError {
+                                        operation: "x11_loss".into(),
+                                        reason: "native_x11_loss_claim_not_negotiated_or_changed"
+                                            .into(),
+                                    })?;
                                 }
                                 None
                             }
                             Request::Prepared { epoch } => {
                                 if !p.geometry {
                                     Some(Err("safe_geometry_required".into()))
-                                } else if native_loss.defer_prepared(id, epoch, &state, Instant::now()) {
+                                } else if native_loss.defer_prepared(
+                                    id,
+                                    epoch,
+                                    &state,
+                                    Instant::now(),
+                                ) {
                                     None
                                 } else {
                                     Some(state.prepared(&h, epoch))
@@ -3332,7 +3419,13 @@ fn run() -> io::Result<()> {
                         }
                     }
                     let s = state.disconnected(&h.id);
-                    commit(&store, &mut state, (s, vec![]), &mut peers, &mut native_loss)?;
+                    commit(
+                        &store,
+                        &mut state,
+                        (s, vec![]),
+                        &mut peers,
+                        &mut native_loss,
+                    )?;
                 }
             }
         }
@@ -3427,11 +3520,15 @@ fn run() -> io::Result<()> {
                 } else {
                     None
                 };
+                let had_grant = p.conversations.has_selection_grant();
                 cancel_context_turn(
                     &mut provider,
                     &mut cognition,
                     p.conversations.invalidate_if(context, now),
                 );
+                if desktop_usable && had_grant && !p.conversations.has_selection_grant() {
+                    p.clear_conversation_sources(now)?;
+                }
             }
             let body_host = state.possible_body.as_ref().map(|t| t.host_id.as_str());
             let mut check = |turn_id: &str, d: &companion_openai::DecisionProposal| {
@@ -3526,6 +3623,12 @@ fn run() -> io::Result<()> {
                             })?;
                         }
                     }
+                } else if origin.dialogue_progress {
+                    origin.queue(&Reply::DialogueProgress {
+                        turn_id: completion.turn_id,
+                        context: completion.context,
+                        phase: companion_protocol::DialoguePhase::WaitingProvider,
+                    })?;
                 }
                 continue;
             }
@@ -3671,7 +3774,10 @@ fn run() -> io::Result<()> {
         let now = start.elapsed().as_millis() as u64;
         if let Some(host) = native_loss.deferred_ready(&state, &peers, Instant::now()) {
             if let Ok(change) = state.prepared(&host, state.epoch) {
-                let granted = change.1.iter().any(|effect| matches!(effect.reply, Reply::Grant { .. }));
+                let granted = change
+                    .1
+                    .iter()
+                    .any(|effect| matches!(effect.reply, Reply::Grant { .. }));
                 commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                 if granted {
                     focus.granted(now);

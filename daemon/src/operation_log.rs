@@ -34,7 +34,6 @@ pub struct Binding {
 pub struct RecoveryCandidate {
     pub operation_id: String,
     pub binding: Binding,
-    pub task_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -270,7 +269,6 @@ impl Log {
                 }
                 Some(RecoveryCandidate {
                     operation_id: operation.operation_id.clone(),
-                    task_id: binding.created.clone()?,
                     binding: binding.clone(),
                 })
             })

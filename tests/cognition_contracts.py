@@ -21,6 +21,7 @@ import ipc_contracts as legacy
 FULL = ["withdrawal_resume_v1", "dialogue_history_v1", "voice_text_v1", "cognition_notice_v1"]
 CONTINUOUS = FULL + ["cognition_proposal_v1", "conversation_context_v1"]
 TRANSFER = CONTINUOUS + ["conversation_transfer_v1"]
+SOURCES = ["conversation_sources_v1"]
 
 OBSERVATIONS = []
 
@@ -244,7 +245,7 @@ class CognitionContracts(legacy.DaemonContracts):
 
     def test_recent_history_uses_roles_and_stays_in_its_project(self):
         self.provider([self.dialogue_fixture(f"选项 {n}") for n in range(7)])
-        host = self.host("continuing", CONTINUOUS)
+        host = self.host("continuing", CONTINUOUS + SOURCES)
         alpha = host.context(project="alpha")
         initial = self.conversation_control(host, alpha, "inspect")
         for n in range(3):
@@ -258,12 +259,18 @@ class CognitionContracts(legacy.DaemonContracts):
             "developer", "user", "assistant", "user", "assistant", "user", "user"])
         self.assertEqual(latest[3]["content"], "第 1 个问题")
         self.assertIn("选项 1", latest[4]["content"])
+        self.assertEqual(used["used_turns"], [
+            {"turn_id": f"alpha-{i}", "user": latest[1 + 2 * i]["content"],
+             "assistant": latest[2 + 2 * i]["content"]}
+            for i in range(2)
+        ])
 
         beta = host.context(project="beta", revision=2)
         self.assertEqual(self.ask(host, beta, "beta-0")["status"], "generated")
         beta_state = host.until("conversation_context", lambda r: r["turn_id"] == "beta-0")
         self.assertNotEqual(beta_state["conversation_id"], initial["conversation_id"])
         self.assertEqual(beta_state["used_turn_ids"], [])
+        self.assertNotIn("used_turns", beta_state)
         self.assertNotIn("第 1 个问题", json.dumps(self.requests()[3], ensure_ascii=False))
 
         alpha = host.context(project="alpha", revision=3)
@@ -290,7 +297,7 @@ class CognitionContracts(legacy.DaemonContracts):
             self.dialogue_fixture("late-secret-reply", delay_ms=1500),
             self.dialogue_fixture("clean-after-revocation"),
         ])
-        host = self.host("selected", CONTINUOUS)
+        host = self.host("selected", CONTINUOUS + SOURCES)
         context = host.context(project="alpha")
         evidence = self.review_selection(host, context, "one-shot-log")
         host.send(dict(type="dialogue_start", turn_id="single", context=context,
@@ -313,23 +320,29 @@ class CognitionContracts(legacy.DaemonContracts):
         carried = json.dumps(self.requests()[3])
         self.assertIn("grant-log", carried)
         self.assertIn("grant-derived", carried)
-        self.assertIsNone(
-            self.conversation_control(host, context, "revoke_selection")["selection_expires_in_ms"])
+        used = host.until("conversation_context", lambda r: r["turn_id"] == "late")
+        self.assertIn("grant-derived", json.dumps(used["used_turns"]))
+        revoked = self.conversation_control(host, context, "revoke_selection")
+        self.assertIsNone(revoked["selection_expires_in_ms"])
+        self.assertNotIn("used_turns", revoked)
         cancelled = host.until("dialogue", lambda r: r["turn_id"] == "late")
         self.assertEqual(cancelled["status"], "provider_Cancelled")
         self.assertIsNone(cancelled["reply"])
         self.assertEqual(self.ask(host, context, "after")["status"], "generated")
         clean = json.dumps(self.requests()[4])
+        inspected = host.until("conversation_context", lambda r: r["turn_id"] == "after")
+        self.assertEqual(inspected["used_turn_ids"], ["ordinary"])
         self.assertIn("ordinary-reply", clean)
         for secret in ("grant-log", "grant-derived", "grant-follow-up", "late-secret-reply"):
             self.assertNotIn(secret, clean)
+            self.assertNotIn(secret, json.dumps(inspected["used_turns"]))
 
     def test_explicit_cross_host_move_transfers_only_the_clean_conversation(self):
         self.provider([self.dialogue_fixture(text) for text in [
             "ordinary-answer", "one-use-derived", "grant-derived", "continued-answer", "source-separate",
         ]])
         origin = self.host("origin", TRANSFER)
-        target = self.host("target", TRANSFER)
+        target = self.host("target", TRANSFER + SOURCES)
         oc = origin.context(project="project-alpha")
         tc = target.context(project="same-directory-different-project")
         self.assertEqual(self.ask(origin, oc, "clean", "ordinary-question")["status"], "generated")
@@ -359,6 +372,10 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(self.ask(target, tc, "continued")["status"], "generated")
         continued = target.until("conversation_context", lambda r: r["turn_id"] == "continued")
         self.assertEqual(continued["used_turn_ids"], ["clean"])
+        [source] = continued["used_turns"]
+        self.assertEqual(source["turn_id"], "clean")
+        self.assertEqual(source["user"], "ordinary-question")
+        self.assertIn("ordinary-answer", source["assistant"])
         forwarded = json.dumps(self.requests()[3])
         self.assertIn("ordinary-answer", forwarded)
         for forbidden in ("one-use-selection", "one-use-derived", "one-use-question",
@@ -433,6 +450,9 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(attached["conversation_id"], initial["conversation_id"])
         self.assertEqual(self.ask(after, restored_pane, "after-reconnect")["status"], "generated")
         self.assertIn("reconnect-only", json.dumps(self.requests()[1]))
+        legacy_used = after.until("conversation_context", lambda r: r["turn_id"] == "after-reconnect")
+        self.assertEqual(legacy_used["used_turn_ids"], ["before-reconnect"])
+        self.assertNotIn("used_turns", legacy_used)
 
     def test_task_scope_move_needs_registry_grant_and_does_not_replace_history(self):
         self.provider([self.dialogue_fixture(question) for question in [

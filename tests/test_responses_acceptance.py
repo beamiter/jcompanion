@@ -75,6 +75,10 @@ class AcceptanceTests(unittest.TestCase):
         self.binary = self.root / "source-daemon"
         self.binary.write_bytes(b"synthetic-binary-never-executed")
         self.plan_dir = self.root / "plan"
+        self.credential_channel = mock.patch.object(runner, "check_credential_channel", wraps=runner.check_credential_channel)
+        self.credential_channel_check = self.credential_channel.start()
+        self.credential_channel_check.return_value = None
+        self.addCleanup(self.credential_channel.stop)
 
     def plan_invoke(self, binary, profile, config, fixture, live=False, credential_fd=None, network_environment=None):
         self.assertFalse(live)
@@ -148,6 +152,17 @@ class AcceptanceTests(unittest.TestCase):
         with mock.patch.object(runner, "invoke", side_effect=altered), mock.patch.object(runner, "read_key") as key:
             with self.assertRaisesRegex(runner.Rejected, "daemon_plan_changed"):
                 runner.live(self.plan_dir, approved)
+        key.assert_not_called()
+
+    def test_missing_credential_channel_preserves_the_approval(self):
+        approved = self.prepare()
+        self.credential_channel_check.return_value = mock.DEFAULT
+        with mock.patch.object(runner, "invoke", side_effect=self.plan_invoke), mock.patch.object(runner, "read_key") as key:
+            result = runner.live(self.plan_dir, approved, credential_fd=-1)
+        self.assertEqual(result, dict(status="rejected", reason="invalid_credential_fd", actual_requests=0,
+                                      requests_dispatched_unknown=False))
+        self.assertFalse((self.plan_dir / "approval-used.json").exists())
+        self.assertFalse((self.plan_dir / "run-report.json").exists())
         key.assert_not_called()
 
     def test_expired_manifest_is_rejected(self):

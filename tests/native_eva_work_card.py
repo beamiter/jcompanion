@@ -106,6 +106,11 @@ def run(args):
         return any(text in (node.get_name() or "") and node.get_state_set().contains(Atspi.StateType.SHOWING)
                    for node in application_nodes(pid))
 
+    def shown_history_source():
+        return next((node.get_name() for node in application_nodes(pid)
+                     if (node.get_name() or "").startswith("Exchange 1\nYou\n")
+                     and node.get_state_set().contains(Atspi.StateType.SHOWING)), None)
+
     def activate(name):
         widget = visible(name)
         assert Atspi.Action.do_action(widget.get_action_iface(), 0), name
@@ -227,11 +232,30 @@ def run(args):
         report["checks"].append("Ctrl+Enter preference sends")
         wait_for("configured native reply", lambda: showing_reply("Configured keys received."))
         activate("Conversation and sources")
+        if args.inspect_used_history:
+            source_label = "Earlier exchanges used (1)"
+            visible(source_label)
+            assert shown_history_source() is None, "source text was shown while collapsed"
+            activate(source_label)
+            source = wait_for("the disclosed earlier exchange", shown_history_source)
+            messages = second[-1]["input"]
+            user, assistant = messages[1:3]
+            assert (user["role"], assistant["role"]) == ("user", "assistant")
+            assert source == f"Exchange 1\nYou\n{user['content']}\nEva\n{assistant['content']}"
+            report["checks"].append("expanding history shows the exact user and Eva messages sent")
+            screenshot = args.report.with_name(f"{args.report.stem}-history-disclosure.png")
+            session.command("import", "-window", "root", str(screenshot.resolve()), timeout=20)
+            report["history_disclosure_screenshot"] = screenshot.name
         activate("New conversation")
         wait_for("prior reply removed when a new conversation is confirmed", lambda: (
             not showing_reply("Configured keys received.")
         ))
         report["checks"].append("new conversation clears its predecessor's displayed reply")
+        if args.inspect_used_history:
+            wait_for("new conversation hides its predecessor's sources", lambda: (
+                first_named(pid, source_label) is None and shown_history_source() is None
+            ))
+            report["checks"].append("new conversation clears earlier sources")
         session.command("import", "-window", "root", str(session.root / "narrow-card.png"))
         keys("Escape")
         wait_for("full card closed", lambda: composer() is None)
@@ -258,6 +282,8 @@ if __name__ == "__main__":
     for field in ("binary", "wm", "daemon", "report"):
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--keyboard-only", action="store_true", help="check the narrow card without requiring wide layout")
+    parser.add_argument("--inspect-used-history", action="store_true",
+                        help="require negotiated exact sources for the second turn")
     parser.add_argument("--narrow-width", type=int, choices=(360, 720, 860), default=860)
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != SESSION:

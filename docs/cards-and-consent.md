@@ -10,6 +10,8 @@ A native GUI publishes `ContextObserved` from its actual pane/project/task/revis
 
 One-time approval covers the question and any bounded read-only tool rounds it needs. The selected text, question, answer, tool results and encrypted reasoning stay out of later requests. Hosts that negotiate `conversation_context_v1` can send `ConversationSelectionGrant` for the exact current review when the user chooses to reuse those materials. The daemon keeps the evidence in memory for 30 minutes in the original conversation and exact context revision. A new capture, changed context, lock, lost desktop observer, pause, clear or revocation ends that grant and cancels any in-flight turn that depends on it.
 
+Open a failed Block's menu in Anvil, Forge, Ember or Frost and choose **Analyze failure with Eva**. The preview presents the command, exit status and a bounded excerpt of the retained output. In Aether, choose **Review failed command output** in the work card to see the output excerpt. The review contains up to 4096 UTF-8 bytes. The reviewed text goes to Eva only when the user sends it in the originating pane's context.
+
 ## Dialogue
 DialogueStart carries explicit user text <=8192 bytes. A missing or invalid private `PROFILE/provider.json` leaves the work card in local mode. Enabled config rejects duplicate and unknown fields and checks the file owner and mode. The worker resolves credentials when dispatching an enabled provider request. The provider adapter README lists the exact configuration. The [implementation record](evidence/eva-plan-2026-11-30.md) includes the real connection, usage, and dialogue results.
 
@@ -18,6 +20,8 @@ One text request is in-flight at a time. Context and source peer are retained in
 With `conversation_context_v1`, each connection keeps up to 32 working conversations keyed by pane, task and project. Returning to a scope on the same connection selects its existing conversation. A new turn can include up to six completed user and assistant pairs from the last eight hours, capped at 8 KiB after JSON encoding. Historical replies never become current evidence for tool or task decisions. Turns that carry independently authorized memory stay local to the dialogue card, and opaque reasoning is sent only inside one tool loop. Earlier turns are trimmed when the full request reaches its size limit.
 
 `ConversationControl` inspects, starts, pauses, resumes or clears this working context and revokes selection reuse. The coordinator's `ConversationContext` receipt names the conversation and lists the history turn IDs included in the provider request. Clearing working context preserves the separate read-only dialogue history. Selection grants end when the connection closes. Hosts without this feature keep one-question requests.
+
+Open **Earlier exchanges used** under **Conversation and sources** to read the exact user and Eva messages included in the latest request. The preview clears on a new turn, a context or conversation change, or when the desktop locks or loses its observer. Revoking or expiring a selection grant also clears the preview. The separate local history browser remains the place to inspect older turns.
 
 ### Continuing in another window
 

@@ -401,6 +401,22 @@ def consume_approval(directory, manifest_hash, run_id):
         run_id=run_id, consumed_at_unix=int(time.time()), replay_allowed=False)))
 
 
+def check_credential_channel(credential_fd):
+    if credential_fd is not None:
+        require(integer(credential_fd, 0, 2**31 - 1), "invalid_credential_fd")
+        try:
+            flags = fcntl.fcntl(credential_fd, fcntl.F_GETFL)
+        except OSError as error:
+            raise Rejected("invalid_credential_fd") from error
+        require(flags & os.O_ACCMODE != os.O_WRONLY, "invalid_credential_fd")
+        return
+    try:
+        with open("/dev/tty", "r+") as terminal:
+            require(terminal.isatty(), "credential_tty_required")
+    except OSError as error:
+        raise Rejected("credential_tty_required") from error
+
+
 def read_key(credential_fd=None):
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if credential_fd is None:
@@ -577,6 +593,11 @@ def live(directory, approved, credential_fd=None):
     require(not (directory / "approval-used.json").exists(), "approval_already_consumed")
     with verified_copy(directory, manifest) as (binary, root):
         require(network_policy_digest() == network["exact_sha256"], "network_policy_changed")
+        try:
+            check_credential_channel(credential_fd)
+        except Rejected as error:
+            return dict(status="rejected", reason=str(error), actual_requests=0,
+                        requests_dispatched_unknown=False)
         consume_approval(directory, actual, manifest["run_id"])
         report = dict(schema="eva-responses-acceptance-report/v1", scope="openai_live",
                       manifest_sha256=actual, binary_sha256=manifest["binary_sha256"], model=MODEL,

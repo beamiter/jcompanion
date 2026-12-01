@@ -16,12 +16,14 @@ import tempfile
 
 ENDPOINT = "https://api.openai.com/v1/responses"
 MAX_BUDGET_MICRO_USD = 10_000
+CANCEL_ONLY_BUDGET_MICRO_USD = 2_000
 CANCEL_AFTER_MS = 300
+CANCEL_FIXTURE = ("api.cancel", dict(stream=True), 1, "Cancelled")
 FIXTURES = (
     ("api.text", dict(decision="v1", structured_outputs=False), 1, "reply_verified"),
     ("api.strict", dict(stream=True), 1, "strict_schema_verified"),
     ("api.read_tools", dict(tools=True), 2, "tool_and_strict_schema_verified"),
-    ("api.cancel", dict(stream=True), 1, "Cancelled"),
+    CANCEL_FIXTURE,
 )
 USAGE_FIELDS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens",
                 "cache_write_30m_tokens", "cache_write_12h_tokens")
@@ -172,7 +174,23 @@ def measure(args, report):
     config = read_profile(args.profile)
     config["timeout_ms"] = args.timeout_ms
     budget = args.budget_micro_usd
-    fixtures = FIXTURES
+    binary = args.binary.resolve(strict=True)
+    fixtures = (CANCEL_FIXTURE,) if args.cancel_only else FIXTURES
+    if args.cancel_only:
+        report["plan"] = dict(case="api.cancel", endpoint=ENDPOINT, model=config["model"],
+                              max_requests=1, max_output_tokens=config["max_output_tokens"],
+                              reasoning_effort=config["reasoning_effort"], stream=True,
+                              synthetic_prompt="Say Eva is ready. This is a connectivity check.",
+                              cancel_after_ms=CANCEL_AFTER_MS, timeout_ms=config["timeout_ms"],
+                              max_cumulative_reserved_micro_usd=budget)
+        if not args.live:
+            # An offline plan verifies the binary and only reads the credential
+            # reference in provider.json. It never starts a provider process.
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            if digest != args.expected_sha256:
+                raise ValueError("the daemon does not match the expected SHA-256")
+            report.update(scope="local_plan", binary_sha256={"jcompaniond": digest})
+            return True
     reserved_total = 0
     resume_from = args.after_strict or args.after_text
     if resume_from:
@@ -194,7 +212,7 @@ def measure(args, report):
     with tempfile.TemporaryDirectory(prefix="eva-live-provider-acceptance-") as temporary:
         profile = Path(temporary)
         candidate = profile / "jcompaniond"
-        shutil.copyfile(args.binary.resolve(strict=True), candidate)
+        shutil.copyfile(binary, candidate)
         candidate.chmod(0o700)
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
         if digest != args.expected_sha256:
@@ -242,7 +260,8 @@ def measure(args, report):
                 before = after
         finally:
             report.update(ledger=read_ledger(profile), cumulative_reserved_micro_usd=reserved_total)
-        report["cases"]["api.usage"] = "passed"
+        if not args.cancel_only:
+            report["cases"]["api.usage"] = "passed"
         return True
 
 
@@ -251,7 +270,8 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--expected-sha256", required=True, help="verified SHA-256 of the daemon executable")
     parser.add_argument("--profile", type=Path, required=True, help="private provider.json with an explicit credential reference")
-    parser.add_argument("--budget-micro-usd", type=int, default=MAX_BUDGET_MICRO_USD)
+    parser.add_argument("--budget-micro-usd", type=int,
+                        help="local reservation cap (defaults to 10000, or 2000 for --cancel-only)")
     parser.add_argument("--timeout-ms", type=int, default=15_000,
                         help="bounded provider deadline for each individual request")
     resume = parser.add_mutually_exclusive_group()
@@ -259,9 +279,14 @@ if __name__ == "__main__":
                         help="resume strict, tools and cancel after an exact passing text fixture")
     resume.add_argument("--after-strict", type=Path,
                         help="resume tools and cancel after passing exact text and strict fixtures")
+    resume.add_argument("--cancel-only", action="store_true",
+                        help="plan one cancellation probe, or execute only that POST with --live")
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--live", action="store_true", help="explicitly opt in to at most five paid requests")
+    parser.add_argument("--live", action="store_true",
+                        help="opt in to one paid request for --cancel-only, or up to five otherwise")
     args = parser.parse_args()
+    if args.budget_micro_usd is None:
+        args.budget_micro_usd = CANCEL_ONLY_BUDGET_MICRO_USD if args.cancel_only else MAX_BUDGET_MICRO_USD
     if not 1 <= args.budget_micro_usd <= MAX_BUDGET_MICRO_USD:
         parser.error("the aggregate budget must be between 1 and 10000 micro-USD")
     if not 1000 <= args.timeout_ms <= 25_000:
@@ -280,4 +305,6 @@ if __name__ == "__main__":
             # retained. Cases completed before a failure keep their evidence.
             report.update(passed=False, stopped="invalid_inputs_or_receipt")
         output.write(json.dumps(report, indent=2) + "\n")
+    if args.cancel_only and not args.live and report["passed"]:
+        print(json.dumps(report["plan"], sort_keys=True))
     raise SystemExit(0 if report["passed"] else 1)

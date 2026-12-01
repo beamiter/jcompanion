@@ -27,6 +27,27 @@ def counters(process):
     }
 
 
+def thread_snapshot(process):
+    started = time.monotonic_ns()
+    threads = []
+    tasks = Path("/proc") / str(process.pid) / "task"
+    for task in sorted(tasks.iterdir(), key=lambda path: int(path.name)):
+        try:
+            name, stat = (task / "stat").read_text().rsplit(") ", 1)
+            stat = stat.split()
+            switches = {}
+            for line in (task / "status").read_text().splitlines():
+                key, _, value = line.partition(":")
+                if key in {"voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"}:
+                    switches[key] = int(value.strip())
+        except (FileNotFoundError, ProcessLookupError):
+            # A worker can exit between listing the task directory and reading its counters.
+            continue
+        threads.append({"tid": int(task.name), "start_ticks": int(stat[19]), "name": name.split("(", 1)[1],
+                        "user_ticks": int(stat[11]), "system_ticks": int(stat[12]), **switches})
+    return {"started_monotonic_ns": started, "finished_monotonic_ns": time.monotonic_ns(), "threads": threads}
+
+
 def measure(args):
     sessions = {}
     sessions_args = SimpleNamespace(
@@ -67,6 +88,7 @@ def measure(args):
             "disabled": sessions[False].host_processes[args.app],
             "daemon": sessions[True].daemon,
         }
+        before_threads = {name: thread_snapshot(proc) for name, proc in processes.items()} if args.thread_diagnostics else None
         before = {name: counters(proc) for name, proc in processes.items()}
         load_before = os.getloadavg()
         started = time.monotonic()
@@ -77,6 +99,7 @@ def measure(args):
         elapsed = time.monotonic() - started
         ticks = os.sysconf("SC_CLK_TCK")
         after = {name: counters(proc) for name, proc in processes.items()}
+        after_threads = {name: thread_snapshot(proc) for name, proc in processes.items()} if args.thread_diagnostics else None
         metrics = {}
         for name, values in after.items():
             previous = before[name]
@@ -108,7 +131,7 @@ def measure(args):
                 "measured_executable_sha256": session.binary_hashes[args.app],
                 "binary_sha256": session.binary_hashes,
             })
-        return {
+        report = {
             "app": args.app, "duration_seconds": round(elapsed, 2),
             "scope": "paired independent Xvfb sessions with the same JWM/GLX and host binary",
             "desktop_bar": "disabled in private measurement sessions",
@@ -119,6 +142,9 @@ def measure(args):
             "foreground_overhead_percent_of_one_core": round(overhead, 3),
             "foreground_idle_target_met": args.seconds >= 600 and overhead < 0.5,
         }
+        if before_threads is not None:
+            report["thread_diagnostics"] = {"before": before_threads, "after": after_threads}
+        return report
     finally:
         for session in sessions.values():
             session.close()
@@ -131,6 +157,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--shell", type=Path)
     parser.add_argument("--seconds", type=int, default=600)
+    parser.add_argument("--thread-diagnostics", action="store_true", help="record Linux thread counters outside the timed window")
     args = parser.parse_args()
     if not 5 <= args.seconds <= 1200 or os.environ.get("XDG_SESSION_ID") != SESSION:
         parser.error("set XDG_SESSION_ID=" + SESSION + " and a window of 5–1200 seconds")

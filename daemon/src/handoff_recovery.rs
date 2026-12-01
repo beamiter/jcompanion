@@ -68,18 +68,36 @@ pub fn apply(
     if !operations.recovery_current(candidate) {
         return None;
     }
-    let detail = evidence
-        .and_then(|proof| proof.status.zip(proof.validation))
-        .filter(|(state, _)| !matches!(state, AgentTaskState::Created | AgentTaskState::Archived));
-    let Some((task_state, validation)) = detail else {
+    let Some(proof) = evidence else {
         return operations
             .recovery_unverified(candidate)
+            .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
+    };
+    // A crash after SQLite committed but before the GUI sent TaskCreated
+    // still leaves an exact single association. Adopt only that identity.
+    let attached = if candidate.binding.created.is_none() {
+        operations
+            .report(&candidate.operation_id, &candidate.binding.host_id, State::Running,
+                None, Some(&proof.task_id), None).ok()?
+    } else {
+        None
+    };
+    let Some((task_state, validation)) = proof.status.zip(proof.validation)
+        .filter(|(state, _)| !matches!(state, AgentTaskState::Created | AgentTaskState::Archived))
+    else {
+        if let Some(binding) = attached {
+            return Some((binding, TaskStatus::Unknown, State::Running));
+        }
+        if proof.status == Some(AgentTaskState::Created) {
+            return None;
+        }
+        return operations.recovery_unverified(candidate)
             .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
     };
     let (fact, state) = classify(task_state, validation);
     let receipt = matches!(state, State::Succeeded | State::Failed).then(|| Receipt {
         executor: candidate.binding.host_id.clone(),
-        reference: candidate.task_id.clone(),
+        reference: proof.task_id.clone(),
         verified: validation == AgentValidation::Passed,
     });
     let binding = operations
@@ -88,7 +106,7 @@ pub fn apply(
             &candidate.binding.host_id,
             state,
             receipt,
-            Some(&candidate.task_id),
+            Some(&proof.task_id),
             Some((task_state, validation)),
         )
         .ok()??;
@@ -257,13 +275,15 @@ fn connect(socket: &std::path::Path) -> Option<UnixStream> {
 
 fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Evidence> {
     let mut stream = connect(socket)?;
-    let request = json!({ "Command": {"version": 2, "command": {"InspectEvaHandoff": {
-        "id": null, "task_id": candidate.task_id,
-        "binding": {
-            "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
-            "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
-        },
-    }}}});
+    let binding = json!({
+        "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
+        "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
+    });
+    let command = match candidate.binding.created.as_ref() {
+        Some(task_id) => json!({"InspectEvaHandoff": {"id": null, "task_id": task_id, "binding": binding}}),
+        None => json!({"InspectEvaHandoffByOperation": {"binding": binding}}),
+    };
+    let request = json!({"Command": {"version": 2, "command": command}});
     let mut request = serde_json::to_vec(&request).ok()?;
     request.push(b'\n');
     stream.write_all(&request).ok()?;
@@ -292,7 +312,15 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
     else {
         return None;
     };
-    (evidence.task_id == candidate.task_id
+    let exact_id = match candidate.binding.created.as_deref() {
+        Some(id) => evidence.task_id == id,
+        None => evidence.task_id.len() == 36
+            && evidence.task_id.bytes().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+            }),
+    };
+    (exact_id
         && !evidence.workspace_id.is_empty()
         && !evidence.incarnation.is_empty()
         && evidence.sequence > 0

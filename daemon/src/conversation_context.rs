@@ -2,7 +2,9 @@
 //! Reviewed selections are retained only under an explicit expiring grant.
 use crate::dialogue::{same_context, Ledger};
 use companion_openai::{HistoryTurn, UserTurn, MAX_HISTORY_BYTES, MAX_HISTORY_TURNS};
-use companion_protocol::{ContextRef, ConversationAction, Host, Reply, SelectionEvidence};
+use companion_protocol::{
+    ContextRef, ConversationAction, HistorySource, Host, Reply, SelectionEvidence,
+};
 use std::{
     collections::{HashMap, VecDeque},
     io,
@@ -257,6 +259,10 @@ impl Conversations {
         Ok(())
     }
 
+    pub fn has_selection_grant(&self) -> bool {
+        self.grant.is_some()
+    }
+
     /// Drop all material derived from this grant from the next request and
     /// return the in-flight turn that can no longer commit a result.
     pub fn revoke(&mut self) -> Option<String> {
@@ -420,7 +426,7 @@ impl Conversations {
     pub fn status(
         &self,
         context: &ContextRef,
-        turn: Option<(&str, &[HistoryTurn])>,
+        turn: Option<(&str, &[HistoryTurn], bool)>,
         now: Instant,
     ) -> Option<Reply> {
         let conversation = self
@@ -436,9 +442,22 @@ impl Conversations {
                 .as_ref()
                 .filter(|g| g.conversation_id == conversation.id && g.expires > now)
                 .map(|g| (g.expires - now).as_millis() as u64),
-            turn_id: turn.map(|(id, _)| id.to_owned()),
+            turn_id: turn.map(|(id, _, _)| id.to_owned()),
             used_turn_ids: turn
-                .map(|(_, history)| history.iter().map(|t| t.turn_id.clone()).collect())
+                .map(|(_, history, _)| history.iter().map(|t| t.turn_id.clone()).collect())
+                .unwrap_or_default(),
+            used_turns: turn
+                .filter(|(_, _, sources)| *sources)
+                .map(|(_, history, _)| {
+                    history
+                        .iter()
+                        .map(|t| HistorySource {
+                            turn_id: t.turn_id.clone(),
+                            user: t.user.clone(),
+                            assistant: t.assistant.clone(),
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
         })
     }

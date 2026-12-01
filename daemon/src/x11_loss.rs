@@ -88,10 +88,14 @@ impl Authority {
     fn desktop_offered(&self, peer: &Peer) -> bool {
         self.enabled
             && peer.desktop_authorized
-            && peer.native_owner.zip(peer.desktop.as_deref()).is_some_and(|(owner, source)| {
-                source.strip_prefix(DESKTOP_SOURCE_PREFIX)
-                    .is_some_and(|pid| pid == owner.pid.to_string())
-            })
+            && peer
+                .native_owner
+                .zip(peer.desktop.as_deref())
+                .is_some_and(|(owner, source)| {
+                    source
+                        .strip_prefix(DESKTOP_SOURCE_PREFIX)
+                        .is_some_and(|pid| pid == owner.pid.to_string())
+                })
     }
 
     pub fn register_observer(

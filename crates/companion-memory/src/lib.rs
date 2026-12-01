@@ -99,6 +99,13 @@ pub struct Provenance {
     pub kind: Kind,
     pub source_refs: Vec<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryMetadata {
+    pub provenance: Provenance,
+    /// A pre-upgrade correction can have no trustworthy modification time.
+    pub updated_at: Option<u64>,
+}
 fn origin_str(o: Origin) -> &'static str {
     match o {
         Origin::User => "user",
@@ -255,6 +262,15 @@ impl Store {
         } else if schema != SCHEMA {
             return Err(Error::Invalid("unsupported memory schema"));
         }
+        // Keep schema-2 entries readable by older clients and coordinators.
+        // A matching revision is required so an older writer cannot leave a stale date.
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entry_updates(
+                 entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                 revision INTEGER NOT NULL,
+                 updated INTEGER NOT NULL
+             );",
+        )?;
         let generation: i64 = db.query_row(
             "SELECT value FROM settings WHERE key='generation'",
             [],
@@ -464,7 +480,7 @@ impl Store {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                match (old, expected_revision) {
+                let (id, revision) = match (old, expected_revision) {
                     (None, None) => {
                         let count: i64 =
                             tx.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get(0))?;
@@ -472,14 +488,24 @@ impl Store {
                             return Err(Error::Invalid("memory capacity"));
                         }
                         tx.execute("INSERT INTO entries(scope,key,value,source,revision,created,expires,origin,kind,source_refs) VALUES(?1,?2,?3,?4,1,?5,?6,?7,?8,?9)",params![scope,key,value,source_event_id,now as i64,expires_at.map(|t|t as i64),origin_str(approved.provenance.origin),kind_str(approved.provenance.kind),refs])?;
+                        (tx.last_insert_rowid(), 1)
                     }
                     (Some((id, revision)), Some(expected)) if revision as u64 == expected => {
                         // A correction replaces the current value and its provenance.
+                        let next_revision = revision
+                            .checked_add(1)
+                            .ok_or(Error::Invalid("memory revision exhausted"))?;
                         tx.execute("UPDATE entries SET value=?1,source=?2,revision=revision+1,expires=?3,origin=?4,kind=?5,source_refs=?6 WHERE id=?7",params![value,source_event_id,expires_at.map(|t|t as i64),origin_str(approved.provenance.origin),kind_str(approved.provenance.kind),refs,id])?;
                         tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
+                        (id, next_revision)
                     }
                     _ => return Err(Error::Conflict),
-                }
+                };
+                tx.execute(
+                    "INSERT INTO entry_updates(entry_id,revision,updated) VALUES(?1,?2,?3)
+                     ON CONFLICT(entry_id) DO UPDATE SET revision=excluded.revision, updated=excluded.updated",
+                    params![id, revision, now as i64],
+                )?;
             }
             Change::Delete {
                 id,
@@ -648,6 +674,43 @@ impl Store {
             return Err(Error::Invalid("memory id"));
         }
         self.db.query_row("SELECT id,scope,key,value,source,revision,created,expires FROM entries WHERE id=?1",[id],decode_row).optional()?.map(validate_entry).transpose()
+    }
+
+    /// Read management metadata only for the exact listed entry revision.
+    pub fn entry_metadata(&self, entry: &Entry) -> Result<Option<EntryMetadata>> {
+        if entry.id <= 0 || entry.revision == 0 || entry.revision > i64::MAX as u64 {
+            return Err(Error::Invalid("memory identity"));
+        }
+        let row = self
+            .db
+            .query_row(
+                "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated FROM entries e
+             LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
+             WHERE e.id=?1 AND e.scope=?2 AND e.revision=?3",
+                params![entry.id, entry.scope.key()?, entry.revision as i64],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((origin, kind, refs, created, updated)) = row else {
+            return Ok(None);
+        };
+        let timestamp = updated.or_else(|| (entry.revision == 1).then_some(created));
+        let updated_at = timestamp
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| Error::Invalid("memory timestamp"))?;
+        Ok(Some(EntryMetadata {
+            provenance: decode_provenance(&origin, &kind, &refs)?,
+            updated_at,
+        }))
     }
 }
 fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
@@ -837,6 +900,68 @@ mod tests {
         let a = s.approve(p.id, &p.digest).unwrap();
         assert!(matches!(s.commit(a, 11), Err(Error::Conflict)));
     }
+
+    #[test]
+    fn last_update_tracks_the_exact_revision_without_inventing_legacy_times() {
+        let mut s = Store::in_memory().unwrap();
+        save(&mut s, put(Scope::Global, "original"));
+        let original = s.list(&Scope::Global, 10, 1).unwrap().remove(0);
+        assert_eq!(
+            s.entry_metadata(&original).unwrap().unwrap().updated_at,
+            Some(10)
+        );
+
+        let correction = Change::Put {
+            scope: Scope::Global,
+            key: original.key.clone(),
+            value: "corrected".into(),
+            source_event_id: "explicit-correction".into(),
+            expected_revision: Some(original.revision),
+            expires_at: Some(60),
+        };
+        let review = s.propose(correction).unwrap();
+        let approved = s.approve(review.id, &review.digest).unwrap();
+        s.commit(approved, 20).unwrap();
+        let corrected = s.get(original.id).unwrap().unwrap();
+        assert_eq!(
+            (
+                corrected.created_at,
+                corrected.revision,
+                corrected.expires_at
+            ),
+            (10, 2, Some(60))
+        );
+        assert!(s.entry_metadata(&original).unwrap().is_none());
+        assert_eq!(
+            s.entry_metadata(&corrected).unwrap().unwrap().updated_at,
+            Some(20)
+        );
+
+        // A schema-2 writer without the new metadata increments only the entry revision.
+        s.db.execute("UPDATE entries SET revision=3 WHERE id=?1", [original.id])
+            .unwrap();
+        let legacy_corrected = s.get(original.id).unwrap().unwrap();
+        assert_eq!(
+            s.entry_metadata(&legacy_corrected)
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            None
+        );
+        assert_eq!(
+            s.db.execute("DELETE FROM entries WHERE id=?1", [original.id])
+                .unwrap(),
+            1
+        );
+        assert!(s.entry_metadata(&legacy_corrected).unwrap().is_none());
+        assert_eq!(
+            s.db.query_row("SELECT COUNT(*) FROM entry_updates", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
     #[test]
     fn provenance_bounds_and_non_put_changes() {
         let mut s = Store::in_memory().unwrap();

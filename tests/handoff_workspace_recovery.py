@@ -61,7 +61,7 @@ class Recovery(delegation.DelegationContracts):
         self.assertIn("Ok", reply["Reply"], reply)
         return reply["Reply"]["Ok"]
 
-    def launch_fixture(self, handoff, *, correct_revision, validation=None):
+    def launch_fixture(self, handoff, *, correct_revision, validation=None, save_without_launch=False):
         repo, worktree, profile, bin_dir = (
             self.root / part for part in ("repository", "managed/isolated", "claude", "bin")
         )
@@ -112,6 +112,13 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             },
             "created_at_ms": now, "updated_at_ms": now,
         }
+        if save_without_launch:
+            saved = self.workspace_command({"SaveEvaDraft": {"draft": {
+                "namespace": "eva:fixture", "task": task, "source_profile": str(profile),
+            }}})["Native"]
+            self.assertIsNone(saved["control"])
+            self.assertEqual(saved["snapshot"]["task"]["status"], "created")
+            return task_id, profile, saved["snapshot"]["id"], None
         launched = self.workspace_command({"StartNative": {"launch": {
             "namespace": "eva:fixture", "task": task, "view": "test-origin",
             "policy": {"share_command_context": True, "redact_secrets": True},
@@ -191,6 +198,26 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assertEqual(self.wait_op(op, "unknown")["binding"], lost["binding"])
         (profile / "release").touch()
         self.assertEqual(len((profile / "invocations").read_text().splitlines()), 1)
+
+    def test_draft_recovers_when_gui_and_daemon_exit_before_created_receipt(self):
+        workspace = self.start_workspace()
+        host, _, handoff = self.handed_off(body=False)
+        op = handoff["operation_id"]
+        self.receipt(host, op, {"outcome": "composer_opened"})
+        task_id, profile, session, _ = self.launch_fixture(
+            handoff, correct_revision=True, save_without_launch=True,
+        )
+        self.assertIsNone(self.wait_op(op, "dispatched")["binding"]["created"])
+        self.stop_workspace(workspace)
+        self.stop()
+        self.start()
+        self.wait_op(op, "unknown")
+        self.start_workspace()
+        attached = self.wait_op(op, "running")
+        self.assertEqual(attached["binding"]["created"], task_id)
+        self.assertIsNone(attached["op"]["receipt"])
+        self.assertEqual(self.await_native(session, lambda row: not row["ownership_locked"])["task"]["status"], "created")
+        self.assertFalse((profile / "invocations").exists())
 
     def test_real_validation_settles_the_same_handoff_after_review(self):
         self.start_workspace()

@@ -25,6 +25,23 @@ fn error(e: memory::Error) -> String {
     }
     .into()
 }
+fn management_metadata(metadata: memory::EntryMetadata) -> MemoryManagementMetadata {
+    let provenance = metadata.provenance;
+    MemoryManagementMetadata {
+        kind: match provenance.kind {
+            memory::Kind::Note => MemoryManagementKind::Note,
+            memory::Kind::Preference => MemoryManagementKind::Preference,
+            memory::Kind::ProjectKnowledge => MemoryManagementKind::ProjectKnowledge,
+            memory::Kind::Experience => MemoryManagementKind::Experience,
+        },
+        origin: match provenance.origin {
+            memory::Origin::User => MemoryManagementOrigin::User,
+            memory::Origin::EvaSuggestion => MemoryManagementOrigin::EvaSuggestion,
+        },
+        source_refs: provenance.source_refs,
+        updated_at: metadata.updated_at,
+    }
+}
 fn allowed(scope: &MemoryScope, c: &ContextRef) -> bool {
     match scope {
         MemoryScope::Global => true,
@@ -67,6 +84,16 @@ impl Gateway {
         current: Option<&ContextRef>,
         request: &Request,
         now: u64,
+    ) -> Result<Reply, String> {
+        self.handle_for_host(peer, current, request, now, false)
+    }
+    pub fn handle_for_host(
+        &mut self,
+        peer: u64,
+        current: Option<&ContextRef>,
+        request: &Request,
+        now: u64,
+        list_metadata: bool,
     ) -> Result<Reply, String> {
         let granted = self.grants.get(&peer).cloned().unwrap_or_default();
         let s = self.store.as_mut().ok_or("memory_unavailable")?;
@@ -150,6 +177,28 @@ impl Gateway {
                 let page = s
                     .list_page(&scope_db, query, now, 1, *before_id, true)
                     .map_err(error)?;
+                if list_metadata {
+                    let entries = page
+                        .entries
+                        .iter()
+                        .map(|entry| {
+                            Ok(MemoryManagementEntry {
+                                entry: convert(entry)?,
+                                metadata: s
+                                    .entry_metadata(entry)
+                                    .map_err(error)?
+                                    .map(management_metadata),
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    return Ok(Reply::MemoryListWithMetadata {
+                        context: context.clone(),
+                        scope: scope.clone(),
+                        entries,
+                        next_before_id: page.next_cursor,
+                        paused: s.paused(),
+                    });
+                }
                 let entries = page
                     .entries
                     .iter()
@@ -445,6 +494,104 @@ mod tests {
         assert!(g
             .retrieve(&ctx, &[MemoryScope::Project("other".into())], 2)
             .is_err());
+    }
+
+    #[test]
+    fn management_metadata_preserves_legacy_listing_and_retrieval() {
+        let mut g = Gateway {
+            scope_reviews: HashMap::new(),
+            grants: HashMap::new(),
+            store: Some(memory::Store::in_memory().unwrap()),
+            reviews: HashMap::new(),
+        };
+        let ctx = c();
+        let scope = MemoryScope::Task("task".into());
+        let list = Request::MemoryList {
+            context: ctx.clone(),
+            scope: scope.clone(),
+            query: String::new(),
+            before_id: None,
+        };
+        let (review, digest, _) = g
+            .propose_candidate(
+                1,
+                &ctx,
+                &scope,
+                "key",
+                "value",
+                "origin",
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        g.approve_candidate(1, &ctx, review, &digest, 10).unwrap();
+        let Reply::MemoryList { entries, .. } = g.handle(1, Some(&ctx), &list, 10).unwrap() else {
+            panic!("legacy peer must get a legacy page");
+        };
+        let entry = &entries[0];
+        let (review, digest, _) = g
+            .propose_candidate(
+                1,
+                &ctx,
+                &scope,
+                "key",
+                "corrected value",
+                "correction",
+                Some((entry.id, entry.revision)),
+                memory::Provenance {
+                    origin: memory::Origin::EvaSuggestion,
+                    kind: memory::Kind::Preference,
+                    source_refs: vec!["evt:task:failed".into()],
+                },
+            )
+            .unwrap();
+        g.approve_candidate(1, &ctx, review, &digest, 20).unwrap();
+
+        let legacy = g.handle(1, Some(&ctx), &list, 20).unwrap();
+        let legacy_wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(legacy_wire["type"], "memory_list");
+        assert!(legacy_wire["entries"][0].get("metadata").is_none());
+        let Reply::MemoryList {
+            entries,
+            next_before_id,
+            paused,
+            ..
+        } = legacy
+        else {
+            panic!("legacy peer must get a legacy page");
+        };
+        assert_eq!(
+            g.handle_for_host(1, Some(&ctx), &list, 20, true).unwrap(),
+            Reply::MemoryListWithMetadata {
+                context: ctx.clone(),
+                scope: scope.clone(),
+                next_before_id,
+                paused,
+                entries: vec![MemoryManagementEntry {
+                    entry: entries[0].clone(),
+                    metadata: Some(MemoryManagementMetadata {
+                        kind: MemoryManagementKind::Preference,
+                        origin: MemoryManagementOrigin::EvaSuggestion,
+                        source_refs: vec!["evt:task:failed".into()],
+                        updated_at: Some(20),
+                    }),
+                }],
+            }
+        );
+        let mut stale = ctx.clone();
+        stale.revision += 1;
+        assert_eq!(
+            g.handle_for_host(1, Some(&stale), &list, 20, true)
+                .unwrap_err(),
+            "memory_stale_context"
+        );
+        let legacy_prompt = g.retrieve(&ctx, std::slice::from_ref(&scope), 20).unwrap();
+        assert_eq!(legacy_prompt.len(), 1);
+        assert!(legacy_prompt[0].contains("corrected value"));
+        assert!(!legacy_prompt[0].contains("updated_at"));
+        assert!(g.retrieve_items(&ctx, &[scope], 20).unwrap()[0]
+            .text
+            .contains("corrected value"));
     }
 }
 #[cfg(test)]

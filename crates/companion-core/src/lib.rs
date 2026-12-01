@@ -681,7 +681,11 @@ mod tests {
         assert_eq!(fresh.retired_tokens, vec![token]);
         assert!(fresh.desktop_observed && !fresh.desktop_known && fresh.voice_lease.is_none());
         assert!(fresh.request(host("b")).is_err());
-        assert!(fresh.desktop_status(false, true).0.request(host("b")).is_ok());
+        assert!(fresh
+            .desktop_status(false, true)
+            .0
+            .request(host("b"))
+            .is_ok());
     }
     #[test]
     fn rebind_refuses_unretired_or_preparing_state() {
