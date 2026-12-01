@@ -1,12 +1,15 @@
 //! The existing authenticated desktop role is the only native loss authority.
 use super::{Effect, Host, Peer, Phase, Reply, State, Token};
 use companion_protocol::x11_loss::{X11Enrollment, X11LossReceipt, X11SurfaceBinding};
+use companion_protocol::{OwnerLocation, OwnerWaitReason};
 use std::collections::HashMap;
 use std::io;
 use std::time::{Duration, Instant};
 
 const ENROLLMENT_WAIT: Duration = Duration::from_millis(500);
-const DESKTOP_SOURCE_PREFIX: &str = "jwm-desktop-x11-loss-v1-";
+const LOCATE_WAIT: Duration = Duration::from_secs(2);
+const DESKTOP_V1_PREFIX: &str = "jwm-desktop-x11-loss-v1-";
+const DESKTOP_V2_PREFIX: &str = "jwm-desktop-x11-loss-v2-";
 
 #[derive(Clone, Copy)]
 pub struct Owner {
@@ -38,6 +41,13 @@ impl Owner {
                         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             })
     }
+
+    pub(super) fn still_live(self) -> bool {
+        libc::pid_t::try_from(self.pid)
+            .ok()
+            .and_then(Self::observe)
+            .is_some_and(|owner| owner.start_ticks == self.start_ticks)
+    }
 }
 
 struct Pending {
@@ -49,6 +59,60 @@ struct Pending {
     answered: bool,
     prepared: bool,
     binding: Option<X11SurfaceBinding>,
+}
+
+#[derive(Default)]
+pub(super) struct DiagnosticPeer {
+    pub negotiated: bool,
+    revision: u64,
+    wait_revision: Option<u64>,
+}
+
+#[derive(PartialEq, Eq)]
+struct OwnerWait {
+    token: Token,
+    reason: OwnerWaitReason,
+    observer: Option<LocateObserver>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocateObserver {
+    backend: LocateBackend,
+    peer: u64,
+    binding_id: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LocateBackend {
+    X11,
+    Wayland,
+}
+
+struct LocateRequest {
+    host_peer: u64,
+    host_revision: u64,
+    wait_revision: u64,
+    observer: LocateObserver,
+    request_id: String,
+    deadline: Instant,
+}
+
+pub(super) fn owns_waiting_body(peer: &Peer, token: &Token) -> bool {
+    peer.host.as_ref().is_some_and(|host| {
+        host.id == token.host_id
+            && host.incarnation == token.incarnation
+            && host.surface_id == token.surface_id
+    })
+}
+
+fn diagnostics_admitted(peer: &Peer, state: &State) -> bool {
+    peer.owner_diagnostics.negotiated
+        && peer.admission.admitted
+        && peer.host.is_some()
+        && !peer.withdrawing
+        && !peer.delivery_failed
+        && !state.locked
+        && (!state.desktop_observed || state.desktop_known)
 }
 
 impl Pending {
@@ -68,6 +132,10 @@ pub struct Authority {
     pub enabled: bool,
     observer: Option<(u64, String)>,
     pending: Option<Pending>,
+    owner_wait: Option<OwnerWait>,
+    wait_revision: u64,
+    locate: Option<LocateRequest>,
+    pub wayland: super::wayland_owner::Authority,
 }
 
 impl Authority {
@@ -85,17 +153,211 @@ impl Authority {
         Ok(())
     }
 
+    fn desktop_version(&self, peer: &Peer) -> Option<u8> {
+        if !self.enabled || !peer.desktop_authorized || peer.delivery_failed {
+            return None;
+        }
+        let (owner, source) = peer.native_owner.zip(peer.desktop.as_deref())?;
+        let pid = owner.pid.to_string();
+        if source.strip_prefix(DESKTOP_V2_PREFIX) == Some(pid.as_str()) {
+            Some(2)
+        } else if source.strip_prefix(DESKTOP_V1_PREFIX) == Some(pid.as_str()) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
     fn desktop_offered(&self, peer: &Peer) -> bool {
-        self.enabled
-            && peer.desktop_authorized
-            && peer
-                .native_owner
-                .zip(peer.desktop.as_deref())
-                .is_some_and(|(owner, source)| {
-                    source
-                        .strip_prefix(DESKTOP_SOURCE_PREFIX)
-                        .is_some_and(|pid| pid == owner.pid.to_string())
+        self.desktop_version(peer).is_some()
+    }
+
+    fn waiting_owner(&self, state: &State, peers: &HashMap<u64, Peer>) -> Option<OwnerWait> {
+        if state.locked
+            || (state.desktop_observed && !state.desktop_known)
+            || !matches!(state.phase, Phase::AwaitingRemovalProof | Phase::RecoveryBlocked)
+        {
+            return None;
+        }
+        let token = state.possible_body.as_ref()?;
+        let connected = peers.values().any(|peer| {
+            !peer.delivery_failed && owns_waiting_body(peer, token)
+        });
+        let wayland = self.wayland.binding(token, peers).map(|(peer, binding_id)| LocateObserver {
+            backend: LocateBackend::Wayland,
+            peer,
+            binding_id: binding_id.to_owned(),
+        });
+        let observer = wayland.or_else(|| self.observer.as_ref().and_then(|(id, generation)| {
+            let binding = state.x11_loss_binding.as_ref().filter(|binding| {
+                binding.session_id == state.session_id
+                    && &binding.token == token
+                    && &binding.observer_generation == generation
+            })?;
+            let desktop = peers.get(id)?;
+            (self.desktop_version(desktop) == Some(2)).then(|| LocateObserver {
+                backend: LocateBackend::X11,
+                peer: *id,
+                binding_id: binding.binding_id.clone(),
+            })
+        }));
+        Some(OwnerWait {
+            token: token.clone(),
+            reason: if connected {
+                OwnerWaitReason::AwaitingRelease
+            } else {
+                OwnerWaitReason::Disconnected
+            },
+            observer,
+        })
+    }
+
+    pub fn refresh_owner_diagnostics(
+        &mut self,
+        state: &State,
+        peers: &mut HashMap<u64, Peer>,
+        now: Instant,
+    ) -> io::Result<()> {
+        self.wayland.refresh(state, peers)?;
+        let wait = self.waiting_owner(state, peers);
+        if wait.is_none() && self.owner_wait.is_none() && self.locate.is_none() {
+            return Ok(());
+        }
+        if self.owner_wait != wait {
+            self.wait_revision = self.wait_revision.saturating_add(1);
+            self.owner_wait = wait;
+        }
+        for peer in peers.values_mut().filter(|peer| peer.owner_diagnostics.negotiated) {
+            let admitted = diagnostics_admitted(peer, state);
+            let shown = self.owner_wait.as_ref().filter(|wait| {
+                admitted && !owns_waiting_body(peer, &wait.token)
+            });
+            let wait_revision = shown.map(|_| self.wait_revision);
+            let view = &mut peer.owner_diagnostics;
+            if view.wait_revision == wait_revision {
+                continue;
+            }
+            view.wait_revision = wait_revision;
+            view.revision = view.revision.saturating_add(1);
+            let reply = Reply::OwnerDiagnostics {
+                revision: view.revision,
+                wait: shown.map(|wait| wait.reason),
+                can_locate: shown.is_some_and(|wait| wait.observer.is_some()),
+            };
+            peer.queue(&reply)?;
+        }
+        if self.locate.as_ref().is_some_and(|pending| {
+            pending.deadline <= now
+                || pending.wait_revision != self.wait_revision
+                || !peers.get(&pending.host_peer).is_some_and(|peer| {
+                    diagnostics_admitted(peer, state)
+                        && peer.owner_diagnostics.revision == pending.host_revision
+                        && peer.owner_diagnostics.wait_revision == Some(pending.wait_revision)
                 })
+        }) {
+            if let Some(pending) = self.locate.take() {
+                Self::send_location(peers, pending.host_peer, pending.host_revision, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn locate_previous_owner(
+        &mut self,
+        host_peer: u64,
+        revision: u64,
+        state: &State,
+        peers: &mut HashMap<u64, Peer>,
+        now: Instant,
+    ) -> io::Result<()> {
+        let Some(host) = peers.get(&host_peer).filter(|peer| diagnostics_admitted(peer, state)) else {
+            return Ok(());
+        };
+        if self.locate.as_ref().is_some_and(|pending| {
+            pending.host_peer == host_peer && pending.host_revision == revision
+        }) {
+            return Ok(());
+        }
+        let observer = self.owner_wait.as_ref().and_then(|wait| wait.observer.clone());
+        let Some(observer) = observer.filter(|_| {
+            self.locate.is_none()
+                && host.owner_diagnostics.revision == revision
+                && host.owner_diagnostics.wait_revision == Some(self.wait_revision)
+        }) else {
+            return Self::send_location(peers, host_peer, revision, None);
+        };
+        let Some(desktop) = peers.get_mut(&observer.peer).filter(|peer| match observer.backend {
+            LocateBackend::X11 => self.desktop_version(peer) == Some(2),
+            LocateBackend::Wayland => super::wayland_owner::trusted_desktop(peer),
+        }) else {
+            return Self::send_location(peers, host_peer, revision, None);
+        };
+        let Ok(request_id) = super::random_id() else {
+            return Self::send_location(peers, host_peer, revision, None);
+        };
+        let request = match observer.backend {
+            LocateBackend::X11 => Reply::X11LocatePreviousOwner {
+                request_id: request_id.clone(),
+                binding_id: observer.binding_id.clone(),
+            },
+            LocateBackend::Wayland => Reply::WaylandLocatePreviousOwner {
+                request_id: request_id.clone(),
+                binding_id: observer.binding_id.clone(),
+            },
+        };
+        desktop.queue(&request)?;
+        self.locate = Some(LocateRequest {
+            host_peer,
+            host_revision: revision,
+            wait_revision: self.wait_revision,
+            observer,
+            request_id,
+            deadline: now + LOCATE_WAIT,
+        });
+        Ok(())
+    }
+
+    pub fn previous_owner_located(
+        &mut self,
+        backend: LocateBackend,
+        observer_peer: u64,
+        request_id: &str,
+        binding_id: &str,
+        location: Option<OwnerLocation>,
+        peers: &mut HashMap<u64, Peer>,
+        now: Instant,
+    ) -> io::Result<()> {
+        let matches = self.locate.as_ref().is_some_and(|pending| {
+            pending.observer.backend == backend
+                && pending.observer.peer == observer_peer
+                && pending.observer.binding_id == binding_id
+                && pending.request_id == request_id
+                && now < pending.deadline
+                && self.wait_revision == pending.wait_revision
+        });
+        if matches {
+            if let Some(pending) = self.locate.take() {
+                Self::send_location(
+                    peers,
+                    pending.host_peer,
+                    pending.host_revision,
+                    location.filter(OwnerLocation::valid),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_location(
+        peers: &mut HashMap<u64, Peer>,
+        host_peer: u64,
+        revision: u64,
+        location: Option<OwnerLocation>,
+    ) -> io::Result<()> {
+        if let Some(peer) = peers.get_mut(&host_peer) {
+            peer.queue(&Reply::OwnerLocationResult { revision, location })?;
+        }
+        Ok(())
     }
 
     pub fn register_observer(
@@ -349,6 +611,7 @@ impl Authority {
     }
 
     pub fn disconnected(&mut self, id: u64) {
+        self.wayland.disconnected(id);
         if self
             .observer
             .as_ref()

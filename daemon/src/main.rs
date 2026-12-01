@@ -5,6 +5,7 @@ mod credentials;
 mod dialogue;
 mod dialogue_events;
 mod dialogue_store;
+mod evaluation_feedback;
 mod goal_store;
 mod handoff_recovery;
 mod host_admission;
@@ -19,6 +20,7 @@ mod task_authority;
 mod task_facts;
 mod usage_ledger;
 mod voice_text;
+mod wayland_owner;
 mod x11_loss;
 use companion_client::Framed;
 use companion_cognition::{
@@ -35,6 +37,7 @@ use companion_core::{
     Effect, Phase, State,
 };
 use companion_protocol::*;
+use evaluation_feedback::{Event as FeedbackEvent, Feedback};
 use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
@@ -55,6 +58,8 @@ struct Peer {
     native_owner: Option<x11_loss::Owner>,
     native_x11_loss: bool,
     native_xid: Option<u32>,
+    owner_diagnostics: x11_loss::DiagnosticPeer,
+    wayland_owner_location: bool,
     delivery_failed: bool,
     last_activity: u64,
     context: Option<ContextRef>,
@@ -318,6 +323,7 @@ fn commit(
     store.commit(&change.0)?;
     *state = change.0;
     native_loss.committed(previous.as_ref(), state, &change.1, peers)?;
+    native_loss.refresh_owner_diagnostics(state, peers, Instant::now())?;
     for e in change.1 {
         for p in peers
             .values_mut()
@@ -472,6 +478,7 @@ fn run() -> io::Result<()> {
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
+    let mut feedback = Feedback::start(&dir);
     let mut background_seq = 0u64;
     let mut notice_seq = 0u64;
     // User-approved goals survive restarts; proposals are session-only.
@@ -566,12 +573,14 @@ fn run() -> io::Result<()> {
                             admission: host_admission::Admission::default(),
                             desktop: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
-                            native_owner: native_loss
-                                .enabled
+                            native_owner: desktop_exe
+                                .is_some()
                                 .then(|| x11_loss::Owner::observe(pid))
                                 .flatten(),
                             native_x11_loss: false,
                             native_xid: None,
+                            owner_diagnostics: Default::default(),
+                            wayland_owner_location: false,
                             delivery_failed: false,
                             last_activity: start.elapsed().as_millis() as u64,
                             context: None,
@@ -646,6 +655,8 @@ fn run() -> io::Result<()> {
         let mut voice_answers = Vec::new();
         let mut voice_pushes = Vec::new();
         let mut incoming_transfers = Vec::new();
+        let mut owner_locates = Vec::new();
+        let mut owner_locations = Vec::new();
         for (id, bytes) in incoming {
             let live_hosts: Vec<Host> = peers.values().filter_map(|p| p.host.clone()).collect();
             let voice_peer = peers
@@ -709,6 +720,7 @@ fn run() -> io::Result<()> {
                                 companion_id: state.companion_id.clone(),
                                 session_id: session.clone(),
                             })?;
+                            native_loss.wayland.observe_desktop(id, p);
                             native_loss.offer_desktop_handshake(p)?;
                             let change = state.desktop_status(state.locked, false);
                             commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
@@ -809,14 +821,20 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProactivityControlsV1);
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
+                                p.owner_diagnostics.negotiated =
+                                    features.contains(&HostFeature::OwnerDiagnosticsV1);
                                 p.native_x11_loss = native_loss.enabled
                                     && p.native_owner.is_some()
                                     && features.contains(&HostFeature::X11LossV1);
+                                p.wayland_owner_location = p.native_owner.is_some()
+                                    && features.contains(&HostFeature::WaylandOwnerLocationV1);
                                 let features = features
                                     .iter()
                                     .copied()
-                                    .filter(|feature| {
-                                        *feature != HostFeature::X11LossV1 || p.native_x11_loss
+                                    .filter(|feature| match feature {
+                                        HostFeature::X11LossV1 => p.native_x11_loss,
+                                        HostFeature::WaylandOwnerLocationV1 => p.wayland_owner_location,
+                                        _ => true,
                                     })
                                     .collect();
                                 let nonce = random_id()?;
@@ -932,6 +950,19 @@ fn run() -> io::Result<()> {
                                 }
                                 Request::X11LossEnrollment { challenge, binding } => {
                                     native_loss.enrollment(id, &challenge, binding, &state, p)?;
+                                }
+                                Request::X11PreviousOwnerLocated { request_id, binding_id, location } => {
+                                    if owner_locations.len() < 8 {
+                                        owner_locations.push((x11_loss::LocateBackend::X11, id, request_id, binding_id, location));
+                                    }
+                                }
+                                Request::WaylandOwnerBound { challenge } => {
+                                    native_loss.wayland.bound(id, &challenge, &state);
+                                }
+                                Request::WaylandPreviousOwnerLocated { request_id, binding_id, location } => {
+                                    if owner_locations.len() < 8 {
+                                        owner_locations.push((x11_loss::LocateBackend::Wayland, id, request_id, binding_id, location));
+                                    }
                                 }
                                 Request::X11LossConfirmation { receipt } => {
                                     if native_loss.authorized_confirmation(id, &receipt, &peers) {
@@ -2154,6 +2185,7 @@ fn run() -> io::Result<()> {
                                             };
                                             match started {
                                                 Ok(()) => {
+                                                    feedback.accepted_input(id, &context, &turn.text, Instant::now());
                                                     conversation_transfers.invalidate(id);
                                                     turn_owners.insert(
                                                         turn_id.clone(),
@@ -2201,6 +2233,7 @@ fn run() -> io::Result<()> {
                                                             provider.ledger.finish_output(&turn_id, "我在这里。当前是离线陪伴模式：可以换形象、跟随、安静陪伴和管理经过确认的本地记忆；云端文字模型未启用或配置不可用。我不会读取终端内容或执行命令。")
                                                         });
                                                     if offline.is_ok() {
+                                                        feedback.accepted_input(id, &context, &turn.text, Instant::now());
                                                         turn_owners.insert(
                                                             turn_id.clone(),
                                                             (id, context.clone()),
@@ -2803,6 +2836,7 @@ fn run() -> io::Result<()> {
                                     "proposal_stale".to_owned()
                                 } else {
                                     let pp = proposals.remove(&proposal_id).expect("checked");
+                                    feedback.record(FeedbackEvent::SuggestionAccepted, Instant::now());
                                     match pp.action {
                                         ProposalAction::Watch {
                                             task_id,
@@ -2854,6 +2888,7 @@ fn run() -> io::Result<()> {
                                                 ) {
                                                     Err(reason) => reason.to_owned(),
                                                     Ok(op) => {
+                                                        feedback.expect_validation(&op);
                                                         // The created task is reported under the
                                                         // operation id; watch it for the user.
                                                         let _ = goals.create(NewGoal {
@@ -2923,6 +2958,7 @@ fn run() -> io::Result<()> {
                                     .then(|| proposals.remove(&proposal_id))
                                     .flatten()
                                 {
+                                    feedback.record(FeedbackEvent::SuggestionDeclined, Instant::now());
                                     if let ProposalAction::Remember { review_id, .. } = pp.action {
                                         memories.cancel_candidate(id, review_id);
                                     }
@@ -3141,6 +3177,9 @@ fn run() -> io::Result<()> {
                                         reason: reason.into(),
                                     })?,
                                     Ok(Some(binding)) => {
+                                        if validation != AgentValidation::Running || !op.terminal() {
+                                            feedback.validation(&operation_id, validation, Instant::now());
+                                        }
                                         if let Some(status) = fact {
                                             let event = TaskEvent {
                                                 task_id: operation_id.clone(),
@@ -3202,6 +3241,7 @@ fn run() -> io::Result<()> {
                                     })?;
                                 } else if delivered.get(&notice_id).is_some_and(|d| d.peer == id) {
                                     if let Some(d) = delivered.remove(&notice_id) {
+                                        feedback.record(FeedbackEvent::ReminderDismissed, Instant::now());
                                         limiter.dismissed(&d.cause, now);
                                     }
                                 }
@@ -3231,11 +3271,25 @@ fn run() -> io::Result<()> {
                             }
                             Request::X11LossObserver { .. }
                             | Request::X11LossEnrollment { .. }
-                            | Request::X11LossConfirmation { .. } => {
+                            | Request::X11LossConfirmation { .. }
+                            | Request::X11PreviousOwnerLocated { .. }
+                            | Request::WaylandOwnerBound { .. }
+                            | Request::WaylandPreviousOwnerLocated { .. } => {
                                 p.queue(&Reply::OperationError {
                                     operation: "x11_loss".into(),
                                     reason: "desktop_observer_required".into(),
                                 })?;
+                                None
+                            }
+                            Request::LocatePreviousOwner { revision } => {
+                                if !p.owner_diagnostics.negotiated {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "owner_diagnostics".into(),
+                                        reason: "owner_diagnostics_not_negotiated".into(),
+                                    })?;
+                                } else if owner_locates.len() < 16 {
+                                    owner_locates.push((id, revision));
+                                }
                                 None
                             }
                             Request::DesktopHello
@@ -3452,9 +3506,19 @@ fn run() -> io::Result<()> {
             };
             if let Some((candidate, evidence)) = worker.poll() {
                 if !active(&candidate.binding.host_id) {
+                    let verification = evidence.as_ref()
+                        .filter(|proof| proof.status.is_some_and(|state| {
+                            !matches!(state, AgentTaskState::Created | AgentTaskState::Archived)
+                        }))
+                        .and_then(|proof| proof.validation);
                     if let Some((binding, status, operation_state)) =
                         handoff_recovery::apply(&mut operations, &candidate, evidence)
                     {
+                        if let Some(validation) = verification.filter(|validation| {
+                            *validation != AgentValidation::Running || !operation_state.terminal()
+                        }) {
+                            feedback.validation(&candidate.operation_id, validation, Instant::now());
+                        }
                         let event = TaskEvent {
                             task_id: candidate.operation_id.clone(),
                             host_id: binding.host_id,
@@ -4085,6 +4149,15 @@ fn run() -> io::Result<()> {
                 };
                 peer.queue(&Reply::ProactivityState { context, view })?;
             }
+        }
+        let owner_now = Instant::now();
+        feedback.flush_due(owner_now);
+        native_loss.refresh_owner_diagnostics(&state, &mut peers, owner_now)?;
+        for (backend, id, request_id, binding_id, location) in owner_locations {
+            native_loss.previous_owner_located(backend, id, &request_id, &binding_id, location, &mut peers, owner_now)?;
+        }
+        for (id, revision) in owner_locates {
+            native_loss.locate_previous_owner(id, revision, &state, &mut peers, owner_now)?;
         }
         let after_work = start.elapsed().as_millis() as u64;
         let mut next = last_tick.saturating_add(100);

@@ -289,6 +289,43 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(self.ask(host, alpha, "cleared")["status"], "generated")
         self.assertEqual(len(self.requests()[6]["input"]), 3)
 
+    def test_return_to_original_project_uses_only_its_clean_conversation(self):
+        self.provider([self.dialogue_fixture(answer) for answer in (
+            "original-clean-answer", "original-selection-answer", "new-project-answer", "return-answer",
+        )])
+        host = self.host("project-switch", CONTINUOUS + SOURCES)
+        original = host.context(project="origin-project", pane="pane-origin", revision=1)
+        original_id = self.conversation_control(host, original, "inspect")["conversation_id"]
+        self.assertEqual(self.ask(host, original, "original-clean", "original-clean-question")["status"],
+                         "generated")
+        self.review_selection(host, original, "original-selection-payload", conversation=True)
+        self.assertEqual(self.ask(host, original, "original-selected", "original-selection-question")["status"],
+                         "generated")
+        self.assertIn("original-selection-payload", json.dumps(self.requests()[1]))
+
+        new = host.context(project="new-project", pane="pane-new", revision=2)
+        separate = self.conversation_control(host, new, "inspect")
+        self.assertNotEqual(separate["conversation_id"], original_id)
+        self.assertIsNone(separate["selection_expires_in_ms"])
+        self.review_selection(host, new, "new-project-selection-payload", conversation=True)
+        self.assertEqual(self.ask(host, new, "new-turn", "new-project-question")["status"], "generated")
+        self.assertNotIn("original-clean-question", json.dumps(self.requests()[2]))
+
+        returned = host.context(project="origin-project", pane="pane-origin", revision=3)
+        restored = self.conversation_control(host, returned, "inspect")
+        self.assertEqual(restored["conversation_id"], original_id)
+        self.assertIsNone(restored["selection_expires_in_ms"])
+        self.assertEqual(len(self.requests()), 3)
+        self.assertEqual(self.ask(host, returned, "original-return", "return-question")["status"], "generated")
+        cited = host.until("conversation_context", lambda r: r["turn_id"] == "original-return")
+        self.assertEqual(cited["used_turn_ids"], ["original-clean"])
+        payload = json.dumps(self.requests()[3])
+        self.assertIn("original-clean-question", payload)
+        self.assertIn("original-clean-answer", payload)
+        for private in ("original-selection-payload", "original-selection-question", "original-selection-answer",
+                        "new-project-selection-payload", "new-project-question", "new-project-answer"):
+            self.assertNotIn(private, payload)
+
     def test_selection_dependency_revoke_cancels_late_reply_and_history_replay(self):
         self.provider([
             self.dialogue_fixture("one-shot-derived"),

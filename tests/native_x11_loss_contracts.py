@@ -15,6 +15,7 @@ import ipc_contracts as ipc
 
 FEATURES = ['withdrawal_resume_v1', 'dialogue_history_v1', 'voice_text_v1',
             'cognition_notice_v1', 'cognition_proposal_v1', 'x11_loss_v1']
+OWNER_DIAGNOSTICS = FEATURES + ['owner_diagnostics_v1']
 
 
 def proc_start_ticks():
@@ -35,8 +36,8 @@ class NativeLossContracts(ipc.DaemonContracts):
             time.sleep(.01)
         self.fail('the durable journal did not reach the expected state')
 
-    def observer(self, nonce='a'):
-        peer = DesktopPeer(self.path, f'jwm-desktop-x11-loss-v1-{os.getpid()}')
+    def observer(self, nonce='a', version=1):
+        peer = DesktopPeer(self.path, f'jwm-desktop-x11-loss-v{version}-{os.getpid()}')
         self.peers.append(peer)
         self.assertIsNone(peer.until('x11_loss_retain')['binding_id'])
         peer.lock(False)
@@ -84,6 +85,115 @@ class NativeLossContracts(ipc.DaemonContracts):
                     window_generation=99, owner_pid=offer['owner_pid'],
                     owner_start_ticks=offer['owner_start_ticks'], route_generation=5,
                     enrollment_serial=7)
+
+    def diagnostic_host(self, name, features=OWNER_DIAGNOSTICS):
+        peer = HistoryPeer(self.path, name, features)
+        self.peers.append(peer)
+        self.assertEqual(peer.features, features)
+        rect = dict(x=0.0, y=0.0, width=500.0, height=500.0)
+        peer.send(dict(type='host_metadata', connection_nonce=peer.nonce, admission_epoch=peer.epoch,
+                       metadata=dict(type='geometry', revision=1, viewport=rect,
+                                     candidates=[rect], exclusions=[])))
+        return peer
+
+    def owner_waiting_for_release(self, observer_version):
+        observer, generation, _ = self.observer(version=observer_version)
+        owner, offer = self.prepare(observer)
+        binding = self.binding(offer, generation)
+        observer.send(dict(type='x11_loss_enrollment', challenge=offer['challenge'], binding=binding))
+        token = owner.until('grant')['token']
+        owner.send(dict(type='presented', token=token))
+        self.journal(lambda state: state['phase'] == 'active')
+        waiter = self.diagnostic_host('waiting-host')
+        with self.assertRaises(TimeoutError):
+            waiter.until('owner_diagnostics', timeout=.1)
+        waiter.send(dict(type='recall'))
+        waiter.send(dict(type='prepared', epoch=waiter.until('prepare')['epoch']))
+        self.assertEqual(owner.until('revoke')['token'], token)
+        waiting = waiter.until('owner_diagnostics', lambda row: row['wait'] == 'awaiting_release')
+        self.assertEqual(waiting['revision'], 1)
+        self.assertEqual(set(waiting), {'type', 'revision', 'wait', 'can_locate'})
+        return observer, owner, waiter, binding, waiting
+
+    def test_owner_diagnostics_keep_legacy_observer_and_report_a_disconnected_owner(self):
+        observer, owner, waiter, binding, waiting = self.owner_waiting_for_release(observer_version=1)
+        self.assertFalse(waiting['can_locate'])
+        waiter.send(dict(type='locate_previous_owner', revision=waiting['revision']))
+        self.assertEqual(waiter.until('owner_location_result')['location'], None)
+        with self.assertRaises(TimeoutError):
+            observer.until('x11_locate_previous_owner', timeout=.1)
+        owner.close()
+        disconnected = waiter.until('owner_diagnostics', lambda row: row['wait'] == 'disconnected')
+        self.assertGreater(disconnected['revision'], waiting['revision'])
+        self.assertFalse(disconnected['can_locate'])
+        self.assertEqual(self.journal()['possible_body'], binding['token'])
+        legacy = self.diagnostic_host('legacy-host', FEATURES)
+        with self.assertRaises(TimeoutError):
+            legacy.until('owner_diagnostics', timeout=.1)
+        legacy.send(dict(type='locate_previous_owner', revision=disconnected['revision']))
+        legacy.until('operation_error', lambda row: row['reason'] == 'owner_diagnostics_not_negotiated')
+
+    def test_owner_lookup_is_coarse_single_request_and_discarded_at_lock(self):
+        observer, owner, waiter, binding, waiting = self.owner_waiting_for_release(observer_version=2)
+        owner.close()
+        waiting = waiter.until('owner_diagnostics', lambda row: row['wait'] == 'disconnected')
+        self.assertTrue(waiting['can_locate'])
+        revision = waiting['revision']
+        waiter.send(dict(type='locate_previous_owner', revision=revision - 1))
+        self.assertIsNone(waiter.until('owner_location_result')['location'])
+        waiter.send(dict(type='locate_previous_owner', revision=revision))
+        request = observer.until('x11_locate_previous_owner')
+        self.assertEqual(set(request), {'type', 'request_id', 'binding_id'})
+        self.assertEqual(request['binding_id'], binding['binding_id'])
+        waiter.send(dict(type='locate_previous_owner', revision=revision))
+
+        contender = self.diagnostic_host('second-waiter')
+        contender_revision = contender.until('owner_diagnostics', lambda r: r['can_locate'])['revision']
+        contender.send(dict(type='locate_previous_owner', revision=contender_revision))
+        self.assertIsNone(contender.until('owner_location_result')['location'])
+        location = dict(workspaces=[1, 3], output='DP-1')
+        response = dict(type='x11_previous_owner_located', request_id=request['request_id'],
+                        binding_id=request['binding_id'], location=location)
+        contender.send(response)
+        contender.until('operation_error', lambda row: row['reason'] == 'desktop_observer_required')
+        observer.send(dict(response, request_id='different-request'))
+        observer.send(dict(response, binding_id='different-binding'))
+        with self.assertRaises(TimeoutError):
+            waiter.until('owner_location_result', timeout=.1)
+        observer.send(response)
+        self.assertEqual(waiter.until('owner_location_result'),
+                         dict(type='owner_location_result', revision=revision, location=location))
+        self.assertEqual(self.journal()['possible_body'], binding['token'])
+
+        waiter.send(dict(type='locate_previous_owner', revision=revision))
+        expiring = observer.until('x11_locate_previous_owner')
+        self.assertNotEqual(expiring['request_id'], request['request_id'])
+        observer.lock(True)
+        clear = waiter.until('owner_diagnostics', lambda row: row['wait'] is None)
+        self.assertGreater(clear['revision'], revision)
+        self.assertFalse(clear['can_locate'])
+        self.assertIsNone(waiter.until('owner_location_result')['location'])
+        observer.send(dict(response, request_id=expiring['request_id']))
+        observer.lock(False)
+        resumed = waiter.until('owner_diagnostics', lambda row: row['wait'] is not None)
+        self.assertGreater(resumed['revision'], clear['revision'])
+        with self.assertRaises(TimeoutError):
+            waiter.until('owner_location_result', timeout=.1)
+        self.assertEqual(self.journal()['possible_body'], binding['token'])
+
+        waiter.send(dict(type='locate_previous_owner', revision=resumed['revision']))
+        expired = observer.until('x11_locate_previous_owner')
+        self.assertNotEqual(expired['request_id'], expiring['request_id'])
+        self.assertEqual(waiter.until('owner_location_result'),
+                         dict(type='owner_location_result', revision=resumed['revision'], location=None))
+        self.assertEqual(self.journal()['possible_body'], binding['token'])
+        observer.send(dict(type='x11_loss_confirmation', receipt=dict(
+            binding=binding, destroy_serial=8, purge_serial=9, frame_serial=10,
+            submitted_sbc=11, completed_sbc=11)))
+        released = waiter.until('owner_diagnostics', lambda row: row['wait'] is None)
+        self.assertGreater(released['revision'], resumed['revision'])
+        self.assertFalse(released['can_locate'])
+        self.assertIn(binding['token'], self.journal()['retired_tokens'])
 
     def test_exact_binding_and_old_observer_reconcile_after_daemon_restart(self):
         observer, generation, retained = self.observer()
