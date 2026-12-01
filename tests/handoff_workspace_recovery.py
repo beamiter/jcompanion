@@ -353,7 +353,15 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             time.sleep(.02)
         self.crash_coordinator()
         self.start()
-        restarted, _ = self.assert_draft(op, task_id, session)
+        # The listener is bound before Log::open recovers the persisted ledger.
+        # A connectable socket can still expose the previous running record.
+        deadline = time.monotonic() + 5
+        while True:
+            restarted, _ = self.assert_draft(op, task_id, session)
+            if restarted["binding"]["reports"] > recovered["binding"]["reports"]:
+                break
+            self.assertLess(time.monotonic(), deadline, restarted)
+            time.sleep(.02)
         self.assertGreater(restarted["binding"]["reports"], recovered["binding"]["reports"])
         # Restarting both services also preserves the one persisted association.
         self.stop_workspace(workspace)
