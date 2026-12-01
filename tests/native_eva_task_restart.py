@@ -16,10 +16,6 @@ import sys
 import time
 from types import SimpleNamespace
 
-from PIL import Image, ImageOps
-from native_eva_attention import prepare_draft, workspace_call
-from native_windows import NativeSession
-
 TITLE = "EvaRestart"
 START = "Start Claude"
 DRAWER = "Task overview and filters"
@@ -80,7 +76,7 @@ def configure_candidate(args):
     args.expected_binary_sha256 = expected
 
 
-def match_words(rows, label, prefer_right=True):
+def match_words(rows, label, prefer_right=True, *, x_bounds=None):
     def normalize(word):
         return "".join(char.casefold() for char in word if char.isalnum())
 
@@ -99,8 +95,26 @@ def match_words(rows, label, prefer_right=True):
                 top = min(int(row["top"]) for row in span)
                 right = max(int(row["left"]) + int(row["width"]) for row in span)
                 bottom = max(int(row["top"]) + int(row["height"]) for row in span)
-                points.append(((left + right) // 2, (top + bottom) // 2))
+                point = ((left + right) // 2, (top + bottom) // 2)
+                if x_bounds is None or x_bounds[0] <= point[0] < x_bounds[1]:
+                    points.append(point)
     return (max if prefer_right else min)(points, default=None)
+
+
+def task_row_point(rows, label, app, width, scale):
+    """Select a task title only in that host's actual private-default panel."""
+    bounds = None
+    if app == "ember":
+        bounds = (0, width * scale // 4)
+    elif app == "frost":
+        # NativeSession opens 1400px windows with an unmodified inspector
+        # width. Frost's production glass profile places its 288px Tasks
+        # inspector against the right edge; its left navigation has shell
+        # tabs, not task rows. A narrower window uses a different drawer.
+        if width < 1180:
+            raise RuntimeError("Frost task-row fixture requires its docked inspector")
+        bounds = ((width - 288) * scale, width * scale)
+    return match_words(rows, label, app != "ember", x_bounds=bounds)
 
 
 def accessible_controls(session):
@@ -157,28 +171,33 @@ def accessible_controls(session):
 
 def open_tasks(session, instance, find_control, ocr):
     session.focus(instance)
-    session.command("xdotool", "key", "--clearmodifiers", "ctrl+alt+shift+t")
     window, pid = session.windows[instance], session.host_processes[instance].pid
     app = session.args.host[0][0]
+    # Ember's new private window already shows the workspace navigation. Both
+    # its Sessions and Tasks views include saved tasks. An unconditional toggle
+    # would hide it after the previous GUI persisted sidebar_view="tasks".
+    if app != "ember":
+        session.command("xdotool", "key", "--clearmodifiers", "ctrl+alt+shift+t")
 
     def find(label):
         if ocr is None or (find_control is not None and label == START):
             return find_control(pid, label)
+        from PIL import Image, ImageOps
+
         image = screenshot(session, "current", window)
         pixels = session.root / "ocr.png"
         mode, scale = ("6", 1) if label == START and app == "frost" else ("11", 2)
         with Image.open(image) as source:
             gray = ImageOps.grayscale(source)
-            sidebar_limit = source.width * scale // 4
+            source_width = source.width
             if scale != 1:
                 gray = ImageOps.autocontrast(ImageOps.invert(gray))
             gray.resize((source.width * scale, source.height * scale)).save(pixels)
         output = session.command(str(ocr), str(pixels), "stdout", "--psm", mode,
                                  "-c", "tessedit_create_tsv=1").stdout
-        prefer_right = label != TITLE or app in {"anvil", "forge"}
-        point = match_words(csv.DictReader(io.StringIO(output), delimiter="\t"), label, prefer_right)
-        if point and not prefer_right and point[0] >= sidebar_limit:
-            return None
+        rows = csv.DictReader(io.StringIO(output), delimiter="\t")
+        point = (task_row_point(rows, label, app, source_width, scale) if label == TITLE
+                 else match_words(rows, label))
         if point:
             return lambda: session.command(
                 "xdotool", "mousemove", "--window", window, *(str(term // scale) for term in point), "click", "1")
@@ -221,6 +240,9 @@ print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 're
 
 
 def run(args):
+    from native_eva_attention import prepare_draft, workspace_call
+    from native_windows import NativeSession
+
     runtime = Path(f"/run/user/{os.getuid()}")
     if not runtime.is_dir():
         raise RuntimeError("Run the native fixture from a Linux user session with a private runtime directory")
