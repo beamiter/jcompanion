@@ -115,104 +115,6 @@ fn read_counts(path: &Path) -> io::Result<Counts> {
     Ok(doc.counts)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn channel_feedback() -> (Feedback, Receiver<Counts>) {
-        let (writer, receiver) = mpsc::sync_channel(1);
-        (
-            Feedback {
-                hasher: RandomState::new(),
-                questions: VecDeque::new(),
-                validation_pending: VecDeque::new(),
-                delta: Counts::default(),
-                flush_at: None,
-                writer: Some(writer),
-            },
-            receiver,
-        )
-    }
-
-    #[test]
-    fn volatile_questions_are_exact_bounded_and_expire_while_idle() {
-        let (mut feedback, _receiver) = channel_feedback();
-        let now = Instant::now();
-        let mut context = ContextRef {
-            host_id: "host".into(),
-            pane_id: "pane".into(),
-            task_id: Some("task".into()),
-            project_id: Some("project".into()),
-            revision: 1,
-        };
-        feedback.accepted_input(1, &context, "original", now);
-        feedback.accepted_input(2, &context, "original", now);
-        feedback.accepted_input(1, &context, "original ", now);
-        assert_eq!(feedback.delta.repeat_questions, 0);
-        context.revision += 1;
-        feedback.accepted_input(1, &context, "original", now);
-        assert_eq!(feedback.delta.repeat_questions, 1);
-        for i in 0..MAX_QUESTIONS {
-            feedback.accepted_input(1, &context, &format!("new message {i}"), now);
-        }
-        assert_eq!(feedback.questions.len(), MAX_QUESTIONS);
-        feedback.accepted_input(1, &context, "original", now);
-        assert_eq!(feedback.delta.repeat_questions, 1);
-        feedback.flush_due(now + QUESTION_TTL);
-        assert!(feedback.questions.is_empty());
-        feedback.accepted_input(1, &context, "original", now + QUESTION_TTL);
-        assert_eq!(feedback.delta.repeat_questions, 0);
-    }
-
-    #[test]
-    fn coalesced_deltas_never_wait_on_a_blocked_or_unavailable_writer() {
-        let (mut feedback, receiver) = channel_feedback();
-        let now = Instant::now();
-        feedback.record(Event::SuggestionAccepted, now);
-        feedback.record(Event::SuggestionDeclined, now);
-        feedback.flush_due(now);
-        assert!(receiver.try_recv().is_err());
-        feedback.flush_due(now + SAVE_INTERVAL);
-        feedback.record(Event::ReminderDismissed, now + SAVE_INTERVAL);
-        feedback.flush_due(now + 2 * SAVE_INTERVAL);
-        assert_eq!(feedback.delta.reminders_dismissed, 1);
-        let first = receiver.try_recv().unwrap();
-        assert_eq!(
-            (first.suggestions_accepted, first.suggestions_declined),
-            (1, 1)
-        );
-        feedback.flush_due(now + 3 * SAVE_INTERVAL);
-        assert_eq!(receiver.try_recv().unwrap().reminders_dismissed, 1);
-        drop(receiver);
-        feedback.record(Event::SuggestionAccepted, now + 3 * SAVE_INTERVAL);
-        feedback.flush_due(now + 4 * SAVE_INTERVAL);
-        assert!(feedback.writer.is_none());
-    }
-
-    #[test]
-    fn historical_result_requires_an_observed_new_attempt() {
-        let (mut feedback, _receiver) = channel_feedback();
-        let now = Instant::now();
-        feedback.validation("historical", AgentValidation::Passed, now);
-        feedback.validation("historical", AgentValidation::Failed, now);
-        assert_eq!(feedback.delta, Counts::default());
-        feedback.validation("historical", AgentValidation::Running, now);
-        feedback.validation("historical", AgentValidation::Passed, now);
-        feedback.validation("historical", AgentValidation::Passed, now);
-        feedback.expect_validation("fresh");
-        feedback.validation("fresh", AgentValidation::NotRun, now);
-        feedback.validation("fresh", AgentValidation::Failed, now);
-        feedback.validation("fresh", AgentValidation::Failed, now);
-        assert_eq!(
-            (
-                feedback.delta.verification_passed,
-                feedback.delta.verification_failed
-            ),
-            (1, 1)
-        );
-    }
-}
-
 fn write_counts(path: PathBuf, pending: Receiver<Counts>) -> io::Result<()> {
     let mut total = read_counts(&path)?;
     while let Ok(delta) = pending.recv() {
@@ -366,5 +268,103 @@ impl Feedback {
                 self.validation_pending.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel_feedback() -> (Feedback, Receiver<Counts>) {
+        let (writer, receiver) = mpsc::sync_channel(1);
+        (
+            Feedback {
+                hasher: RandomState::new(),
+                questions: VecDeque::new(),
+                validation_pending: VecDeque::new(),
+                delta: Counts::default(),
+                flush_at: None,
+                writer: Some(writer),
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn volatile_questions_are_exact_bounded_and_expire_while_idle() {
+        let (mut feedback, _receiver) = channel_feedback();
+        let now = Instant::now();
+        let mut context = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: Some("task".into()),
+            project_id: Some("project".into()),
+            revision: 1,
+        };
+        feedback.accepted_input(1, &context, "original", now);
+        feedback.accepted_input(2, &context, "original", now);
+        feedback.accepted_input(1, &context, "original ", now);
+        assert_eq!(feedback.delta.repeat_questions, 0);
+        context.revision += 1;
+        feedback.accepted_input(1, &context, "original", now);
+        assert_eq!(feedback.delta.repeat_questions, 1);
+        for i in 0..MAX_QUESTIONS {
+            feedback.accepted_input(1, &context, &format!("new message {i}"), now);
+        }
+        assert_eq!(feedback.questions.len(), MAX_QUESTIONS);
+        feedback.accepted_input(1, &context, "original", now);
+        assert_eq!(feedback.delta.repeat_questions, 1);
+        feedback.flush_due(now + QUESTION_TTL);
+        assert!(feedback.questions.is_empty());
+        feedback.accepted_input(1, &context, "original", now + QUESTION_TTL);
+        assert_eq!(feedback.delta.repeat_questions, 0);
+    }
+
+    #[test]
+    fn coalesced_deltas_never_wait_on_a_blocked_or_unavailable_writer() {
+        let (mut feedback, receiver) = channel_feedback();
+        let now = Instant::now();
+        feedback.record(Event::SuggestionAccepted, now);
+        feedback.record(Event::SuggestionDeclined, now);
+        feedback.flush_due(now);
+        assert!(receiver.try_recv().is_err());
+        feedback.flush_due(now + SAVE_INTERVAL);
+        feedback.record(Event::ReminderDismissed, now + SAVE_INTERVAL);
+        feedback.flush_due(now + 2 * SAVE_INTERVAL);
+        assert_eq!(feedback.delta.reminders_dismissed, 1);
+        let first = receiver.try_recv().unwrap();
+        assert_eq!(
+            (first.suggestions_accepted, first.suggestions_declined),
+            (1, 1)
+        );
+        feedback.flush_due(now + 3 * SAVE_INTERVAL);
+        assert_eq!(receiver.try_recv().unwrap().reminders_dismissed, 1);
+        drop(receiver);
+        feedback.record(Event::SuggestionAccepted, now + 3 * SAVE_INTERVAL);
+        feedback.flush_due(now + 4 * SAVE_INTERVAL);
+        assert!(feedback.writer.is_none());
+    }
+
+    #[test]
+    fn historical_result_requires_an_observed_new_attempt() {
+        let (mut feedback, _receiver) = channel_feedback();
+        let now = Instant::now();
+        feedback.validation("historical", AgentValidation::Passed, now);
+        feedback.validation("historical", AgentValidation::Failed, now);
+        assert_eq!(feedback.delta, Counts::default());
+        feedback.validation("historical", AgentValidation::Running, now);
+        feedback.validation("historical", AgentValidation::Passed, now);
+        feedback.validation("historical", AgentValidation::Passed, now);
+        feedback.expect_validation("fresh");
+        feedback.validation("fresh", AgentValidation::NotRun, now);
+        feedback.validation("fresh", AgentValidation::Failed, now);
+        feedback.validation("fresh", AgentValidation::Failed, now);
+        assert_eq!(
+            (
+                feedback.delta.verification_passed,
+                feedback.delta.verification_failed
+            ),
+            (1, 1)
+        );
     }
 }

@@ -141,6 +141,16 @@ The command above performs a local preflight. Append `--live` to run the fixed p
 
 For three consecutive follow-ups and project isolation through a real daemon, run `XDG_SESSION_ID=eva-fault-test python3 tests/live_responses.py --binary DAEMON --profile PRIVATE_TEST_PROFILE --live`. This probe has its own temporary profile and a USD 0.01 cap.
 
+Prepare the per-model latency and billing check with the exact candidate binary.
+
+```sh
+python3 tests/live_model_timing.py \
+  --binary DAEMON --expected-sha256 DAEMON_SHA256 \
+  --profile PRIVATE_TEST_PROFILE --report TIMING_PLAN.json
+```
+
+The plan lists the selected Fast, Work and Deep models, maximum request count and local budget. It uses only the profile's configuration. Use `--roles` to scope the run and `--samples` to choose up to five samples per role. For an authorized measurement, add `--live` and write to a separate report. Each fixed streaming probe uses its own ledger. The runner caps the next reservation by the budget remaining after reconciled charges, including the full reserve for unknown billing. The report counts failures among attributable provider attempts and separately records probes without an attributable attempt. It reports latency percentiles once a role has at least three successful samples.
+
 Official protocol references checked for implementation:
 - https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses
 - https://developers.openai.com/api/docs/guides/migrate-to-responses

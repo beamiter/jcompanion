@@ -317,6 +317,8 @@ impl Authority {
         Ok(())
     }
 
+    // Keep the observed authority fields explicit at this backend reply boundary.
+    #[allow(clippy::too_many_arguments)]
     pub fn previous_owner_located(
         &mut self,
         backend: LocateBackend,
