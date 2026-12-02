@@ -48,7 +48,7 @@ class ToolContracts(cog.CognitionContracts):
         if not path.exists():
             return []
         data = json.loads(path.read_text())
-        self.assertEqual(data["schema"], 2)
+        self.assertEqual(data["schema"], 3)
         return [r["op"] for r in data["records"]]
 
     def outputs(self, request):

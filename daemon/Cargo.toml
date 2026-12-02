@@ -17,3 +17,7 @@ companion-openai = { path = "../crates/companion-openai" }
 sha2 = "0.10"
 
 companion-voice = { path = "../crates/companion-voice" }
+
+# Nine-checkout candidate. Replace with a published immutable Git revision
+# together with the family release once the shared planning API is published.
+jagent = { git = "https://github.com/beamiter/jagent.git", rev = "6d4b1b180314a775affe957b167fba3c2a0b80f8" }

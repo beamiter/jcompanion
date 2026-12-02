@@ -11,6 +11,10 @@ mod handoff_recovery;
 mod host_admission;
 mod memory_gateway;
 mod operation_log;
+mod plan_operator;
+mod plan_runtime;
+mod plan_selection;
+mod plan_transfer;
 mod proactivity_policy;
 mod provider_check;
 mod provider_controls;
@@ -54,6 +58,7 @@ struct Peer {
     withdrawing: bool,
     admission: host_admission::Admission,
     desktop: Option<String>,
+    operator: Option<String>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     native_x11_loss: bool,
@@ -107,6 +112,16 @@ struct Peer {
     input: bool,
     selecting: bool,
 }
+fn cancel_plan_selections(
+    plan_id: &str,
+    selections: &mut plan_selection::Registry,
+    proposals: &mut HashMap<String, PendingProposal>,
+) {
+    for proposal in selections.retire_plan(plan_id) {
+        proposals.remove(&proposal);
+    }
+}
+
 fn isolate_delivery(failed: &mut bool, result: io::Result<()>) {
     if result.is_err() {
         *failed = true;
@@ -345,10 +360,15 @@ fn snapshot(s: &State, pose: &str) -> Reply {
 }
 fn main() {
     let mut arguments = env::args_os().skip(1);
-    let result = if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--provider-check")) {
-        provider_check::run(arguments)
-    } else {
-        run()
+    let result = match arguments
+        .next()
+        .as_deref()
+        .and_then(|argument| argument.to_str())
+    {
+        Some("--provider-check") => provider_check::run(arguments),
+        Some("--plan-review") => plan_operator::run(false, arguments),
+        Some("--plan-retire") => plan_operator::run(true, arguments),
+        _ => run(),
     };
     if let Err(e) = result {
         eprintln!("jcompaniond fail-closed: {e}");
@@ -490,6 +510,12 @@ fn run() -> io::Result<()> {
     let mut proposals = HashMap::<String, PendingProposal>::new();
     let mut proposal_seq = 0u64;
     let mut operations = operation_log::Log::open(&dir);
+    let mut plans = plan_runtime::Store::open(&dir);
+    if let Err(reason) = plans.retain_existing_operations(&mut operations) {
+        eprintln!("EVA plan evidence retention unavailable: {reason}");
+    }
+    let mut plan_selections = plan_selection::Registry::default();
+    let mut plan_transfers = plan_transfer::Transfers::default();
     let mut recovery_worker = handoff_recovery::Worker::new();
     // Session-only labels for handoff notices; the ledger keeps no content.
     let mut handoff_titles = HashMap::<String, String>::new();
@@ -505,8 +531,10 @@ fn run() -> io::Result<()> {
     loop {
         // Every path that locks the desktop or loses its observer converges
         // here; negotiated hosts clear any history page they show.
+        plan_selections.prune(&proposals);
         let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
         if withheld && !history_withheld {
+            plan_transfers.clear();
             if let Some(probe) = &provider_probe {
                 probe.cancel(None);
             }
@@ -572,6 +600,7 @@ fn run() -> io::Result<()> {
                             withdrawing: false,
                             admission: host_admission::Admission::default(),
                             desktop: None,
+                            operator: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
                             native_owner: desktop_exe
                                 .is_some()
@@ -657,7 +686,32 @@ fn run() -> io::Result<()> {
         let mut incoming_transfers = Vec::new();
         let mut owner_locates = Vec::new();
         let mut owner_locations = Vec::new();
+        let mut transferred_pushes = Vec::new();
         for (id, bytes) in incoming {
+            let plan_participants: HashMap<_, _> = peers
+                .iter()
+                .filter_map(|(peer, candidate)| {
+                    let host = candidate.host.as_ref()?;
+                    let context = candidate.context.as_ref()?;
+                    (candidate.admission.admitted
+                        && !candidate.withdrawing
+                        && !candidate.delivery_failed
+                        && candidate.proposals
+                        && candidate.delegation
+                        && !dead.contains(peer)
+                        && conversation_task_visible(&task_authority, host, context))
+                    .then(|| {
+                        (
+                            *peer,
+                            plan_transfer::Participant {
+                                peer: *peer,
+                                host: host.clone(),
+                                context: context.clone(),
+                            },
+                        )
+                    })
+                })
+                .collect();
             let live_hosts: Vec<Host> = peers.values().filter_map(|p| p.host.clone()).collect();
             let voice_peer = peers
                 .iter()
@@ -681,10 +735,12 @@ fn run() -> io::Result<()> {
             }
             match result {
                 Err(e) => {
-                    if let Some(p) = peers
-                        .get_mut(&id)
-                        .filter(|p| p.host.is_some() || p.eva.is_some() || p.desktop.is_some())
-                    {
+                    if let Some(p) = peers.get_mut(&id).filter(|p| {
+                        p.host.is_some()
+                            || p.eva.is_some()
+                            || p.desktop.is_some()
+                            || p.operator.is_some()
+                    }) {
                         p.queue(&Reply::OperationError {
                             operation: "invalid_request".into(),
                             reason: e,
@@ -701,10 +757,28 @@ fn run() -> io::Result<()> {
                         || p.events.len() >= 4096
                     {
                         rejection = Some("session_or_replay_reconnect_required".into())
+                    } else if matches!(e.body, Request::OperatorHello) {
+                        if p.host.is_some()
+                            || p.eva.is_some()
+                            || p.desktop.is_some()
+                            || p.operator.is_some()
+                            || !e.boot_id.is_empty()
+                        {
+                            rejection = Some("duplicate_hello".into());
+                        } else {
+                            p.seq = e.source_seq;
+                            p.events.insert(e.event_id);
+                            p.operator = Some(e.source_id);
+                            p.queue(&Reply::OperatorAccepted {
+                                boot_id: state.boot_id.clone(),
+                                session_id: session.clone(),
+                            })?;
+                        }
                     } else if matches!(e.body, Request::DesktopHello) {
                         if p.host.is_some()
                             || p.eva.is_some()
                             || p.desktop.is_some()
+                            || p.operator.is_some()
                             || !p.desktop_authorized
                             || !e.boot_id.is_empty()
                             || peers.values().any(|p| p.desktop.is_some())
@@ -739,6 +813,7 @@ fn run() -> io::Result<()> {
                         if p.host.is_some()
                             || p.eva.is_some()
                             || p.desktop.is_some()
+                            || p.operator.is_some()
                             || (clocked && clock.is_none())
                             || !e.boot_id.is_empty()
                             || peers.values().any(|p| p.eva.is_some())
@@ -779,6 +854,7 @@ fn run() -> io::Result<()> {
                         if p.host.is_some()
                             || p.eva.is_some()
                             || p.desktop.is_some()
+                            || p.operator.is_some()
                             || !e.boot_id.is_empty()
                         {
                             rejection = Some("duplicate_hello".into())
@@ -833,7 +909,9 @@ fn run() -> io::Result<()> {
                                     .copied()
                                     .filter(|feature| match feature {
                                         HostFeature::X11LossV1 => p.native_x11_loss,
-                                        HostFeature::WaylandOwnerLocationV1 => p.wayland_owner_location,
+                                        HostFeature::WaylandOwnerLocationV1 => {
+                                            p.wayland_owner_location
+                                        }
                                         _ => true,
                                     })
                                     .collect();
@@ -887,6 +965,109 @@ fn run() -> io::Result<()> {
                             }
                             if let Some(r) = state.reconciliation(&host) {
                                 p.queue(&r)?
+                            }
+                        }
+                    } else if let Some(source) = &p.operator {
+                        if *source != e.source_id || e.boot_id != state.boot_id {
+                            rejection = Some("operator_binding".into());
+                        } else {
+                            p.seq = e.source_seq;
+                            p.events.insert(e.event_id);
+                            match e.body {
+                                Request::PlanRead { context, plan_id }
+                                | Request::PlanReview { context, plan_id } => {
+                                    match plans.view(&plan_id, &context, &operations) {
+                                        Ok((plan_json, mut nodes)) => {
+                                            let evidence_digest =
+                                                Some(plan_runtime::evidence_digest(
+                                                    &plan_id,
+                                                    &context,
+                                                    &plan_json,
+                                                    &nodes,
+                                                    plans
+                                                        .control_revision(&plan_id, &context)
+                                                        .expect("validated plan control"),
+                                                ));
+                                            nodes.iter_mut().for_each(|node| node.proof = None);
+                                            let retirement_digest = plans
+                                                .retirement_digest(&plan_id, &context, &operations)
+                                                .ok();
+                                            p.queue(&Reply::PlanView {
+                                                plan_id,
+                                                context,
+                                                plan_json,
+                                                nodes,
+                                                evidence_digest,
+                                                retirement_digest,
+                                            })?;
+                                        }
+                                        Err(error) => p.queue(&Reply::PlanResult {
+                                            plan_id: Some(plan_id),
+                                            status: error.into(),
+                                        })?,
+                                    }
+                                }
+                                Request::PlanProofRead {
+                                    context,
+                                    plan_id,
+                                    digest,
+                                    offset,
+                                } => {
+                                    match plans.proof_page(
+                                        &plan_id,
+                                        &context,
+                                        &digest,
+                                        offset,
+                                        &operations,
+                                    ) {
+                                        Ok((nodes, next_offset)) => {
+                                            p.queue(&Reply::PlanProofPage {
+                                                plan_id,
+                                                context,
+                                                digest,
+                                                offset,
+                                                nodes,
+                                                next_offset,
+                                            })?
+                                        }
+                                        Err(error) => p.queue(&Reply::PlanResult {
+                                            plan_id: Some(plan_id),
+                                            status: error.into(),
+                                        })?,
+                                    }
+                                }
+                                Request::PlanRetire {
+                                    context,
+                                    plan_id,
+                                    digest,
+                                } => {
+                                    let result = if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        Err("desktop_locked_or_unknown")
+                                    } else {
+                                        plans.retire(&plan_id, &context, &digest, &mut operations)
+                                    };
+                                    if result.is_ok() {
+                                        plan_transfers.invalidate_plan(&plan_id);
+                                        cancel_plan_selections(
+                                            &plan_id,
+                                            &mut plan_selections,
+                                            &mut proposals,
+                                        );
+                                    }
+                                    p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: result
+                                            .map(|_| "plan_retired")
+                                            .unwrap_or_else(|error| error)
+                                            .into(),
+                                    })?;
+                                }
+                                _ => p.queue(&Reply::OperationError {
+                                    operation: "operator".into(),
+                                    reason: "operator_plan_review_only".into(),
+                                })?,
                             }
                         }
                     } else if let Some(source) = &p.desktop {
@@ -951,17 +1132,37 @@ fn run() -> io::Result<()> {
                                 Request::X11LossEnrollment { challenge, binding } => {
                                     native_loss.enrollment(id, &challenge, binding, &state, p)?;
                                 }
-                                Request::X11PreviousOwnerLocated { request_id, binding_id, location } => {
+                                Request::X11PreviousOwnerLocated {
+                                    request_id,
+                                    binding_id,
+                                    location,
+                                } => {
                                     if owner_locations.len() < 8 {
-                                        owner_locations.push((x11_loss::LocateBackend::X11, id, request_id, binding_id, location));
+                                        owner_locations.push((
+                                            x11_loss::LocateBackend::X11,
+                                            id,
+                                            request_id,
+                                            binding_id,
+                                            location,
+                                        ));
                                     }
                                 }
                                 Request::WaylandOwnerBound { challenge } => {
                                     native_loss.wayland.bound(id, &challenge, &state);
                                 }
-                                Request::WaylandPreviousOwnerLocated { request_id, binding_id, location } => {
+                                Request::WaylandPreviousOwnerLocated {
+                                    request_id,
+                                    binding_id,
+                                    location,
+                                } => {
                                     if owner_locations.len() < 8 {
-                                        owner_locations.push((x11_loss::LocateBackend::Wayland, id, request_id, binding_id, location));
+                                        owner_locations.push((
+                                            x11_loss::LocateBackend::Wayland,
+                                            id,
+                                            request_id,
+                                            binding_id,
+                                            location,
+                                        ));
                                     }
                                 }
                                 Request::X11LossConfirmation { receipt } => {
@@ -1364,6 +1565,7 @@ fn run() -> io::Result<()> {
                                     | Request::MemoryList { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
+                                    | Request::MemoryProposeTyped { .. }
                                     | Request::MemoryApprove { .. }
                                     | Request::DialogueStart { .. }
                             )
@@ -1407,6 +1609,53 @@ fn run() -> io::Result<()> {
                             }
                         }
                         let now = start.elapsed().as_millis() as u64;
+                        let mut typed_plan_approval = None;
+                        if let Request::PlanApproveSelected {
+                            context,
+                            selection_id,
+                        } = &body
+                        {
+                            let result = if !p.proposals || !p.delegation {
+                                Err("delegation_not_negotiated")
+                            } else if p.context.as_ref() != Some(context) || context.host_id != h.id
+                            {
+                                Err("stale_context")
+                            } else if state.locked
+                                || (state.desktop_observed && !state.desktop_known)
+                            {
+                                Err("desktop_locked_or_unknown")
+                            } else {
+                                plan_selections.approved_selection(
+                                    id,
+                                    context,
+                                    selection_id,
+                                    &proposals,
+                                    &plans,
+                                    &operations,
+                                )
+                            };
+                            match result {
+                                Ok(selection) => {
+                                    typed_plan_approval =
+                                        Some((selection_id.clone(), selection.clone()));
+                                    body = Request::CognitionProposalApprove {
+                                        proposal_id: selection.proposal_id,
+                                        context: selection.context,
+                                        digest: selection.digest,
+                                    };
+                                }
+                                Err(status) => {
+                                    p.queue(&Reply::PlanApprovalResult {
+                                        context: context.clone(),
+                                        selection_id: selection_id.clone(),
+                                        proposal_id: None,
+                                        status: status.into(),
+                                    })?;
+                                    continue;
+                                }
+                            }
+                        }
+                        let detailed_plan_review = matches!(body, Request::PlanReview { .. });
                         let change = match body {
                             Request::ProactivityControl { context, action } => {
                                 if !p.proactivity_controls {
@@ -1539,6 +1788,8 @@ fn run() -> io::Result<()> {
                                     if p.proactivity_controls {
                                         proactivity_dirty = true;
                                     }
+                                    plan_selections.context_changed(id, Some(&context));
+                                    plan_transfers.context_changed(id, Some(&context));
                                     p.context = Some(context);
                                     p.last_activity = now;
                                     if state
@@ -1785,6 +2036,7 @@ fn run() -> io::Result<()> {
                             | Request::MemoryScopeApprove { .. }
                             | Request::MemoryList { .. }
                             | Request::MemoryPropose { .. }
+                            | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }
                             | Request::MemoryCancel { .. }
                             | Request::MemoryPause { .. }) => {
@@ -2185,7 +2437,12 @@ fn run() -> io::Result<()> {
                                             };
                                             match started {
                                                 Ok(()) => {
-                                                    feedback.accepted_input(id, &context, &turn.text, Instant::now());
+                                                    feedback.accepted_input(
+                                                        id,
+                                                        &context,
+                                                        &turn.text,
+                                                        Instant::now(),
+                                                    );
                                                     conversation_transfers.invalidate(id);
                                                     turn_owners.insert(
                                                         turn_id.clone(),
@@ -2233,7 +2490,12 @@ fn run() -> io::Result<()> {
                                                             provider.ledger.finish_output(&turn_id, "我在这里。当前是离线陪伴模式：可以换形象、跟随、安静陪伴和管理经过确认的本地记忆；云端文字模型未启用或配置不可用。我不会读取终端内容或执行命令。")
                                                         });
                                                     if offline.is_ok() {
-                                                        feedback.accepted_input(id, &context, &turn.text, Instant::now());
+                                                        feedback.accepted_input(
+                                                            id,
+                                                            &context,
+                                                            &turn.text,
+                                                            Instant::now(),
+                                                        );
                                                         turn_owners.insert(
                                                             turn_id.clone(),
                                                             (id, context.clone()),
@@ -2339,6 +2601,8 @@ fn run() -> io::Result<()> {
                                         p.geometry = false;
                                         p.focused = false;
                                         focus.clear(&h.id);
+                                        plan_selections.context_changed(id, None);
+                                        plan_transfers.context_changed(id, None);
                                         p.context = None;
                                         p.selection = None;
                                         if p.clear_memory_grant() {
@@ -2398,6 +2662,8 @@ fn run() -> io::Result<()> {
                                             p.input = false;
                                             p.selecting = false;
                                             focus.clear(&h.id);
+                                            plan_selections.context_changed(id, None);
+                                            plan_transfers.context_changed(id, None);
                                             p.context = None;
                                             p.selection = None;
                                             p.clear_memory_grant();
@@ -2821,6 +3087,28 @@ fn run() -> io::Result<()> {
                                 context,
                                 digest,
                             } => {
+                                let plan_binding = typed_plan_approval
+                                    .as_ref()
+                                    .map(|(_, selection)| Ok(Some(selection.clone())))
+                                    .unwrap_or_else(|| {
+                                        if proposals.get(&proposal_id).is_some_and(|proposal| {
+                                            matches!(
+                                                proposal.action,
+                                                ProposalAction::Handoff { .. }
+                                            )
+                                        }) {
+                                            plan_selections.generic_selection(
+                                                id,
+                                                &proposal_id,
+                                                &context,
+                                                &digest,
+                                                &plans,
+                                                &operations,
+                                            )
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    });
                                 let status = if !p.proposals {
                                     "proposal_not_negotiated".to_owned()
                                 } else if state.locked
@@ -2834,9 +3122,15 @@ fn run() -> io::Result<()> {
                                         && p.context.as_ref() == Some(&context)
                                 }) {
                                     "proposal_stale".to_owned()
+                                } else if let Err(error) = &plan_binding {
+                                    (*error).to_owned()
                                 } else {
-                                    let pp = proposals.remove(&proposal_id).expect("checked");
-                                    feedback.record(FeedbackEvent::SuggestionAccepted, Instant::now());
+                                    let pp = proposals.get(&proposal_id).cloned().expect("checked");
+                                    if !matches!(&pp.action, ProposalAction::Handoff { .. }) {
+                                        proposals.remove(&proposal_id);
+                                    }
+                                    feedback
+                                        .record(FeedbackEvent::SuggestionAccepted, Instant::now());
                                     match pp.action {
                                         ProposalAction::Watch {
                                             task_id,
@@ -2876,8 +3170,12 @@ fn run() -> io::Result<()> {
                                             if !p.delegation {
                                                 "delegation_not_negotiated".to_owned()
                                             } else {
-                                                match operations.dispatch_bound(
-                                                    "agent.handoff",
+                                                match plans.dispatch_handoff(
+                                                    plan_binding
+                                                        .clone()
+                                                        .expect("validated plan binding"),
+                                                    &context,
+                                                    (&proposal_id, &digest),
                                                     &goal,
                                                     operation_log::Binding {
                                                         host_id: h.id.clone(),
@@ -2885,9 +3183,12 @@ fn run() -> io::Result<()> {
                                                         origin_revision: Some(context.revision),
                                                         ..Default::default()
                                                     },
+                                                    &mut operations,
                                                 ) {
                                                     Err(reason) => reason.to_owned(),
                                                     Ok(op) => {
+                                                        proposals.remove(&proposal_id);
+                                                        plan_selections.consume(id, &proposal_id);
                                                         feedback.expect_validation(&op);
                                                         // The created task is reported under the
                                                         // operation id; watch it for the user.
@@ -2943,10 +3244,19 @@ fn run() -> io::Result<()> {
                                         },
                                     }
                                 };
-                                p.queue(&Reply::CognitionProposalResult {
-                                    proposal_id: Some(proposal_id),
-                                    status,
-                                })?;
+                                if let Some((selection_id, _)) = typed_plan_approval.take() {
+                                    p.queue(&Reply::PlanApprovalResult {
+                                        context,
+                                        selection_id,
+                                        proposal_id: Some(proposal_id),
+                                        status,
+                                    })?;
+                                } else {
+                                    p.queue(&Reply::CognitionProposalResult {
+                                        proposal_id: Some(proposal_id),
+                                        status,
+                                    })?;
+                                }
                                 None
                             }
                             Request::CognitionProposalDecline { proposal_id } => {
@@ -2958,7 +3268,9 @@ fn run() -> io::Result<()> {
                                     .then(|| proposals.remove(&proposal_id))
                                     .flatten()
                                 {
-                                    feedback.record(FeedbackEvent::SuggestionDeclined, Instant::now());
+                                    feedback
+                                        .record(FeedbackEvent::SuggestionDeclined, Instant::now());
+                                    plan_selections.consume(id, &proposal_id);
                                     if let ProposalAction::Remember { review_id, .. } = pp.action {
                                         memories.cancel_candidate(id, review_id);
                                     }
@@ -3066,6 +3378,374 @@ fn run() -> io::Result<()> {
                                         context,
                                     })?;
                                 }
+                                None
+                            }
+                            Request::PlanCreate { context, plan_json } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    Err("desktop_locked_or_unknown")
+                                } else {
+                                    plans.create(&context, &plan_json)
+                                };
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: result.as_ref().ok().cloned(),
+                                    status: result
+                                        .map(|_| "plan_saved")
+                                        .unwrap_or_else(|error| error)
+                                        .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanCatalog { context } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else {
+                                    plans.catalog(&context, &operations)
+                                };
+                                match result {
+                                    Ok(plans) => p.queue(&Reply::PlanCatalog { context, plans })?,
+                                    Err(status) => p.queue(&Reply::PlanCatalogResult {
+                                        context,
+                                        status: status.into(),
+                                    })?,
+                                }
+                                None
+                            }
+                            Request::PlanRead { context, plan_id }
+                            | Request::PlanReview { context, plan_id } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else {
+                                    plans.view(&plan_id, &context, &operations)
+                                };
+                                match result {
+                                    Ok((plan_json, mut nodes)) => {
+                                        let evidence_digest = detailed_plan_review.then(|| {
+                                            plan_runtime::evidence_digest(
+                                                &plan_id,
+                                                &context,
+                                                &plan_json,
+                                                &nodes,
+                                                plans
+                                                    .control_revision(&plan_id, &context)
+                                                    .expect("validated plan control"),
+                                            )
+                                        });
+                                        nodes.iter_mut().for_each(|node| node.proof = None);
+                                        let retirement_digest = plans
+                                            .retirement_digest(&plan_id, &context, &operations)
+                                            .ok();
+                                        p.queue(&Reply::PlanView {
+                                            plan_id,
+                                            context,
+                                            plan_json,
+                                            nodes,
+                                            evidence_digest,
+                                            retirement_digest,
+                                        })?;
+                                    }
+                                    Err(error) => p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: error.into(),
+                                    })?,
+                                }
+                                None
+                            }
+                            Request::PlanProofRead {
+                                context,
+                                plan_id,
+                                digest,
+                                offset,
+                            } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else {
+                                    plans.proof_page(
+                                        &plan_id,
+                                        &context,
+                                        &digest,
+                                        offset,
+                                        &operations,
+                                    )
+                                };
+                                match result {
+                                    Ok((nodes, next_offset)) => p.queue(&Reply::PlanProofPage {
+                                        plan_id,
+                                        context,
+                                        digest,
+                                        offset,
+                                        nodes,
+                                        next_offset,
+                                    })?,
+                                    Err(error) => p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: error.into(),
+                                    })?,
+                                }
+                                None
+                            }
+                            Request::PlanRetire {
+                                context,
+                                plan_id,
+                                digest,
+                            } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    Err("desktop_locked_or_unknown")
+                                } else {
+                                    plans.retire(&plan_id, &context, &digest, &mut operations)
+                                };
+                                if result.is_ok() {
+                                    plan_transfers.invalidate_plan(&plan_id);
+                                    cancel_plan_selections(
+                                        &plan_id,
+                                        &mut plan_selections,
+                                        &mut proposals,
+                                    );
+                                }
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: Some(plan_id),
+                                    status: result
+                                        .map(|_| "plan_retired")
+                                        .unwrap_or_else(|error| error)
+                                        .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanTransferExport {
+                                context,
+                                plan_id,
+                                evidence_digest,
+                                receiver,
+                            } => {
+                                let result = (|| {
+                                    if !p.proposals || !p.delegation {
+                                        return Err("delegation_not_negotiated");
+                                    }
+                                    if p.context.as_ref() != Some(&context)
+                                        || context.host_id != h.id
+                                    {
+                                        return Err("stale_context");
+                                    }
+                                    if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        return Err("desktop_locked_or_unknown");
+                                    }
+                                    let source = plan_participants
+                                        .get(&id)
+                                        .filter(|source| source.context == context)
+                                        .ok_or("plan_transfer_source_unavailable")?;
+                                    let receiver_peer = plan_participants
+                                        .values()
+                                        .find(|candidate| candidate.context == receiver)
+                                        .ok_or("plan_transfer_receiver_unavailable")?;
+                                    if context.project_id.is_none()
+                                        || context.project_id != receiver.project_id
+                                    {
+                                        return Err("plan_transfer_project_mismatch");
+                                    }
+                                    let revision = plans.control_revision(&plan_id, &context)?;
+                                    let (graph, nodes) =
+                                        plans.view(&plan_id, &context, &operations)?;
+                                    if plan_runtime::evidence_digest(
+                                        &plan_id, &context, &graph, &nodes, revision,
+                                    ) != evidence_digest
+                                    {
+                                        return Err("plan_evidence_stale");
+                                    }
+                                    plan_transfers.issue(
+                                        source.clone(),
+                                        receiver_peer.clone(),
+                                        plan_id.clone(),
+                                        evidence_digest,
+                                        revision,
+                                        Instant::now(),
+                                    )
+                                })();
+                                p.queue(&Reply::PlanTransferOffer {
+                                    context,
+                                    plan_id,
+                                    receiver,
+                                    code: result.as_ref().ok().cloned(),
+                                    expires_in_ms: if result.is_ok() {
+                                        plan_transfer::LIFETIME_MS
+                                    } else {
+                                        0
+                                    },
+                                    status: result
+                                        .map(|_| "plan_transfer_offered")
+                                        .unwrap_or_else(|error| error)
+                                        .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanTransferClaim { context, code } => {
+                                let mut claimed = None;
+                                let result = (|| {
+                                    if !p.proposals || !p.delegation {
+                                        return Err("delegation_not_negotiated");
+                                    }
+                                    if p.context.as_ref() != Some(&context)
+                                        || context.host_id != h.id
+                                    {
+                                        return Err("stale_context");
+                                    }
+                                    if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        return Err("desktop_locked_or_unknown");
+                                    }
+                                    let offer = plan_transfers
+                                        .get(&code, Instant::now())
+                                        .cloned()
+                                        .ok_or("plan_transfer_unavailable")?;
+                                    let actual_receiver = plan_participants
+                                        .get(&id)
+                                        .ok_or("plan_transfer_receiver_unavailable")?;
+                                    if actual_receiver != &offer.receiver {
+                                        return Err("plan_transfer_receiver_mismatch");
+                                    }
+                                    if plan_participants.get(&offer.source.peer)
+                                        != Some(&offer.source)
+                                    {
+                                        return Err("plan_transfer_source_unavailable");
+                                    }
+                                    plans.transfer_control(
+                                        &offer.plan_id,
+                                        &offer.source.context,
+                                        &context,
+                                        offer.control_revision,
+                                        &offer.evidence_digest,
+                                        &operations,
+                                    )?;
+                                    plan_transfers.consume(&code);
+                                    plan_selections.transferred(&offer.plan_id);
+                                    transferred_pushes.push((
+                                        offer.source.peer,
+                                        Reply::PlanControlTransferred {
+                                            context: offer.source.context,
+                                            plan_id: offer.plan_id.clone(),
+                                            receiver: context.clone(),
+                                        },
+                                    ));
+                                    claimed = Some(offer.plan_id);
+                                    Ok(())
+                                })();
+                                p.queue(&Reply::PlanTransferResult {
+                                    context,
+                                    code,
+                                    plan_id: claimed,
+                                    status: result
+                                        .map(|_| "plan_transfer_claimed")
+                                        .unwrap_or_else(|error| error)
+                                        .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanSelectReviewed { .. } => {
+                                let authorized = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if let Request::PlanSelectReviewed { context, .. } = &body {
+                                    if p.context.as_ref() != Some(context)
+                                        || context.host_id != h.id
+                                    {
+                                        Err("stale_context")
+                                    } else if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        Err("desktop_locked_or_unknown")
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    unreachable!()
+                                };
+                                let reply = plan_selections.select_reviewed(
+                                    id,
+                                    &body,
+                                    authorized,
+                                    &proposals,
+                                    &plans,
+                                    &operations,
+                                );
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanApproveSelected { .. } => {
+                                unreachable!("typed approval normalized before dispatch")
+                            }
+                            Request::PlanSelect {
+                                context,
+                                plan_id,
+                                node_id,
+                                proposal_id,
+                                digest,
+                            } => {
+                                let selection = plan_runtime::Selection {
+                                    plan_id: plan_id.clone(),
+                                    node_id,
+                                    context: context.clone(),
+                                    proposal_id: proposal_id.clone(),
+                                    digest: digest.clone(),
+                                };
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    Err("desktop_locked_or_unknown")
+                                } else if !proposals.get(&proposal_id).is_some_and(|proposal| {
+                                    proposal.peer == id
+                                        && proposal.context == context
+                                        && proposal.digest == digest
+                                        && matches!(proposal.action, ProposalAction::Handoff { .. })
+                                }) {
+                                    Err("proposal_stale")
+                                } else {
+                                    plans.select(&selection, &operations)
+                                };
+                                let status = match result {
+                                    Ok(()) => match plan_selections.select_legacy(id, selection) {
+                                        Ok(()) => "plan_node_selected",
+                                        Err(error) => error,
+                                    },
+                                    Err(error) => error,
+                                };
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: Some(plan_id),
+                                    status: status.into(),
+                                })?;
                                 None
                             }
                             Request::AgentHandoffReceipt {
@@ -3177,8 +3857,13 @@ fn run() -> io::Result<()> {
                                         reason: reason.into(),
                                     })?,
                                     Ok(Some(binding)) => {
-                                        if validation != AgentValidation::Running || !op.terminal() {
-                                            feedback.validation(&operation_id, validation, Instant::now());
+                                        if validation != AgentValidation::Running || !op.terminal()
+                                        {
+                                            feedback.validation(
+                                                &operation_id,
+                                                validation,
+                                                Instant::now(),
+                                            );
                                         }
                                         if let Some(status) = fact {
                                             let event = TaskEvent {
@@ -3241,7 +3926,10 @@ fn run() -> io::Result<()> {
                                     })?;
                                 } else if delivered.get(&notice_id).is_some_and(|d| d.peer == id) {
                                     if let Some(d) = delivered.remove(&notice_id) {
-                                        feedback.record(FeedbackEvent::ReminderDismissed, Instant::now());
+                                        feedback.record(
+                                            FeedbackEvent::ReminderDismissed,
+                                            Instant::now(),
+                                        );
                                         limiter.dismissed(&d.cause, now);
                                     }
                                 }
@@ -3293,6 +3981,7 @@ fn run() -> io::Result<()> {
                                 None
                             }
                             Request::DesktopHello
+                            | Request::OperatorHello
                             | Request::EvaHello
                             | Request::Audio { .. }
                             | Request::VoiceAcquire { .. }
@@ -3410,6 +4099,11 @@ fn run() -> io::Result<()> {
                 })?;
             }
         }
+        for (source, reply) in transferred_pushes {
+            if let Some(peer) = peers.get_mut(&source).filter(|_| !dead.contains(&source)) {
+                peer.queue(&reply)?;
+            }
+        }
         dead.extend(
             peers
                 .iter()
@@ -3435,6 +4129,8 @@ fn run() -> io::Result<()> {
             if let Some(probe) = &provider_probe {
                 probe.cancel(Some(id));
             }
+            plan_selections.drop_peer(id);
+            plan_transfers.invalidate_peer(id);
             if let Some(p) = peers.remove(&id) {
                 native_loss.disconnected(id);
                 proposals.retain(|_, pp| pp.peer != id);
@@ -3506,10 +4202,13 @@ fn run() -> io::Result<()> {
             };
             if let Some((candidate, evidence)) = worker.poll() {
                 if !active(&candidate.binding.host_id) {
-                    let verification = evidence.as_ref()
-                        .filter(|proof| proof.status.is_some_and(|state| {
-                            !matches!(state, AgentTaskState::Created | AgentTaskState::Archived)
-                        }))
+                    let verification = evidence
+                        .as_ref()
+                        .filter(|proof| {
+                            proof.status.is_some_and(|state| {
+                                !matches!(state, AgentTaskState::Created | AgentTaskState::Archived)
+                            })
+                        })
                         .and_then(|proof| proof.validation);
                     if let Some((binding, status, operation_state)) =
                         handoff_recovery::apply(&mut operations, &candidate, evidence)
@@ -3517,7 +4216,11 @@ fn run() -> io::Result<()> {
                         if let Some(validation) = verification.filter(|validation| {
                             *validation != AgentValidation::Running || !operation_state.terminal()
                         }) {
-                            feedback.validation(&candidate.operation_id, validation, Instant::now());
+                            feedback.validation(
+                                &candidate.operation_id,
+                                validation,
+                                Instant::now(),
+                            );
                         }
                         let event = TaskEvent {
                             task_id: candidate.operation_id.clone(),
@@ -4154,7 +4857,15 @@ fn run() -> io::Result<()> {
         feedback.flush_due(owner_now);
         native_loss.refresh_owner_diagnostics(&state, &mut peers, owner_now)?;
         for (backend, id, request_id, binding_id, location) in owner_locations {
-            native_loss.previous_owner_located(backend, id, &request_id, &binding_id, location, &mut peers, owner_now)?;
+            native_loss.previous_owner_located(
+                backend,
+                id,
+                &request_id,
+                &binding_id,
+                location,
+                &mut peers,
+                owner_now,
+            )?;
         }
         for (id, revision) in owner_locates {
             native_loss.locate_previous_owner(id, revision, &state, &mut peers, owner_now)?;
@@ -4211,12 +4922,14 @@ fn run() -> io::Result<()> {
 }
 
 /// A proposal waiting for the user's exact approval on its origin connection.
+#[derive(Clone)]
 struct PendingProposal {
     peer: u64,
     context: ContextRef,
     digest: String,
     action: ProposalAction,
 }
+#[derive(Clone)]
 enum ProposalAction {
     Watch {
         task_id: String,
@@ -4398,6 +5111,7 @@ fn decision_proposals(
                 "project_knowledge",
             ),
             MemoryKindHint::Experience => (companion_memory::Kind::Experience, "experience"),
+            MemoryKindHint::Procedure => (companion_memory::Kind::Procedure, "procedure"),
         };
         let key = {
             use sha2::{Digest, Sha256};

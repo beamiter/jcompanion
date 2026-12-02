@@ -7,6 +7,7 @@ checkout is a frontend build input. This script never fetches or publishes.
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 try:
  import tomllib
@@ -18,11 +19,15 @@ parser.add_argument('workspace',type=Path)
 parser.add_argument('--write',action='store_true')
 frontends=['ember','frost','forge','anvil','aether','jwm']
 parser.add_argument('--only',action='append',choices=frontends)
+parser.add_argument('--companion-base', default='9aa569540091524d637a7115b64c587b9177a55b',
+                    help='immutable Git revision used by downstream bundle dependencies')
 args=parser.parse_args()
 root=Path(__file__).resolve().parents[1]
 # The overlay is versioned independently of its immutable public dependency base.
 # Deriving this from HEAD would change dependency pins after committing the overlay.
-base='9aa569540091524d637a7115b64c587b9177a55b'
+base=args.companion_base
+if not re.fullmatch(r'[0-9a-f]{40}', base):
+ parser.error('--companion-base must be a full Git revision')
 remote='https://github.com/beamiter/jcompanion.git'
 def git_dep(name):return f'{name} = {{ version = "0.1.0", git = "{remote}", rev = "{base}" }}\n'
 def digest(value):return hashlib.sha256(value).hexdigest()
@@ -52,6 +57,7 @@ for package in packages:
  elif package=='companion-client':cargo+=git_dep('companion-protocol')+'serde = { version = "1", features = ["derive"] }\nserde_json = "1"\nlibc = "0.2"\n'
  else:
   cargo+=''.join(git_dep(p) for p in ['companion-protocol','companion-client','companion-core','eva-character-atlas'])
+  cargo+='serde = { version = "1", features = ["derive"] }\nserde_json = "1"\n'
   cargo+='uuid = { version = "~1.26.0", features = ["v4"] }\nlibc = "0.2"\n'
   cargo+='\n[target.\'cfg(target_os = "linux")\'.dependencies]\nwayland-client = { version = "~0.31.15", features = ["system"] }\nwayland-scanner = "~0.31.11"\n'
  inputs[prefix+'Cargo.toml']=cargo.encode()

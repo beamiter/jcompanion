@@ -256,8 +256,8 @@ class NativeSession:
                 raise RuntimeError("Xvfb did not return a display number")
             self.env["DISPLAY"] = ":" + display
         config = self.root / "bus.conf"
-        config.write_text('<busconfig><type>session</type><listen>unix:tmpdir=' +
-                          escape(str(self.root)) + '</listen><auth>EXTERNAL</auth>'
+        config.write_text('<busconfig><type>session</type><listen>unix:path=' +
+                          escape(str(self.root / "fixture-bus")) + '</listen><auth>EXTERNAL</auth>'
                           '<policy context="default"><allow send_destination="*"/>'
                           '<allow receive_sender="*"/><allow own="*"/></policy></busconfig>')
         # No activation/service directories: desktop portals and account services

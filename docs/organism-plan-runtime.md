@@ -1,0 +1,126 @@
+# Explicit dependency plans in the coordinator
+
+The nine-checkout candidate uses the shared `jagent::planning::TaskPlan` graph as the single dependency validator. The daemon currently resolves this unpublished API through `daemon/Cargo.toml`'s sibling path to `../../jagent`. Standalone publication requires publishing the planning implementation and replacing that path with a verified immutable Git revision, followed by a fresh lock and packaged build. Existing companion-cognition provider logic retains its own frozen public dependency baseline.
+
+## IPC flow
+
+The existing framed protocol supports three explicit requests from a host that negotiated cognition proposals and delegation.
+
+1. `plan_create` carries the exact current `context` and a version-1 `plan_json` string. The coordinator persists the plan and returns `plan_result` with a stable `plan_id`.
+2. `plan_read` carries `context` and `plan_id`. Its `plan_view` reply contains the graph and node status projected from current operation evidence.
+3. `plan_select` carries `context`, `plan_id`, `node_id`, and the `proposal_id` and `digest` of an existing, reviewed Agent handoff proposal. It selects that exact proposal for the ready node. The host then sends its ordinary `cognition_proposal_approve` for the same proposal and digest. Selection alone creates no operation.
+4. `plan_view` supplies `retirement_digest` when all bound operations have exact settled evidence. `plan_retire` carries the current `context`, `plan_id` and that digest. The digest covers the plan, current context, bindings and terminal owner proof. Retirement removes that plan and its selected pending proposals, releases its terminal-proof pins, and makes its slot available for another plan. Unstarted plans can also be explicitly retired. A changed review or any live, unknown or missing bound operation refuses retirement.
+
+A minimal graph uses this shape.
+
+```json
+{"schema_version":1,"tasks":[{"id":"build","role":"coding","description":"Build the selected project","dependencies":[]},{"id":"verify","role":"testing","description":"Verify the build","dependencies":["build"]}]}
+```
+
+The current IPC budget accepts up to 32 nodes and 16 KiB of graph JSON. The private profile can retain 16 plans. These are resource bounds for this transport integration. The shared planning library exposes its broader independent bounds.
+
+## Execution evidence and recovery
+
+`plan_runtime::Store` binds the selected node to the operation created by the existing approved handoff path, with its exact originating context. The normal task composer, task start, per-command approvals and task validation retain their existing authority. An unrelated proposal in the same context fails the selection check before operation dispatch.
+
+The operation ledger is persisted first, then the plan binding and its ledger retention pin, and only then is the handoff delivered to the host. A failure between the two writes can leave an undelivered operation in the ledger. The coordinator exposes its original identity for inspection and never redelivers it automatically. If plan persistence becomes uncertain, the plan store becomes unavailable until reopen.
+
+A node completes only when the existing operation ledger has verified success and its receipt's executor and task reference match the bound host and created task. A failed, cancelled, disconnected, missing or unknown operation leaves dependent work blocked. A restart preserves node bindings and recovers dispatched operations as unknown. Selecting a bound node again cannot duplicate execution. Plan-bound operations are pinned in the same authoritative operation ledger before delivery. When the ordinary 128-record history retires a pinned terminal operation, its exact operation, executor binding and receipt move into a separate archive. That archive has a 512-proof bound matching the maximum 16 plans of 32 nodes. Ordinary history can continue retiring settled operations at that bound. Unsettled and unknown operations stay in the active ledger. Archived receipts remain immutable, with matching replays deduplicated and conflicting reports refused.
+
+The operation file writes schema 3 and reads schemas 1, 2 and 3. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Earlier daemon versions reject schema 3, so a downgrade requires a deliberate compatible-state migration.
+
+The plan book writes schema 2 and reads schemas 1 and 2. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
+
+## Candidate checks
+
+```sh
+cargo test --locked -p jcompaniond plan_runtime::tests
+cargo build --locked -p jcompaniond
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_runtime_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-runtime-ipc.json
+```
+
+The focused tests exercise dependency readiness, exact receipts, stale scope, persistence failures, crash recovery, unrelated proposal rejection and real framed IPC. Provider replies and host task reports in the IPC fixture are synthetic. Existing daemon Clippy findings require the baseline `too_many_arguments` and `items_after_test_module` allowances for a strict candidate check.
+
+## Official local operator commands
+
+The installed `jcompaniond` binary provides the operator entry points. Save the exact selected project context returned by the originating plan view in a JSON file. Its host, pane, task, project and revision identify the reviewed scope.
+
+```json
+{"host_id":"forge-main","pane_id":"pane-a","task_id":null,"project_id":"project-alpha","revision":7}
+```
+
+Review that plan through the normal local service.
+
+```sh
+jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json
+```
+
+The command uses `EVA_COMPANION_SOCKET`, then `$XDG_RUNTIME_DIR/jcompanion/eva.sock`. `--socket PATH` explicitly selects a private local socket. The same-UID operator connection can review and retire plans while their originating host remains connected. Its authorization comprises plan inspection, bounded proof reads and exact reviewed retirement.
+
+Stdout contains one review JSON value with the selected context, graph, node state, operation identity, original task binding, owner report revision and executor receipt. Unicode display escapes preserve valid JSON and decode to the original text. Proof pages carry the same observed `evidence_digest` throughout the review. This read-only version also covers unresolved owner facts. `retirement_digest` is present only when the authority can retire the plan.
+
+Copy the observed retirement digest for the explicit retirement command.
+
+```sh
+jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json \
+  --confirm-digest OBSERVED_RETIREMENT_DIGEST
+```
+
+The retirement command first displays current review JSON. It compares the explicit confirmation byte-for-byte with the observed retirement digest, then forwards that digest and the captured context revision unchanged. A changed scope, missing proof, stale digest or unresolved operation requires a fresh operator review. The common `companion_client::plans::PlanController` provides the same review and confirmation flow for host controllers, through explicit `PlanReview` and digest-bound proof pages. Ordinary `PlanRead` retains its legacy reply shape.
+
+Exit status 0 means the review completed, or the authority confirmed `plan_retired`. The retirement result appears separately on stderr as `plan_retired PLAN_ID`, leaving stdout as a single JSON value. Exit status 1 reports rejected input, unavailable evidence, a stale confirmation or an IPC failure. A timeout after sending retirement reports an unknown outcome. Inspect the same plan identity before retrying.
+
+The focused normal-entry test uses a private daemon and synthetic task receipts.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_operator_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-operator-ipc.json
+```
+
+## Desktop plan discovery
+
+An admitted desktop host can request `PlanCatalog { context }` for its exact current work-card context, including the observed revision. The successful `PlanCatalog` reply echoes that context and contains at most 16 entries. Failures return `PlanCatalogResult { context, status }`. A forged host, pane, project or stale revision is refused. Discovery remains read-only while the desktop is locked, with creation and retirement retaining their mutation gates.
+
+Each `PlanCatalogEntry` provides the stable plan ID, a bounded label from the first authored description, original creation context, node count, aggregate state, individual state counts, retirement availability and an optional projection diagnostic. Labels contain at most 120 Unicode characters. Counts cover ready, blocked, in-flight, completed, failed, cancelled and unknown nodes. Unknown owner evidence takes precedence in the aggregate state, followed by active execution, failure and cancellation. Fully completed plans report completed. Unstarted plans and plans with ready or blocked work retain those distinct states. An unavailable projection reports unknown with absent counts and a diagnostic. A fresh detailed review supplies any retirement authorization.
+
+The common host adapter re-exports `companion_client::plans` as `companion_host::plan_review`. `PlanController::catalog_request` constructs the scoped request, and `catalog_entries` validates the exact response context and bounded records. `ReviewedPlan` exposes `plan_id()`, `graph()`, `context()`, `nodes()` and `retirement_digest()` for native presentation.
+
+Use the existing delegating-host feature negotiation and check `gate.admits_work_card()`, `gate.proposals_supported()` and `gate.delegation_supported()`. Send the ordinary `ContextObserved` update before plan requests. `SharedHost::take_plan()` supplies catalog, detailed view, proof page and legacy result replies through a bounded queue. Context changes, withdrawal and disconnect clear displayed replies. Pending request-context tags exclude late results, including a previous project's `plan_saved` result. Creation and retirement continue returning the original `PlanResult` statuses `plan_saved` and `plan_retired`.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_catalog_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-catalog-ipc.json
+```
+
+## Reviewed node delegation
+
+A native host obtains a current Agent task suggestion from `ProposalBoard::handoff_proposal`. The shared `PlanSelectionController::begin_selection` combines that exact proposal ID, proposal digest and context with a ready node and the displayed `ReviewedPlan::evidence_digest()`. It creates `PlanSelectReviewed` with a fresh request ID. The coordinator returns `PlanSelectionResult` echoing every selected field, a status and an opaque selection ID for a successful binding.
+
+The controller accepts the positive receipt only for the pending request and its exact source. A separate manual approval calls `approve_selected` with the current context and still-current proposal. The wire request `PlanApproveSelected` carries the observed selection ID and context. The coordinator revalidates the pending proposal, observed plan evidence and node readiness before entering the existing authoritative handoff path. `PlanApprovalResult` identifies the selection and outcome, with the normal `AgentHandoff` opening the task composer after successful approval. Task creation and provider start retain their explicit existing runtime actions.
+
+A replaced or consumed selection cannot be restored by a delayed receipt or reused request ID. Failed reviewed binding keeps the source in the reviewed route until a fresh exact binding or explicit decline. Ordinary approval of that source returns `plan_selection_requires_receipt`. An unrelated standalone Agent task has its own unbound approval while the typed choice remains available. Legacy `PlanSelect` keeps its existing `PlanResult` and approval behavior, including its mismatch result for an unrelated Agent task. Independent Watch and Remember approvals retain their own paths.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_selection_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-selection-ipc.json
+```
+
+## Explicit plan-control transfer
+
+A current admitted host pane can export a plan to another authenticated current pane in the same nonempty project. Both WorkCards can remain admitted while the unique native Eva body follows its normal presentation authority. Copy the receiver's exact serialized `ContextRef`, including its current revision, into the source's transfer action.
+
+`PlanTransferExport` carries the source context, stable plan ID, observed detailed-review evidence digest and exact receiver context. A successful `PlanTransferOffer` returns `plan_transfer_offered`, a 32-character lowercase hexadecimal code and a five-minute lifetime. The offer is bound to both live connections and their exact contexts. A new offer for the same plan supersedes the old one. Context changes, disconnect, desktop lock and explicit plan retirement invalidate outstanding offers.
+
+The receiver sends `PlanTransferClaim` with its exact current context and that code. The coordinator checks the intended receiver, verified project scope, source control revision and observed evidence before persisting the new controller. Success returns `plan_transfer_claimed`. The source receives an exact-context `PlanControlTransferred` event. That event uses the bounded plan reply queue independently of pending request order. A claimed code is consumed once, and unused offers expire across coordinator restart.
+
+Control moves independently of execution evidence. Creation origin, node-to-operation bindings, executor task identity and prior report authority retain their original values. Existing operations continue reporting through their original authenticated host. New nodes use the receiver's own reviewed suggestions and task runtime. A source approval that dispatches first changes the evidence and makes a pending claim stale. A claim that commits first invalidates old selections and their approval fallback. The receiver reviews the received plan before explicitly binding and approving its next ready node.
+
+The catalog preserves immutable `origin` and supplies optional `control` for a transferred plan. Each accepted move increments a durable control revision included in evidence digests. Returning to the original pane retains a new revision, keeping old offers and reviews stale. Proof inspection shows the actual historical operation origins within the same authorized project.
+
+Transferred books write schema 3, with readers accepting schemas 1, 2 and 3. Untransferred books retain the schema-2 shape. Older schema-2 daemon packages refuse a transferred book while preserving its bytes. An isolated compatibility fixture also reopens a matched pre-transfer schema-2 book and compatible schema-3 operation ledger with its original proof. That fixture performs no new node execution after the backup and establishes no general live-data rollback procedure.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_transfer_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-transfer-ipc.json
+```

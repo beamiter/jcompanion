@@ -201,6 +201,31 @@ class GoalMemoryContracts(cog.CognitionContracts):
         self.assertNotIn("长回复", data)
         self.assertNotIn("深色主题", data)
 
+    def test_project_context_prefers_recently_reviewed_correction(self):
+        self.provider([{"status": 200, "body": cog.envelope(reply())} for _ in range(2)])
+        host = self.host("reviewed-project-memory")
+        host.acquire()
+        ctx = host.context("build", "alpha")
+        scope = dict(kind="project", id="alpha")
+
+        def save(key, value, revision=None):
+            review = legacy.DaemonContracts.propose(self, host, ctx, dict(
+                operation="put", scope=scope, key=key, value=value,
+                source_event_id="user-review", expected_revision=revision, expires_at=None))
+            self.assertEqual(legacy.DaemonContracts.approve(self, host, ctx, review), "committed")
+
+        for index in range(5):
+            save(f"decision-{index}", f"original project decision {index}")
+        # Modification time is in milliseconds and is the authoritative order.
+        time.sleep(.01)
+        save("decision-0", "reviewed oldest project decision", 1)
+        host.send(dict(type="memory_use", context=ctx, scopes=[scope]))
+        self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.ask(host, ctx, "reviewed-project")
+        data = self.requests()[0]["input"][2]["content"][0]["text"]
+        self.assertIn("reviewed oldest project decision", data)
+        self.assertNotIn("original project decision 0", data)
+
     def test_a_correction_replaces_the_memory_it_cites(self):
         responses = [reply(memory_candidates=[candidate("完成和失败都提醒我")]),
                      reply(memory_candidates=[candidate("只在失败时提醒我", supersedes="mem:1",

@@ -33,6 +33,7 @@ fn management_metadata(metadata: memory::EntryMetadata) -> MemoryManagementMetad
             memory::Kind::Preference => MemoryManagementKind::Preference,
             memory::Kind::ProjectKnowledge => MemoryManagementKind::ProjectKnowledge,
             memory::Kind::Experience => MemoryManagementKind::Experience,
+            memory::Kind::Procedure => MemoryManagementKind::Procedure,
         },
         origin: match provenance.origin {
             memory::Origin::User => MemoryManagementOrigin::User,
@@ -212,7 +213,10 @@ impl Gateway {
                     paused: s.paused(),
                 })
             }
-            Request::MemoryPropose { context, change } => {
+            Request::MemoryPropose { context, change }
+            | Request::MemoryProposeTyped {
+                context, change, ..
+            } => {
                 validate(context)?;
                 let scope = match change {
                     MemoryChange::Put { scope, .. } | MemoryChange::Clear { scope } => {
@@ -228,12 +232,30 @@ impl Gateway {
                 if !allowed(&scope, context) && !granted.contains(&scope) {
                     return Err("memory_scope_denied".into());
                 }
-                let review = s.propose(convert(change)?).map_err(error)?;
+                let review = match request {
+                    Request::MemoryProposeTyped { kind, .. } => s.propose_with(
+                        convert(change)?,
+                        memory::Provenance {
+                            origin: memory::Origin::User,
+                            kind: convert(kind)?,
+                            source_refs: vec![],
+                        },
+                    ),
+                    _ => s.propose(convert(change)?),
+                }
+                .map_err(error)?;
                 self.reviews.insert((peer, review.id), context.clone());
-                Ok(Reply::MemoryReview {
-                    context: context.clone(),
-                    review: convert(&review)?,
-                })
+                match request {
+                    Request::MemoryProposeTyped { kind, .. } => Ok(Reply::MemoryTypedReview {
+                        context: context.clone(),
+                        kind: *kind,
+                        review: convert(&review)?,
+                    }),
+                    _ => Ok(Reply::MemoryReview {
+                        context: context.clone(),
+                        review: convert(&review)?,
+                    }),
+                }
             }
             Request::MemoryApprove {
                 context,

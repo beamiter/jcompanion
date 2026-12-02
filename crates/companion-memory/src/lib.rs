@@ -89,6 +89,7 @@ pub enum Kind {
     Preference,
     ProjectKnowledge,
     Experience,
+    Procedure,
 }
 /// Stored beside an entry and covered by its review digest. Source refs are
 /// opaque evidence identifiers (e.g. `evt:task:build:3:failed`), never content.
@@ -118,6 +119,7 @@ fn kind_str(k: Kind) -> &'static str {
         Kind::Preference => "preference",
         Kind::ProjectKnowledge => "project_knowledge",
         Kind::Experience => "experience",
+        Kind::Procedure => "procedure",
     }
 }
 fn source_ref(s: &str) -> bool {
@@ -142,6 +144,7 @@ fn decode_provenance(origin: &str, kind: &str, refs: &str) -> Result<Provenance>
         "preference" => Kind::Preference,
         "project_knowledge" => Kind::ProjectKnowledge,
         "experience" => Kind::Experience,
+        "procedure" => Kind::Procedure,
         _ => return Err(Error::Invalid("memory kind")),
     };
     let source_refs: Vec<String> =
@@ -550,13 +553,16 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<Entry>> {
-        if self.paused {
-            return Err(Error::Paused);
-        }
-        self.search(scope, query, now, limit)
+        Ok(self
+            .retrieve_evidenced(scope, query, now, limit)?
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect())
     }
-    /// Model retrieval with provenance: what each entry is and which evidence it
-    /// cites. Same paused/expiry/scope rules as `retrieve`, newest first.
+    /// Model retrieval with provenance selected in the same database read as
+    /// its entry revision. Recently reviewed corrections take priority over
+    /// older text, even when the corrected entry was originally created first.
+    /// Legacy corrections without a recorded update time use their creation time.
     pub fn retrieve_evidenced(
         &self,
         scope: &Scope,
@@ -564,18 +570,45 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, Provenance)>> {
-        let entries = self.retrieve(scope, query, now, limit)?;
-        entries
-            .into_iter()
-            .map(|e| {
-                let (origin, kind, refs): (String, String, String) = self.db.query_row(
-                    "SELECT origin,kind,source_refs FROM entries WHERE id=?1",
-                    [e.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?;
-                Ok((e, decode_provenance(&origin, &kind, &refs)?))
-            })
-            .collect()
+        if self.paused {
+            return Err(Error::Paused);
+        }
+        if query.len() > 256
+            || query.contains('\0')
+            || now > i64::MAX as u64
+            || limit == 0
+            || limit > 100
+        {
+            return Err(Error::Invalid("retrieval bounds"));
+        }
+        let mut statement = self.db.prepare(
+            "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
+                    e.origin,e.kind,e.source_refs
+             FROM entries e LEFT JOIN entry_updates u
+               ON u.entry_id=e.id AND u.revision=e.revision
+             WHERE e.scope=?1 AND (e.expires IS NULL OR e.expires>?2)
+               AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR instr(lower(e.value),lower(?3))>0)
+             ORDER BY COALESCE(u.updated,e.created) DESC,e.id DESC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![scope.key()?, now as i64, query, limit as i64],
+            |r| {
+                Ok((
+                    decode_row(r)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, String>(10)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (entry, origin, kind, refs) = row?;
+            Ok((
+                validate_entry(entry)?,
+                decode_provenance(&origin, &kind, &refs)?,
+            ))
+        })
+        .collect()
     }
     /// Exact scope, literal search, stable descending ID cursor. No hidden cross-project union.
     /// `include_expired` is only for explicit memory management, never model retrieval.
@@ -768,6 +801,120 @@ mod tests {
         }
     }
     #[test]
+    fn retrieval_prioritizes_reviewed_corrections_without_changing_management_cursor() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        for (key, time) in [
+            ("architecture", 1),
+            ("build", 2),
+            ("style", 3),
+            ("testing", 4),
+            ("release", 5),
+        ] {
+            let review = store
+                .propose(Change::Put {
+                    scope: scope.clone(),
+                    key: key.into(),
+                    value: format!("old {key}"),
+                    source_event_id: "user-original".into(),
+                    expected_revision: None,
+                    expires_at: None,
+                })
+                .unwrap();
+            let approved = store.approve(review.id, &review.digest).unwrap();
+            store.commit(approved, time).unwrap();
+        }
+        let original = store
+            .search(&scope, "architecture", 6, 1)
+            .unwrap()
+            .remove(0);
+        let review = store
+            .propose_with(
+                Change::Put {
+                    scope: scope.clone(),
+                    key: original.key.clone(),
+                    value: "reviewed architecture correction".into(),
+                    source_event_id: "review-correction".into(),
+                    expected_revision: Some(original.revision),
+                    expires_at: None,
+                },
+                suggested(&["evt:task:architecture:2:completed"]),
+            )
+            .unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 10).unwrap();
+        let retrieved = store.retrieve_evidenced(&scope, "", 11, 4).unwrap();
+        assert_eq!(retrieved.len(), 4);
+        assert_eq!(retrieved[0].0.id, original.id);
+        assert_eq!(retrieved[0].0.revision, 2);
+        assert_eq!(retrieved[0].0.value, "reviewed architecture correction");
+        assert_eq!(
+            retrieved[0].1.source_refs,
+            ["evt:task:architecture:2:completed"]
+        );
+        assert_eq!(
+            store.retrieve(&scope, "", 11, 1).unwrap()[0],
+            retrieved[0].0
+        );
+        let management = store.list_page(&scope, "", 11, 4, None, false).unwrap();
+        assert!(management
+            .entries
+            .iter()
+            .all(|entry| entry.id != original.id));
+        assert!(management.next_cursor.is_some());
+        assert!(store
+            .retrieve(&Scope::Project("beta".into()), "", 11, 4)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.retrieve(&scope, "correction", 11, 1).unwrap()[0].id,
+            original.id
+        );
+        assert!(store.retrieve_evidenced(&scope, "", 11, 0).is_err());
+        assert!(store
+            .retrieve_evidenced(&scope, &"x".repeat(257), 11, 1)
+            .is_err());
+        store.set_paused(true).unwrap();
+        assert!(matches!(
+            store.retrieve_evidenced(&scope, "", 11, 4),
+            Err(Error::Paused)
+        ));
+    }
+
+    #[test]
+    fn retrieval_uses_creation_time_for_legacy_rows_and_excludes_expired_text() {
+        let mut store = Store::in_memory().unwrap();
+        for (key, time, expires) in [
+            ("legacy", 1, None),
+            ("current", 2, None),
+            ("expired", 3, Some(4)),
+        ] {
+            let review = store
+                .propose(Change::Put {
+                    scope: Scope::Global,
+                    key: key.into(),
+                    value: key.into(),
+                    source_event_id: "review".into(),
+                    expected_revision: None,
+                    expires_at: expires,
+                })
+                .unwrap();
+            let approved = store.approve(review.id, &review.digest).unwrap();
+            store.commit(approved, time).unwrap();
+        }
+        // Old databases did not retain update times. No migration is needed.
+        store.db.execute("DELETE FROM entry_updates", []).unwrap();
+        let entries = store.retrieve(&Scope::Global, "", 4, 4).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.key.as_str())
+                .collect::<Vec<_>>(),
+            ["current", "legacy"]
+        );
+    }
+
+    #[test]
     fn management_scope_discovery_is_bounded_paginated_and_paused_safe() {
         let mut s = Store::in_memory().unwrap();
         save(&mut s, put(Scope::Project("z".into()), "z"));
@@ -860,6 +1007,67 @@ mod tests {
             Err(Error::Invalid("unsupported memory schema"))
         ));
     }
+    #[test]
+    fn procedures_are_review_bound_and_preserve_existing_memory_on_reopen() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "eva-procedure-review-{}-{}",
+            std::process::id(),
+            STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("procedure.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let scope = Scope::Project("procedure-project".into());
+        let change = put(
+            scope.clone(),
+            "Run the reviewed checks, inspect results, then publish",
+        );
+        let provenance = Provenance {
+            origin: Origin::User,
+            kind: Kind::Procedure,
+            source_refs: vec![],
+        };
+        let mut comparison = Store::in_memory().unwrap();
+        let note = comparison.propose(change.clone()).unwrap();
+        let review = store.propose_with(change, provenance.clone()).unwrap();
+        assert_ne!(
+            note.digest, review.digest,
+            "the reviewed kind is digest-bound"
+        );
+        assert!(store
+            .retrieve_evidenced(&scope, "", 10, 4)
+            .unwrap()
+            .is_empty());
+        assert!(store.approve(review.id, &note.digest).is_err());
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 10).unwrap();
+        save(&mut store, put(Scope::Global, "Existing note"));
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let entries = store.retrieve_evidenced(&scope, "", 20, 4).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, provenance);
+        assert_eq!(
+            store
+                .entry_metadata(&entries[0].0)
+                .unwrap()
+                .unwrap()
+                .provenance
+                .kind,
+            Kind::Procedure
+        );
+        let legacy = store.retrieve_evidenced(&Scope::Global, "", 20, 4).unwrap();
+        assert_eq!(legacy[0].0.value, "Existing note");
+        assert_eq!(legacy[0].1, Provenance::default());
+        assert!(store
+            .retrieve_evidenced(&Scope::Project("other-project".into()), "", 20, 4)
+            .unwrap()
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn provenance_is_reviewed_stored_and_replaced_by_a_correction() {
         let mut s = Store::in_memory().unwrap();

@@ -91,7 +91,7 @@ pub struct MemoryItem {
     pub entry_id: i64,
     pub revision: u64,
     pub scope: MemoryScope,
-    /// `note`, `preference`, `project_knowledge` or `experience`.
+    /// `note`, `preference`, `project_knowledge`, `experience` or `procedure`.
     pub kind: String,
     /// `user` or `eva_suggestion` (approved by the user).
     pub origin: String,

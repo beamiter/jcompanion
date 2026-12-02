@@ -147,6 +147,7 @@ pub enum MemoryKindHint {
     Preference,
     ProjectKnowledge,
     Experience,
+    Procedure,
 }
 
 /// A suggested memory. It is not saved: the user must approve the exact text.
@@ -235,7 +236,7 @@ pub fn schema() -> Value {
                 "required": CANDIDATE,
                 "properties": {
                     "scope": {"type": "string", "enum": ["task", "project", "global"]},
-                    "kind": {"type": "string", "enum": ["note", "preference", "project_knowledge", "experience"]},
+                    "kind": {"type": "string", "enum": ["note", "preference", "project_knowledge", "experience", "procedure"]},
                     "content": {"type": "string"},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
                     "supersedes": {"type": ["string", "null"]}

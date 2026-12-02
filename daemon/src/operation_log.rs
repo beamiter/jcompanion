@@ -4,10 +4,10 @@
 //! returns. On reopen anything still dispatched becomes unknown (to be queried,
 //! never re-sent). Only metadata is kept: no arguments, outputs or content.
 use companion_cognition::operation::{Operation, Receipt, State};
-use companion_protocol::{strict_json, AgentTaskState, AgentValidation};
+use companion_protocol::{strict_json, AgentTaskState, AgentValidation, ContextRef};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 const LIMIT: u64 = 1024 * 1024;
 pub const MAX_OPERATIONS: usize = 128;
+// At most 16 plans with 32 uniquely bound nodes each.
+pub const MAX_PLAN_PROOFS: usize = 512;
 
 /// Who may report on an external operation and what it became. Metadata only.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,12 +59,25 @@ struct File2 {
     records: VecDeque<Record>,
 }
 
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File3 {
+    schema: u32,
+    records: VecDeque<Record>,
+    retained: BTreeMap<String, Record>,
+    plan_pins: BTreeSet<String>,
+}
+
 pub struct Log {
     path: Option<PathBuf>,
     ops: VecDeque<Operation>,
+    retained: BTreeMap<String, Record>,
+    plan_pins: BTreeSet<String>,
     bindings: std::collections::HashMap<String, Binding>,
     last_reports: std::collections::HashMap<String, Report>,
     failed: bool,
+    #[cfg(test)]
+    persistence_attempts: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -79,15 +94,19 @@ impl Log {
         Self {
             path: None,
             ops: VecDeque::new(),
+            retained: BTreeMap::new(),
+            plan_pins: BTreeSet::new(),
             bindings: Default::default(),
             last_reports: Default::default(),
             failed: false,
+            #[cfg(test)]
+            persistence_attempts: 0,
         }
     }
 
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("operations.json");
-        let loaded = (|| -> Result<VecDeque<Record>, ()> {
+        let loaded = (|| -> Result<File3, ()> {
             match OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
@@ -100,33 +119,86 @@ impl Log {
                         return Err(());
                     }
                     let v = strict_json::parse(&b).map_err(|_| ())?;
-                    let records = match v["schema"].as_u64() {
+                    let file = match v["schema"].as_u64() {
                         Some(1) => {
                             let file: File1 = serde_json::from_slice(&b).map_err(|_| ())?;
-                            file.operations
-                                .into_iter()
-                                .map(|op| Record { op, binding: None })
-                                .collect()
+                            File3 {
+                                schema: 3,
+                                records: file
+                                    .operations
+                                    .into_iter()
+                                    .map(|op| Record { op, binding: None })
+                                    .collect(),
+                                ..Default::default()
+                            }
                         }
                         Some(2) => {
                             let file: File2 = serde_json::from_slice(&b).map_err(|_| ())?;
-                            file.records
+                            File3 {
+                                schema: 3,
+                                records: file.records,
+                                ..Default::default()
+                            }
                         }
+                        Some(3) => serde_json::from_slice::<File3>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
-                    if records.len() > MAX_OPERATIONS {
+                    if file.records.len() > MAX_OPERATIONS
+                        || file.retained.len() > MAX_PLAN_PROOFS
+                        || file.plan_pins.len() > MAX_PLAN_PROOFS
+                    {
                         return Err(());
                     }
-                    Ok(records)
+                    let mut identities = BTreeSet::new();
+                    for record in &file.records {
+                        if !identities.insert(record.op.operation_id.clone()) {
+                            return Err(());
+                        }
+                    }
+                    for (id, record) in &file.retained {
+                        if id != &record.op.operation_id
+                            || !record.op.state.terminal()
+                            || !file.plan_pins.contains(id)
+                            || !identities.insert(id.clone())
+                        {
+                            return Err(());
+                        }
+                    }
+                    for id in &file.plan_pins {
+                        let record = file
+                            .records
+                            .iter()
+                            .find(|record| &record.op.operation_id == id)
+                            .or_else(|| file.retained.get(id))
+                            .ok_or(())?;
+                        if record.op.tool != "agent.handoff"
+                            || record
+                                .binding
+                                .as_ref()
+                                .is_none_or(|binding| binding.origin_revision.is_none())
+                        {
+                            return Err(());
+                        }
+                    }
+                    Ok(file)
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(VecDeque::new()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(File3 {
+                    schema: 3,
+                    ..Default::default()
+                }),
                 Err(_) => Err(()),
             }
         })();
         let mut log = match loaded {
-            Ok(records) => {
+            Ok(file) => {
                 let mut bindings = std::collections::HashMap::new();
-                let ops = records
+                for (id, record) in &file.retained {
+                    if let Some(binding) = &record.binding {
+                        bindings.insert(id.clone(), binding.clone());
+                    }
+                }
+                let ops = file
+                    .records
                     .into_iter()
                     .map(|r| {
                         if let Some(b) = r.binding {
@@ -138,17 +210,25 @@ impl Log {
                 Self {
                     path: Some(path),
                     ops,
+                    retained: file.retained,
+                    plan_pins: file.plan_pins,
                     bindings,
                     last_reports: Default::default(),
                     failed: false,
+                    #[cfg(test)]
+                    persistence_attempts: 0,
                 }
             }
             Err(()) => Self {
                 path: Some(path),
                 ops: VecDeque::new(),
+                retained: BTreeMap::new(),
+                plan_pins: BTreeSet::new(),
                 bindings: Default::default(),
                 last_reports: Default::default(),
                 failed: true,
+                #[cfg(test)]
+                persistence_attempts: 0,
             },
         };
         if !log.failed {
@@ -166,10 +246,16 @@ impl Log {
     }
 
     fn persist(&mut self) {
+        #[cfg(test)]
+        {
+            self.persistence_attempts += 1;
+        }
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
-            let bytes = serde_json::to_vec(&File2 {
-                schema: 2,
+            let bytes = serde_json::to_vec(&File3 {
+                schema: 3,
+                retained: self.retained.clone(),
+                plan_pins: self.plan_pins.clone(),
                 records: self
                     .ops
                     .iter()
@@ -180,6 +266,9 @@ impl Log {
                     .collect(),
             })
             .map_err(std::io::Error::other)?;
+            if bytes.len() as u64 > LIMIT {
+                return Err(std::io::Error::other("operation_log_full"));
+            }
             let temp = path.with_extension("next");
             let mut f = OpenOptions::new()
                 .create(true)
@@ -201,6 +290,15 @@ impl Log {
     /// Record proposed → authorized → dispatched and persist it before the
     /// executor runs. Refuses when the ledger cannot be written.
     pub fn dispatch(&mut self, tool: &str, arguments: &str) -> Result<String, &'static str> {
+        self.dispatch_record(tool, arguments, None)
+    }
+
+    fn dispatch_record(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        binding: Option<Binding>,
+    ) -> Result<String, &'static str> {
         if self.failed {
             return Err("operation_log_unavailable");
         }
@@ -218,17 +316,31 @@ impl Log {
             match self.ops.iter().position(|o| o.state.terminal()) {
                 Some(i) => {
                     if let Some(old) = self.ops.remove(i) {
-                        self.bindings.remove(&old.operation_id);
                         self.last_reports.remove(&old.operation_id);
+                        if self.plan_pins.contains(&old.operation_id) {
+                            self.retained.insert(
+                                old.operation_id.clone(),
+                                Record {
+                                    binding: self.bindings.get(&old.operation_id).cloned(),
+                                    op: old,
+                                },
+                            );
+                        } else {
+                            self.bindings.remove(&old.operation_id);
+                        }
                     }
                 }
                 None => return Err("operation_log_full"),
             }
         }
         self.ops.push_back(op);
+        if let Some(binding) = binding {
+            self.bindings.insert(id.clone(), binding);
+        }
         self.persist();
         if self.failed {
             self.ops.pop_back();
+            self.bindings.remove(&id);
             return Err("operation_log_unavailable");
         }
         Ok(id)
@@ -250,7 +362,101 @@ impl Log {
     }
 
     pub fn get(&self, id: &str) -> Option<&Operation> {
-        self.ops.iter().find(|o| o.operation_id == id)
+        self.ops
+            .iter()
+            .find(|o| o.operation_id == id)
+            .or_else(|| self.retained.get(id).map(|record| &record.op))
+    }
+
+    /// Retain the authoritative operation and its exact executor binding for a
+    /// durable plan. Must commit before its handoff can be delivered.
+    pub fn retain_for_plan(&mut self, id: &str) -> Result<(), &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        if self.plan_pins.contains(id) {
+            return Ok(());
+        }
+        if self.plan_pins.len() >= MAX_PLAN_PROOFS {
+            return Err("plan_proof_limit");
+        }
+        if self.get(id).is_none_or(|op| op.tool != "agent.handoff")
+            || self
+                .binding(id)
+                .is_none_or(|binding| binding.origin_revision.is_none())
+        {
+            return Err("plan_operation_unbound");
+        }
+        self.plan_pins.insert(id.into());
+        self.persist();
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(())
+    }
+
+    /// Exact terminal proof reviewed before a plan can release its retention.
+    pub fn plan_retirement_proof(
+        &self,
+        id: &str,
+        context: &ContextRef,
+    ) -> Result<String, &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        let op = self.get(id).ok_or("plan_retirement_unresolved")?;
+        let binding = self.binding(id).ok_or("plan_retirement_unresolved")?;
+        if op.tool != "agent.handoff"
+            || !op.state.terminal()
+            || binding.host_id != context.host_id
+            || binding.project_id != context.project_id
+            || binding.origin_revision != Some(context.revision)
+        {
+            return Err("plan_retirement_unresolved");
+        }
+        if op.state == State::Succeeded
+            && (!op.verified_success()
+                || binding.created.as_ref().is_none_or(|created| {
+                    op.receipt.as_ref().is_none_or(|receipt| {
+                        receipt.executor != binding.host_id || receipt.reference != *created
+                    })
+                }))
+        {
+            return Err("plan_retirement_unresolved");
+        }
+        let bytes = serde_json::to_vec(&(op, binding)).map_err(|_| "plan_retirement_proof")?;
+        Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    /// Release only proof whose retirement authorization is already durable.
+    /// Unpinned IDs make recovery idempotent after the committed release.
+    pub fn release_plan_proofs(
+        &mut self,
+        proofs: &[(String, ContextRef, String)],
+    ) -> Result<(), &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        for (id, context, digest) in proofs {
+            if self.plan_pins.contains(id) && self.plan_retirement_proof(id, context)? != *digest {
+                return Err("plan_retirement_stale");
+            }
+        }
+        let mut changed = false;
+        for (id, _, _) in proofs {
+            changed |= self.plan_pins.remove(id);
+            if self.retained.remove(id).is_some() {
+                self.bindings.remove(id);
+                self.last_reports.remove(id);
+            }
+        }
+        if changed {
+            self.persist();
+        }
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(())
     }
 
     pub fn recovery_candidates(&self, active: impl Fn(&str) -> bool) -> Vec<RecoveryCandidate> {
@@ -304,7 +510,6 @@ impl Log {
         Some(result)
     }
 
-    #[cfg(test)]
     pub fn binding(&self, id: &str) -> Option<&Binding> {
         self.bindings.get(id)
     }
@@ -316,13 +521,8 @@ impl Log {
         arguments: &str,
         binding: Binding,
     ) -> Result<String, &'static str> {
-        let id = self.dispatch(tool, arguments)?;
-        self.bindings.insert(id.clone(), binding);
-        self.persist();
-        if self.failed {
-            return Err("operation_log_unavailable");
-        }
-        Ok(id)
+        // Persist dispatch and its recovery authority in the same atomic record.
+        self.dispatch_record(tool, arguments, Some(binding))
     }
 
     /// Apply a report from the bound executor. Replayed receipts do not
@@ -347,6 +547,20 @@ impl Log {
             if have != new {
                 return Err("handoff_task_mismatch");
             }
+        }
+        if let Some(record) = self.retained.get(id) {
+            let op = &record.op;
+            if to == State::Running
+                && detail.is_none()
+                && created.is_some()
+                && binding.created.as_deref() == created
+            {
+                return Ok(None);
+            }
+            if op.state == to && op.receipt == receipt {
+                return Ok(None);
+            }
+            return Err("handoff_receipt_mismatch");
         }
         let op = self
             .ops
@@ -432,6 +646,74 @@ mod tests {
         p
     }
 
+    #[test]
+    fn plan_proof_bound_does_not_exhaust_the_general_operation_ledger() {
+        let mut log = Log::memory();
+        let binding = Binding {
+            host_id: "host".into(),
+            origin_revision: Some(1),
+            ..Default::default()
+        };
+        for _ in 0..MAX_PLAN_PROOFS {
+            let id = log
+                .dispatch_bound("agent.handoff", "fixture", binding.clone())
+                .unwrap();
+            log.retain_for_plan(&id).unwrap();
+            log.report(&id, "host", State::Cancelled, None, None, None)
+                .unwrap();
+        }
+        let over = log
+            .dispatch_bound("agent.handoff", "fixture", binding)
+            .unwrap();
+        assert_eq!(log.retain_for_plan(&over), Err("plan_proof_limit"));
+        log.report(&over, "host", State::Cancelled, None, None, None)
+            .unwrap();
+        for _ in 0..MAX_OPERATIONS {
+            let id = log.dispatch("list_goals", "{}").unwrap();
+            log.settle(&id, true, "fixture");
+        }
+        assert_eq!(log.retained.len(), MAX_PLAN_PROOFS);
+        assert_eq!(log.plan_pins.len(), MAX_PLAN_PROOFS);
+        assert_eq!(log.ops.len(), MAX_OPERATIONS);
+    }
+
+    #[test]
+    fn archived_nonterminal_or_duplicate_owner_records_fail_closed() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "fixture",
+                Binding {
+                    host_id: "host".into(),
+                    origin_revision: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        let mut file: File3 =
+            serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
+        let record = file.records.pop_front().unwrap();
+        file.retained.insert(id.clone(), record.clone());
+        fs::write(
+            path.join("operations.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        assert!(Log::open(&path).failed());
+        file.retained.get_mut(&id).unwrap().op.state = State::Cancelled;
+        file.records.push_back(record);
+        fs::write(
+            path.join("operations.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        assert!(Log::open(&path).failed());
+        fs::remove_dir_all(path).unwrap();
+    }
+
     /// A09: a crash after dispatch leaves an unknown operation, never a re-send.
     #[test]
     fn dispatched_before_running_and_unknown_after_a_crash() {
@@ -466,6 +748,65 @@ mod tests {
         let mut log = Log::open(&d);
         assert!(log.failed());
         assert!(log.dispatch("list_goals", "{}").is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn bound_dispatch_commits_recovery_authority_in_one_write() {
+        let d = dir();
+        let mut log = Log::open(&d);
+        let binding = Binding {
+            host_id: "anvil-1".into(),
+            project_id: Some("alpha".into()),
+            origin_revision: Some(3),
+            ..Binding::default()
+        };
+        let id = log
+            .dispatch_bound("agent.handoff", "goal", binding.clone())
+            .unwrap();
+        assert_eq!(log.persistence_attempts, 1);
+        let file: File3 =
+            serde_json::from_slice(&fs::read(d.join("operations.json")).unwrap()).unwrap();
+        assert_eq!(file.records[0].op.state, State::Dispatched);
+        assert_eq!(file.records[0].binding.as_ref(), Some(&binding));
+        drop(log); // No executor reply has arrived.
+        let log = Log::open(&d);
+        assert_eq!(log.get(&id).unwrap().state, State::Unknown);
+        let candidates = log.recovery_candidates(|_| false);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].operation_id, id);
+        assert_eq!(candidates[0].binding, binding);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn failed_bound_dispatch_keeps_previous_durable_record() {
+        let d = dir();
+        let mut log = Log::open(&d);
+        let prior = log.dispatch("list_goals", "{}").unwrap();
+        log.settle(&prior, true, "receipt");
+        let before = fs::read(d.join("operations.json")).unwrap();
+        fs::create_dir(d.join("operations.next")).unwrap();
+        assert_eq!(
+            log.dispatch_bound("agent.handoff", "goal", Binding::default()),
+            Err("operation_log_unavailable")
+        );
+        assert_eq!(log.ops.len(), 1);
+        assert!(log.bindings.is_empty());
+        assert_eq!(fs::read(d.join("operations.json")).unwrap(), before);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn legacy_unbound_dispatch_remains_unknown_without_invented_authority() {
+        let d = dir();
+        let mut log = Log::open(&d);
+        let id = log.dispatch("agent.handoff", "goal").unwrap();
+        drop(log);
+        let log = Log::open(&d);
+        assert_eq!(log.get(&id).unwrap().state, State::Unknown);
+        assert!(log.binding(&id).is_none());
+        assert!(log.recovery_candidates(|_| false).is_empty());
         fs::remove_dir_all(d).unwrap();
     }
 
