@@ -13,6 +13,7 @@ mod memory_gateway;
 mod memory_operator;
 mod operation_log;
 mod plan_operator;
+mod plan_report;
 mod plan_runtime;
 mod plan_selection;
 mod plan_transfer;
@@ -377,6 +378,8 @@ fn main() {
         Some("--provider-check") => provider_check::run(arguments),
         Some("--plan-review") => plan_operator::run(false, arguments),
         Some("--plan-retire") => plan_operator::run(true, arguments),
+        Some("--plan-report") => plan_operator::run_report(true, arguments),
+        Some("--plan-report-read") => plan_operator::run_report(false, arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         _ => run(),
     };
@@ -521,6 +524,7 @@ fn run() -> io::Result<()> {
     let mut proposal_seq = 0u64;
     let mut operations = operation_log::Log::open(&dir);
     let mut plans = plan_runtime::Store::open(&dir);
+    let plan_reports = plan_report::Archive::new(&dir);
     if let Err(reason) = plans.retain_existing_operations(&mut operations) {
         eprintln!("EVA plan evidence retention unavailable: {reason}");
     }
@@ -1091,6 +1095,51 @@ fn run() -> io::Result<()> {
                                             .unwrap_or_else(|error| error)
                                             .into(),
                                     })?;
+                                }
+                                Request::PlanReportSeal {
+                                    context,
+                                    plan_id,
+                                    evidence_digest,
+                                } => {
+                                    let result = if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        Err("desktop_locked_or_unknown")
+                                    } else {
+                                        plan_reports.seal(
+                                            &plans,
+                                            &operations,
+                                            &plan_id,
+                                            &context,
+                                            &evidence_digest,
+                                        )
+                                    };
+                                    p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: result
+                                            .map(|_| "plan_report_sealed")
+                                            .unwrap_or_else(|error| error)
+                                            .into(),
+                                    })?;
+                                }
+                                Request::PlanReportRead {
+                                    context,
+                                    plan_id,
+                                    offset,
+                                    report_digest,
+                                } => {
+                                    let reply = plan_reports
+                                        .read_page(
+                                            plan_id.clone(),
+                                            context,
+                                            offset,
+                                            report_digest.as_deref(),
+                                        )
+                                        .unwrap_or_else(|status| Reply::PlanResult {
+                                            plan_id: Some(plan_id),
+                                            status: status.into(),
+                                        });
+                                    p.queue(&reply)?;
                                 }
                                 _ => p.queue(&Reply::OperationError {
                                     operation: "operator".into(),
@@ -3669,6 +3718,14 @@ fn run() -> io::Result<()> {
                                         status: error.into(),
                                     })?,
                                 }
+                                None
+                            }
+                            Request::PlanReportSeal { plan_id, .. }
+                            | Request::PlanReportRead { plan_id, .. } => {
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: Some(plan_id),
+                                    status: "operator_plan_report_only".into(),
+                                })?;
                                 None
                             }
                             Request::PlanRepairPropose {

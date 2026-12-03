@@ -72,7 +72,7 @@ Review that plan through the normal local service.
 jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json
 ```
 
-The command uses `EVA_COMPANION_SOCKET`, then `$XDG_RUNTIME_DIR/jcompanion/eva.sock`. `--socket PATH` explicitly selects a private local socket. The same-UID operator connection can review and retire plans while their originating host remains connected. Its authorization comprises plan inspection, bounded proof reads and exact reviewed retirement.
+The command uses `EVA_COMPANION_SOCKET`, then `$XDG_RUNTIME_DIR/jcompanion/eva.sock`. `--socket PATH` explicitly selects a private local socket. The same-UID operator connection supports plan inspection, bounded proof reads, report sealing and retrieval, and exact reviewed retirement.
 
 Stdout contains one review JSON value with the selected context, graph, node state, operation identity, original task binding, owner report revision and executor receipt. Unicode display escapes preserve valid JSON and decode to the original text. Proof pages carry the same observed `evidence_digest` throughout the review. This read-only version also covers unresolved owner facts. `retirement_digest` is present only when the authority can retire the plan.
 
@@ -86,6 +86,25 @@ jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json \
 The retirement command first displays current review JSON. It compares the explicit confirmation byte-for-byte with the observed retirement digest, then forwards that digest and the captured context revision unchanged. A changed scope, missing proof, stale digest or unresolved operation requires a fresh operator review. The common `companion_client::plans::PlanController` provides the same review and confirmation flow for host controllers, through explicit `PlanReview` and digest-bound proof pages. Ordinary `PlanRead` retains its legacy reply shape.
 
 Exit status 0 means the review completed, or the authority confirmed `plan_retired`. The retirement result appears separately on stderr as `plan_retired PLAN_ID`, leaving stdout as a single JSON value. Exit status 1 reports rejected input, unavailable evidence, a stale confirmation or an IPC failure. A timeout after sending retirement reports an unknown outcome. Inspect the same plan identity before retrying.
+
+### Seal a verified plan report
+
+Complete and accept every authored node, including any closing node. Run `--plan-review` and use its current `evidence_digest` to seal the report.
+
+```sh
+jcompaniond --plan-report PLAN_ID --context /path/to/plan-context.json \
+  --confirm-digest OBSERVED_EVIDENCE_DIGEST > plan-report.json
+```
+
+The coordinator stores the plan graph, the reviewed context and each accepted node's executor receipt. It includes a matching successful shell validation receipt when the Workspace supplied one. The CLI reads the stored report in bounded pages, verifies its SHA-256 and writes one JSON value.
+
+Read the archived report again after a daemon restart or plan retirement. Use the same host, pane and project scope.
+
+```sh
+jcompaniond --plan-report-read PLAN_ID --context /path/to/plan-context.json
+```
+
+Repeated sealing with the original context and evidence digest yields the same archived report. If sealing times out, read the archived report before deciding whether to repeat the confirmation.
 
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 

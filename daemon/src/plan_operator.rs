@@ -138,3 +138,311 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+const REPORT_LIMIT: usize = 512 * 1024;
+
+fn report_usage() -> io::Error {
+    io::Error::other("usage: jcompaniond --plan-report PLAN_ID --context FILE --confirm-digest DIGEST [--socket PATH]\n       jcompaniond --plan-report-read PLAN_ID --context FILE [--socket PATH]")
+}
+fn report_digest_valid(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+struct ReportBuffer {
+    plan: String,
+    context: ContextRef,
+    digest: Option<String>,
+    bytes: Vec<u8>,
+}
+impl ReportBuffer {
+    fn request(&self) -> companion_protocol::Request {
+        companion_protocol::Request::PlanReportRead {
+            context: self.context.clone(),
+            plan_id: self.plan.clone(),
+            offset: self.bytes.len() as u32,
+            report_digest: self.digest.clone(),
+        }
+    }
+    fn page(&mut self, reply: Reply) -> io::Result<bool> {
+        let Reply::PlanReportPage {
+            plan_id,
+            context,
+            digest,
+            offset,
+            data,
+            next_offset,
+        } = reply
+        else {
+            return Err(io::Error::other("expected a plan report page"));
+        };
+        let end = self
+            .bytes
+            .len()
+            .checked_add(data.len())
+            .ok_or_else(|| io::Error::other("report too large"))?;
+        if plan_id != self.plan
+            || context != self.context
+            || offset as usize != self.bytes.len()
+            || !report_digest_valid(&digest)
+            || self.digest.as_ref().is_some_and(|pinned| pinned != &digest)
+            || data.is_empty()
+            || end > REPORT_LIMIT
+            || next_offset.is_some_and(|next| next as usize != end || end >= REPORT_LIMIT)
+        {
+            return Err(io::Error::other(
+                "plan report identity, digest, size or cursor mismatch",
+            ));
+        }
+        self.digest = Some(digest);
+        self.bytes.extend_from_slice(data.as_bytes());
+        if next_offset.is_some() {
+            return Ok(false);
+        }
+        use sha2::{Digest, Sha256};
+        if format!("{:x}", Sha256::digest(&self.bytes))
+            != *self.digest.as_ref().expect("validated page digest")
+        {
+            return Err(io::Error::other("plan report content digest mismatch"));
+        }
+        companion_protocol::strict_json::parse(&self.bytes)
+            .map_err(|_| io::Error::other("invalid plan report JSON"))?;
+        let text = std::str::from_utf8(&self.bytes).map_err(io::Error::other)?;
+        if text.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(io::Error::other(
+                "plan report is not terminal-safe compact JSON",
+            ));
+        }
+        Ok(true)
+    }
+}
+
+/// Explicit local-operator seal/read. Buffer and authenticate every byte before stdout.
+pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let plan = arguments
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(report_usage)?;
+    let (mut context_file, mut socket, mut confirmation) = (None, None, None);
+    while let Some(flag) = arguments.next() {
+        let value = arguments.next().ok_or_else(report_usage)?;
+        match flag.to_str() {
+            Some("--context") if context_file.is_none() => {
+                context_file = Some(PathBuf::from(value))
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(value)),
+            Some("--confirm-digest") if seal && confirmation.is_none() => {
+                confirmation = Some(value.into_string().map_err(|_| report_usage())?)
+            }
+            _ => return Err(report_usage()),
+        }
+    }
+    if seal
+        && confirmation
+            .as_ref()
+            .is_none_or(|digest| !report_digest_valid(digest))
+    {
+        return Err(report_usage());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(context_file.ok_or_else(report_usage)?)?
+        .take(8193)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(report_usage());
+    }
+    companion_protocol::strict_json::parse(&bytes).map_err(|_| report_usage())?;
+    let context: ContextRef = serde_json::from_slice(&bytes).map_err(|_| report_usage())?;
+    let mut report = ReportBuffer {
+        plan: plan.clone(),
+        context: context.clone(),
+        digest: None,
+        bytes: Vec::new(),
+    };
+    let first = if seal {
+        companion_protocol::Request::PlanReportSeal {
+            context,
+            plan_id: plan.clone(),
+            evidence_digest: confirmation.expect("explicit digest required"),
+        }
+    } else {
+        report.request()
+    };
+    if !companion_protocol::identifier(&plan) || !companion_protocol::valid_context(&report.context)
+    {
+        return Err(report_usage());
+    }
+    let session =
+        std::env::var("XDG_SESSION_ID").map_err(|_| io::Error::other("XDG_SESSION_ID required"))?;
+    let socket = socket
+        .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|path| PathBuf::from(path).join("jcompanion/eva.sock"))
+        })
+        .ok_or_else(|| io::Error::other("select the local daemon socket with --socket"))?;
+    let source = format!(
+        "plan-report-operator-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos()
+    );
+    let mut client = Client::connect_operator(socket, session, source)?;
+    client.send(first)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut awaiting_seal = seal;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "plan report outcome unknown. Read the same plan report before any retry.",
+            ));
+        }
+        let mut completed = false;
+        for reply in client.poll()? {
+            if let Some(error) = service_error(&reply) {
+                return Err(error);
+            }
+            match reply {
+                Reply::PlanResult { plan_id, status } if awaiting_seal => {
+                    if plan_id.as_deref() != Some(plan.as_str()) {
+                        return Err(io::Error::other(
+                            "plan report reply identifies another plan",
+                        ));
+                    }
+                    if status != "plan_report_sealed" {
+                        return Err(io::Error::other(status));
+                    }
+                    awaiting_seal = false;
+                    client.send(report.request())?;
+                }
+                page @ Reply::PlanReportPage { .. } if !awaiting_seal && !completed => {
+                    completed = report.page(page)?;
+                    if !completed {
+                        client.send(report.request())?;
+                    }
+                }
+                Reply::PlanResult { plan_id, status } => {
+                    if plan_id.as_deref() != Some(plan.as_str()) {
+                        return Err(io::Error::other(
+                            "plan report reply identifies another plan",
+                        ));
+                    }
+                    return Err(io::Error::other(status));
+                }
+                Reply::PlanReportPage { .. } => {
+                    return Err(io::Error::other("unexpected plan report response"))
+                }
+                _ => {}
+            }
+        }
+        if completed {
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&report.bytes)?;
+            stdout.write_all(b"\n")?;
+            return stdout.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    fn buffer() -> ReportBuffer {
+        ReportBuffer {
+            plan: "plan-1".into(),
+            context: ContextRef {
+                host_id: "host".into(),
+                pane_id: "pane".into(),
+                task_id: None,
+                project_id: Some("project".into()),
+                revision: 1,
+            },
+            digest: None,
+            bytes: Vec::new(),
+        }
+    }
+    fn page(
+        buffer: &ReportBuffer,
+        whole: &str,
+        offset: u32,
+        data: &str,
+        next_offset: Option<u32>,
+    ) -> Reply {
+        Reply::PlanReportPage {
+            plan_id: buffer.plan.clone(),
+            context: buffer.context.clone(),
+            digest: format!("{:x}", Sha256::digest(whole.as_bytes())),
+            offset,
+            data: data.into(),
+            next_offset,
+        }
+    }
+    #[test]
+    fn verified_report_uses_byte_offsets_and_preserves_json_bytes() {
+        let mut b = buffer();
+        let json = "{\"result\":\"验证\"}";
+        let split = json.find('验').unwrap() + "验".len();
+        assert!(!b
+            .page(page(&b, json, 0, &json[..split], Some(split as u32)))
+            .unwrap());
+        assert!(
+            matches!(b.request(),companion_protocol::Request::PlanReportRead{offset,report_digest:Some(_),..} if offset==split as u32)
+        );
+        assert!(b
+            .page(page(&b, json, split as u32, &json[split..], None))
+            .unwrap());
+        assert_eq!(b.bytes, json.as_bytes());
+    }
+    #[test]
+    fn verified_report_rejects_mismatches_empty_duplicate_and_unsafe_content() {
+        let json = "{\"ok\":true}";
+        for kind in 0..7 {
+            let mut b = buffer();
+            let mut p = page(&b, json, 0, json, None);
+            if let Reply::PlanReportPage {
+                plan_id,
+                context,
+                digest,
+                offset,
+                data,
+                next_offset,
+            } = &mut p
+            {
+                match kind {
+                    0 => *plan_id = "other".into(),
+                    1 => context.revision += 1,
+                    2 => *digest = "a".repeat(64),
+                    3 => *offset = 1,
+                    4 => data.clear(),
+                    5 => *next_offset = Some(1),
+                    _ => *digest = "invalid".into(),
+                }
+            }
+            assert!(b.page(p).is_err());
+        }
+        for text in [
+            "not JSON",
+            "{\"a\":1,\"a\":2}",
+            "{\"x\":\"\u{202e}\"}",
+            "{\"x\":1}\n",
+        ] {
+            let mut b = buffer();
+            assert!(b.page(page(&b, text, 0, text, None)).is_err());
+        }
+        let mut b = buffer();
+        assert!(!b.page(page(&b, json, 0, &json[..1], Some(1))).unwrap());
+        assert!(b.page(page(&b, json, 0, &json[..1], Some(1))).is_err());
+        let mut b = buffer();
+        let large = "x".repeat(REPORT_LIMIT + 1);
+        assert!(b.page(page(&b, &large, 0, &large, None)).is_err());
+    }
+}

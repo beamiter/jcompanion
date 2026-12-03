@@ -1,0 +1,467 @@
+//! Explicitly sealed reports of accepted plan results. Report files outlive
+//! the active plan and the operation proof released by retirement.
+use crate::{operation_log::Log, plan_runtime, shell_validation};
+use companion_client::terminal_safe_json;
+use companion_protocol::{AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+const MAX_REPORT_BYTES: usize = 512 * 1024;
+const PAGE_BYTES: usize = 4096;
+
+pub struct Archive {
+    directory: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    schema_version: u32,
+    plan_id: String,
+    context: ContextRef,
+    plan_json: String,
+    evidence_digest: String,
+    control_revision: u64,
+    nodes: Vec<AcceptedNode>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedNode {
+    node: PlanNodeView,
+    shell_validation: Option<shell_validation::Receipt>,
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn report_bytes(report: &Report) -> String {
+    terminal_safe_json(&serde_json::to_value(report).expect("typed plan report"))
+        // The shared review renderer escapes string contents. Remove only
+        // the structural newlines and indentation for the byte-paged format.
+        .lines()
+        .map(str::trim_start)
+        .collect()
+}
+
+fn verified_node(node: &PlanNodeView, context: &ContextRef) -> bool {
+    node.state == "completed"
+        && node
+            .operation_id
+            .as_deref()
+            .is_some_and(companion_protocol::identifier)
+        && node.proof.as_ref().is_some_and(|proof| {
+            proof.owner_state == "succeeded"
+                && proof.origin.project_id == context.project_id
+                && (context.project_id.is_some() || same_scope(&proof.origin, context))
+                && proof.task_id.as_ref().is_some_and(|task| {
+                    proof.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.verified
+                            && receipt.reference == *task
+                            && receipt.executor == proof.origin.host_id
+                    })
+                })
+        })
+}
+
+fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
+    a.host_id == b.host_id && a.pane_id == b.pane_id && a.project_id == b.project_id
+}
+
+impl Archive {
+    pub fn new(profile: &Path) -> Self {
+        Self {
+            directory: profile.join("plan-reports"),
+        }
+    }
+
+    fn path(&self, plan_id: &str) -> PathBuf {
+        self.directory
+            .join(format!("{}.json", sha256(plan_id.as_bytes())))
+    }
+
+    fn directory_present(&self) -> Result<bool, &'static str> {
+        match fs::symlink_metadata(&self.directory) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0 =>
+            {
+                Ok(true)
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            _ => Err("plan_report_store_unavailable"),
+        }
+    }
+
+    fn ensure_directory(&self) -> Result<(), &'static str> {
+        if !self.directory_present()? {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&self.directory)
+                .map_err(|_| "plan_report_store_unavailable")?;
+            File::open(self.directory.parent().expect("profile directory"))
+                .and_then(|profile| profile.sync_all())
+                .map_err(|_| "plan_report_store_unavailable")?;
+        }
+        Ok(())
+    }
+
+    fn load(
+        &self,
+        plan_id: &str,
+        context: &ContextRef,
+    ) -> Result<Option<(Report, String)>, &'static str> {
+        if !self.directory_present()? {
+            return Ok(None);
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.path(plan_id))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("plan_report_store_unavailable"),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|_| "plan_report_store_unavailable")?;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err("plan_report_store_unavailable");
+        }
+        let mut bytes = String::new();
+        file.take(MAX_REPORT_BYTES as u64 + 1)
+            .read_to_string(&mut bytes)
+            .map_err(|_| "plan_report_unreadable")?;
+        if bytes.len() > MAX_REPORT_BYTES {
+            return Err("plan_report_unreadable");
+        }
+        companion_protocol::strict_json::parse(bytes.as_bytes())
+            .map_err(|_| "plan_report_unreadable")?;
+        let report: Report = serde_json::from_str(&bytes).map_err(|_| "plan_report_unreadable")?;
+        let graph = plan_runtime::graph(&report.plan_json).map_err(|_| "plan_report_unreadable")?;
+        if report.schema_version != 1
+            || report.plan_id != plan_id
+            || !companion_protocol::valid_context(&report.context)
+            || report.nodes.len() != graph.tasks().len()
+            || graph
+                .tasks()
+                .iter()
+                .zip(&report.nodes)
+                .any(|(task, accepted)| task.id().as_str() != accepted.node.node_id)
+            || report.nodes.iter().any(|accepted| {
+                !verified_node(&accepted.node, &report.context)
+                    || accepted.shell_validation.as_ref().is_some_and(|proof| {
+                        proof.exit_code != 0
+                            || !accepted
+                                .node
+                                .operation_id
+                                .as_deref()
+                                .is_some_and(|id| proof.valid_for(id))
+                    })
+            })
+            || report_bytes(&report) != bytes
+        {
+            return Err("plan_report_unreadable");
+        }
+        let nodes: Vec<_> = report
+            .nodes
+            .iter()
+            .map(|accepted| accepted.node.clone())
+            .collect();
+        if plan_runtime::evidence_digest(
+            plan_id,
+            &report.context,
+            &report.plan_json,
+            &nodes,
+            report.control_revision,
+        ) != report.evidence_digest
+        {
+            return Err("plan_report_unreadable");
+        }
+        if !same_scope(&report.context, context) {
+            return Err("plan_scope_mismatch");
+        }
+        Ok(Some((report, bytes)))
+    }
+
+    pub fn seal(
+        &self,
+        plans: &plan_runtime::Store,
+        log: &Log,
+        plan_id: &str,
+        context: &ContextRef,
+        evidence_digest: &str,
+    ) -> Result<(), &'static str> {
+        if let Some((previous, _)) = self.load(plan_id, context)? {
+            return if previous.context == *context && previous.evidence_digest == evidence_digest {
+                File::open(&self.directory)
+                    .and_then(|directory| directory.sync_all())
+                    .map_err(|_| "plan_report_store_unavailable")
+            } else {
+                Err("plan_report_already_sealed")
+            };
+        }
+        let (plan_json, nodes) = plans.view(plan_id, context, log)?;
+        let control_revision = plans.control_revision(plan_id, context)?;
+        if plan_runtime::evidence_digest(plan_id, context, &plan_json, &nodes, control_revision)
+            != evidence_digest
+        {
+            return Err("plan_report_stale");
+        }
+        if nodes.is_empty() || nodes.iter().any(|node| !verified_node(node, context)) {
+            return Err("plan_report_incomplete");
+        }
+        let nodes = nodes
+            .into_iter()
+            .map(|node| {
+                let shell_validation = node.operation_id.as_deref().and_then(|operation| {
+                    let binding = log.binding(operation)?;
+                    if binding.terminal_detail
+                        != Some((AgentTaskState::Completed, AgentValidation::Passed))
+                    {
+                        return None;
+                    }
+                    binding
+                        .shell_validation
+                        .as_ref()
+                        .filter(|receipt| receipt.exit_code == 0 && receipt.valid_for(operation))
+                        .cloned()
+                });
+                AcceptedNode {
+                    node,
+                    shell_validation,
+                }
+            })
+            .collect();
+        let bytes = report_bytes(&Report {
+            schema_version: 1,
+            plan_id: plan_id.into(),
+            context: context.clone(),
+            plan_json,
+            evidence_digest: evidence_digest.into(),
+            control_revision,
+            nodes,
+        });
+        if bytes.len() > MAX_REPORT_BYTES {
+            return Err("plan_report_too_large");
+        }
+        self.ensure_directory()?;
+        // The daemon owns an exclusive lock on the profile. The seal is
+        // present before acknowledgement and is never replaced on retry.
+        plan_runtime::write_atomic(&self.path(plan_id), bytes.as_bytes())
+            .map_err(|_| "plan_report_store_unavailable")
+    }
+
+    pub fn read_page(
+        &self,
+        plan_id: String,
+        context: ContextRef,
+        offset: u32,
+        report_digest: Option<&str>,
+    ) -> Result<Reply, &'static str> {
+        if offset != 0 && report_digest.is_none() {
+            return Err("invalid_plan_report_cursor");
+        }
+        let (_, bytes) = self
+            .load(&plan_id, &context)?
+            .ok_or("plan_report_not_found")?;
+        let digest = sha256(bytes.as_bytes());
+        if report_digest.is_some_and(|requested| requested != digest) {
+            return Err("plan_report_changed");
+        }
+        let start = offset as usize;
+        if start >= bytes.len() || !bytes.is_char_boundary(start) {
+            return Err("invalid_plan_report_cursor");
+        }
+        let mut end = (start + PAGE_BYTES).min(bytes.len());
+        while !bytes.is_char_boundary(end) {
+            end -= 1;
+        }
+        Ok(Reply::PlanReportPage {
+            plan_id,
+            context,
+            digest,
+            offset,
+            data: bytes[start..end].into(),
+            next_offset: (end < bytes.len()).then_some(end as u32),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use companion_protocol::{PlanOperationProof, PlanReceiptView};
+
+    struct Profile(PathBuf);
+    impl Profile {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "eva-report-{}",
+                crate::storage::random_id().unwrap()
+            ));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Profile {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn context() -> ContextRef {
+        ContextRef {
+            host_id: "terminal".into(),
+            pane_id: "project-pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 3,
+        }
+    }
+
+    fn graph(count: usize) -> String {
+        let tasks: Vec<_> = (0..count)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("node-{index}"),
+                    "role": "testing",
+                    "description": "Review exact evidence. ".repeat(24),
+                    "dependencies": [],
+                })
+            })
+            .collect();
+        serde_json::json!({"schema_version": 1, "tasks": tasks}).to_string()
+    }
+
+    #[test]
+    fn an_unfinished_plan_cannot_create_a_report_even_with_its_current_digest() {
+        let profile = Profile::new();
+        let mut plans = plan_runtime::Store::open(&profile.0);
+        let log = Log::open(&profile.0);
+        let context = context();
+        let plan = plans.create(&context, &graph(1)).unwrap();
+        let (json, nodes) = plans.view(&plan, &context, &log).unwrap();
+        let digest = plan_runtime::evidence_digest(&plan, &context, &json, &nodes, 0);
+        let archive = Archive::new(&profile.0);
+        assert_eq!(
+            archive.seal(&plans, &log, &plan, &context, &"0".repeat(64)),
+            Err("plan_report_stale")
+        );
+        assert_eq!(
+            archive.seal(&plans, &log, &plan, &context, &digest),
+            Err("plan_report_incomplete")
+        );
+        assert!(!archive.directory_present().unwrap());
+    }
+
+    #[test]
+    fn report_remains_scoped_and_pageable_without_a_live_plan() {
+        let profile = Profile::new();
+        let context = context();
+        let plan_id = "plan-stored";
+        let json = graph(12);
+        let graph = plan_runtime::graph(&json).unwrap();
+        let views: Vec<_> = graph
+            .tasks()
+            .iter()
+            .map(|task| PlanNodeView {
+                node_id: task.id().as_str().into(),
+                operation_id: Some(format!("operation-{}", task.id().as_str())),
+                state: "completed".into(),
+                proof: Some(PlanOperationProof {
+                    origin: context.clone(),
+                    task_id: Some(format!("task-{}", task.id().as_str())),
+                    owner_state: "succeeded".into(),
+                    report_revision: 1,
+                    receipt: Some(PlanReceiptView {
+                        executor: context.host_id.clone(),
+                        reference: format!("task-{}", task.id().as_str()),
+                        verified: true,
+                    }),
+                }),
+            })
+            .collect();
+        let evidence = plan_runtime::evidence_digest(plan_id, &context, &json, &views, 0);
+        let report = Report {
+            schema_version: 1,
+            plan_id: plan_id.into(),
+            context: context.clone(),
+            plan_json: json,
+            evidence_digest: evidence.clone(),
+            control_revision: 0,
+            nodes: views
+                .into_iter()
+                .map(|node| AcceptedNode {
+                    node,
+                    shell_validation: None,
+                })
+                .collect(),
+        };
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let expected = report_bytes(&report);
+        assert!(!expected.chars().any(char::is_control));
+        plan_runtime::write_atomic(&archive.path(plan_id), expected.as_bytes()).unwrap();
+        let archive = Archive::new(&profile.0);
+        let log = Log::open(&profile.0);
+        let plans = plan_runtime::Store::open(&profile.0);
+        assert_eq!(
+            archive.seal(&plans, &log, plan_id, &context, &evidence),
+            Ok(())
+        );
+        assert_eq!(
+            archive.seal(&plans, &log, plan_id, &context, &"f".repeat(64)),
+            Err("plan_report_already_sealed")
+        );
+        let mut returned = String::new();
+        let observed_digest = sha256(expected.as_bytes());
+        let mut offset = 0;
+        let mut current = context.clone();
+        current.revision += 1;
+        loop {
+            let Reply::PlanReportPage {
+                digest,
+                data,
+                next_offset,
+                ..
+            } = archive
+                .read_page(
+                    plan_id.into(),
+                    current.clone(),
+                    offset,
+                    Some(&observed_digest),
+                )
+                .unwrap()
+            else {
+                panic!("report page")
+            };
+            assert_eq!(digest, observed_digest);
+            returned.push_str(&data);
+            let Some(next) = next_offset else { break };
+            assert_eq!(next as usize, returned.len());
+            offset = next;
+        }
+        assert!(offset > 0);
+        assert_eq!(returned, expected);
+        current.project_id = Some("foreign".into());
+        assert!(matches!(
+            archive.read_page(plan_id.into(), current, 0, None),
+            Err("plan_scope_mismatch")
+        ));
+        assert!(matches!(
+            archive.read_page(plan_id.into(), context, 1, None),
+            Err("invalid_plan_report_cursor")
+        ));
+    }
+}

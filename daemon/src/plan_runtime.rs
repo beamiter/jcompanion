@@ -115,7 +115,7 @@ pub struct Store {
     book: Option<Book>,
 }
 
-fn graph(json: &str) -> Result<TaskPlan, &'static str> {
+pub(crate) fn graph(json: &str) -> Result<TaskPlan, &'static str> {
     if json.len() > MAX_PLAN_BYTES {
         return Err("plan_too_large");
     }
@@ -143,7 +143,7 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = path.with_extension("next");
     let mut file = OpenOptions::new()
         .create(true)

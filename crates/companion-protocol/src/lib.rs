@@ -912,6 +912,19 @@ pub enum Request {
         digest: String,
         offset: u32,
     },
+    /// Persist this exact reviewed verified plan report without replaying work.
+    PlanReportSeal {
+        context: ContextRef,
+        plan_id: String,
+        evidence_digest: String,
+    },
+    /// Read immutable compact UTF-8 JSON by byte offset and pinned report digest.
+    PlanReportRead {
+        context: ContextRef,
+        plan_id: String,
+        offset: u32,
+        report_digest: Option<String>,
+    },
     /// Retire this exact reviewed plan and release only settled owner proof.
     PlanRetire {
         context: ContextRef,
@@ -1176,6 +1189,14 @@ pub enum Reply {
         selection_id: String,
         proposal_id: Option<String>,
         status: String,
+    },
+    PlanReportPage {
+        plan_id: String,
+        context: ContextRef,
+        digest: String,
+        offset: u32,
+        data: String,
+        next_offset: Option<u32>,
     },
     PlanResult {
         plan_id: Option<String>,
@@ -1728,6 +1749,28 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_proof_request".into());
         }
+        Request::PlanReportSeal {
+            context,
+            plan_id,
+            evidence_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(evidence_digest) => {
+            return Err("invalid_plan_report_seal".into());
+        }
+        Request::PlanReportRead {
+            context,
+            plan_id,
+            offset,
+            report_digest,
+        } if !valid_context(context)
+            || !identifier(plan_id)
+            || *offset >= 512 * 1024
+            || report_digest
+                .as_ref()
+                .is_some_and(|digest| !digest_hex(digest))
+            || (*offset != 0 && report_digest.is_none()) =>
+        {
+            return Err("invalid_plan_report_read".into());
+        }
         Request::PlanRetire {
             context,
             plan_id,
@@ -2252,6 +2295,48 @@ mod tests {
         features.swap(n - 2, n - 1);
         features.pop();
         assert!(valid_host_features(&features));
+    }
+
+    #[test]
+    fn plan_report_requests_require_exact_digest_and_consistent_byte_cursor() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"report","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let seal = serde_json::json!({"type":"plan_report_seal","context":context,"plan_id":"plan-1","evidence_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(seal.clone())).unwrap().body,
+            Request::PlanReportSeal { .. }
+        ));
+        let read = serde_json::json!({"type":"plan_report_read","context":context,"plan_id":"plan-1","offset":0,"report_digest":null});
+        assert!(matches!(
+            decode(&wire(read.clone())).unwrap().body,
+            Request::PlanReportRead { .. }
+        ));
+        for (field, value) in [
+            ("offset", serde_json::json!(1)),
+            ("offset", serde_json::json!(512 * 1024)),
+            ("report_digest", serde_json::json!("z".repeat(64))),
+            ("plan_id", serde_json::json!("bad id")),
+        ] {
+            let mut invalid = read.clone();
+            invalid[field] = value;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut next = read.clone();
+        next["offset"] = serde_json::json!(1);
+        next["report_digest"] = serde_json::json!("b".repeat(64));
+        assert!(decode(&wire(next)).is_ok());
+        let mut invalid = seal.clone();
+        invalid["evidence_digest"] = serde_json::json!("a".repeat(63));
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = seal;
+        invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
     }
 
     #[test]

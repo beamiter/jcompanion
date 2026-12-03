@@ -165,6 +165,7 @@ import hashlib, json, os, pathlib, subprocess, sys, time
 profile = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
 cwd = pathlib.Path.cwd()
 node = NODE
+close_identity = CLOSE_IDENTITY
 session = sys.argv[sys.argv.index("--session-id") + 1]
 
 
@@ -199,6 +200,13 @@ elif node == "verify":
     (cwd / "fixture.c").write_text('#include <stdio.h>\nint main(void){puts("broken-implementation-fixture");return 0;}\n')
     subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], check=True)
     git("add", "fixture.c", "fixture-build")
+elif node == "close":
+    artifact = dict(close_identity)
+    artifact["observed_initial_head"] = git("rev-parse", "HEAD")
+    artifact["observed_output"] = subprocess.check_output(["./fixture-build"], text=True).strip()
+    artifact["observed_program_sha256"] = hashlib.sha256((cwd / "fixture-build").read_bytes()).hexdigest()
+    (cwd / "close-artifact.json").write_text(json.dumps(artifact, sort_keys=True) + "\n")
+    git("add", "close-artifact.json")
 else:
     (cwd / "fixture.c").write_text('#include <stdio.h>\nint main(void){puts("reviewed-build-fixture");return 0;}\n')
     subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], check=True)
@@ -257,7 +265,10 @@ print(
     ),
     flush=True,
 )
-""".replace("NODE", repr(node))
+""".replace("NODE", repr(node)).replace(
+            "CLOSE_IDENTITY",
+            repr(self.close_source_identity if node == "close" else None),
+        )
         fake.write_text(program)
         fake.chmod(0o700)
         self.addCleanup(lambda: (profile / "release").touch())
@@ -270,6 +281,26 @@ print(
             + shlex.quote(str(marker))
             + '; test "$(./fixture-build)" = "$(cat expected.txt)"',
         }
+        if node == "close":
+            validator = """import hashlib,json,pathlib,subprocess,sys
+root=pathlib.Path.cwd();expected=json.loads(sys.argv[1]);artifact=json.loads((root/'close-artifact.json').read_text())
+assert {key:artifact[key] for key in expected}==expected
+assert artifact['observed_initial_head']==expected['accepted_source_head']
+assert artifact['observed_output']=='reviewed-build-fixture'
+assert subprocess.check_output(['./fixture-build'],text=True).strip()==artifact['observed_output']
+assert hashlib.sha256((root/'fixture-build').read_bytes()).hexdigest()==expected['program_sha256']==artifact['observed_program_sha256']
+assert hashlib.sha256((root/'fixture.c').read_bytes()).hexdigest()==expected['source_sha256']
+subprocess.run(['/usr/bin/git','merge-base','--is-ancestor',expected['accepted_source_head'],'HEAD'],check=True)
+assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/'close-artifact.json').read_bytes()).hexdigest()
+"""
+            recipe["command"] = (
+                "printf 'close\\n' >> "
+                + shlex.quote(str(marker))
+                + "; /usr/bin/python3 -c "
+                + shlex.quote("; ".join(validator.splitlines()))
+                + " "
+                + shlex.quote(json.dumps(self.close_source_identity, sort_keys=True))
+            )
         task_id = str(uuid.uuid4())
         now = int(time.time() * 1000)
         context = handoff["context"]
@@ -1168,6 +1199,265 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             automatic_repair=False,
         )
 
+    def plan_cli(self, mode, plan_id, context=None, digest=None):
+        context = self.context if context is None else context
+        context_file = self.root / "verified-report-context.json"
+        context_file.write_text(json.dumps(context))
+        command = [
+            str(args.daemon),
+            mode,
+            plan_id,
+            "--context",
+            str(context_file),
+            "--socket",
+            str(self.path),
+        ]
+        if digest is not None:
+            command += ["--confirm-digest", digest]
+        return subprocess.run(
+            command, env=self.env, text=True, capture_output=True, timeout=20
+        )
+
+    def refuse_unfinished_report(self, plan_id, label):
+        before = self.execution_counts()
+        review = self.plan_cli("--plan-review", plan_id)
+        self.assertEqual(review.returncode, 0, review.stderr)
+        observed = json.loads(review.stdout)
+        result = self.plan_cli(
+            "--plan-report", plan_id, digest=observed["evidence_digest"]
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        absent = self.plan_cli("--plan-report-read", plan_id)
+        self.assertNotEqual(absent.returncode, 0, absent.stdout)
+        self.assertEqual(self.execution_counts(), before)
+        self.record(
+            label,
+            {
+                "observed_review": observed,
+                "seal_error": result.stderr,
+                "read_error": absent.stderr,
+                "execution_counts": before,
+            },
+        )
+        return observed
+
+    def exercise_verified_plan_report(self, plan_id, verify, repo):
+        accepted = self.wait_op(verify["operation"], "succeeded")
+        proof = accepted["binding"]["shell_validation"]
+        accepted_head = self.git(verify["worktree"], "rev-parse", "HEAD")
+        self.close_source_identity = {
+            "schema_version": 1,
+            "accepted_source_head": accepted_head,
+            "accepted_source_task": verify["task"],
+            "accepted_source_operation": verify["operation"],
+            "accepted_source_validation_run_id": proof["run_id"],
+            "accepted_source_validation_attempt": proof["validation_attempt"],
+            "program_sha256": hashlib.sha256(
+                (verify["worktree"] / "fixture-build").read_bytes()
+            ).hexdigest(),
+            "source_sha256": hashlib.sha256(
+                (verify["worktree"] / "fixture.c").read_bytes()
+            ).hexdigest(),
+        }
+        ready_review = self.refuse_unfinished_report(plan_id, "ready-close-cannot-seal")
+        self.connect_origin()
+        declined = self.another(
+            self.peer, self.context, "explicit-close-offer-declined"
+        )
+        counts = self.execution_counts()
+        self.peer.send(
+            {
+                "type": "cognition_proposal_decline",
+                "proposal_id": declined["proposal_id"],
+            }
+        )
+        self.assertEqual(self.result(self.peer, declined["proposal_id"]), "declined")
+        self.assertEqual(self.execution_counts(), counts)
+        self.assertEqual(
+            self.view(self.peer, self.context, plan_id)["close"]["state"], "ready"
+        )
+        self.refuse_unfinished_report(plan_id, "declined-close-cannot-seal")
+        proposal = self.another(
+            self.peer, self.context, "explicit-close-offer-approved"
+        )
+        handoff = self.select_and_approve("close", proposal, plan_id)
+        close = self.launch_node("close", handoff, repo, accepted_head)
+        starts = json.loads(
+            (close["profile"] / "invocations").read_text().splitlines()[0]
+        )
+        self.assertEqual(starts["initial_head"], accepted_head)
+        self.assertEqual(
+            starts["initial_artifact_sha256"],
+            self.close_source_identity["program_sha256"],
+        )
+        self.refuse_unfinished_report(plan_id, "live-close-cannot-seal")
+        self.finish_provider(close)
+        failed, failed_op = self.validate("close", close, 1, "failed")
+        self.assertNotEqual(failed_op["binding"]["shell_validation"]["exit_code"], 0)
+        self.refuse_unfinished_report(plan_id, "failed-close-cannot-seal")
+        rejection = self.workspace_command(
+            {
+                "ControlNative": {
+                    "control": close["control"],
+                    "operation": str(uuid.uuid4()),
+                    "action": {
+                        "MutateTask": {
+                            "expected_sequence": failed["sequence"],
+                            "mutation": "Complete",
+                        }
+                    },
+                }
+            },
+            expect_error=True,
+        )
+        self.record("failed-close-cannot-complete", {"error": rejection})
+        artifact = close["worktree"] / "close-artifact.json"
+        original_artifact = artifact.read_bytes()
+        for key, value in self.close_source_identity.items():
+            self.assertEqual(json.loads(original_artifact)[key], value)
+        (close["worktree"] / "close-reviewed.sha256").write_text(
+            hashlib.sha256(original_artifact).hexdigest() + "\n"
+        )
+        self.git(close["worktree"], "add", "close-reviewed.sha256")
+        self.git(
+            close["worktree"],
+            "-c",
+            "user.name=Fixture reviewer",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "Explicit review of exact Close artifact",
+        )
+        validated, _ = self.validate("close", close, 2, "passed")
+        self.assertEqual(artifact.read_bytes(), original_artifact)
+        self.assertEqual(close["marker"].read_text().splitlines(), ["close", "close"])
+        self.refuse_unfinished_report(
+            plan_id, "passed-but-unaccepted-close-cannot-seal"
+        )
+        inspected = self.workspace_command({"InspectResult": {"id": close["session"]}})[
+            "Result"
+        ]["report"]
+        self.assertTrue(inspected["validation_current"])
+        self.record("close-reviewed-result", inspected)
+        self.act(
+            close["control"],
+            {
+                "MutateTask": {
+                    "expected_sequence": validated["sequence"],
+                    "mutation": "Complete",
+                }
+            },
+        )
+        self.wait_op(close["operation"], "succeeded")
+        self.assertTrue(
+            all(
+                node["state"] == "completed"
+                for node in self.plan_nodes(plan_id).values()
+            )
+        )
+        stable = self.execution_counts()
+        wrong_context = dict(self.context, project_id="wrong-project")
+        wrong = self.plan_cli(
+            "--plan-report",
+            plan_id,
+            context=wrong_context,
+            digest=ready_review["evidence_digest"],
+        )
+        self.assertNotEqual(wrong.returncode, 0, wrong.stdout)
+        stale = self.plan_cli(
+            "--plan-report", plan_id, digest=ready_review["evidence_digest"]
+        )
+        self.assertNotEqual(stale.returncode, 0, stale.stdout)
+        observed = self.plan_cli("--plan-review", plan_id)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        review = json.loads(observed.stdout)
+        sealed = self.plan_cli(
+            "--plan-report", plan_id, digest=review["evidence_digest"]
+        )
+        self.assertEqual(sealed.returncode, 0, sealed.stderr)
+        report = json.loads(sealed.stdout)
+        self.assertEqual(
+            set(report),
+            {
+                "schema_version",
+                "plan_id",
+                "context",
+                "plan_json",
+                "evidence_digest",
+                "control_revision",
+                "nodes",
+            },
+        )
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["plan_id"], plan_id)
+        self.assertEqual(report["context"], self.context)
+        self.assertEqual(json.loads(report["plan_json"]), review["plan"])
+        self.assertEqual(report["evidence_digest"], review["evidence_digest"])
+        self.assertEqual(report["control_revision"], 0)
+        entries = {entry["node"]["node_id"]: entry for entry in report["nodes"]}
+        self.assertEqual(set(entries), {"build", "verify", "close"})
+        for node in entries:
+            entry, task = entries[node], self.nodes_started[node]
+            op = self.wait_op(task["operation"], "succeeded")
+            self.assertEqual(entry["node"]["state"], "completed")
+            self.assertEqual(entry["node"]["operation_id"], task["operation"])
+            self.assertEqual(entry["node"]["proof"]["receipt"], op["op"]["receipt"])
+            self.assertEqual(
+                entry["shell_validation"], op["binding"]["shell_validation"]
+            )
+            self.assertEqual(entry["shell_validation"]["exit_code"], 0)
+        repeated = self.plan_cli(
+            "--plan-report", plan_id, digest=review["evidence_digest"]
+        )
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        self.assertEqual(json.loads(repeated.stdout), report)
+        read = self.plan_cli("--plan-report-read", plan_id)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout), report)
+        self.assertEqual(self.execution_counts(), stable)
+        self.record("verified-plan-report-sealed", report)
+        self.crash_coordinator()
+        self.start()
+        self.peer = None
+        read = self.plan_cli("--plan-report-read", plan_id)
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout), report)
+        self.assertEqual(self.execution_counts(), stable)
+        latest = self.plan_cli("--plan-review", plan_id)
+        self.assertEqual(latest.returncode, 0, latest.stderr)
+        retirement = json.loads(latest.stdout)["retirement_digest"]
+        self.assertTrue(retirement)
+        retired = self.plan_cli("--plan-retire", plan_id, digest=retirement)
+        self.assertEqual(retired.returncode, 0, retired.stderr)
+        archived = self.plan_cli("--plan-report-read", plan_id)
+        self.assertEqual(archived.returncode, 0, archived.stderr)
+        self.assertEqual(json.loads(archived.stdout), report)
+        other = self.plan_cli("--plan-report-read", plan_id, context=wrong_context)
+        self.assertNotEqual(other.returncode, 0, other.stdout)
+        self.assertEqual(self.execution_counts(), stable)
+        self.record(
+            "verified-report-survives-retirement",
+            {
+                "report": report,
+                "execution_counts": stable,
+                "retire_stdout": retired.stdout,
+            },
+        )
+        self.proof.update(
+            verified_plan_report=True,
+            accepted_plan_nodes=3,
+            dispatched_nodes=3,
+            provider_requests=4,
+            native_provider_starts=4,
+            undispatched_ready_sentinel=None,
+            explicit_close_review=True,
+            report_survives_restart_and_retire=True,
+        )
+
     def execution_counts(self):
         return {
             "model_requests": len(self.requests()),
@@ -1418,7 +1708,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             },
         ]
         self.peer, self.context, proposal, plan_id = self.prepare(
-            responses=2, tasks=tasks
+            responses=4 if args.verified_plan_report else 2, tasks=tasks
         )
         self.assertEqual(
             self.view(self.peer, self.context, plan_id)["verify"]["state"], "blocked"
@@ -1642,6 +1932,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             automatic_repair=False,
             build_head=reviewed_head,
         )
+        if args.verified_plan_report:
+            self.exercise_verified_plan_report(plan_id, verify, repo)
         PROOFS.append(self.proof)
 
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
@@ -1694,6 +1986,11 @@ def main():
         action="store_true",
         help="Also exercise the old explicit operator application route in a multi-path run",
     )
+    parser.add_argument(
+        "--verified-plan-report",
+        action="store_true",
+        help="Run a real reviewed/validated Close node and seal/read its durable official report",
+    )
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
         parser.error(f"launch with XDG_SESSION_ID={ipc.SESSION}")
@@ -1738,6 +2035,7 @@ def main():
             "repair_resolution": args.repair_resolution,
             "repair_resolution_applied": args.repair_resolution_applied,
             "include_legacy_route": args.include_legacy_route,
+            "verified_plan_report": args.verified_plan_report,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,
