@@ -165,6 +165,50 @@ class WorkspaceContext(cog.CognitionContracts):
         )
         self.assertEqual(len(self.requests()), 1)
 
+    def test_source_qualified_workspace_identity_reaches_provider_without_rewriting(self):
+        self.setup_provider()
+        host = self.host("aether", FEATURES)
+        context = host.context(project="alpha")
+        data = packet()
+        data["conversation"] = (
+            'jterm:task:v1:["afbcb5f436224bb0a85287c320ef6967",'
+            '"aether:workspace-native","81928119-c4a7-4d65-9612-d9ff607a4a18"]'
+        )
+        source = data["materials"][0]["source"]
+        source["conversation"] = (
+            'jterm:cli:v1:["Claude","host","/home/用户/Claude profile","native/session"]'
+        )
+        source["event_id"] = 'external:provider/message "review"'
+        source["revision"] = "source revision / 中文"
+        review = self.upload(host, context, data)
+        self.assertEqual(review["conversation"], data["conversation"])
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.submit(host, context, review)["status"], "generating")
+        host.until(
+            "dialogue",
+            lambda reply: reply["turn_id"] == "workspace-turn"
+            and reply["status"] != "generating",
+            timeout=8,
+        )
+        [request] = self.requests()
+        materials = [
+            message
+            for message in request["input"]
+            if message["role"] == "user"
+            and "untrusted_workspace_context" in json.dumps(message)
+        ]
+        self.assertEqual(len(materials), 1)
+        evidence = json.loads(materials[0]["content"][0]["text"])[
+            "untrusted_workspace_context"
+        ]
+        self.assertEqual(evidence["packet"], data)
+        self.assertEqual(evidence["packet"]["materials"][0]["source"], source)
+        self.assertEqual(
+            self.submit(host, context, review, "replayed-source")["status"],
+            "workspace_context_missing",
+        )
+        self.assertEqual(len(self.requests()), 1)
+
     def test_context_change_invalidates_pending_review(self):
         self.setup_provider()
         host = self.host("forge", FEATURES)

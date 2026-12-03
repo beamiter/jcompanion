@@ -1863,7 +1863,7 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         } if !valid_context(context)
             || context.project_id.is_none()
             || !identifier(packet_id)
-            || !identifier(conversation)
+            || !workspace_conversation_id(conversation)
             || *revision == 0
             || *bytes == 0
             || *bytes > MAX_WORKSPACE_UPLOAD

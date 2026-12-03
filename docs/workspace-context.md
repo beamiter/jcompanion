@@ -4,6 +4,8 @@ Hosts that negotiate `WorkspaceContextV1` can send a saved project material pack
 
 The host reads the selected packet and verifies its source anchors through its Workspace owner. It presents the exact packet and its coverage to the user. The coordinator validates the packet shape and current project binding. The host must revalidate the selected Workspace packet revision and source revisions before submitting approval, since the coordinator receives the admitted host's supplied material rather than reading repository files itself.
 
+Conversation and source identities preserve the Workspace owner's exact values, including source-qualified JSON tuples, paths and Unicode. Their bounds are 32 KiB for a conversation identity, 512 bytes for an event identity and 256 bytes for a source revision, with nonempty values and no NUL. These checks apply only to Workspace material provenance. Other protocol identities keep their existing limits and character rules.
+
 ## Upload and review
 
 The existing IPC frame limit remains 64 KiB. Serialize one `WorkspaceContextPacket` as UTF-8 JSON, compute its SHA-256 over the serialized bytes, and send `WorkspaceContextBegin` with the exact current `ContextRef`, a fresh packet ID, source conversation, packet revision, serialized byte count and digest. The serialized packet is bounded to 512 KiB to accommodate escaped JSON.

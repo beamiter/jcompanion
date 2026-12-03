@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 pub const MAX_WORKSPACE_TEXT: usize = 65_536;
 pub const MAX_WORKSPACE_UPLOAD: usize = 524_288;
 pub const MAX_WORKSPACE_CHUNK: usize = 4_096;
+
+/// Workspace identities are opaque source-qualified values. Native task and
+/// CLI conversation IDs include JSON tuples and paths from the Workspace owner.
+/// Preserve their exact bytes within that owner's metadata bounds.
+pub fn workspace_conversation_id(value: &str) -> bool {
+    workspace_source_value(value, 32_768)
+}
+
+fn workspace_source_value(value: &str, max_bytes: usize) -> bool {
+    !value.is_empty() && value.len() <= max_bytes && !value.contains('\0')
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMaterialSource {
@@ -53,7 +64,7 @@ impl WorkspaceContextPacket {
             self.goal.len() + self.completed.len() + self.remaining.len() + self.constraints.len();
         if self.schema_version != 1
             || !identifier(&self.project_id)
-            || !identifier(&self.conversation)
+            || !workspace_conversation_id(&self.conversation)
             || self.revision == 0
             || self.materials.len() > 16
             || ![
@@ -77,11 +88,9 @@ impl WorkspaceContextPacket {
                 || !text_valid(&m.label)
                 || !text_valid(&m.text)
                 || m.source.as_ref().is_some_and(|s| {
-                    !identifier(&s.conversation)
-                        || !identifier(&s.event_id)
-                        || s.revision.is_empty()
-                        || s.revision.len() > 256
-                        || !text_valid(&s.revision)
+                    !workspace_conversation_id(&s.conversation)
+                        || !workspace_source_value(&s.event_id, 512)
+                        || !workspace_source_value(&s.revision, 256)
                 })
             {
                 return false;
@@ -138,6 +147,49 @@ mod tests {
         assert!(!value.valid());
         value.materials.pop();
         value.materials[0].source.as_mut().unwrap().revision.clear();
+        assert!(!value.valid());
+    }
+
+    #[test]
+    fn source_qualified_workspace_ids_preserve_exact_owner_metadata_bounds() {
+        let conversation = r#"jterm:task:v1:["afbcb5f436224bb0a85287c320ef6967","aether:workspace-native","81928119-c4a7-4d65-9612-d9ff607a4a18"]"#;
+        assert!(!identifier(conversation));
+        let mut value = packet();
+        value.conversation = conversation.into();
+        let source = value.materials[0].source.as_mut().unwrap();
+        source.conversation =
+            r#"jterm:cli:v1:["Claude","host","/home/用户/Claude profile","native/session"]"#.into();
+        source.event_id = "external:provider/message \"review\"".into();
+        source.revision = "source revision / 中文".into();
+        assert!(value.valid());
+        assert_eq!(
+            serde_json::from_str::<WorkspaceContextPacket>(&serde_json::to_string(&value).unwrap())
+                .unwrap(),
+            value
+        );
+        assert!(workspace_conversation_id(&"x".repeat(32_768)));
+        assert!(!workspace_conversation_id(&"x".repeat(32_769)));
+        assert!(!workspace_conversation_id("invalid\0source"));
+        let source = value.materials[0].source.as_mut().unwrap();
+        source.event_id = "e".repeat(512);
+        source.revision = "r".repeat(256);
+        assert!(value.valid());
+        value.materials[0]
+            .source
+            .as_mut()
+            .unwrap()
+            .event_id
+            .push('e');
+        assert!(!value.valid());
+        value.materials[0].source.as_mut().unwrap().event_id = "event\0bad".into();
+        assert!(!value.valid());
+        value.materials[0].source.as_mut().unwrap().event_id = "event".into();
+        value.materials[0]
+            .source
+            .as_mut()
+            .unwrap()
+            .revision
+            .push('r');
         assert!(!value.valid());
     }
 }
