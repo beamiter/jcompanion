@@ -82,6 +82,11 @@ pub enum Evidence {
         scope: MemoryScope,
     },
     Selection,
+    WorkspaceMaterial {
+        conversation: String,
+        revision: u64,
+        material_id: String,
+    },
 }
 
 /// One consented memory entry offered to the model. Provenance labels are
@@ -322,6 +327,28 @@ impl Snapshot {
         let id = format!("sel:{source_event_id}");
         self.evidence.insert(id.clone(), Evidence::Selection);
         self.selection = Some((id, text.to_owned()));
+        Ok(self)
+    }
+
+    /// Record the exact user-approved material identities for this turn.
+    pub fn with_workspace(
+        mut self,
+        packet: &companion_protocol::WorkspaceContextPacket,
+    ) -> Result<Self, SnapshotError> {
+        if !packet.valid() {
+            return Err(SnapshotError::TooLarge);
+        }
+        for material in &packet.materials {
+            let id = format!("workspace:{}", material.id);
+            self.evidence.insert(
+                id,
+                Evidence::WorkspaceMaterial {
+                    conversation: packet.conversation.clone(),
+                    revision: packet.revision,
+                    material_id: material.id.clone(),
+                },
+            );
+        }
         Ok(self)
     }
 

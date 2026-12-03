@@ -27,6 +27,7 @@ mod task_facts;
 mod usage_ledger;
 mod voice_text;
 mod wayland_owner;
+mod workspace_context;
 mod x11_loss;
 use companion_client::Framed;
 use companion_cognition::{
@@ -72,6 +73,8 @@ struct Peer {
     context: Option<ContextRef>,
     memory_management_metadata: bool,
     memory_confidence: bool,
+    workspace_context_supported: bool,
+    workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
     selection: Option<(SelectionEvidence, bool, Instant)>,
@@ -268,6 +271,7 @@ fn import_conversation(
     if let Some(source) = peers.get_mut(&transfer.source) {
         source.conversations.move_out(&transfer.conversation);
         source.selection = None;
+        source.workspace_context = None;
         source.clear_memory_grant();
         if !source.withdrawing {
             conversation_transfer_reply(source, transfer.context, "moved", None)?;
@@ -275,6 +279,7 @@ fn import_conversation(
     }
     let destination = peers.get_mut(&id).expect("validated destination");
     destination.selection = None;
+    destination.workspace_context = None;
     destination.clear_memory_grant();
     destination
         .conversations
@@ -541,6 +546,9 @@ fn run() -> io::Result<()> {
         plan_selections.prune(&proposals);
         let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
         if withheld && !history_withheld {
+            for peer in peers.values_mut() {
+                peer.workspace_context = None;
+            }
             plan_transfers.clear();
             if let Some(probe) = &provider_probe {
                 probe.cancel(None);
@@ -622,6 +630,8 @@ fn run() -> io::Result<()> {
                             context: None,
                             memory_management_metadata: false,
                             memory_confidence: false,
+                            workspace_context_supported: false,
+                            workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
                             selection: None,
@@ -666,11 +676,13 @@ fn run() -> io::Result<()> {
         let mut incoming = vec![];
         let mut dead = vec![];
         for (&id, p) in peers.iter_mut() {
+            workspace_context::expire(&mut p.workspace_context, Instant::now());
             if p.selection
                 .as_ref()
                 .is_some_and(|(_, _, t)| t.elapsed() >= Duration::from_secs(60))
             {
                 p.selection = None;
+                p.workspace_context = None;
             }
             if p.delivery_failed {
                 dead.push(id);
@@ -894,6 +906,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::MemoryManagementMetadataV1);
                                 p.memory_confidence =
                                     features.contains(&HostFeature::MemoryConfidenceV1);
+                                p.workspace_context_supported =
+                                    features.contains(&HostFeature::WorkspaceContextV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -1098,6 +1112,7 @@ fn run() -> io::Result<()> {
                                         cognition.cancel_all();
                                         for p in peers.values_mut() {
                                             p.selection = None;
+                                            p.workspace_context = None;
                                             p.conversations.revoke();
                                             p.clear_memory_grant();
                                         }
@@ -1118,6 +1133,7 @@ fn run() -> io::Result<()> {
                                     for p in peers.values_mut() {
                                         p.last_activity = now;
                                         p.selection = None;
+                                        p.workspace_context = None;
                                         let had_grant = p.conversations.has_selection_grant();
                                         cancel_context_turn(
                                             &mut provider,
@@ -1506,6 +1522,149 @@ fn run() -> io::Result<()> {
                             })?;
                             continue;
                         }
+                        let mut approved_workspace = None;
+                        if matches!(
+                            body,
+                            Request::WorkspaceContextBegin { .. }
+                                | Request::WorkspaceContextChunk { .. }
+                                | Request::WorkspaceContextReview { .. }
+                                | Request::WorkspaceContextCancel { .. }
+                                | Request::DialogueStartWorkspace { .. }
+                        ) {
+                            let request_context = match &body {
+                                Request::WorkspaceContextBegin { context, .. }
+                                | Request::WorkspaceContextChunk { context, .. }
+                                | Request::WorkspaceContextReview { context, .. }
+                                | Request::WorkspaceContextCancel { context, .. }
+                                | Request::DialogueStartWorkspace { context, .. } => context,
+                                _ => unreachable!(),
+                            };
+                            if !p.workspace_context_supported
+                                || p.context.as_ref() != Some(request_context)
+                                || request_context.project_id.is_none()
+                                || state.locked
+                                || (state.desktop_observed && !state.desktop_known)
+                            {
+                                p.workspace_context = None;
+                                p.queue(&Reply::OperationError {
+                                    operation: "workspace_context".into(),
+                                    reason: "workspace_context_not_negotiated_or_stale".into(),
+                                })?;
+                                continue;
+                            }
+                            match body {
+                                Request::WorkspaceContextBegin {
+                                    context,
+                                    packet_id,
+                                    conversation,
+                                    revision,
+                                    bytes,
+                                    digest,
+                                } => {
+                                    p.workspace_context = Some(workspace_context::Upload::begin(
+                                        context,
+                                        packet_id,
+                                        conversation,
+                                        revision,
+                                        bytes,
+                                        digest,
+                                    ));
+                                    p.queue(&p.workspace_context.as_ref().unwrap().progress())?;
+                                    continue;
+                                }
+                                Request::WorkspaceContextChunk {
+                                    context,
+                                    packet_id,
+                                    index,
+                                    text,
+                                } => {
+                                    let result = p
+                                        .workspace_context
+                                        .as_mut()
+                                        .ok_or("workspace_context_missing")
+                                        .and_then(|u| u.chunk(&context, &packet_id, index, &text));
+                                    match result {
+                                        Ok(()) => p.queue(
+                                            &p.workspace_context.as_ref().unwrap().progress(),
+                                        )?,
+                                        Err(reason) => {
+                                            p.workspace_context = None;
+                                            p.queue(&Reply::OperationError {
+                                                operation: "workspace_context".into(),
+                                                reason: reason.into(),
+                                            })?;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Request::WorkspaceContextReview { context, packet_id } => {
+                                    let result = p
+                                        .workspace_context
+                                        .as_mut()
+                                        .ok_or("workspace_context_missing")
+                                        .and_then(|u| u.review(&context, &packet_id));
+                                    match result {
+                                        Ok(reply) => p.queue(&reply)?,
+                                        Err(reason) => {
+                                            p.workspace_context = None;
+                                            p.queue(&Reply::OperationError {
+                                                operation: "workspace_context".into(),
+                                                reason: reason.into(),
+                                            })?;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Request::WorkspaceContextCancel { context, packet_id } => {
+                                    if p.workspace_context.as_ref().is_some_and(|upload| {
+                                        upload.belongs_to(&context, &packet_id)
+                                    }) {
+                                        p.workspace_context = None;
+                                        p.queue(&Reply::Ack)?;
+                                    } else {
+                                        p.queue(&Reply::OperationError {
+                                            operation: "workspace_context".into(),
+                                            reason: "workspace_context_missing".into(),
+                                        })?;
+                                    }
+                                    continue;
+                                }
+                                Request::DialogueStartWorkspace {
+                                    turn_id,
+                                    context,
+                                    text,
+                                    packet_id,
+                                    review_id,
+                                    digest,
+                                } => {
+                                    match p
+                                        .workspace_context
+                                        .take()
+                                        .ok_or("workspace_context_missing")
+                                        .and_then(|u| {
+                                            u.consume(&context, &packet_id, &review_id, &digest)
+                                        }) {
+                                        Ok(evidence) => approved_workspace = Some(evidence),
+                                        Err(reason) => {
+                                            p.queue(&Reply::Dialogue {
+                                                turn_id,
+                                                context,
+                                                status: reason.into(),
+                                                reply: None,
+                                            })?;
+                                            continue;
+                                        }
+                                    }
+                                    body = Request::DialogueStart {
+                                        turn_id,
+                                        context,
+                                        text,
+                                        approved_selection: None,
+                                    };
+                                }
+                                _ => unreachable!(),
+                            }
+                        }
                         let mut dialogue_role = provider::ModelRole::Work;
                         if let Request::DialogueStartRouted {
                             turn_id,
@@ -1776,6 +1935,7 @@ fn run() -> io::Result<()> {
                                     }
 
                                     p.selection = None;
+                                    p.workspace_context = None;
                                     let memory_turn = if p.clear_memory_grant() {
                                         active_dialogue_for(id, &provider, &turn_owners)
                                     } else {
@@ -1895,6 +2055,7 @@ fn run() -> io::Result<()> {
                                             | ConversationAction::RevokeSelection
                                     ) {
                                         p.selection = None;
+                                        p.workspace_context = None;
                                     }
                                     if matches!(
                                         action,
@@ -2277,6 +2438,13 @@ fn run() -> io::Result<()> {
                                 p.queue(&reply)?;
                                 None
                             }
+                            Request::WorkspaceContextBegin { .. }
+                            | Request::WorkspaceContextChunk { .. }
+                            | Request::WorkspaceContextReview { .. }
+                            | Request::WorkspaceContextCancel { .. }
+                            | Request::DialogueStartWorkspace { .. } => {
+                                unreachable!("workspace context normalized after host admission")
+                            }
                             Request::DialogueStartRouted { .. } => {
                                 unreachable!("normalized after host admission")
                             }
@@ -2339,12 +2507,14 @@ fn run() -> io::Result<()> {
                                         Ok(memory) => {
                                             if approved_selection.is_some() {
                                                 p.selection = None;
+                                                p.workspace_context = None;
                                             }
                                             let mut turn = companion_openai::UserTurn {
                                                 turn_id: turn_id.clone(),
                                                 context: context.clone(),
                                                 text,
                                                 approved_selection,
+                                                approved_workspace,
                                             };
                                             let mut prepared = if p.conversation_context {
                                                 Some(p.conversations.prepare(
@@ -2355,7 +2525,9 @@ fn run() -> io::Result<()> {
                                             } else {
                                                 None
                                             };
-                                            if !memory.is_empty() {
+                                            if !memory.is_empty()
+                                                || turn.approved_workspace.is_some()
+                                            {
                                                 if let Some(prepared) = prepared.as_mut() {
                                                     prepared.withhold();
                                                 }
@@ -2394,6 +2566,12 @@ fn run() -> io::Result<()> {
                                                             &sel.source_event_id,
                                                             &sel.text,
                                                         ),
+                                                        None => Ok(s),
+                                                    })
+                                                    .and_then(|s| match &turn.approved_workspace {
+                                                        Some(evidence) => {
+                                                            s.with_workspace(&evidence.packet)
+                                                        }
                                                         None => Ok(s),
                                                     });
                                                 match snapshot {
@@ -2616,6 +2794,7 @@ fn run() -> io::Result<()> {
                                         plan_transfers.context_changed(id, None);
                                         p.context = None;
                                         p.selection = None;
+                                        p.workspace_context = None;
                                         if p.clear_memory_grant() {
                                             let turn =
                                                 active_dialogue_for(id, &provider, &turn_owners);
@@ -2677,6 +2856,7 @@ fn run() -> io::Result<()> {
                                             plan_transfers.context_changed(id, None);
                                             p.context = None;
                                             p.selection = None;
+                                            p.workspace_context = None;
                                             p.clear_memory_grant();
                                             memories.invalidate(id);
                                             task_authority.invalidate(id);

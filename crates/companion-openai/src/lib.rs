@@ -35,6 +35,8 @@ pub struct UserTurn {
     pub context: ContextRef,
     pub text: String,
     pub approved_selection: Option<SelectedEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_workspace: Option<companion_protocol::WorkspaceContextEvidence>,
 }
 impl UserTurn {
     pub fn validate(&self) -> Result<(), Error> {
@@ -50,6 +52,17 @@ impl UserTurn {
                 || !ident(&s.source_event_id)
                 || !ident(&s.consent_id)
                 || s.text.len() > MAX_SELECTION
+            {
+                return Err(Error::UnauthorizedContext);
+            }
+        }
+        if let Some(e) = &self.approved_workspace {
+            if e.context != self.context
+                || !ident(&e.review_id)
+                || e.digest.len() != 64
+                || !e.digest.bytes().all(|b| b.is_ascii_hexdigit())
+                || !e.packet.valid()
+                || self.context.project_id.as_ref() != Some(&e.packet.project_id)
             {
                 return Err(Error::UnauthorizedContext);
             }
@@ -101,6 +114,10 @@ fn dialogue_input(
     input.extend(history.iter().flat_map(HistoryTurn::messages));
     input.push(json!({"role":"user","content":[{"type":"input_text","text":turn.text}]}));
     input.push(json!({"role":"user","content":[{"type":"input_text","text":current_data}]}));
+    if let Some(workspace) = &turn.approved_workspace {
+        input.push(json!({"role":"user","content":[{"type":"input_text","text":
+            serde_json::to_string(&json!({"untrusted_workspace_context":workspace})).map_err(|_|Error::Malformed)?}]}));
+    }
     Ok(input)
 }
 /// Which decision contract an explicit dialogue turn uses.
@@ -636,7 +653,13 @@ pub fn request_with_context(
         body["text"] = json!({"format":{"type":"json_schema","name":"eva_companion_reply","strict":true,"schema":schema()}});
     }
     let bytes = serde_json::to_vec(&body).map_err(|_| Error::Malformed)?;
-    if bytes.len() > 32768 {
+    if bytes.len()
+        > if turn.approved_workspace.is_some() {
+            MAX_WORKSPACE_REQUEST
+        } else {
+            32768
+        }
+    {
         return Err(Error::TooLarge);
     }
     Ok(bytes)
@@ -788,6 +811,7 @@ pub fn response(
 }
 
 pub const MAX_V2_REQUEST: usize = 65536;
+pub const MAX_WORKSPACE_REQUEST: usize = 1_048_576;
 
 /// Fixed trusted rules (design appendix A). Everything per-turn goes in user-role data.
 fn v2_rules(identity: &str) -> String {
@@ -844,7 +868,13 @@ pub fn request_v2_with_context(
     });
     config.apply_options(&mut body);
     let bytes = serde_json::to_vec(&body).map_err(|_| Error::Malformed)?;
-    if bytes.len() > MAX_V2_REQUEST {
+    if bytes.len()
+        > if turn.approved_workspace.is_some() {
+            MAX_WORKSPACE_REQUEST
+        } else {
+            MAX_V2_REQUEST
+        }
+    {
         return Err(Error::TooLarge);
     }
     Ok(bytes)
@@ -951,6 +981,7 @@ pub enum Step {
 pub struct Conversation {
     input: Vec<Value>,
     fixed_items: usize,
+    workspace: bool,
     rounds: usize,
     call_ids: BTreeSet<String>,
 }
@@ -984,7 +1015,13 @@ impl Conversation {
         });
         config.apply_options(&mut body);
         let bytes = serde_json::to_vec(&body).map_err(|_| Error::Malformed)?;
-        if bytes.len() > MAX_TOOL_REQUEST {
+        if bytes.len()
+            > if self.workspace {
+                MAX_WORKSPACE_REQUEST
+            } else {
+                MAX_TOOL_REQUEST
+            }
+        {
             return Err(Error::TooLarge);
         }
         Ok(bytes)
@@ -1041,6 +1078,7 @@ pub fn start_tools_with_context(
     let input = v["input"].as_array().ok_or(Error::Malformed)?.clone();
     let mut conv = Conversation {
         fixed_items: input.len(),
+        workspace: turn.approved_workspace.is_some(),
         input,
         rounds: 0,
         call_ids: BTreeSet::new(),

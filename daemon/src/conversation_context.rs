@@ -484,6 +484,7 @@ mod tests {
             text: format!("Question {id}"),
             context: context.clone(),
             approved_selection: None,
+            approved_workspace: None,
         }
     }
 

@@ -128,6 +128,7 @@ fn prepare(mut config: Config, fixture: Fixture) -> io::Result<Prepared> {
         context,
         text: text.into(),
         approved_selection: None,
+        approved_workspace: None,
     };
     let mut world = World::default();
     world.observe(TaskEvent {

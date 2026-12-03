@@ -26,6 +26,7 @@ fn turn() -> UserTurn {
         },
         text: "build 之前失败过几次？".into(),
         approved_selection: None,
+        approved_workspace: None,
     }
 }
 fn start() -> (Value, Conversation) {

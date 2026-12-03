@@ -25,6 +25,7 @@ fn turn() -> UserTurn {
         context: context(),
         text: "Explain this".into(),
         approved_selection: None,
+        approved_workspace: None,
     }
 }
 fn targets() -> BTreeSet<String> {

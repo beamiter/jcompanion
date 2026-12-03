@@ -378,6 +378,7 @@ mod tests {
                 consent_id: "consent".into(),
                 captured_at_ms: 1,
             }),
+            approved_workspace: None,
         };
         ledger
             .begin_input(
@@ -562,6 +563,7 @@ mod tests {
                 consent_id: "consent".into(),
                 captured_at_ms: 1,
             }),
+            approved_workspace: None,
         };
         ledger.begin_input(&turn, Route::Offline, None).unwrap();
         ledger.finish_output(id, &format!("reply {id}")).unwrap();
@@ -722,6 +724,7 @@ mod tests {
                 context: context.clone(),
                 text: text.clone(),
                 approved_selection: None,
+                approved_workspace: None,
             };
             ledger.begin_input(&turn, Route::Offline, None).unwrap();
             ledger.finish_output(&id, &"x".repeat(8192)).unwrap();
@@ -749,6 +752,7 @@ mod tests {
                 context: context.clone(),
                 text: "m".repeat(8192),
                 approved_selection: None,
+                approved_workspace: None,
             };
             ledger.begin_input(&turn, Route::Offline, None).unwrap();
             ledger.finish_output(&id, &"r".repeat(8192)).unwrap();

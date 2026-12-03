@@ -1105,6 +1105,7 @@ mod tests {
             },
             text: "hello".into(),
             approved_selection: None,
+            approved_workspace: None,
         }
     }
     fn finish(s: &mut Service) -> Completion {
@@ -1243,6 +1244,7 @@ mod privacy_tests {
             context: context.clone(),
             text: "explicit question".into(),
             approved_selection: None,
+            approved_workspace: None,
         };
         assert_eq!(
             s.start(t.clone(), "Eva", &[], BTreeSet::new()),
@@ -1347,6 +1349,7 @@ mod v2_tests {
             context: context(),
             text: "哪里出错了？".into(),
             approved_selection: None,
+            approved_workspace: None,
         }
     }
     fn guard() -> serde_json::Value {
@@ -1595,6 +1598,7 @@ mod background_tests {
             context: context(),
             text: "哪里出错了？".into(),
             approved_selection: None,
+            approved_workspace: None,
         }
     }
 
@@ -1737,6 +1741,7 @@ mod tool_tests {
             context: ctx(),
             text: "我在盯什么？".into(),
             approved_selection: None,
+            approved_workspace: None,
         }
     }
     fn envelope(w: &World) -> RuntimeEnvelope {

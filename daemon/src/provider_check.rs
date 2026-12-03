@@ -164,6 +164,7 @@ fn smoke(
             "Say Eva is ready. This is a connectivity check."
         }.into(),
         approved_selection: None,
+        approved_workspace: None,
     };
     let identity = "Eva";
     let snapshot = World::default().snapshot(Scope::of(&turn.context));

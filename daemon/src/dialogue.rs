@@ -434,7 +434,7 @@ impl Ledger {
             Some(turn.text.clone()),
             publisher,
         )?;
-        if turn.approved_selection.is_some() {
+        if turn.approved_selection.is_some() || turn.approved_workspace.is_some() {
             if let Some(entry) = self.entries.get_mut(&Key::Text(turn.turn_id.clone())) {
                 entry.reviewed_selection = true;
             }

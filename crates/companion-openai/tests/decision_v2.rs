@@ -29,6 +29,7 @@ fn turn(text: &str) -> UserTurn {
         context: context(),
         text: text.into(),
         approved_selection: None,
+        approved_workspace: None,
     }
 }
 fn world() -> World {
