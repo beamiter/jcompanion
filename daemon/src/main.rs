@@ -2492,11 +2492,26 @@ fn run() -> io::Result<()> {
                                     })?;
                                 } else {
                                     let retrieval_now = Instant::now();
-                                    let memory = memories.retrieve(
-                                        &context,
-                                        p.memory_sources(retrieval_now),
-                                        unix_millis(),
-                                    );
+                                    let profile = role.expect("checked route");
+                                    let decision_v2 = profile.enabled
+                                        && profile.decision
+                                            == companion_openai::DecisionVersion::V2;
+                                    let memory = memories
+                                        .recall_for_question(
+                                            &context,
+                                            p.memory_sources(retrieval_now),
+                                            &text,
+                                            unix_millis(),
+                                        )
+                                        .and_then(|memory| {
+                                            if decision_v2 {
+                                                memory.into_items().map(|items| (Vec::new(), items))
+                                            } else {
+                                                memory
+                                                    .into_prompt()
+                                                    .map(|prompt| (prompt, Vec::new()))
+                                            }
+                                        });
                                     match memory {
                                         Err(error) => p.queue(&Reply::Dialogue {
                                             turn_id,
@@ -2504,7 +2519,7 @@ fn run() -> io::Result<()> {
                                             status: error,
                                             reply: None,
                                         })?,
-                                        Ok(memory) => {
+                                        Ok((memory, items)) => {
                                             if approved_selection.is_some() {
                                                 p.selection = None;
                                                 p.workspace_context = None;
@@ -2526,6 +2541,7 @@ fn run() -> io::Result<()> {
                                                 None
                                             };
                                             if !memory.is_empty()
+                                                || !items.is_empty()
                                                 || turn.approved_workspace.is_some()
                                             {
                                                 if let Some(prepared) = prepared.as_mut() {
@@ -2537,27 +2553,11 @@ fn run() -> io::Result<()> {
                                                 source_id: e.source_id.clone(),
                                                 host_incarnation: h.incarnation,
                                             });
-                                            let profile = role.expect("checked route");
-                                            let started = if profile.enabled
-                                                && profile.decision
-                                                    == companion_openai::DecisionVersion::V2
-                                            {
+                                            let started = if decision_v2 {
                                                 // Decision v2: a scoped snapshot of
                                                 // verified facts, consented memory and
                                                 // the reviewed selection; the envelope
                                                 // is fixed before the request leaves.
-                                                let items = memories
-                                                    .retrieve_items(
-                                                        &context,
-                                                        p.memory_sources(retrieval_now),
-                                                        unix_millis(),
-                                                    )
-                                                    .unwrap_or_default();
-                                                if !items.is_empty() {
-                                                    if let Some(prepared) = prepared.as_mut() {
-                                                        prepared.withhold();
-                                                    }
-                                                }
                                                 let snapshot = world
                                                     .snapshot(Scope::of(&context))
                                                     .with_memories(&items)

@@ -271,6 +271,99 @@ class Confidence(CognitionContracts):
             }
         )
 
+    def test_question_recalls_an_older_procedure_for_both_provider_formats(self):
+        features = FEATURES + ["memory_typed_v1"]
+        alpha_scope = {"kind": "project", "id": "alpha"}
+        beta_scope = {"kind": "project", "id": "beta"}
+        question = "怎么测量窗口渲染延迟？"
+        original = "窗口渲染延迟的基准需要真实呈现回执。fixture-render-receipt"
+        foreign = "窗口渲染延迟采用另一个项目的仪器。fixture-foreign-receipt"
+        newer = [f"Unrelated bookkeeping memo {index}" for index in range(5)]
+
+        def save_procedure(host, context, scope, value):
+            change = {
+                "operation": "put",
+                "scope": scope,
+                "key": "graphics-baseline",
+                "value": value,
+                "source_event_id": "explicit-relevance-fixture",
+                "expected_revision": None,
+                "expires_at": None,
+            }
+            host.send({
+                "type": "memory_propose_typed",
+                "context": context,
+                "kind": "procedure",
+                "change": change,
+            })
+            receipt = host.until("memory_typed_review")
+            self.assertEqual(receipt["context"], context)
+            self.assertEqual(receipt["kind"], "procedure")
+            self.assertEqual(receipt["review"]["change"], change)
+            self.assertEqual(self.approve(host, context, receipt["review"]), "committed")
+
+        def use_scopes(host, context, scopes):
+            host.send({"type": "memory_use", "context": context, "scopes": scopes})
+            self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+
+        self.provider([{"status": 200, "body": envelope(reply())} for _ in range(4)])
+        host = self.host("project-relevance-v2", features)
+        alpha = host.context(project="alpha")
+        save_procedure(host, alpha, alpha_scope, original)
+        for index, value in enumerate(newer):
+            self.put(host, alpha, f"bookkeeping-{index}", value)
+        other = self.host("project-relevance-beta", features)
+        beta = other.context(project="beta")
+        save_procedure(other, beta, beta_scope, foreign)
+
+        self.assertEqual(self.ask(host, alpha, "without-consent", question)["status"], "generated")
+        self.assertEqual(self.memories_sent(), [])
+        use_scopes(host, alpha, [alpha_scope])
+        self.assertEqual(self.ask(host, alpha, "relevant-v2", question)["status"], "generated")
+        memories = self.memories_sent()
+        self.assertEqual(len(memories), 1)
+        chosen = memories[0]
+        self.assertEqual(chosen["text"], f"graphics-baseline: {original}")
+        self.assertEqual((chosen["kind"], chosen["origin"]), ("procedure", "user"))
+        self.assertNotIn("fixture-foreign-receipt", json.dumps(self.requests()[-1]))
+
+        self.assertEqual(
+            self.ask(host, alpha, "generic-fallback", "Cedar orchards?")["status"], "generated"
+        )
+        self.assertEqual(
+            [memory["text"] for memory in self.memories_sent()],
+            [f"bookkeeping-{index}: {newer[index]}" for index in reversed(range(1, 5))],
+        )
+        use_scopes(host, alpha, [])
+        self.assertEqual(self.ask(host, alpha, "revoked-v2", question)["status"], "generated")
+        self.assertEqual(self.memories_sent(), [])
+
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.provider(
+            [{"status": 200, "body": envelope("Synthetic answer")} for _ in range(2)],
+            decision="v1",
+            structured_outputs=False,
+        )
+        host = self.host("project-relevance-v1", features)
+        alpha = host.context(project="alpha")
+        self.assertEqual(self.ask(host, alpha, "restart-no-grant", question)["status"], "generated")
+        self.assertNotIn("fixture-render-receipt", json.dumps(self.requests()[-1]))
+        use_scopes(host, alpha, [alpha_scope])
+        self.assertEqual(self.ask(host, alpha, "relevant-v1", question)["status"], "generated")
+        request = json.dumps(self.requests()[-1])
+        self.assertIn("fixture-render-receipt", request)
+        self.assertNotIn("fixture-foreign-receipt", request)
+        self.assertNotIn("Unrelated bookkeeping memo", request)
+        OBSERVATIONS.append({
+            "test": self._testMethodName,
+            "provider_formats": ["v1", "v2"],
+            "older_typed_procedure_recalled": True,
+            "fallback_kept": True,
+            "cross_project_and_revoked_recall_absent": True,
+        })
+
     def test_read_only_memory_tool_returns_the_same_reviewed_confidence(self):
         self.provider(
             [

@@ -3,7 +3,10 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 pub const MAX_VALUE_BYTES: usize = 8192;
 pub const MAX_ENTRIES: i64 = 4096;
@@ -751,12 +754,50 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, EntryMetadata)>> {
+        self.retrieve_assessed_rows(scope, query, now, limit, None)
+    }
+
+    /// Select question-relevant memories from one bounded scope snapshot.
+    /// Matching terms take priority, then confidence and reviewed-body recency.
+    /// A question with no matching terms retains the established retrieval order.
+    pub fn retrieve_relevant_assessed(
+        &self,
+        scope: &Scope,
+        question: &str,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<(Entry, EntryMetadata)>> {
+        if question.len() > MAX_VALUE_BYTES
+            || question.contains('\0')
+            || now > i64::MAX as u64
+            || limit == 0
+            || limit > 100
+        {
+            return Err(Error::Invalid("retrieval bounds"));
+        }
+        let terms = question_terms(question);
+        self.retrieve_assessed_rows(scope, question, now, limit, Some(&terms))
+    }
+
+    fn retrieve_assessed_rows(
+        &self,
+        scope: &Scope,
+        query: &str,
+        now: u64,
+        limit: usize,
+        terms: Option<&[String]>,
+    ) -> Result<Vec<(Entry, EntryMetadata)>> {
         // The pause decision and the rows must come from the same SQLite snapshot.
         let tx = self.db.unchecked_transaction()?;
         if database_paused(&tx)? {
             return Err(Error::Paused);
         }
-        if query.len() > 256
+        let query_bound = if terms.is_some() {
+            MAX_VALUE_BYTES
+        } else {
+            256
+        };
+        if query.len() > query_bound
             || query.contains('\0')
             || now > i64::MAX as u64
             || limit == 0
@@ -764,6 +805,12 @@ impl Store {
         {
             return Err(Error::Invalid("retrieval bounds"));
         }
+        let scan_limit = if terms.is_some_and(|terms| !terms.is_empty()) {
+            MAX_ENTRIES
+        } else {
+            limit as i64
+        };
+        let literal_query = if terms.is_some() { "" } else { query };
         let mut statement = tx.prepare(
             "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
                     e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms
@@ -779,7 +826,7 @@ impl Store {
                COALESCE(u.updated,e.created) DESC,e.id DESC LIMIT ?4",
         )?;
         let rows = statement.query_map(
-            params![scope.key()?, now as i64, query, limit as i64],
+            params![scope.key()?, now as i64, literal_query, scan_limit],
             |r| {
                 Ok((
                     decode_row(r)?,
@@ -793,11 +840,13 @@ impl Store {
                 ))
             },
         )?;
-        rows.map(|row| {
+        let mut fallback = Vec::with_capacity(limit);
+        let mut ranked = Vec::with_capacity(limit);
+        for row in rows {
             let (entry, origin, kind, refs, updated, confidence, assessed, half_life) = row?;
             let timestamp =
                 updated.or_else(|| (entry.revision == 1).then_some(entry.created_at as i64));
-            Ok((
+            let row = (
                 validate_entry(entry)?,
                 EntryMetadata {
                     provenance: decode_provenance(&origin, &kind, &refs)?,
@@ -807,9 +856,30 @@ impl Store {
                         .map_err(|_| Error::Invalid("memory timestamp"))?,
                     confidence: decode_confidence(confidence, assessed, half_life)?,
                 },
-            ))
-        })
-        .collect()
+            );
+            let score = terms.map_or(0, |terms| memory_relevance(terms, &row.0));
+            if score == 0 {
+                if ranked.is_empty() && fallback.len() < limit {
+                    fallback.push(row);
+                }
+                continue;
+            }
+            fallback.clear();
+            // SQL already orders equal scores by confidence, recency and ID.
+            let at = ranked
+                .iter()
+                .position(|(previous, _)| *previous < score)
+                .unwrap_or(ranked.len());
+            if at < limit {
+                ranked.insert(at, (score, row));
+                ranked.truncate(limit);
+            }
+        }
+        if ranked.is_empty() {
+            Ok(fallback)
+        } else {
+            Ok(ranked.into_iter().map(|(_, row)| row).collect())
+        }
     }
     /// Exact scope, literal search, stable descending ID cursor. No hidden cross-project union.
     /// `include_expired` is only for explicit memory management, never model retrieval.
@@ -995,6 +1065,111 @@ fn validate_entry(e: Entry) -> Result<Entry> {
     Ok(e)
 }
 
+// Keep question work bounded independently of the number of approved memories.
+// Whole Unicode words avoid matching e.g. "cat" inside "catch". Adjacent CJK
+// characters provide useful terms without requiring a dictionary or model call.
+fn question_terms(question: &str) -> Vec<String> {
+    let normalized = question.to_lowercase();
+    let mut terms = Vec::new();
+    for word in normalized.split(|character: char| !character.is_alphanumeric()) {
+        let mut previous_cjk = None;
+        let mut alphabetic = String::new();
+        for character in word.chars().chain(std::iter::once(' ')) {
+            if cjk_character(character) {
+                if !alphabetic.is_empty() {
+                    add_question_term(&mut terms, std::mem::take(&mut alphabetic));
+                }
+                if let Some(previous) = previous_cjk {
+                    add_question_term(&mut terms, format!("{previous}{character}"));
+                }
+                previous_cjk = Some(character);
+            } else {
+                previous_cjk = None;
+                if character.is_alphanumeric() {
+                    alphabetic.push(character);
+                } else if !alphabetic.is_empty() {
+                    add_question_term(&mut terms, std::mem::take(&mut alphabetic));
+                }
+            }
+            if terms.len() == 16 {
+                return terms;
+            }
+        }
+    }
+    terms
+}
+
+fn add_question_term(terms: &mut Vec<String>, term: String) {
+    if term.chars().count() < 2
+        || term.len() > 128
+        || matches!(
+            term.as_str(),
+            "a" | "an"
+                | "and"
+                | "are"
+                | "as"
+                | "at"
+                | "be"
+                | "by"
+                | "can"
+                | "do"
+                | "for"
+                | "from"
+                | "how"
+                | "in"
+                | "is"
+                | "it"
+                | "of"
+                | "on"
+                | "or"
+                | "should"
+                | "that"
+                | "the"
+                | "this"
+                | "to"
+                | "was"
+                | "we"
+                | "what"
+                | "when"
+                | "where"
+                | "which"
+                | "with"
+                | "you"
+                | "your"
+        )
+        || terms.contains(&term)
+    {
+        return;
+    }
+    terms.push(term);
+}
+
+fn cjk_character(character: char) -> bool {
+    matches!(character as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
+        | 0x20000..=0x2fa1f | 0x30000..=0x323af | 0x3040..=0x30ff | 0xac00..=0xd7af)
+}
+
+fn memory_relevance(terms: &[String], entry: &Entry) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let text = format!("{} {}", entry.key, entry.value).to_lowercase();
+    let words: HashSet<_> = text
+        .split(|character: char| !character.is_alphanumeric() || cjk_character(character))
+        .filter(|word| !word.is_empty())
+        .collect();
+    terms
+        .iter()
+        .filter(|term| {
+            if term.chars().all(cjk_character) {
+                text.contains(term.as_str())
+            } else {
+                words.contains(term.as_str())
+            }
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1013,6 +1188,199 @@ mod tests {
         let review = store.propose(change).unwrap();
         let approved = store.approve(review.id, &review.digest).unwrap();
         store.commit(approved, now).unwrap();
+    }
+
+    #[test]
+    fn relevant_retrieval_prefers_older_question_matches_without_unrelated_fillers() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        for (index, value) in [
+            "Run the release packaging checks before deployment.",
+            "The package cache should remain local.",
+            "Prefer a dark terminal theme.",
+            "The terminal font is monospace.",
+            "Keep the compositor window border thin.",
+            "Use a compact notification list.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut change = put(scope.clone(), value);
+            if let Change::Put { key, .. } = &mut change {
+                *key = format!("entry-{index}");
+            }
+            commit_change(&mut store, change, index as u64 + 1);
+        }
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 6,
+                expected_revision: 1,
+                confidence_permille: Some(1000),
+                half_life_ms: None,
+            },
+            10,
+        );
+        let rows = store
+            .retrieve_relevant_assessed(&scope, "How should I verify release packaging?", 20, 4)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|(entry, _)| entry.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(rows[0].1.updated_at, Some(1));
+        assert_eq!(
+            store.retrieve_assessed(&scope, "", 20, 1).unwrap()[0].0.id,
+            6
+        );
+        // Literal search keeps substring semantics independently of question ranking.
+        assert_eq!(
+            store.retrieve_assessed(&scope, "package", 20, 4).unwrap()[0]
+                .0
+                .id,
+            2
+        );
+        let fallback = store
+            .retrieve_relevant_assessed(&scope, "Unrecorded aquarium details?", 20, 4)
+            .unwrap();
+        assert_eq!(
+            fallback,
+            store.retrieve_assessed(&scope, "", 20, 4).unwrap()
+        );
+        assert_eq!(
+            store
+                .retrieve_relevant_assessed(&scope, "How should we do this?", 20, 4)
+                .unwrap(),
+            fallback
+        );
+    }
+
+    #[test]
+    fn relevant_retrieval_matches_unicode_words_and_cjk_without_substring_words() {
+        let mut store = Store::in_memory().unwrap();
+        for (index, value) in [
+            "发布验证步骤先运行构建，再检查部署结果。",
+            "Use the CAFÉ terminal profile for Rust编译.",
+            "Always catch errors before returning.",
+            "The cat sleeps.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut change = put(Scope::Global, value);
+            if let Change::Put { key, .. } = &mut change {
+                *key = format!("unicode-{index}");
+            }
+            commit_change(&mut store, change, index as u64 + 1);
+        }
+        for (question, expected) in [
+            ("如何完成发布验证和部署？", 1),
+            ("café", 2),
+            ("RUST", 2),
+            ("cat", 4),
+        ] {
+            let rows = store
+                .retrieve_relevant_assessed(&Scope::Global, question, 10, 4)
+                .unwrap();
+            assert_eq!(rows.len(), 1, "{question}");
+            assert_eq!(rows[0].0.id, expected, "{question}");
+        }
+        let terms = question_terms(&"different words repeated ".repeat(1000));
+        assert!(terms.len() <= 16);
+        assert!(!terms.contains(&"how".into()));
+    }
+
+    #[test]
+    fn relevant_retrieval_preserves_scope_expiry_pause_and_confidence_ties() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        for (index, target) in [
+            scope.clone(),
+            scope.clone(),
+            Scope::Project("beta".into()),
+            scope.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut change = put(target, "Deployment procedure");
+            if let Change::Put {
+                key, expires_at, ..
+            } = &mut change
+            {
+                *key = format!("procedure-{index}");
+                *expires_at = (index == 3).then_some(20);
+            }
+            commit_change(&mut store, change, index as u64 + 1);
+        }
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(1000),
+                half_life_ms: Some(100),
+            },
+            10,
+        );
+        let rows = store
+            .retrieve_relevant_assessed(&scope, "deployment", 20, 4)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|(entry, _)| entry.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(rows[0].1.confidence.as_ref().unwrap().permille, 1000);
+        assert_eq!(
+            store
+                .retrieve_relevant_assessed(&scope, "deployment", 210, 1)
+                .unwrap()[0]
+                .0
+                .id,
+            2
+        );
+        for (question, now, limit) in [
+            ("bad\0question".to_owned(), 20, 4),
+            ("x".repeat(8193), 20, 4),
+            ("deployment".into(), u64::MAX, 4),
+            ("deployment".into(), 20, 0),
+        ] {
+            assert!(matches!(
+                store.retrieve_relevant_assessed(&scope, &question, now, limit),
+                Err(Error::Invalid(_))
+            ));
+        }
+        store.set_paused(true).unwrap();
+        assert!(matches!(
+            store.retrieve_relevant_assessed(&scope, "deployment", 20, 4),
+            Err(Error::Paused)
+        ));
+    }
+
+    #[test]
+    fn relevant_retrieval_scans_full_bounded_scope_and_finds_the_oldest_entry() {
+        let store = Store::in_memory().unwrap();
+        let body = "irrelevant ".repeat(MAX_VALUE_BYTES / 11);
+        let tx = store.db.unchecked_transaction().unwrap();
+        {
+            let mut insert = tx.prepare("INSERT INTO entries(scope,key,value,source,revision,created,expires) VALUES('global',?1,?2,'fixture',1,?3,NULL)").unwrap();
+            for index in 0..MAX_ENTRIES {
+                let value = if index == 0 {
+                    "Oldest zebrafish procedure"
+                } else {
+                    &body
+                };
+                insert
+                    .execute(params![format!("entry-{index}"), value, index + 1])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        let rows = store
+            .retrieve_relevant_assessed(&Scope::Global, "zebrafish", 5000, 4)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.id, 1);
     }
 
     #[test]

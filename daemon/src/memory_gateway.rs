@@ -9,6 +9,80 @@ pub struct Gateway {
     store: Option<memory::Store>,
     reviews: HashMap<(u64, u64), ContextRef>,
 }
+/// Entries selected together for one current question, before route-specific encoding.
+pub struct Recall {
+    rows: Vec<(MemoryScope, memory::Entry, memory::EntryMetadata)>,
+    now: u64,
+}
+enum MemoryQuery<'a> {
+    Question(&'a str),
+    Literal(&'a str),
+}
+impl Recall {
+    pub fn into_prompt(self) -> Result<Vec<String>, String> {
+        let mut bytes = 0;
+        self.rows
+            .into_iter()
+            .map(|(_, entry, metadata)| {
+                let text = prompt_entry(&entry, metadata.confidence, self.now)?;
+                bytes += text.len();
+                if bytes > 4096 {
+                    return Err("memory_context_budget_narrow_scope".into());
+                }
+                Ok(text)
+            })
+            .collect()
+    }
+
+    pub fn into_items(self) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
+        let mut bytes = 0;
+        self.rows
+            .into_iter()
+            .map(|(scope, entry, metadata)| {
+                let item = memory_item(scope, entry, metadata, self.now)?;
+                bytes += item.text.len();
+                if bytes > 4096 {
+                    return Err("memory_context_budget_narrow_scope".into());
+                }
+                Ok(item)
+            })
+            .collect()
+    }
+}
+
+fn prompt_entry(
+    entry: &memory::Entry,
+    confidence: Option<memory::Confidence>,
+    now: u64,
+) -> Result<String, String> {
+    let Some(confidence) = confidence else {
+        return serde_json::to_string(entry).map_err(|_| "memory_schema".into());
+    };
+    let mut value = serde_json::to_value(entry).map_err(|_| "memory_schema")?;
+    value["user_confidence"] =
+        serde_json::to_value(confidence_view(confidence, now)).map_err(|_| "memory_schema")?;
+    serde_json::to_string(&value).map_err(|_| "memory_schema".into())
+}
+
+fn memory_item(
+    scope: MemoryScope,
+    entry: memory::Entry,
+    metadata: memory::EntryMetadata,
+    now: u64,
+) -> Result<companion_cognition::world::MemoryItem, String> {
+    let provenance = metadata.provenance;
+    Ok(companion_cognition::world::MemoryItem {
+        entry_id: entry.id,
+        revision: entry.revision,
+        scope,
+        kind: convert(&provenance.kind)?,
+        origin: convert(&provenance.origin)?,
+        sources: provenance.source_refs,
+        confidence: metadata.confidence.map(|value| confidence_view(value, now)),
+        text: format!("{}: {}", entry.key, entry.value),
+    })
+}
+
 fn convert<T: serde::Serialize, U: serde::de::DeserializeOwned>(v: &T) -> Result<U, String> {
     serde_json::to_vec(v)
         .ok()
@@ -318,55 +392,18 @@ impl Gateway {
             _ => Err("not_memory_management".into()),
         }
     }
-    pub fn retrieve(
+    /// Rank only currently consented scopes using the current question.
+    /// Each scope is selected once with its provenance and confidence snapshot.
+    pub fn recall_for_question(
         &self,
         context: &ContextRef,
         scopes: &[MemoryScope],
+        question: &str,
         now: u64,
-    ) -> Result<Vec<String>, String> {
-        if scopes.is_empty() {
-            return Ok(vec![]);
-        }
-        let s = self.store.as_ref().ok_or("memory_unavailable")?;
-        let mut out = vec![];
-        let mut bytes = 0;
-        for scope in scopes {
-            if !allowed(scope, context) {
-                return Err("memory_scope_denied".into());
-            }
-            for (entry, metadata) in s
-                .retrieve_assessed(&convert(scope)?, "", now, 4)
-                .map_err(error)?
-            {
-                let text = if let Some(confidence) = metadata.confidence {
-                    let mut value = serde_json::to_value(&entry).map_err(|_| "memory_schema")?;
-                    value["user_confidence"] =
-                        serde_json::to_value(confidence_view(confidence, now))
-                            .map_err(|_| "memory_schema")?;
-                    serde_json::to_string(&value).map_err(|_| "memory_schema")?
-                } else {
-                    serde_json::to_string(&entry).map_err(|_| "memory_schema")?
-                };
-                bytes += text.len();
-                if bytes > 4096 {
-                    return Err("memory_context_budget_narrow_scope".into());
-                }
-                out.push(text)
-            }
-        }
-        Ok(out)
+    ) -> Result<Recall, String> {
+        self.select_memory(context, scopes, MemoryQuery::Question(question), now)
     }
-    /// Model retrieval for decision v2 snapshots: the same consent rules as
-    /// `retrieve`, with each entry's id, revision and provenance so a cited
-    /// memory can be corrected with a revision check.
-    pub fn retrieve_items(
-        &self,
-        context: &ContextRef,
-        scopes: &[MemoryScope],
-        now: u64,
-    ) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
-        self.search_items(context, scopes, "", now)
-    }
+
     /// Literal search across already-consented scopes (the `search_memory` tool).
     pub fn search_items(
         &self,
@@ -375,45 +412,42 @@ impl Gateway {
         query: &str,
         now: u64,
     ) -> Result<Vec<companion_cognition::world::MemoryItem>, String> {
-        if scopes.is_empty() {
-            return Ok(vec![]);
-        }
-        let s = self.store.as_ref().ok_or("memory_unavailable")?;
-        let mut out = vec![];
-        let mut bytes = 0;
-        for scope in scopes {
-            if !allowed(scope, context) {
-                return Err("memory_scope_denied".into());
-            }
-            for (entry, metadata) in s
-                .retrieve_assessed(&convert(scope)?, query, now, 4)
-                .map_err(error)?
-            {
-                let prov = metadata.provenance;
-                let text = format!("{}: {}", entry.key, entry.value);
-                bytes += text.len();
-                if bytes > 4096 {
-                    return Err("memory_context_budget_narrow_scope".into());
+        self.select_memory(context, scopes, MemoryQuery::Literal(query), now)?
+            .into_items()
+    }
+
+    fn select_memory(
+        &self,
+        context: &ContextRef,
+        scopes: &[MemoryScope],
+        query: MemoryQuery<'_>,
+        now: u64,
+    ) -> Result<Recall, String> {
+        let mut rows = Vec::new();
+        if !scopes.is_empty() {
+            let store = self.store.as_ref().ok_or("memory_unavailable")?;
+            for scope in scopes {
+                if !allowed(scope, context) {
+                    return Err("memory_scope_denied".into());
                 }
-                out.push(companion_cognition::world::MemoryItem {
-                    entry_id: entry.id,
-                    revision: entry.revision,
-                    scope: scope.clone(),
-                    kind: serde_json::to_value(prov.kind)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                    origin: serde_json::to_value(prov.origin)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default(),
-                    sources: prov.source_refs,
-                    confidence: metadata.confidence.map(|value| confidence_view(value, now)),
-                    text,
-                })
+                let stored_scope = convert(scope)?;
+                let selected = match query {
+                    MemoryQuery::Question(question) => {
+                        store.retrieve_relevant_assessed(&stored_scope, question, now, 4)
+                    }
+                    MemoryQuery::Literal(query) => {
+                        store.retrieve_assessed(&stored_scope, query, now, 4)
+                    }
+                }
+                .map_err(error)?;
+                rows.extend(
+                    selected
+                        .into_iter()
+                        .map(|(entry, metadata)| (scope.clone(), entry, metadata)),
+                );
             }
         }
-        Ok(out)
+        Ok(Recall { rows, now })
     }
     /// A memory review for a model candidate, bound to the origin connection and
     /// its exact context like `MemoryPropose`. A correction (`supersedes`) must
@@ -517,6 +551,49 @@ mod tests {
         }
     }
     #[test]
+    fn recalled_memory_enforces_only_the_requested_encoding_budget() {
+        fn recalled(value: String) -> Recall {
+            let scope = MemoryScope::Project("project".into());
+            let entry = memory::Entry {
+                id: 1,
+                scope: memory::Scope::Project("project".into()),
+                key: "build".into(),
+                value,
+                source_event_id: "reviewed-source".into(),
+                consent_status: "confirmed".into(),
+                revision: 1,
+                created_at: 1,
+                expires_at: None,
+            };
+            Recall {
+                rows: vec![(
+                    scope,
+                    entry,
+                    memory::EntryMetadata {
+                        provenance: memory::Provenance::default(),
+                        updated_at: Some(1),
+                        confidence: None,
+                    },
+                )],
+                now: 2,
+            }
+        }
+        let body = "x".repeat(4000);
+        assert_eq!(
+            recalled(body.clone()).into_items().unwrap()[0].text,
+            format!("build: {body}")
+        );
+        assert_eq!(
+            recalled(body).into_prompt().unwrap_err(),
+            "memory_context_budget_narrow_scope"
+        );
+        assert_eq!(
+            recalled("x".repeat(4096)).into_items().unwrap_err(),
+            "memory_context_budget_narrow_scope"
+        );
+    }
+
+    #[test]
     fn review_is_connection_and_context_bound() {
         let mut g = Gateway {
             scope_reviews: HashMap::new(),
@@ -549,7 +626,7 @@ mod tests {
         assert!(g.handle(1, Some(&ctx), &approve, 2).is_ok());
         assert!(g.handle(1, Some(&ctx), &approve, 2).is_err());
         assert!(g
-            .retrieve(&ctx, &[MemoryScope::Project("other".into())], 2)
+            .recall_for_question(&ctx, &[MemoryScope::Project("other".into())], "", 2)
             .is_err());
     }
 
@@ -644,11 +721,19 @@ mod tests {
                 .unwrap_err(),
             "memory_stale_context"
         );
-        let legacy_prompt = g.retrieve(&ctx, std::slice::from_ref(&scope), 20).unwrap();
+        let legacy_prompt = g
+            .recall_for_question(&ctx, std::slice::from_ref(&scope), "", 20)
+            .unwrap()
+            .into_prompt()
+            .unwrap();
         assert_eq!(legacy_prompt.len(), 1);
         assert!(legacy_prompt[0].contains("corrected value"));
         assert!(!legacy_prompt[0].contains("updated_at"));
-        assert!(g.retrieve_items(&ctx, &[scope], 20).unwrap()[0]
+        assert!(g
+            .recall_for_question(&ctx, &[scope], "", 20)
+            .unwrap()
+            .into_items()
+            .unwrap()[0]
             .text
             .contains("corrected value"));
     }
@@ -710,7 +795,9 @@ mod archived_scope_tests {
         )
         .unwrap();
         assert!(g.handle(1, Some(&c), &req, 1800000000000).is_ok());
-        assert!(g.retrieve(&c, &[scope], 1800000000000).is_err());
+        assert!(g
+            .recall_for_question(&c, &[scope], "", 1800000000000)
+            .is_err());
         g.invalidate(1);
         assert!(g.handle(1, Some(&c), &req, 1800000000000).is_err());
     }
@@ -786,7 +873,9 @@ mod archived_scope_tests {
                 1800000002000
             )
             .is_err());
-        assert!(g.retrieve(&c, &[scope], 1800000002000).is_err());
+        assert!(g
+            .recall_for_question(&c, &[scope], "", 1800000002000)
+            .is_err());
     }
     #[test]
     fn persisted_expiry_uses_epoch_milliseconds() {
