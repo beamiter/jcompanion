@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 const LIMIT: u64 = 1024 * 1024;
@@ -127,10 +127,17 @@ impl Log {
         let loaded = (|| -> Result<LedgerFile, ()> {
             match OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
             {
                 Ok(f) => {
+                    let metadata = f.metadata().map_err(|_| ())?;
+                    if !metadata.is_file()
+                        || metadata.uid() != unsafe { libc::geteuid() }
+                        || metadata.mode() & 0o077 != 0
+                    {
+                        return Err(());
+                    }
                     let mut b = vec![];
                     f.take(LIMIT + 1).read_to_end(&mut b).map_err(|_| ())?;
                     if b.len() as u64 > LIMIT {
@@ -1232,9 +1239,40 @@ mod tests {
         );
         fs::remove_dir(d.join("operations.next")).unwrap();
         fs::write(d.join("operations.json"), b"{\"schema\":1,\"schema\":1}").unwrap();
+        fs::set_permissions(d.join("operations.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let mut log = Log::open(&d);
         assert!(log.failed());
         assert!(log.dispatch("list_goals", "{}").is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_public_and_nonregular_ledgers_without_replacing_them() {
+        let d = dir();
+        let path = d.join("operations.json");
+        let bytes = br#"{"schema":1,"operations":[]}"#;
+        fs::write(&path, bytes).unwrap();
+        for mode in [0o644, 0o620, 0o604] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let mut log = Log::open(&d);
+            assert!(log.failed());
+            assert_eq!(
+                log.dispatch("list_goals", "{}"),
+                Err("operation_log_unavailable")
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_file(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut log = Log::open(&d);
+        assert!(log.failed());
+        assert_eq!(
+            log.dispatch("list_goals", "{}"),
+            Err("operation_log_unavailable")
+        );
+        use std::os::unix::fs::FileTypeExt;
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
         fs::remove_dir_all(d).unwrap();
     }
 
@@ -1453,6 +1491,7 @@ mod tests {
             br#"{"schema":1,"operations":[]}"#,
         )
         .unwrap();
+        fs::set_permissions(d.join("operations.json"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!Log::open(&d).failed());
         fs::remove_dir_all(d).unwrap();
     }

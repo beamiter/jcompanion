@@ -57,10 +57,13 @@ impl Authority {
         let registry = (|| -> Result<Registry, ()> {
             match OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
             {
                 Ok(f) => {
+                    if !f.metadata().map_err(|_| ())?.is_file() {
+                        return Err(());
+                    }
                     let mut b = vec![];
                     f.take(8 * 1024 * 1024 + 1)
                         .read_to_end(&mut b)

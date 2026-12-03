@@ -148,7 +148,7 @@ impl Store {
         let book = (|| {
             let file = match OpenOptions::new()
                 .read(true)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(&path)
             {
                 Ok(file) => file,
@@ -161,6 +161,9 @@ impl Store {
                 }
                 Err(_) => return Err(()),
             };
+            if !file.metadata().map_err(|_| ())?.is_file() {
+                return Err(());
+            }
             let mut bytes = Vec::new();
             file.take(MAX_FILE_BYTES + 1)
                 .read_to_end(&mut bytes)

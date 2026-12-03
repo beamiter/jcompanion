@@ -53,10 +53,19 @@ impl Store {
         let p = self.dir.join("residence.json");
         match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(p)
         {
             Ok(f) => {
+                let metadata = f.metadata()?;
+                if !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.mode() & 0o077 != 0
+                {
+                    return Err(bad(
+                        "residence journal must be an owned private regular file",
+                    ));
+                }
                 let mut b = vec![];
                 f.take(65537).read_to_end(&mut b)?;
                 if b.len() > 65536 {
@@ -130,7 +139,27 @@ mod tests {
         let p = dir();
         let store = Store::open(&p).unwrap();
         fs::write(p.join("residence.json"), b"{}").unwrap();
+        fs::set_permissions(p.join("residence.json"), fs::Permissions::from_mode(0o600)).unwrap();
         assert!(store.load().is_err());
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn recovery_refuses_public_and_nonregular_residence_without_resetting() {
+        let p = dir();
+        let store = Store::open(&p).unwrap();
+        let state = State::new("eva".into(), "boot".into(), "session".into());
+        store.commit(&state).unwrap();
+        let path = p.join("residence.json");
+        let bytes = fs::read(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::remove_file(&path).unwrap();
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(store.load().is_err());
+        use std::os::unix::fs::FileTypeExt;
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
         fs::remove_dir_all(p).unwrap();
     }
     #[test]

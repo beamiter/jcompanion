@@ -143,7 +143,7 @@ impl Journal {
         let path = dir.join("dialogue-index.json");
         let mut document = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(f) => {

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real local IPC/process faults; mock hosts do NOT establish native pixel removal."""
-import os, sys, json, socket, struct, subprocess, tempfile, time, signal, multiprocessing
+import os, sys, json, socket, struct, subprocess, tempfile, time, signal, multiprocessing, stat
 # This Linux fault harness relies on an inherited process image. Python 3.14's
 # forkserver default would re-import its executable test body in the child.
 MP=multiprocessing.get_context('fork')
@@ -56,6 +56,27 @@ def launch(profile,path):
    except OSError:pass
   time.sleep(.01)
  raise AssertionError('daemon startup')
+
+# Every persisted startup authority must reject a FIFO without waiting for a
+# writer. A complete IPC handshake proves the coordinator reached its loop.
+for journal in ('residence.json', 'operations.json', 'goals.json',
+                'task-authority.json', 'plans.json', 'dialogue-index.json',
+                'dialogue-events.json'):
+ with tempfile.TemporaryDirectory() as d:
+  profile=d+'/profile';path=d+'/eva.sock';os.mkdir(profile,0o700)
+  fifo=profile+'/'+journal;os.mkfifo(fifo,0o600)
+  if journal=='residence.json':
+   result=subprocess.run([BIN,profile],env={**os.environ,'EVA_COMPANION_SOCKET':path},capture_output=True,timeout=3)
+   assert result.returncode!=0 and b'fail-closed' in result.stderr, result.stderr
+  else:
+   daemon=launch(profile,path)
+   try:
+    peer=Host(path,'fifo-recovery');peer.s.close()
+   finally:
+    daemon.terminate();daemon.wait(timeout=3)
+  assert stat.S_ISFIFO(os.lstat(fifo).st_mode), journal+' was replaced'
+print('PASS: seven startup journals reject FIFOs without blocking or replacing evidence')
+
 with tempfile.TemporaryDirectory() as d:
  profile=d+'/profile';path=d+'/eva.sock';os.chmod(d,0o700)
  daemon=launch(profile,path);parent,pipe=MP.Pipe();old=MP.Process(target=child,args=(path,pipe));old.start();token=parent.recv()

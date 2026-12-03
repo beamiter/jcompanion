@@ -243,7 +243,7 @@ impl Journal {
         let path = dir.join("dialogue-events.json");
         let document = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => {
