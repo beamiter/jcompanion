@@ -9,6 +9,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import unittest
 import uuid
@@ -54,7 +55,12 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
         self.nodes_started = {}
         self.output = (
             args.output / self._testMethodName
-            if args.repair_git_refusal
+            if (
+                args.repair_git_refusal
+                or args.repair_resolution
+                or args.repair_resolution_applied
+                or args.include_legacy_route
+            )
             else args.output
         )
         if self.output != args.output:
@@ -495,6 +501,279 @@ print(
         self.assertEqual(len(rows), 1)
         return rows[0][0]
 
+    def assert_unreconciled_repair_receipt(self, actual, expected):
+        self.assertEqual({key: actual[key] for key in expected}, expected)
+        self.assertFalse(actual.get("resolved_unapplied", False))
+        self.assertIsNone(actual.get("resolution_digest"))
+        self.assertTrue(
+            set(actual) - set(expected) <= {"resolved_unapplied", "resolution_digest"}
+        )
+
+    def repair_resolution_review(self, target, operation):
+        return self.workspace_command(
+            {
+                "InspectNativeRepairResolution": {
+                    "target": target["session"],
+                    "operation": operation,
+                }
+            }
+        )["NativeRepairResolution"]["review"]
+
+    def confirm_reviewed_repair_resolution(self, target, operation, review):
+        resolved = self.workspace_command(
+            {
+                "ResolveNativeRepair": {
+                    "target": target["session"],
+                    "operation": operation,
+                    "review_digest": review["digest"],
+                }
+            }
+        )["NativeRepairReceipt"]["receipt"]
+        return resolved, review
+
+    def exercise_explicit_repair_resolution(
+        self, target, receipt, counts, old_head, old_reflog, original, outcome
+    ):
+        operation = receipt["operation"]
+        original_evidence = receipt["evidence"]
+        checkpoint_reflog = old_reflog
+        if outcome == "applied":
+            # Synthesize only the verified postimage of this genuinely admitted
+            # pending Git operation. This is NOT a claimed kill during a syscall.
+            repair_head = original_evidence["repair_head"]
+            self.git(target["worktree"], "read-tree", "--reset", "-u", repair_head)
+            self.git(
+                target["worktree"],
+                "-c",
+                "user.name=Fixture checkpoint",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "update-ref",
+                "-m",
+                "synthesized interrupted repair postimage checkpoint",
+                "HEAD",
+                repair_head,
+                old_head,
+            )
+            self.assertEqual(
+                self.git(target["worktree"], "rev-parse", "HEAD"), repair_head
+            )
+            self.assertEqual(self.git(target["worktree"], "status", "--porcelain"), "")
+            self.assertEqual(
+                (target["worktree"] / "expected.txt").read_bytes(),
+                original["expected.txt"],
+            )
+            for name in ("fixture.c", "fixture-build"):
+                self.assertEqual(
+                    (target["worktree"] / name).read_bytes(),
+                    (self.nodes_started["repair"]["worktree"] / name).read_bytes(),
+                )
+            checkpoint_reflog = self.git(
+                target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"
+            )
+            self.assertEqual(
+                self.repair_application_receipt(target, operation), receipt
+            )
+            self.assertEqual(self.execution_counts(), counts)
+            self.record(
+                "synthesized-applied-postimage",
+                {
+                    "synthetic_checkpoint": True,
+                    "actual_process_kill_during_git": False,
+                    "commands": [
+                        "git read-tree --reset -u REPAIR_HEAD",
+                        "git update-ref HEAD REPAIR_HEAD OLD_HEAD",
+                    ],
+                    "pending_receipt": receipt,
+                    "before_head": old_head,
+                    "observed_head": repair_head,
+                    "ref_log_changed_by_fixture_only": checkpoint_reflog != old_reflog,
+                },
+            )
+        expected_head = (
+            original_evidence["repair_head"] if outcome == "applied" else old_head
+        )
+        review = self.repair_resolution_review(target, None)
+        self.assertEqual(review["receipt"], receipt)
+        self.assertEqual(review["outcome"], outcome)
+        self.assertEqual(review["observed_head"], expected_head)
+        self.assertTrue(review["observed_fingerprint"])
+        self.assertEqual(self.repair_resolution_review(target, operation), review)
+        self.assertEqual(self.execution_counts(), counts)
+        self.record("explicit-resolution-reviewed", review)
+        self.stop_workspace(self.workspace_process)
+        self.start_workspace()
+        self.assertEqual(self.repair_application_receipt(target, operation), receipt)
+        stale = self.workspace_command(
+            {
+                "ResolveNativeRepair": {
+                    "target": target["session"],
+                    "operation": operation,
+                    "review_digest": review["digest"],
+                }
+            },
+            expect_error=True,
+        )
+        self.assertEqual(self.repair_application_receipt(target, operation), receipt)
+        self.assertEqual(self.workspace_schema_version(), 7)
+        self.assertEqual(
+            self.git(target["worktree"], "rev-parse", "HEAD"), expected_head
+        )
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            checkpoint_reflog,
+        )
+        fresh = self.repair_resolution_review(target, operation)
+        self.assertEqual(fresh["outcome"], outcome)
+        self.assertNotEqual(fresh["digest"], review["digest"])
+        self.record(
+            "resolution-stale-after-host-restart",
+            {"old_review": review, "new_review": fresh, "error": stale},
+        )
+
+        # Same-user foreign PID cannot exercise the original process's review.
+        foreign_code = """import json,os,socket,sys
+with socket.socket(socket.AF_UNIX) as stream:
+ stream.connect(sys.argv[1]);stream.sendall(sys.stdin.buffer.read())
+ with stream.makefile('rb') as reader: reply=json.loads(reader.readline(4194304))
+print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
+"""
+        command = {
+            "ResolveNativeRepair": {
+                "target": target["session"],
+                "operation": operation,
+                "review_digest": fresh["digest"],
+            }
+        }
+        foreign = subprocess.run(
+            [sys.executable, "-c", foreign_code, str(self.workspace / "run/host.sock")],
+            input=json.dumps({"Command": {"version": 2, "command": command}}) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+        rejected = json.loads(foreign.stdout)
+        self.assertNotEqual(rejected["pid"], os.getpid())
+        self.assertEqual(rejected["uid"], os.geteuid())
+        self.assertIn("Err", rejected["reply"]["Reply"])
+        self.assertEqual(self.repair_application_receipt(target, operation), receipt)
+        self.record("resolution-foreign-owner-refused", rejected)
+
+        stable_source = (target["worktree"] / "fixture.c").read_bytes()
+        dirty = stable_source + b"\n/* owned resolution stale-state negative */\n"
+        (target["worktree"] / "fixture.c").write_bytes(dirty)
+        try:
+            mismatch = self.workspace_command(command, expect_error=True)
+            self.assertEqual((target["worktree"] / "fixture.c").read_bytes(), dirty)
+            self.assertEqual(
+                self.git(target["worktree"], "rev-parse", "HEAD"), expected_head
+            )
+            self.assertEqual(
+                self.repair_application_receipt(target, operation), receipt
+            )
+        finally:
+            (target["worktree"] / "fixture.c").write_bytes(stable_source)
+        self.assertEqual(self.git(target["worktree"], "status", "--porcelain"), "")
+        self.record(
+            "resolution-stale-worktree-refused",
+            {"error": mismatch, "head": expected_head},
+        )
+        final_review = self.repair_resolution_review(target, operation)
+        self.assertEqual(final_review["outcome"], outcome)
+        self.assertEqual(final_review["observed_head"], expected_head)
+        self.assertEqual(self.execution_counts(), counts)
+        resolved, resolution_review = self.confirm_reviewed_repair_resolution(
+            target, operation, final_review
+        )
+        for field in ("receipt", "outcome", "observed_head", "observed_fingerprint"):
+            self.assertEqual(resolution_review[field], final_review[field])
+        final_review = resolution_review
+        for key in ("operation", "evidence", "digest"):
+            self.assertEqual(resolved[key], receipt[key])
+        self.assertEqual(resolved["applied"], outcome == "applied")
+        self.assertEqual(
+            resolved.get("resolved_unapplied", False), outcome == "not_applied"
+        )
+        self.assertEqual(resolved.get("resolution_digest"), final_review["digest"])
+        self.assertEqual(self.repair_application_receipt(target, operation), resolved)
+        self.assertEqual(self.workspace_schema_version(), 6)
+        self.assertEqual(
+            self.git(target["worktree"], "rev-parse", "HEAD"), expected_head
+        )
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            checkpoint_reflog,
+        )
+        self.assertEqual(self.execution_counts(), counts)
+        self.assertEqual(
+            (target["worktree"] / "expected.txt").read_bytes(), original["expected.txt"]
+        )
+        if outcome == "not_applied":
+            for name, content in original.items():
+                self.assertEqual((target["worktree"] / name).read_bytes(), content)
+        snapshot = self.workspace_command({"InspectNative": {"id": target["session"]}})[
+            "Native"
+        ]["snapshot"]
+        self.assertFalse(snapshot.get("pending_repair_operation"))
+        self.assertEqual(snapshot["task"]["validation"]["attempt"], 2)
+        self.assertNotEqual(snapshot["task"]["validation"]["status"], "passed")
+        attached = self.workspace_command(
+            {
+                "AttachNative": {
+                    "id": target["session"],
+                    "incarnation": snapshot["incarnation"],
+                    "view": "explicit-repair-resolution-witness",
+                }
+            }
+        )["Native"]
+        self.assertIsNotNone(attached["control"])
+        target["control"] = attached["control"]
+        self.assertEqual(self.execution_counts(), counts)
+        self.record(
+            "repair-explicitly-resolved",
+            {
+                "outcome": outcome,
+                "review": final_review,
+                "receipt": resolved,
+                "schema_version": 6,
+                "snapshot": snapshot,
+                "execution_counts": self.execution_counts(),
+                "resolver_did_not_change_git": True,
+            },
+        )
+        if outcome == "applied":
+            self.assertEqual(
+                self.plan_nodes(self.active_plan_id)["close"]["state"], "blocked"
+            )
+            validated, _ = self.validate("verify", target, 3, "passed")
+            self.assertEqual(
+                self.plan_nodes(self.active_plan_id)["close"]["state"], "blocked"
+            )
+            self.act(
+                target["control"],
+                {
+                    "MutateTask": {
+                        "expected_sequence": validated["sequence"],
+                        "mutation": "Complete",
+                    }
+                },
+            )
+            self.wait_op(target["operation"], "succeeded")
+            self.assertEqual(
+                self.plan_nodes(self.active_plan_id)["close"]["state"], "ready"
+            )
+        self.proof.update(
+            passed=True,
+            explicit_repair_resolution=outcome,
+            synthetic_applied_checkpoint=outcome == "applied",
+            no_implicit_apply_replay=True,
+            provider_requests=2,
+            native_provider_starts=3,
+            original_unaccepted_until_explicit_validation=True,
+            automatic_repair=False,
+        )
+
     def repair_application_review(self, target, source):
         reply = self.workspace_command(
             {
@@ -618,7 +897,7 @@ print(
             }
         }
         receipt = self.workspace_command(request)["NativeRepairReceipt"]["receipt"]
-        self.assertEqual(
+        self.assert_unreconciled_repair_receipt(
             receipt,
             {
                 "operation": operation,
@@ -772,7 +1051,7 @@ print(
             }
             error = self.workspace_command(request, expect_error=True)
             receipt = self.repair_application_receipt(target, operation)
-            self.assertEqual(
+            self.assert_unreconciled_repair_receipt(
                 receipt,
                 {
                     "operation": operation,
@@ -863,6 +1142,18 @@ print(
                 "apply_retried": False,
             },
         )
+        outcome = getattr(self, "resolution_outcome", None)
+        if outcome is not None:
+            pending_snapshot = self.workspace_command(
+                {"InspectNative": {"id": target["session"]}}
+            )["Native"]["snapshot"]
+            self.assertEqual(
+                pending_snapshot.get("pending_repair_operation"), operation
+            )
+            self.exercise_explicit_repair_resolution(
+                target, receipt, before, head, reflog, preserved, outcome
+            )
+            return
         self.proof.update(
             passed=True,
             boundary="host-restart-after-Git-refusal",
@@ -1254,8 +1545,16 @@ print(
             plan_id, verify, failed_op, repo
         )
         if refusal:
+            self.active_plan_id = plan_id
             self.exercise_pending_repair_boundary(verify)
-            self.assertEqual(self.plan_nodes(plan_id)["close"]["state"], "blocked")
+            expected_dependency = (
+                "ready"
+                if getattr(self, "resolution_outcome", None) == "applied"
+                else "blocked"
+            )
+            self.assertEqual(
+                self.plan_nodes(plan_id)["close"]["state"], expected_dependency
+            )
             PROOFS.append(self.proof)
             return
         if application:
@@ -1351,6 +1650,17 @@ print(
     def test_repair_git_refusal_survives_host_restart(self):
         self.exercise_reviewed_cycle(refusal=True)
 
+    def test_legacy_explicit_operator_application_stays_available(self):
+        self.exercise_reviewed_cycle(application=False)
+
+    def test_repair_resolution_confirms_untouched_state(self):
+        self.resolution_outcome = "not_applied"
+        self.exercise_reviewed_cycle(refusal=True)
+
+    def test_repair_resolution_observes_synthesized_applied_checkpoint(self):
+        self.resolution_outcome = "applied"
+        self.exercise_reviewed_cycle(refusal=True)
+
 
 def main():
     global args
@@ -1368,6 +1678,21 @@ def main():
         "--repair-git-refusal",
         action="store_true",
         help="Also test pending repair receipt after owned Git-index refusal and host restart",
+    )
+    parser.add_argument(
+        "--repair-resolution",
+        action="store_true",
+        help="Also explicitly resolve an untouched pending repair after fresh owner-bound review",
+    )
+    parser.add_argument(
+        "--repair-resolution-applied",
+        action="store_true",
+        help="Also reconcile an explicitly synthesized verified Git postimage without replay",
+    )
+    parser.add_argument(
+        "--include-legacy-route",
+        action="store_true",
+        help="Also exercise the old explicit operator application route in a multi-path run",
     )
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
@@ -1390,6 +1715,18 @@ def main():
     )
     if args.repair_git_refusal:
         suite.addTest(ReviewedCycle("test_repair_git_refusal_survives_host_restart"))
+    if args.repair_resolution:
+        suite.addTest(ReviewedCycle("test_repair_resolution_confirms_untouched_state"))
+    if args.repair_resolution_applied:
+        suite.addTest(
+            ReviewedCycle(
+                "test_repair_resolution_observes_synthesized_applied_checkpoint"
+            )
+        )
+    if args.include_legacy_route:
+        suite.addTest(
+            ReviewedCycle("test_legacy_explicit_operator_application_stays_available")
+        )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {
         "passed": result.wasSuccessful(),
@@ -1398,6 +1735,9 @@ def main():
         "modes": {
             "reviewed_repair_application": args.reviewed_repair_application,
             "repair_git_refusal": args.repair_git_refusal,
+            "repair_resolution": args.repair_resolution,
+            "repair_resolution_applied": args.repair_resolution_applied,
+            "include_legacy_route": args.include_legacy_route,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,
