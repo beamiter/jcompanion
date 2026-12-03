@@ -157,6 +157,7 @@ pub struct HostGate {
     memory_management_metadata_supported: bool,
     memory_confidence_supported: bool,
     memory_typed_supported: bool,
+    plan_repair_supported: bool,
     workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
@@ -207,6 +208,7 @@ impl HostGate {
             memory_management_metadata_supported: false,
             memory_confidence_supported: false,
             memory_typed_supported: false,
+            plan_repair_supported: false,
             workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
@@ -252,6 +254,10 @@ impl HostGate {
     /// Whether the current coordinator supports reviewed typed memory edits.
     pub fn memory_typed_supported(&self) -> bool {
         self.memory_typed_supported
+    }
+    /// Explicit repair preparation is available only on this negotiated connection.
+    pub fn plan_repair_supported(&self) -> bool {
+        self.plan_repair_supported
     }
     pub fn workspace_context_supported(&self) -> bool {
         self.workspace_context_supported
@@ -461,6 +467,7 @@ impl HostGate {
         self.memory_management_metadata_supported = false;
         self.memory_confidence_supported = false;
         self.memory_typed_supported = false;
+        self.plan_repair_supported = false;
         self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
@@ -519,6 +526,7 @@ impl HostGate {
                 self.memory_confidence_supported =
                     features.contains(&HostFeature::MemoryConfidenceV1);
                 self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
+                self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
                 self.workspace_context_supported =
                     features.contains(&HostFeature::WorkspaceContextV1);
                 self.owner_diagnostics_supported =
@@ -865,7 +873,8 @@ impl<W: Fn()> HostWorker<W> {
             });
         let mut disconnected_notice = false;
         let mut level = FEATURES.len() + COMMON_EXTENSIONS.len() - usize::from(!self.delegates)
-            + usize::from(self.native_x11_window.is_some());
+            + usize::from(self.native_x11_window.is_some())
+            + usize::from(self.delegates);
         while !self.stopped() {
             if self
                 .connected(&path, &session, &mut level, &mut disconnected_notice)
@@ -1060,6 +1069,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .filter(|feature| delegates || *feature != HostFeature::CognitionDelegationV1)
         .chain(native_x11.then_some(HostFeature::X11LossV1))
         .chain(COMMON_EXTENSIONS.iter().copied())
+        .chain(delegates.then_some(HostFeature::PlanRepairV1))
         .take(level.max(1))
         .collect()
 }
@@ -1851,6 +1861,8 @@ impl SharedHost {
         if self.failed
             || (matches!(request, Request::MemoryProposeTyped { .. })
                 && !self.gate.memory_typed_supported())
+            || (matches!(request, Request::PlanRepairPropose { .. })
+                && !self.gate.plan_repair_supported())
         {
             return;
         }
@@ -2841,6 +2853,42 @@ mod modern_admission_tests {
     }
 
     #[test]
+    fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
+        let all = worker_features(usize::MAX, true, true);
+        assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
+        for reason in ["invalid_schema", "invalid_host_features"] {
+            assert!(predates_features(
+                &[Reply::Rejected {
+                    reason: reason.into()
+                }],
+                false
+            ));
+        }
+        let legacy = worker_features(all.len() - 1, true, true);
+        assert_eq!(legacy, &all[..all.len() - 1]);
+        assert!(legacy.contains(&HostFeature::CognitionDelegationV1));
+        assert_eq!(legacy.last(), Some(&HostFeature::MemoryTypedV1));
+        assert!(valid_host_features(&legacy));
+        let mut gate = HostGate::new_modern(host());
+        let mut accepted_all = accepted("new", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_all {
+            *features = all;
+        }
+        gate.receive(accepted_all);
+        assert!(gate.plan_repair_supported());
+        gate.disconnect();
+        assert!(!gate.plan_repair_supported());
+        let mut accepted_old = accepted("old", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut accepted_old {
+            *features = legacy;
+        }
+        gate.receive(accepted_old);
+        assert!(!gate.plan_repair_supported());
+        assert!(gate.memory_typed_supported() && gate.delegation_supported());
+        assert!(!worker_features(usize::MAX, false, true).contains(&HostFeature::PlanRepairV1));
+    }
+
+    #[test]
     fn typed_memory_controls_require_current_connection_negotiation() {
         let mut gate = HostGate::new_modern(host());
         let mut extended = accepted("typed", "boot");
@@ -2899,7 +2947,13 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                assert!(all.ends_with(COMMON_EXTENSIONS));
+                let old = if delegates {
+                    &all[..all.len() - 1]
+                } else {
+                    &all[..]
+                };
+                assert!(old.ends_with(COMMON_EXTENSIONS));
+                assert_eq!(all.contains(&HostFeature::PlanRepairV1), delegates);
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);
                 assert_eq!(fallback.last(), all.get(all.len() - 2));

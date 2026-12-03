@@ -122,6 +122,12 @@ XDG_SESSION_ID=eva-fault-test python3 tests/plan_selection_contracts.py \
   --binary target/debug/jcompaniond --report /tmp/plan-selection-ipc.json
 ```
 
+## Reviewing a failed plan verification
+
+After reviewing a plan, a delegated host that negotiated `PlanRepairV1` can send `PlanRepairPropose` with the current context, plan ID, bound node ID and detailed review evidence digest. The coordinator uses the latest authenticated nonzero jsh receipt for that bound operation. The proposal displays the failed task, operation, validation run, attempt and exit code. Preparing it leaves the operation ledger and Provider calls untouched.
+
+The operator approves the repair through the ordinary proposal review. Approval rechecks the exact failure receipt and the current plan projection. A newly observed validation receipt, changed plan control or disconnected review requires a new proposal. A coordinator restart also expires the pending proposal. A successful approval creates a separate Agent task draft with a fresh operation ID. The original failed task and its plan binding retain their authority. Explicit validation and acceptance of the original task determine when its dependents are ready.
+
 ## Explicit plan-control transfer
 
 A current admitted host pane can export a plan to another authenticated current pane in the same nonempty project. Both WorkCards can remain admitted while the unique native Eva body follows its normal presentation authority. Copy the receiver's exact serialized `ContextRef`, including its current revision, into the source's transfer action.

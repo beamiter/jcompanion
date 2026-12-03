@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise reviewed Build and Verify nodes with real Workspace and jsh and fixture Providers."""
+"""Exercise reviewed standalone repair proposals against actual failed Workspace/jsh attempts."""
 
 import argparse
 import hashlib
@@ -13,6 +13,7 @@ import unittest
 import uuid
 from pathlib import Path
 
+import delegation_contracts as delegation
 import handoff_workspace_recovery as recovery
 import ipc_contracts as ipc
 import plan_selection_contracts as selection
@@ -22,6 +23,31 @@ PROOFS = []
 
 
 class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
+    def host(self, name, features=None):
+        requested = list(delegation.FULL if features is None else features)
+        if (
+            features is None
+            and name == "plan-host"
+            and "plan_repair_v1" not in requested
+        ):
+            requested.append("plan_repair_v1")
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                return super().host(name, requested)
+            except ipc.PeerRejected as error:
+                if str(error) != "host_already_connected":
+                    raise
+                self.assertLess(
+                    time.monotonic(),
+                    deadline,
+                    "prior same-host connection did not retire",
+                )
+                self.proof["harmless_host_handshake_rejections"] = (
+                    self.proof.get("harmless_host_handshake_rejections", 0) + 1
+                )
+                time.sleep(0.02)
+
     def setUp(self):
         super().setUp()
         self.nodes_started = {}
@@ -140,6 +166,7 @@ with (profile / "invocations").open("a") as f:
                 "node": node,
                 "cwd": str(cwd),
                 "initial_head": git("rev-parse", "HEAD"),
+                "initial_artifact_sha256": hashlib.sha256((cwd / "fixture-build").read_bytes()).hexdigest() if (cwd / "fixture-build").exists() else None,
             }
         )
         + "\n"
@@ -154,9 +181,14 @@ if node == "build":
     subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], check=True)
     (cwd / "expected.txt").write_text("reviewed-build-fixture\n")
     git("add", "fixture.c", "fixture-build", "expected.txt")
+elif node == "verify":
+    (cwd / "fixture.c").write_text('#include <stdio.h>\nint main(void){puts("broken-implementation-fixture");return 0;}\n')
+    subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], check=True)
+    git("add", "fixture.c", "fixture-build")
 else:
-    (cwd / "expected.txt").write_text("intentionally-wrong-verifier-expectation\n")
-    git("add", "expected.txt")
+    (cwd / "fixture.c").write_text('#include <stdio.h>\nint main(void){puts("reviewed-build-fixture");return 0;}\n')
+    subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], check=True)
+    git("add", "fixture.c", "fixture-build")
 git(
     "-c",
     "user.name=Fixture",
@@ -365,7 +397,7 @@ print(
         )
         deadline = time.monotonic() + 5
         while True:
-            op = self.wait_op(row["operation"], "running")
+            op = self.unaccepted_operation(row["operation"])
             shell = op["binding"].get("shell_validation")
             if shell and shell["validation_attempt"] == attempt:
                 break
@@ -430,7 +462,241 @@ print(
         )
         return view
 
-    def test_real_reviewed_build_verify_failure_and_explicit_correction(self):
+    def unaccepted_operation(self, operation):
+        rows = [row for row in self.ops() if row["op"]["operation_id"] == operation]
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertIn(row["op"]["state"], ["running", "unknown"])
+        self.assertIsNone(row["op"]["receipt"])
+        return row
+
+    def execution_counts(self):
+        return {
+            "model_requests": len(self.requests()),
+            "operations": len(self.ops()),
+            "provider_starts": {
+                node: len((row["profile"] / "invocations").read_text().splitlines())
+                for node, row in self.nodes_started.items()
+            },
+            "validation_runs": {
+                node: len(row["marker"].read_text().splitlines())
+                if row["marker"].exists()
+                else 0
+                for node, row in self.nodes_started.items()
+            },
+        }
+
+    def repair_prepare(
+        self, plan_id, expected_status="plan_repair_proposed", digest=None
+    ):
+        review = self.reviewed(self.peer, self.context, plan_id)
+        before = self.execution_counts()
+        self.peer.send(
+            {
+                "type": "plan_repair_propose",
+                "context": self.context,
+                "plan_id": plan_id,
+                "node_id": "verify",
+                "evidence_digest": review["evidence_digest"]
+                if digest is None
+                else digest,
+            }
+        )
+        response = self.peer.until("plan_result")
+        self.assertEqual(response["status"], expected_status, response)
+        self.assertEqual(self.execution_counts(), before)
+        if expected_status != "plan_repair_proposed":
+            self.none_within(self.peer, "cognition_proposal", seconds=0.15)
+            return None, review
+        proposal = self.peer.until("cognition_proposal")["proposal"]
+        self.assertEqual(proposal["change"]["kind"], "agent_task")
+        self.assertEqual(self.execution_counts(), before)
+        return proposal, review
+
+    def failed_summary(self, goal, verify, failed_op):
+        prefix = "Failed plan verification\n"
+        self.assertTrue(goal.startswith(prefix), goal)
+        value, offset = json.JSONDecoder().raw_decode(goal[len(prefix) :])
+        self.assertTrue(
+            goal[len(prefix) + offset :].strip(), "missing separate repair instruction"
+        )
+        shell = failed_op["binding"]["shell_validation"]
+        expected = {
+            "node_id": "verify",
+            "operation_id": verify["operation"],
+            "task_id": verify["task"],
+            "validation_operation_id": shell["validation_operation_id"],
+            "run_id": shell["run_id"],
+            "validation_attempt": shell["validation_attempt"],
+            "exit_code": shell["exit_code"],
+        }
+        self.assertNotEqual(expected["exit_code"], 0)
+        self.assertEqual(value, expected)
+        return value
+
+    def approval_without_execution(self, proposal, expected_status):
+        before = self.execution_counts()
+        self.assertEqual(
+            self.approve(self.peer, self.context, proposal), expected_status
+        )
+        self.assertEqual(self.execution_counts(), before)
+
+    def exercise_repair_proposals(self, plan_id, verify, failed_op, repo):
+        self.close_origin()
+        unnegotiated = [
+            feature for feature in delegation.FULL if feature != "plan_repair_v1"
+        ]
+        self.peer = self.host("plan-host", features=unnegotiated)
+        self.context = self.peer.context("build", "alpha")
+        self.peer.task("build", 3, "failed")
+        self.assertNotIn("plan_repair_v1", self.peer.features)
+        self.repair_prepare(plan_id, "plan_repair_not_negotiated")
+        self.record(
+            "unnegotiated-repair-refused",
+            {
+                "features": self.peer.features,
+                "status": "plan_repair_not_negotiated",
+                "execution_counts": self.execution_counts(),
+            },
+        )
+        self.close_origin()
+        self.connect_origin()
+        self.assertIn("plan_repair_v1", self.peer.features)
+        first, _ = self.repair_prepare(plan_id)
+        self.failed_summary(first["change"]["goal"], verify, failed_op)
+        self.record("repair-proposal-before-restart", first)
+        # The proposal is deliberately not an operation and is never recovered as consent.
+        self.restart_coordinator(plan_id, "repair-proposal-restart")
+        self.connect_origin()
+        self.approval_without_execution(first, "proposal_stale")
+        second, review_before = self.repair_prepare(plan_id)
+        self.assertNotEqual(second["proposal_id"], first["proposal_id"])
+        self.approval_without_execution(first, "proposal_stale")
+        self.failed_summary(second["change"]["goal"], verify, failed_op)
+        # Keep the same admitted origin connected: a newer shell attempt must fence
+        # the proposal independently of ordinary lifecycle/report revision changes.
+        operation_before = self.unaccepted_operation(verify["operation"])
+        reports_before = operation_before["binding"]["reports"]
+        failed_again, failed_again_op = self.validate("verify", verify, 2, "failed")
+        self.assertEqual(failed_again_op["binding"]["reports"], reports_before)
+        self.assertNotEqual(
+            failed_again_op["binding"]["shell_validation"]["run_id"],
+            failed_op["binding"]["shell_validation"]["run_id"],
+        )
+        review_after = self.reviewed(self.peer, self.context, plan_id)
+        self.approval_without_execution(second, "plan_repair_stale")
+        self.record(
+            "same-state-attempt-fences-proposal",
+            {
+                "ordinary_report_revision": reports_before,
+                "operation_state_before": operation_before["op"]["state"],
+                "operation_state_after": failed_again_op["op"]["state"],
+                "ordinary_plan_digest_before": review_before["evidence_digest"],
+                "ordinary_plan_digest_after": review_after["evidence_digest"],
+                "previous_attempt": failed_op["binding"]["shell_validation"],
+                "current_attempt": failed_again_op["binding"]["shell_validation"],
+                "old_approval_status": "plan_repair_stale",
+            },
+        )
+        self.repair_prepare(plan_id, "plan_evidence_stale", digest="0" * 64)
+        fresh, _ = self.repair_prepare(plan_id)
+        self.assertNotIn(
+            fresh["proposal_id"], [first["proposal_id"], second["proposal_id"]]
+        )
+        self.failed_summary(fresh["change"]["goal"], verify, failed_again_op)
+        failed_head = self.git(verify["worktree"], "rev-parse", "HEAD")
+        original_expectation = (verify["worktree"] / "expected.txt").read_bytes()
+        original_source = (verify["worktree"] / "fixture.c").read_bytes()
+        original_binary = (verify["worktree"] / "fixture-build").read_bytes()
+        counts = self.execution_counts()
+        self.assertEqual(self.approve(self.peer, self.context, fresh), "handoff_sent")
+        repair_handoff = self.peer.until("agent_handoff")["handoff"]
+        self.failed_summary(repair_handoff["goal"], verify, failed_again_op)
+        self.assertEqual(len(self.ops()), counts["operations"] + 1)
+        self.assertEqual(len(self.requests()), counts["model_requests"])
+        for node, count in counts["provider_starts"].items():
+            self.assertEqual(
+                len(
+                    (self.nodes_started[node]["profile"] / "invocations")
+                    .read_text()
+                    .splitlines()
+                ),
+                count,
+            )
+        self.assertNotIn(
+            repair_handoff["operation_id"],
+            [verify["operation"], self.nodes_started["build"]["operation"]],
+        )
+        parent = self.view(self.peer, self.context, plan_id)
+        self.assertEqual(parent["verify"]["operation_id"], verify["operation"])
+        self.assertEqual(parent["close"]["state"], "blocked")
+        self.record("standalone-repair-handoff", repair_handoff)
+        repair = self.launch_node("repair", repair_handoff, repo, failed_head)
+        trace = json.loads(
+            (repair["profile"] / "invocations").read_text().splitlines()[0]
+        )
+        self.assertEqual(trace["initial_head"], failed_head)
+        self.finish_provider(repair)
+        repaired, repair_op = self.validate("repair", repair, 1, "passed")
+        self.assertIsNone(repair_op["op"]["receipt"])
+        inspection = self.workspace_command(
+            {"InspectResult": {"id": repair["session"]}}
+        )["Result"]["report"]
+        self.assertTrue(inspection["validation_current"])
+        changed = set(
+            self.git(
+                repair["worktree"], "diff", "--name-only", failed_head, "HEAD"
+            ).splitlines()
+        )
+        self.assertEqual(changed, {"fixture.c", "fixture-build"})
+        self.assertEqual(
+            (repair["worktree"] / "expected.txt").read_bytes(), original_expectation
+        )
+        self.record("separate-repair-reviewed-result", inspection)
+        self.act(
+            repair["control"],
+            {
+                "MutateTask": {
+                    "expected_sequence": repaired["sequence"],
+                    "mutation": "Complete",
+                }
+            },
+        )
+        self.wait_op(repair["operation"], "succeeded")
+        self.assertEqual(self.git(verify["worktree"], "rev-parse", "HEAD"), failed_head)
+        self.assertEqual(
+            (verify["worktree"] / "expected.txt").read_bytes(), original_expectation
+        )
+        self.assertEqual(
+            self.unaccepted_operation(verify["operation"])["binding"][
+                "shell_validation"
+            ],
+            failed_again_op["binding"]["shell_validation"],
+        )
+        self.assertEqual(
+            (verify["worktree"] / "fixture.c").read_bytes(), original_source
+        )
+        self.assertEqual(
+            (verify["worktree"] / "fixture-build").read_bytes(), original_binary
+        )
+        self.reviewed_repair_commit = self.git(repair["worktree"], "rev-parse", "HEAD")
+        parent = self.plan_nodes(plan_id)
+        self.assertEqual(parent["verify"]["operation_id"], verify["operation"])
+        self.assertEqual(parent["close"]["state"], "blocked")
+        self.record(
+            "repair-never-auto-applies-to-parent",
+            {
+                "parent_head": failed_head,
+                "repair_head": self.git(repair["worktree"], "rev-parse", "HEAD"),
+                "parent_operation": verify["operation"],
+                "repair_operation": repair["operation"],
+                "parent_shell_attempt": failed_again_op["binding"]["shell_validation"],
+                "parent_dependency_state": parent["close"]["state"],
+            },
+        )
+        return failed_again, failed_again_op
+
+    def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
         self.start_workspace()
         repo, base = self.prepare_repo()
         tasks = [
@@ -534,8 +800,18 @@ print(
         )
         self.assertEqual(trace["initial_head"], reviewed_head)
         self.assertEqual(
-            (verify["worktree"] / "fixture-build").read_bytes(),
-            (build["worktree"] / "fixture-build").read_bytes(),
+            trace["initial_artifact_sha256"],
+            hashlib.sha256(
+                (build["worktree"] / "fixture-build").read_bytes()
+            ).hexdigest(),
+        )
+        self.assertEqual(
+            (verify["worktree"] / "expected.txt").read_bytes(),
+            (build["worktree"] / "expected.txt").read_bytes(),
+        )
+        self.assertNotEqual(
+            (verify["worktree"] / "fixture.c").read_bytes(),
+            (build["worktree"] / "fixture.c").read_bytes(),
         )
         self.finish_provider(verify)
         failed, failed_op = self.validate("verify", verify, 1, "failed")
@@ -560,46 +836,51 @@ print(
         self.record("failed-verify-cannot-complete", {"error": rejected})
         view = self.restart_coordinator(plan_id, "verify-failed")
         self.assertEqual(view["close"]["state"], "blocked")
-        retained = self.wait_op(verify["operation"], "running")
+        retained = self.unaccepted_operation(verify["operation"])
         self.assertEqual(
             retained["binding"]["shell_validation"],
             failed_op["binding"]["shell_validation"],
         )
         self.assertEqual(verify["marker"].read_text().splitlines(), ["verify"])
         self.record("failed-attempt-retained-after-restart", retained)
-        # Explicit test-operator correction: no autonomous repair or new Provider execution.
-        (verify["worktree"] / "expected.txt").write_text("reviewed-build-fixture\n")
-        self.git(verify["worktree"], "add", "expected.txt")
+        failed, failed_op = self.exercise_repair_proposals(
+            plan_id, verify, failed_op, repo
+        )
+        # Explicit operator application of the separately reviewed implementation repair.
+        # The repair handoff and its acceptance never changed this parent worktree.
         self.git(
             verify["worktree"],
             "-c",
-            "user.name=Fixture",
+            "user.name=Fixture reviewer",
             "-c",
             "user.email=fixture@example.invalid",
             "-c",
             "commit.gpgsign=false",
-            "commit",
-            "--quiet",
-            "-m",
-            "Explicit reviewed fixture correction",
+            "cherry-pick",
+            self.reviewed_repair_commit,
         )
         self.record(
             "manual-verifier-correction",
             {
                 "manual_fixture_correction": True,
+                "operator_action": "explicit cherry-pick after separate repair review",
+                "accepted_repair_commit": self.reviewed_repair_commit,
                 "head": self.git(verify["worktree"], "rev-parse", "HEAD"),
                 "new_provider_start": False,
             },
         )
-        passed, passed_op = self.validate("verify", verify, 2, "passed")
+        passed, passed_op = self.validate("verify", verify, 3, "passed")
         self.assertEqual(
-            verify["marker"].read_text().splitlines(), ["verify", "verify"]
+            verify["marker"].read_text().splitlines(), ["verify", "verify", "verify"]
         )
         self.assertNotEqual(
             passed_op["binding"]["shell_validation"]["run_id"],
             failed_op["binding"]["shell_validation"]["run_id"],
         )
         self.assertEqual(self.plan_nodes(plan_id)["close"]["state"], "blocked")
+        self.connect_origin()
+        self.repair_prepare(plan_id, "plan_repair_unavailable")
+        self.close_origin()
         self.act(
             verify["control"],
             {
@@ -613,7 +894,7 @@ print(
         view = self.plan_nodes(plan_id)
         self.assertEqual(view["verify"]["state"], "completed")
         self.assertEqual(view["close"]["state"], "ready")
-        self.assertEqual(len(self.ops()), 2)
+        self.assertEqual(len(self.ops()), 3)
         self.assertEqual(len(self.requests()), 2)
         for row in self.nodes_started.values():
             self.assertEqual(
@@ -623,7 +904,9 @@ print(
             passed=True,
             plan_id=plan_id,
             provider_requests=2,
-            native_provider_starts=2,
+            native_provider_starts=3,
+            standalone_repair_operations=1,
+            parent_failed_attempts_before_manual_correction=2,
             dispatched_nodes=2,
             undispatched_ready_sentinel="close",
             manual_correction=True,
@@ -657,11 +940,7 @@ def main():
     recovery.WORKSPACE_BINARY = args.workspace
     recovery.APPLICATION = "fixture"
     suite = unittest.TestSuite(
-        [
-            ReviewedCycle(
-                "test_real_reviewed_build_verify_failure_and_explicit_correction"
-            )
-        ]
+        [ReviewedCycle("test_reviewed_failure_repair_is_separate_and_attempt_fenced")]
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {

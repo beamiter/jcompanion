@@ -22,6 +22,10 @@ pub enum Action {
     Review {
         plan_id: String,
     },
+    ProposeRepair {
+        plan_id: String,
+        node_id: String,
+    },
     Bind {
         plan_id: String,
         node_id: String,
@@ -59,6 +63,8 @@ pub struct View {
     pub rows: Vec<PlanCatalogEntry>,
     pub loaded: bool,
     pub pending: bool,
+    #[serde(skip_serializing_if = "flag_off")]
+    pub repair_supported: bool,
     pub status: String,
     pub saved_plan: Option<String>,
     pub review: Option<Review>,
@@ -116,6 +122,7 @@ enum Operation {
     Catalog,
     Create,
     Review(String),
+    ProposeRepair(String),
     Bind(BindIntent),
     Approve(Binding),
     Export {
@@ -172,6 +179,7 @@ impl PlanWorkCard {
             rows: self.catalog.clone(),
             loaded: self.loaded,
             pending: self.pending.is_some(),
+            repair_supported: host.gate.plan_repair_supported(),
             status: self.status.clone(),
             saved_plan: self.saved_plan.clone(),
             review,
@@ -179,6 +187,7 @@ impl PlanWorkCard {
                 .proposals
                 .proposals()
                 .filter(|proposal| &proposal.context == context)
+                .filter(|proposal| bind_dropdown_id(&proposal.proposal_id))
                 .filter_map(|proposal| {
                     let ProposalChange::AgentTask { title, .. } = &proposal.change else {
                         return None;
@@ -276,6 +285,16 @@ impl PlanWorkCard {
                         .map_err(|error| error.to_string())?,
                     Operation::Review(plan_id),
                     "Reading the plan and execution evidence…",
+                )
+            }
+            Action::ProposeRepair { plan_id, node_id } => {
+                if !host.gate.plan_repair_supported() {
+                    return Err("This coordinator has not negotiated plan repair proposals.".into());
+                }
+                (
+                    repair_request(&self.controller, &context, plan_id.clone(), node_id)?,
+                    Operation::ProposeRepair(plan_id),
+                    "Preparing a repair suggestion from the reviewed verification…",
                 )
             }
             Action::Bind {
@@ -544,6 +563,15 @@ impl PlanWorkCard {
                     self.status = outcome(&status).into();
                 }
             }
+            (
+                Operation::ProposeRepair(id),
+                Reply::PlanResult {
+                    plan_id: Some(received),
+                    status,
+                },
+            ) if id == &received => {
+                self.status = outcome(&status).into();
+            }
             (Operation::Review(_), reply) => match self.controller.observe(&reply) {
                 Ok(Some(next)) => {
                     host.send(next);
@@ -683,6 +711,7 @@ impl PlanWorkCard {
         }
         if let Some(pending) = self.pending.take_if(|pending| match &pending.operation {
             Operation::Review(id)
+            | Operation::ProposeRepair(id)
             | Operation::Retire(id)
             | Operation::Export { plan_id: id, .. } => id == plan_id,
             Operation::Bind(intent) => intent.plan_id == plan_id,
@@ -713,6 +742,39 @@ impl PlanWorkCard {
     }
 }
 
+fn flag_off(flag: &bool) -> bool {
+    !*flag
+}
+
+fn bind_dropdown_id(id: &str) -> bool {
+    !id.starts_with("repair-")
+}
+
+fn repair_request(
+    controller: &PlanController,
+    context: &ContextRef,
+    plan_id: String,
+    node_id: String,
+) -> Result<Request, String> {
+    let review = controller
+        .reviewed()
+        .filter(|review| review.plan_id() == plan_id && review.context() == context)
+        .ok_or("Review this plan in the current project before preparing a repair.")?;
+    if !review
+        .nodes()
+        .iter()
+        .any(|node| node.node_id == node_id && node.operation_id.is_some())
+    {
+        return Err("Choose a bound node from this exact plan review.".into());
+    }
+    Ok(Request::PlanRepairPropose {
+        context: review.context().clone(),
+        plan_id,
+        node_id,
+        evidence_digest: review.evidence_digest().into(),
+    })
+}
+
 fn exact_proposal<'a>(
     host: &'a SharedHost,
     context: &ContextRef,
@@ -726,6 +788,11 @@ fn exact_proposal<'a>(
 
 fn outcome(status: &str) -> &'static str {
     match status {
+        "plan_repair_proposed" => "Repair suggestion prepared. Review it in Eva before approving.",
+        "plan_repair_unavailable" => {
+            "Review a bound node with a recorded failed verification before preparing a repair."
+        }
+        "plan_repair_stale" => "The failed verification changed. Review the plan again.",
         "stale_context" | "plan_scope_mismatch" => {
             "The project context changed. Load its plans again."
         }
@@ -745,5 +812,85 @@ fn outcome(status: &str) -> &'static str {
             "The transfer is unavailable. Review the plan and create a fresh code."
         }
         _ => "Eva could not confirm the plan request. Load the current plans again.",
+    }
+}
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+    use crate::{PlanOperationProof, PlanReceiptView};
+
+    fn context() -> ContextRef {
+        ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            project_id: Some("project".into()),
+            task_id: None,
+            revision: 7,
+        }
+    }
+    fn reviewed() -> PlanController {
+        let mut controller = PlanController::default();
+        controller.begin_review("plan".into(), context()).unwrap();
+        let node = PlanNodeView {
+            node_id: "verify".into(),
+            operation_id: Some("op-original".into()),
+            state: "failed".into(),
+            proof: Some(PlanOperationProof {
+                origin: context(),
+                task_id: Some("task-original".into()),
+                owner_state: "failed".into(),
+                report_revision: 3,
+                receipt: Some(PlanReceiptView {
+                    executor: "host".into(),
+                    reference: "task-original".into(),
+                    verified: false,
+                }),
+            }),
+        };
+        controller.observe(&Reply::PlanView { plan_id:"plan".into(),context:context(),
+            plan_json:serde_json::json!({"schema_version":1,"tasks":[{"id":"verify","role":"testing","description":"Verify","dependencies":[]}]}).to_string(),
+            nodes:vec![node.clone()],evidence_digest:Some("e".repeat(64)),retirement_digest:None }).unwrap();
+        controller
+            .observe(&Reply::PlanProofPage {
+                plan_id: "plan".into(),
+                context: context(),
+                digest: "e".repeat(64),
+                offset: 0,
+                nodes: vec![node],
+                next_offset: None,
+            })
+            .unwrap();
+        controller
+    }
+    #[test]
+    fn repair_action_uses_current_detailed_review_without_accepting_client_digest() {
+        assert!(repair_request(
+            &PlanController::default(),
+            &context(),
+            "plan".into(),
+            "verify".into()
+        )
+        .is_err());
+        let controller = reviewed();
+        let request =
+            repair_request(&controller, &context(), "plan".into(), "verify".into()).unwrap();
+        assert!(
+            matches!(request,Request::PlanRepairPropose { context:c,plan_id,node_id,evidence_digest }
+            if c==context() && plan_id=="plan" && node_id=="verify" && evidence_digest=="e".repeat(64))
+        );
+        let mut foreign = context();
+        foreign.revision += 1;
+        assert!(repair_request(&controller, &foreign, "plan".into(), "verify".into()).is_err());
+        assert!(repair_request(&controller, &context(), "other".into(), "verify".into()).is_err());
+        assert!(repair_request(&controller, &context(), "plan".into(), "other".into()).is_err());
+        assert!(serde_json::from_value::<Action>(serde_json::json!({"kind":"propose_repair","plan_id":"plan","node_id":"verify","evidence_digest":"forged"})).is_err());
+    }
+    #[test]
+    fn repair_suggestions_stay_out_of_normal_bind_dropdown() {
+        assert!(!bind_dropdown_id("repair-example"));
+        assert!(bind_dropdown_id("proposal-example"));
+        assert!(outcome("plan_repair_proposed").contains("before approving"));
+        assert!(outcome("plan_repair_stale").contains("Review the plan again"));
     }
 }

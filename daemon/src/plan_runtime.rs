@@ -86,6 +86,30 @@ struct VerifiedPrerequisite<'a> {
     report_revision: u64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RepairStamp {
+    plan_id: String,
+    node_id: String,
+    digest: String,
+}
+
+pub(crate) struct RepairPreview {
+    pub plan_digest: String,
+    pub stamp: RepairStamp,
+    pub goal: String,
+}
+
+#[derive(Serialize)]
+struct FailedVerification<'a> {
+    node_id: &'a str,
+    operation_id: &'a str,
+    task_id: &'a str,
+    validation_operation_id: &'a str,
+    run_id: &'a str,
+    validation_attempt: u64,
+    exit_code: i32,
+}
+
 pub struct Store {
     path: PathBuf,
     book: Option<Book>,
@@ -703,6 +727,87 @@ impl Store {
 
     pub fn control_revision(&self, id: &str, context: &ContextRef) -> Result<u64, &'static str> {
         Ok(self.saved(id, context)?.control_revision)
+    }
+
+    pub(crate) fn repair_preview(
+        &self,
+        id: &str,
+        node_id: &str,
+        context: &ContextRef,
+        log: &Log,
+    ) -> Result<RepairPreview, &'static str> {
+        let (plan, nodes) = self.view(id, context, log)?;
+        let node = nodes
+            .iter()
+            .find(|node| node.node_id == node_id)
+            .filter(|node| matches!(node.state.as_str(), "in_flight" | "unknown" | "failed"))
+            .ok_or("plan_repair_unavailable")?;
+        let operation_id = node
+            .operation_id
+            .as_deref()
+            .ok_or("plan_repair_unavailable")?;
+        let task_id = node
+            .proof
+            .as_ref()
+            .and_then(|proof| proof.task_id.as_deref())
+            .ok_or("plan_repair_unavailable")?;
+        let (operation, shell) = log
+            .get(operation_id)
+            .zip(
+                log.binding(operation_id)
+                    .filter(|binding| binding.created.as_deref() == Some(task_id))
+                    .and_then(|binding| binding.shell_validation.as_ref()),
+            )
+            .filter(|(_, shell)| shell.valid_for(operation_id) && shell.exit_code != 0)
+            .ok_or("plan_repair_unavailable")?;
+        let plan_digest = evidence_digest(
+            id,
+            context,
+            &plan,
+            &nodes,
+            self.control_revision(id, context)?,
+        );
+        // A new authenticated shell attempt does not necessarily change the
+        // reviewed plan projection or the operation's report revision.
+        let identity = serde_json::to_vec(&(
+            &plan_digest,
+            node_id,
+            operation_id,
+            &operation.args_digest,
+            shell,
+        ))
+        .expect("serializable repair evidence");
+        let evidence = FailedVerification {
+            node_id,
+            operation_id,
+            task_id,
+            validation_operation_id: &shell.validation_operation_id,
+            run_id: &shell.run_id,
+            validation_attempt: shell.validation_attempt,
+            exit_code: shell.exit_code,
+        };
+        let text = serde_json::to_string(&evidence).expect("serializable failed verification");
+        Ok(RepairPreview {
+            plan_digest,
+            stamp: RepairStamp {
+                plan_id: id.into(),
+                node_id: node_id.into(),
+                digest: sha256(&identity),
+            },
+            goal: format!(
+                "Failed plan verification\n{text}\n\nReview the failed task and prepare a separate repair. Keep the verification criteria and verify the proposed fix in the repair worktree."
+            ),
+        })
+    }
+
+    pub(crate) fn repair_is_current(
+        &self,
+        stamp: &RepairStamp,
+        context: &ContextRef,
+        log: &Log,
+    ) -> bool {
+        self.repair_preview(&stamp.plan_id, &stamp.node_id, context, log)
+            .is_ok_and(|preview| preview.stamp == *stamp)
     }
 
     /// Move only control metadata. Node bindings and their reporting hosts
@@ -1369,6 +1474,116 @@ mod tests {
             with_prerequisites(at_limit.clone(), dependent, &nodes),
             Ok(at_limit)
         );
+    }
+
+    #[test]
+    fn repair_review_tracks_the_latest_authenticated_attempt_without_settling_it() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let context = context();
+        let graph = r#"{"schema_version":1,"tasks":[{"id":"verify","role":"testing","description":"Verify the build","dependencies":[]}]} "#;
+        let plan = store.create(&context, graph).unwrap();
+        let (operation, _) = store
+            .dispatch_handoff(
+                Some(selection(&plan, "verify")),
+                &context,
+                ("proposal-a", "digest-a"),
+                "Verify",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        log.report(
+            &operation,
+            "host-a",
+            State::Running,
+            None,
+            Some("verify-task"),
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.repair_preview(&plan, "verify", &context, &log),
+            Err("plan_repair_unavailable")
+        ));
+
+        let mut receipt = crate::shell_validation::Receipt {
+            schema_version: 1,
+            origin_operation_id: operation.clone(),
+            validation_operation_id: "11111111-1111-4111-8111-111111111111".into(),
+            run_id: "validation-22222222-2222-4222-8222-222222222222".into(),
+            validation_attempt: 1,
+            started_at_ms: 100,
+            completed_at_ms: 110,
+            duration_ms: 10,
+            exit_code: 7,
+        };
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .next()
+            .unwrap();
+        log.record_shell_validation(&candidate, receipt.clone())
+            .unwrap();
+        let original_book = fs::read(path.join("plans.json")).unwrap();
+        let original_log = fs::read(path.join("operations.json")).unwrap();
+        let first = store
+            .repair_preview(&plan, "verify", &context, &log)
+            .unwrap();
+        let evidence = first.goal.lines().nth(1).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(evidence).unwrap(),
+            serde_json::json!({
+                "node_id": "verify", "operation_id": operation,
+                "task_id": "verify-task",
+                "validation_operation_id": receipt.validation_operation_id,
+                "run_id": receipt.run_id,
+                "validation_attempt": 1, "exit_code": 7,
+            })
+        );
+        assert_eq!(original_book, fs::read(path.join("plans.json")).unwrap());
+        assert_eq!(
+            original_log,
+            fs::read(path.join("operations.json")).unwrap()
+        );
+        assert!(store.repair_is_current(&first.stamp, &context, &log));
+
+        receipt.validation_attempt = 2;
+        receipt.validation_operation_id = "33333333-3333-4333-8333-333333333333".into();
+        receipt.run_id = "validation-44444444-4444-4444-8444-444444444444".into();
+        log.record_shell_validation(&candidate, receipt.clone())
+            .unwrap();
+        let second = store
+            .repair_preview(&plan, "verify", &context, &log)
+            .unwrap();
+        assert_eq!(first.plan_digest, second.plan_digest);
+        assert!(!store.repair_is_current(&first.stamp, &context, &log));
+        assert!(store.repair_is_current(&second.stamp, &context, &log));
+        assert!(!store.repair_is_current(
+            &second.stamp,
+            &ContextRef {
+                revision: context.revision + 1,
+                ..context.clone()
+            },
+            &log
+        ));
+
+        receipt.validation_attempt = 3;
+        receipt.validation_operation_id = "55555555-5555-4555-8555-555555555555".into();
+        receipt.run_id = "validation-66666666-6666-4666-8666-666666666666".into();
+        receipt.exit_code = 0;
+        log.record_shell_validation(&candidate, receipt).unwrap();
+        assert!(!store.repair_is_current(&second.stamp, &context, &log));
+        assert!(matches!(
+            store.repair_preview(&plan, "verify", &context, &log),
+            Err("plan_repair_unavailable")
+        ));
+        assert_eq!(state(&store, &plan, "verify", &log), "in_flight");
+        assert!(log.get(&operation).unwrap().receipt.is_none());
+        assert_eq!(original_book, fs::read(path.join("plans.json")).unwrap());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

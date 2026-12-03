@@ -74,6 +74,7 @@ struct Peer {
     memory_management_metadata: bool,
     memory_confidence: bool,
     workspace_context_supported: bool,
+    plan_repair_supported: bool,
     workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
@@ -631,6 +632,7 @@ fn run() -> io::Result<()> {
                             memory_management_metadata: false,
                             memory_confidence: false,
                             workspace_context_supported: false,
+                            plan_repair_supported: false,
                             workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
@@ -908,6 +910,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::MemoryConfidenceV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
+                                p.plan_repair_supported =
+                                    features.contains(&HostFeature::PlanRepairV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -3285,7 +3289,7 @@ fn run() -> io::Result<()> {
                                         if proposals.get(&proposal_id).is_some_and(|proposal| {
                                             matches!(
                                                 proposal.action,
-                                                ProposalAction::Handoff { .. }
+                                                ProposalAction::Handoff { repair: None, .. }
                                             )
                                         }) {
                                             plan_selections.generic_selection(
@@ -3313,6 +3317,15 @@ fn run() -> io::Result<()> {
                                         && p.context.as_ref() == Some(&context)
                                 }) {
                                     "proposal_stale".to_owned()
+                                } else if proposals.get(&proposal_id).is_some_and(|proposal| {
+                                    matches!(
+                                        &proposal.action,
+                                        ProposalAction::Handoff { repair: Some(stamp), .. }
+                                            if !plans.repair_is_current(stamp, &context, &operations)
+                                    )
+                                }) {
+                                    proposals.remove(&proposal_id);
+                                    "plan_repair_stale".to_owned()
                                 } else if let Err(error) = &plan_binding {
                                     (*error).to_owned()
                                 } else {
@@ -3357,6 +3370,7 @@ fn run() -> io::Result<()> {
                                             title,
                                             goal,
                                             decision_id,
+                                            ..
                                         } => {
                                             if !p.delegation {
                                                 "delegation_not_negotiated".to_owned()
@@ -3657,6 +3671,58 @@ fn run() -> io::Result<()> {
                                 }
                                 None
                             }
+                            Request::PlanRepairPropose {
+                                context,
+                                plan_id,
+                                node_id,
+                                evidence_digest,
+                            } => {
+                                let result = (|| {
+                                    if !p.proposals || !p.delegation {
+                                        return Err("delegation_not_negotiated");
+                                    }
+                                    if !p.plan_repair_supported {
+                                        return Err("plan_repair_not_negotiated");
+                                    }
+                                    if p.context.as_ref() != Some(&context)
+                                        || context.host_id != h.id
+                                    {
+                                        return Err("stale_context");
+                                    }
+                                    if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        return Err("desktop_locked_or_unknown");
+                                    }
+                                    if proposals.len() >= 32 {
+                                        return Err("proposal_limit");
+                                    }
+                                    let preview = plans.repair_preview(
+                                        &plan_id,
+                                        &node_id,
+                                        &context,
+                                        &operations,
+                                    )?;
+                                    if preview.plan_digest != evidence_digest {
+                                        return Err("plan_evidence_stale");
+                                    }
+                                    repair_proposal(id, &context, preview)
+                                })();
+                                let status = match result {
+                                    Ok((proposal, pending)) => {
+                                        let proposal_id = proposal.proposal_id.clone();
+                                        p.queue(&Reply::CognitionProposal { proposal })?;
+                                        proposals.insert(proposal_id, pending);
+                                        "plan_repair_proposed"
+                                    }
+                                    Err(error) => error,
+                                };
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: Some(plan_id),
+                                    status: status.into(),
+                                })?;
+                                None
+                            }
                             Request::PlanProofRead {
                                 context,
                                 plan_id,
@@ -3920,7 +3986,10 @@ fn run() -> io::Result<()> {
                                     proposal.peer == id
                                         && proposal.context == context
                                         && proposal.digest == digest
-                                        && matches!(proposal.action, ProposalAction::Handoff { .. })
+                                        && matches!(
+                                            proposal.action,
+                                            ProposalAction::Handoff { repair: None, .. }
+                                        )
                                 }) {
                                     Err("proposal_stale")
                                 } else {
@@ -5144,6 +5213,7 @@ enum ProposalAction {
         title: String,
         goal: String,
         decision_id: String,
+        repair: Option<plan_runtime::RepairStamp>,
     },
 }
 /// Title and goal for a handoff, from the model's offer and visible reasoning.
@@ -5185,6 +5255,44 @@ fn proposal_digest(id: &str, context: &ContextRef, change: &ProposalChange) -> S
         Sha256::digest(serde_json::to_vec(&(id, context, change)).unwrap_or_default())
     )
 }
+fn repair_proposal(
+    peer: u64,
+    context: &ContextRef,
+    preview: plan_runtime::RepairPreview,
+) -> Result<(CognitionProposal, PendingProposal), &'static str> {
+    let id = crate::storage::random_id()
+        .map(|id| format!("repair-{id}"))
+        .map_err(|_| "plan_repair_unavailable")?;
+    let title = "Repair failed plan verification".to_owned();
+    let change = ProposalChange::AgentTask {
+        title: title.clone(),
+        goal: preview.goal.clone(),
+    };
+    let proposal = CognitionProposal {
+        digest: proposal_digest(&id, context, &change),
+        proposal_id: id.clone(),
+        context: context.clone(),
+        change,
+        explanation:
+            "Review the authenticated validation receipt before opening a new repair task.".into(),
+    };
+    if !valid_proposal(&proposal) {
+        return Err("plan_repair_unavailable");
+    }
+    let pending = PendingProposal {
+        peer,
+        context: context.clone(),
+        digest: proposal.digest.clone(),
+        action: ProposalAction::Handoff {
+            title,
+            goal: preview.goal,
+            decision_id: id,
+            repair: Some(preview.stamp),
+        },
+    };
+    Ok((proposal, pending))
+}
+
 /// Proposals from a committed explicit-dialogue decision: a `watch_task` offer
 /// and each memory candidate. Nothing is created or saved until approval.
 fn decision_proposals(
@@ -5233,6 +5341,7 @@ fn decision_proposals(
                         title,
                         goal,
                         decision_id: c.decision_id.clone(),
+                        repair: None,
                     },
                 },
             ));

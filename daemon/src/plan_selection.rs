@@ -34,7 +34,10 @@ fn pending_matches(
             proposal.peer == peer
                 && proposal.context == selection.context
                 && proposal.digest == selection.digest
-                && matches!(proposal.action, ProposalAction::Handoff { .. })
+                && matches!(
+                    proposal.action,
+                    ProposalAction::Handoff { repair: None, .. }
+                )
         })
 }
 fn reviewed_ready(
@@ -243,7 +246,11 @@ impl Registry {
         // An owned source which entered the reviewed plan route cannot fall back
         // to an unrelated generic approval after a failed or replaced selection.
         if proposals.get(proposal_id).is_some_and(|proposal| {
-            proposal.peer == peer && matches!(proposal.action, ProposalAction::Handoff { .. })
+            proposal.peer == peer
+                && matches!(
+                    proposal.action,
+                    ProposalAction::Handoff { repair: None, .. }
+                )
         }) {
             self.guarded
                 .entry((peer, proposal_id.clone()))
