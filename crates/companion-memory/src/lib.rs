@@ -202,9 +202,20 @@ pub struct Store {
     provenance: HashMap<u64, Provenance>,
     next: u64,
     generation: u64,
-    paused: bool,
     store_id: u64,
 }
+
+fn database_paused(db: &Connection) -> Result<bool> {
+    let paused = db.query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    match paused {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(Error::Invalid("corrupt memory settings")),
+    }
+}
+
 static STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
@@ -279,13 +290,10 @@ impl Store {
             [],
             |r| r.get(0),
         )?;
-        let paused: i64 =
-            db.query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
-                r.get(0)
-            })?;
-        if generation < 0 || !matches!(paused, 0 | 1) {
+        if generation < 0 {
             return Err(Error::Invalid("corrupt memory settings"));
         }
+        database_paused(&db)?;
         let store_id = loop {
             let old = STORE_ID.load(std::sync::atomic::Ordering::Relaxed);
             let new = old
@@ -309,12 +317,11 @@ impl Store {
             provenance: HashMap::new(),
             next: 0,
             generation: generation as u64,
-            paused: paused == 1,
             store_id,
         })
     }
     pub fn paused(&self) -> bool {
-        self.paused
+        database_paused(&self.db).unwrap_or(true)
     }
     /// Explicit user setting; invalidates outstanding reviews and derived retrievals.
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
@@ -342,7 +349,6 @@ impl Store {
         )?;
         tx.commit()?;
         self.generation = generation;
-        self.paused = paused;
         self.pending.clear();
         self.provenance.clear();
         Ok(())
@@ -358,7 +364,7 @@ impl Store {
         {
             return Err(Error::Invalid("memory provenance"));
         }
-        if self.paused && matches!(change, Change::Put { .. }) {
+        if matches!(change, Change::Put { .. }) && database_paused(&self.db)? {
             return Err(Error::Paused);
         }
         if self.pending.len() >= 32 {
@@ -421,7 +427,7 @@ impl Store {
     /// No model-facing endpoint is allowed to call this method automatically.
     pub fn approve(&mut self, id: u64, digest: &str) -> Result<Approved> {
         let r = self.pending.get(&id).ok_or(Error::StaleReview)?;
-        if (self.paused && matches!(r.change, Change::Put { .. }))
+        if (matches!(r.change, Change::Put { .. }) && database_paused(&self.db)?)
             || r.digest != digest
             || r.generation != self.generation
         {
@@ -438,7 +444,8 @@ impl Store {
         self.provenance.remove(&id);
     }
     pub fn commit(&mut self, approved: Approved, now: u64) -> Result<()> {
-        if self.paused && matches!(approved.review.change, Change::Put { .. }) {
+        let tx = self.db.transaction()?;
+        if matches!(approved.review.change, Change::Put { .. }) && database_paused(&tx)? {
             return Err(Error::Paused);
         }
         if approved.store_id != self.store_id || approved.review.generation != self.generation {
@@ -454,7 +461,6 @@ impl Store {
             .ok_or(Error::Invalid("generation exhausted"))?;
         let refs = serde_json::to_string(&approved.provenance.source_refs)
             .map_err(|_| Error::Invalid("memory source refs"))?;
-        let tx = self.db.transaction()?;
         let actual: i64 = tx.query_row(
             "SELECT value FROM settings WHERE key='generation'",
             [],
@@ -570,7 +576,9 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, Provenance)>> {
-        if self.paused {
+        // The pause decision and the rows must come from the same SQLite snapshot.
+        let tx = self.db.unchecked_transaction()?;
+        if database_paused(&tx)? {
             return Err(Error::Paused);
         }
         if query.len() > 256
@@ -581,7 +589,7 @@ impl Store {
         {
             return Err(Error::Invalid("retrieval bounds"));
         }
-        let mut statement = self.db.prepare(
+        let mut statement = tx.prepare(
             "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
                     e.origin,e.kind,e.source_refs
              FROM entries e LEFT JOIN entry_updates u
@@ -1349,9 +1357,39 @@ mod tests {
             next.list(&Scope::Global, 10, 10).unwrap()[0].value,
             "durable"
         );
+        let scope = Scope::Global;
+        let mut observer = Store::open(&file).unwrap();
+        let prepared = observer.propose(put(scope.clone(), "prepared")).unwrap();
+        let approved = observer.approve(prepared.id, &prepared.digest).unwrap();
+        let review = observer.propose(put(scope.clone(), "pending")).unwrap();
+        assert_eq!(observer.retrieve(&scope, "", 10, 10).unwrap().len(), 1);
+
         next.set_paused(true).unwrap();
-        drop(next);
+        assert!(matches!(
+            observer.retrieve(&scope, "", 10, 10),
+            Err(Error::Paused)
+        ));
+        assert!(observer.paused());
+        assert_eq!(observer.list(&scope, 10, 10).unwrap()[0].value, "durable");
+        assert!(matches!(
+            observer.propose(put(scope.clone(), "while paused")),
+            Err(Error::Paused)
+        ));
+        assert!(matches!(
+            observer.approve(review.id, &review.digest),
+            Err(Error::StaleReview)
+        ));
+        assert!(matches!(observer.commit(approved, 10), Err(Error::Paused)));
         assert!(Store::open(&file).unwrap().paused());
+
+        next.set_paused(false).unwrap();
+        assert!(!observer.paused());
+        assert_eq!(
+            observer.retrieve(&scope, "", 10, 10).unwrap()[0].value,
+            "durable"
+        );
+        drop(next);
+        drop(observer);
         std::fs::remove_dir_all(path).unwrap();
     }
 

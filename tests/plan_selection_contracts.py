@@ -47,9 +47,74 @@ class SelectionContracts(runtime.PlanContracts):
         self.assertEqual(result["context"], context)
         return result
 
-    def another(self, host, context):
-        self.assertEqual(self.ask(host, context, "another-source")["status"], "generated")
+    def another(self, host, context, turn="another-source"):
+        self.assertEqual(self.ask(host, context, turn)["status"], "generated")
         return host.until("cognition_proposal")["proposal"]
+
+    def test_parallel_nodes_receive_their_own_reviewed_role_and_task(self):
+        tasks = [
+            dict(id="fix", role="coding", description="修复构建错误", dependencies=[]),
+            dict(id="verify", role="testing", description="Check the independent fixtures", dependencies=[]),
+            dict(id="review", role="review", description="Review both verified results", dependencies=["fix", "verify"]),
+        ]
+        host, context, first, plan_id = self.prepare(responses=3, tasks=tasks)
+
+        def handoff(node, proposal):
+            review = self.reviewed(host, context, plan_id)
+            selected = self.bind(host, self.typed_request(context, plan_id, proposal, review, node=node["id"]))
+            self.assertEqual(selected["status"], "plan_node_selected")
+            approved = self.approve_selection(host, context, selected["selection_id"])
+            self.assertEqual(approved["status"], "handoff_sent")
+            task = host.until("agent_handoff")["handoff"]
+            self.assertEqual(task["goal"],
+                f"Plan role: {node['role']}\nPlan task: {node['description']}\n\n"
+                f"Reviewed proposal:\n{proposal['change']['goal']}")
+            record = self.wait_op(task["operation_id"], "dispatched")["op"]
+            self.assertEqual(record["args_digest"], "sha256:" + hashlib.sha256(task["goal"].encode()).hexdigest())
+            return task["operation_id"], selected["selection_id"]
+
+        fix, first_selection = handoff(tasks[0], first)
+        verify, _ = handoff(tasks[1], self.another(host, context, "independent-test-branch"))
+        self.assertNotEqual(fix, verify)
+        for operation, task_id in [(fix, "branch-fix"), (verify, "branch-verify")]:
+            self.receipt(host, operation, {"outcome": "task_created", "agent_task_id": task_id})
+            self.wait_op(operation, "running")
+        nodes = self.view(host, context, plan_id)
+        self.assertEqual({name: item["state"] for name, item in nodes.items()},
+            {"fix": "in_flight", "verify": "in_flight", "review": "blocked"})
+        self.assertEqual(nodes["fix"]["operation_id"], fix)
+        self.assertEqual(nodes["verify"]["operation_id"], verify)
+
+        self.status(host, verify, "branch-fix", "completed", "passed")
+        self.assertEqual(host.until("operation_error")["reason"], "handoff_task_mismatch")
+        self.status(host, verify, "branch-verify", "completed", "passed")
+        self.assertTrue(self.wait_op(verify, "succeeded")["op"]["receipt"]["verified"])
+        self.assertEqual(self.view(host, context, plan_id)["review"]["state"], "blocked")
+        self.status(host, fix, "branch-fix", "completed", "passed")
+        self.assertTrue(self.wait_op(fix, "succeeded")["op"]["receipt"]["verified"])
+        self.assertEqual(self.view(host, context, plan_id)["review"]["state"], "ready")
+
+        review, _ = handoff(tasks[2], self.another(host, context, "review-verified-branches"))
+        self.assertEqual({row["op"]["operation_id"] for row in self.ops()}, {fix, verify, review})
+        self.assertEqual(self.approve_selection(host, context, first_selection)["status"], "plan_selection_stale")
+        self.receipt(host, review, {"outcome": "task_created", "agent_task_id": "branch-review"})
+        self.status(host, review, "branch-review", "completed", "passed")
+        self.assertTrue(self.wait_op(review, "succeeded")["op"]["receipt"]["verified"])
+        self.assertEqual({item["state"] for item in self.view(host, context, plan_id).values()}, {"completed"})
+        self.assertIsNotNone(self.read_plan(host, context, plan_id).get("retirement_digest"))
+        self.assertEqual(len(self.ops()), 3)
+
+    def test_unrepresentable_role_goal_does_not_create_an_operation(self):
+        tasks = [dict(id="fix", role="research", description="é" * 2048, dependencies=[])]
+        host, context, proposal, plan_id = self.prepare(tasks=tasks)
+        request = self.typed_request(context, plan_id, proposal, self.reviewed(host, context, plan_id))
+        selected = self.bind(host, request)
+        self.assertEqual(selected["status"], "plan_node_selected")
+        result = self.approve_selection(host, context, selected["selection_id"])
+        self.assertEqual(result["status"], "plan_handoff_goal_invalid")
+        self.assertEqual(self.ops(), [])
+        self.assertEqual(self.view(host, context, plan_id)["fix"]["state"], "ready")
+        self.assertEqual(self.approve(host, context, proposal), "plan_selection_requires_receipt")
 
     def test_exact_receipt_is_required_and_legacy_cannot_annul_typed_guard(self):
         host, context, proposal, plan_id = self.prepare()

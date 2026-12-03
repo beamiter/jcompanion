@@ -38,6 +38,8 @@ class TransferContracts(selection.SelectionContracts):
     def receiver(self, name="receiver", project="alpha", revision=1):
         host = self.host(name)
         context = host.context("receiver-build" if name == "receiver" else None, project, pane="receiver-pane", revision=revision)
+        # The source can only export to a recipient the coordinator has admitted.
+        host.until("goals", lambda reply: reply["context"] == context)
         if name == "receiver":
             host.task("receiver-build", 3, "failed")
         return host, context
@@ -195,6 +197,9 @@ class TransferContracts(selection.SelectionContracts):
         self.assertNotEqual(first["code"], second["code"])
         self.assertEqual(self.claim(receiver, destination, first["code"])["status"], "plan_transfer_unavailable")
         current = source.context(project="alpha", revision=2)
+        # The receiver claims on another socket. Wait until the coordinator has
+        # observed the context change before checking that it revoked the offer.
+        source.until("goals", lambda reply: reply["context"] == current)
         self.assertEqual(self.claim(receiver, destination, second["code"])["status"], "plan_transfer_unavailable")
         third = self.export(source, current, plan_id, destination)
         source.close()

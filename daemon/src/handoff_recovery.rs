@@ -1,7 +1,9 @@
 //! Read-only recovery through the same-UID workspace host. A local peer can
 //! only prove the task whose durable origin is already in Eva's operation log.
 use crate::operation_log::RecoveryCandidate;
+use companion_cognition::goals::GoalBook;
 use companion_cognition::operation::{Receipt, State};
+use companion_cognition::world::TaskEvent;
 use companion_protocol::{strict_json, AgentTaskState, AgentValidation, TaskStatus};
 use serde::Deserialize;
 use serde_json::json;
@@ -57,6 +59,72 @@ pub fn classify(state: AgentTaskState, validation: AgentValidation) -> (Option<T
         AgentTaskState::Failed => (Some(TaskStatus::Failed), State::Failed),
         AgentTaskState::Cancelled => (Some(TaskStatus::Unknown), State::Cancelled),
         AgentTaskState::Archived => (None, State::Running),
+    }
+}
+
+/// Repair the read model if a terminal operation committed before its watch
+/// did. This needs no report from an executor and never updates the ledger.
+pub fn reconcile_terminal_goals(
+    book: &mut GoalBook,
+    operations: &crate::operation_log::Log,
+    now_ms: u64,
+) {
+    if operations.failed() {
+        return;
+    }
+    let mut outcomes = Vec::new();
+    let mut cancelled = Vec::new();
+    for goal in book.active() {
+        let (Some(op), Some(binding)) = (
+            operations.get(&goal.task_id),
+            operations.binding(&goal.task_id),
+        ) else {
+            continue;
+        };
+        if op.tool != "agent.handoff"
+            || binding.origin_revision.is_none()
+            || goal.expires_at_ms <= now_ms
+            || (goal.project_id.is_some() && goal.project_id != binding.project_id)
+        {
+            continue;
+        }
+        if op.state == State::Cancelled && op.receipt.is_none() {
+            cancelled.push(goal.goal_id.clone());
+            continue;
+        }
+        let Some(receipt) = op
+            .receipt
+            .as_ref()
+            .filter(|receipt| receipt.executor == binding.host_id)
+        else {
+            continue;
+        };
+        if op.state == State::Failed && binding.created.is_none() && !receipt.verified {
+            cancelled.push(goal.goal_id.clone());
+            continue;
+        }
+        if binding.created.as_deref() != Some(receipt.reference.as_str()) {
+            continue;
+        }
+        let status = match op.state {
+            State::Succeeded if receipt.verified => TaskStatus::Succeeded,
+            State::Failed => TaskStatus::Failed,
+            _ => continue,
+        };
+        outcomes.push(TaskEvent {
+            task_id: goal.task_id.clone(),
+            host_id: binding.host_id.clone(),
+            project_id: binding.project_id.clone(),
+            revision: binding.reports,
+            status,
+            observed_at_ms: now_ms,
+        });
+    }
+    for id in cancelled {
+        book.cancel(&id);
+    }
+    for event in outcomes {
+        book.observe(&event);
     }
 }
 

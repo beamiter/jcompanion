@@ -260,13 +260,30 @@ pub enum SnapshotError {
 impl Snapshot {
     /// Memory retrieved under current consent. It is evidence data, never instructions.
     pub fn with_memories(mut self, memories: &[MemoryItem]) -> Result<Self, SnapshotError> {
-        if memories.len() > MAX_MEMORY_ITEMS
-            || memories.iter().map(|m| m.text.len()).sum::<usize>() > MAX_MEMORY_BYTES
-        {
+        if self.memories.len().saturating_add(memories.len()) > MAX_MEMORY_ITEMS {
             return Err(SnapshotError::TooLarge);
         }
-        for (i, m) in memories.iter().enumerate() {
-            let id = format!("mem:{}", i + 1);
+        let bytes = self
+            .memories
+            .iter()
+            .map(|(_, memory)| memory.text.len())
+            .chain(memories.iter().map(|memory| memory.text.len()))
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(SnapshotError::TooLarge)?;
+        if bytes > MAX_MEMORY_BYTES {
+            return Err(SnapshotError::TooLarge);
+        }
+        let mut index = self
+            .evidence
+            .keys()
+            .map(String::as_str)
+            .chain(self.memories.iter().map(|(id, _)| id.as_str()))
+            .filter_map(|id| id.strip_prefix("mem:")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        for m in memories {
+            index = index.checked_add(1).ok_or(SnapshotError::TooLarge)?;
+            let id = format!("mem:{index}");
             self.evidence.insert(
                 id.clone(),
                 Evidence::Memory {
@@ -432,6 +449,128 @@ pub(crate) mod tests {
             .facts
             .iter()
             .all(|f| s.evidence.contains_key(&f.evidence_id)));
+    }
+
+    #[test]
+    fn repeated_memory_batches_preserve_typed_evidence() {
+        let first = memory_item(7, "reviewed project preference");
+        let mut second = memory_item(9, "reviewed task procedure");
+        second.scope = MemoryScope::Project("p".into());
+        let snapshot = World::default()
+            .snapshot(scope("h", Some("p"), None))
+            .with_memories(&[first.clone()])
+            .unwrap()
+            .with_memories(&[second.clone()])
+            .unwrap();
+        assert_eq!(
+            snapshot.memories,
+            vec![("mem:1".into(), first), ("mem:2".into(), second)]
+        );
+        assert_eq!(
+            snapshot.evidence.get("mem:1"),
+            Some(&Evidence::Memory {
+                entry_id: 7,
+                revision: 1,
+                scope: MemoryScope::Global,
+            })
+        );
+        assert_eq!(
+            snapshot.evidence.get("mem:2"),
+            Some(&Evidence::Memory {
+                entry_id: 9,
+                revision: 1,
+                scope: MemoryScope::Project("p".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn repeated_memory_batches_enforce_cumulative_item_limit() {
+        let batch = vec![memory_item(1, "x"); MAX_MEMORY_ITEMS / 2];
+        let snapshot = Snapshot::default()
+            .with_memories(&batch)
+            .unwrap()
+            .with_memories(&batch)
+            .unwrap();
+        assert_eq!(snapshot.memories.len(), MAX_MEMORY_ITEMS);
+        assert!(matches!(
+            snapshot.with_memories(&[memory_item(2, "x")]),
+            Err(SnapshotError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn repeated_memory_batches_enforce_cumulative_utf8_bytes() {
+        let text = "界".repeat(MAX_MEMORY_BYTES / 3);
+        assert_eq!(text.len(), MAX_MEMORY_BYTES - 1);
+        let snapshot = Snapshot::default()
+            .with_memories(&[memory_item(1, &text)])
+            .unwrap()
+            .with_memories(&[memory_item(2, "a")])
+            .unwrap();
+        assert_eq!(
+            snapshot
+                .memories
+                .iter()
+                .map(|(_, item)| item.text.len())
+                .sum::<usize>(),
+            MAX_MEMORY_BYTES
+        );
+        assert!(matches!(
+            snapshot.with_memories(&[memory_item(3, "é")]),
+            Err(SnapshotError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn repeated_memory_batches_preserve_reserved_evidence_labels() {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .evidence
+            .insert("mem:1".into(), Evidence::Selection);
+        let existing = memory_item(41, "prior reviewed memory");
+        snapshot.memories.push(("mem:4".into(), existing));
+        snapshot.evidence.insert(
+            "mem:4".into(),
+            Evidence::Memory {
+                entry_id: 41,
+                revision: 1,
+                scope: MemoryScope::Global,
+            },
+        );
+        let snapshot = snapshot
+            .with_memories(&[memory_item(42, "new reviewed memory")])
+            .unwrap();
+        assert_eq!(snapshot.evidence.get("mem:1"), Some(&Evidence::Selection));
+        assert_eq!(snapshot.memories[1].0, "mem:5");
+        assert_eq!(
+            snapshot.evidence.get("mem:4"),
+            Some(&Evidence::Memory {
+                entry_id: 41,
+                revision: 1,
+                scope: MemoryScope::Global,
+            })
+        );
+        assert_eq!(
+            snapshot.evidence.get("mem:5"),
+            Some(&Evidence::Memory {
+                entry_id: 42,
+                revision: 1,
+                scope: MemoryScope::Global,
+            })
+        );
+    }
+
+    #[test]
+    fn memory_evidence_label_overflow_is_rejected() {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .evidence
+            .insert(format!("mem:{}", usize::MAX), Evidence::Selection);
+        assert!(matches!(
+            snapshot.with_memories(&[memory_item(1, "reviewed memory")]),
+            Err(SnapshotError::TooLarge)
+        ));
     }
 
     #[test]

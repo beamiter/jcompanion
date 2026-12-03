@@ -514,6 +514,9 @@ fn run() -> io::Result<()> {
     if let Err(reason) = plans.retain_existing_operations(&mut operations) {
         eprintln!("EVA plan evidence retention unavailable: {reason}");
     }
+    let _ = goals.update(|book| {
+        handoff_recovery::reconcile_terminal_goals(book, &operations, unix_millis())
+    });
     let mut plan_selections = plan_selection::Registry::default();
     let mut plan_transfers = plan_transfer::Transfers::default();
     let mut recovery_worker = handoff_recovery::Worker::new();
@@ -3186,7 +3189,7 @@ fn run() -> io::Result<()> {
                                                     &mut operations,
                                                 ) {
                                                     Err(reason) => reason.to_owned(),
-                                                    Ok(op) => {
+                                                    Ok((op, goal)) => {
                                                         proposals.remove(&proposal_id);
                                                         plan_selections.consume(id, &proposal_id);
                                                         feedback.expect_validation(&op);

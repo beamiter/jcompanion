@@ -12,17 +12,19 @@ import ipc_contracts as legacy
 
 
 class PlanContracts(delegation.DelegationContracts):
-    def prepare(self, responses=2, **config):
+    def prepare(self, responses=2, tasks=None, **config):
         self.provider([{"status": 200, "body": delegation.offer()} for _ in range(responses)], **config)
         host = self.host("plan-host")
         context = host.context("build", "alpha")
         host.task("build", 3, "failed")
         self.assertEqual(self.ask(host, context, "plan-turn")["status"], "generated")
         proposal = host.until("cognition_proposal")["proposal"]
-        plan = dict(schema_version=1, tasks=[
-            dict(id="fix", role="coding", description="Investigate build", dependencies=[]),
-            dict(id="verify", role="testing", description="Verify build", dependencies=["fix"]),
-        ])
+        if tasks is None:
+            tasks = [
+                dict(id="fix", role="coding", description="Investigate build", dependencies=[]),
+                dict(id="verify", role="testing", description="Verify build", dependencies=["fix"]),
+            ]
+        plan = dict(schema_version=1, tasks=tasks)
         host.send(dict(type="plan_create", context=context, plan_json=json.dumps(plan)))
         reply = host.until("plan_result")
         self.assertEqual(reply["status"], "plan_saved")
@@ -57,7 +59,9 @@ class PlanContracts(delegation.DelegationContracts):
         self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
         self.assertEqual(self.ops(), [], "selection creates no operation")
         self.assertEqual(self.approve(host, context, proposal), "handoff_sent")
-        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        handoff = host.until("agent_handoff")["handoff"]
+        self.assertTrue(handoff["goal"].startswith("Plan role: coding\nPlan task: Investigate build\n"))
+        operation = handoff["operation_id"]
         nodes = self.view(host, context, plan_id)
         self.assertEqual(nodes["fix"]["operation_id"], operation)
         self.assertEqual(nodes["verify"]["state"], "blocked")
@@ -106,6 +110,9 @@ class PlanContracts(delegation.DelegationContracts):
         legacy_ledger["schema"] = 2
         legacy_ledger.pop("retained")
         legacy_ledger.pop("plan_pins")
+        for record in legacy_ledger["records"]:
+            if record["binding"] is not None:
+                record["binding"].pop("terminal_detail", None)
         ledger_path.write_text(json.dumps(legacy_ledger))
         self.start()
         host = self.host("plan-host")
@@ -206,6 +213,116 @@ class PlanContracts(delegation.DelegationContracts):
         self.assertEqual(self.retire(again, context, plan_id, old_retirement), "plan_retirement_unresolved")
         self.assertEqual(self.select(again, context, plan_id, "fix"), "proposal_stale")
         self.assertEqual(len([row for row in self.ops() if row["op"]["tool"] == "agent.handoff"]), 1)
+
+    def test_binding_write_failure_recovers_cancelled_without_handoff_or_model_replay(self):
+        host, context, proposal, plan_id = self.prepare()
+        self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
+        blocked = self.profile / "plans.next"
+        blocked.mkdir()
+        self.assertEqual(self.approve(host, context, proposal), "plan_store_unavailable")
+        self.assertFalse(any(reply["type"] == "agent_handoff" for reply in host.pending))
+        op, = self.ops()
+        operation = op["op"]["operation_id"]
+        self.assertIsNone(op["binding"]["created"])
+        blocked.rmdir()
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.stop()
+        self.start()
+        again = self.host("plan-host")
+        context = again.context("build", "alpha")
+        view = self.read_plan(again, context, plan_id)
+        nodes = {node["node_id"]: node for node in view["nodes"]}
+        self.assertEqual(nodes["fix"]["operation_id"], operation)
+        self.assertEqual(nodes["fix"]["state"], "cancelled")
+        self.assertEqual(nodes["verify"]["state"], "blocked")
+        self.assertEqual(self.retire(again, context, plan_id, view["retirement_digest"]), "plan_retired")
+        self.assertFalse(any(reply["type"] == "agent_handoff" for reply in again.pending))
+        self.assertEqual(len(self.ops()), 1)
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_terminal_receipt_replay_after_restart_preserves_review_and_retirement(self):
+        host, context, proposal, plan_id = self.prepare()
+        self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
+        self.assertEqual(self.approve(host, context, proposal), "handoff_sent")
+        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        self.receipt(host, operation, {"outcome": "task_created", "agent_task_id": "fixture-task"})
+        self.status(host, operation, "fixture-task", "completed", "passed")
+        self.wait_op(operation, "succeeded")
+
+        def review(peer, scope):
+            peer.send(dict(type="plan_review", context=scope, plan_id=plan_id))
+            view = peer.until("plan_view")
+            return view["evidence_digest"], view["retirement_digest"]
+
+        reviewed = review(host, context)
+        self.assertTrue(all(reviewed))
+        path = self.profile / "operations.json"
+        committed = path.read_bytes()
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.stop()
+        self.start()
+        again = self.host("plan-host")
+        same_context = again.context("build", "alpha")
+        self.assertEqual(same_context, context)
+        self.assertEqual(review(again, same_context), reviewed)
+
+        self.receipt(again, operation, {"outcome": "task_created", "agent_task_id": "fixture-task"})
+        self.status(again, operation, "fixture-task", "completed", "passed")
+        # Review passes through the same ordered IPC stream after both replays.
+        replayed = review(again, same_context)
+        self.assertEqual(path.read_bytes(), committed)
+        self.assertEqual(replayed, reviewed)
+
+        self.status(again, operation, "fixture-task", "completed", "failed")
+        self.assertEqual(again.until("operation_error")["reason"], "handoff_receipt_mismatch")
+        self.status(again, operation, "another-task", "completed", "passed")
+        self.assertEqual(again.until("operation_error")["reason"], "handoff_task_mismatch")
+        self.assertEqual(path.read_bytes(), committed)
+        self.assertEqual(self.retire(again, same_context, plan_id, reviewed[1]), "plan_retired")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_restart_recovers_goal_after_terminal_ledger_commit_and_goal_write_failure(self):
+        host, context, proposal, plan_id = self.prepare()
+        self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
+        self.assertEqual(self.approve(host, context, proposal), "handoff_sent")
+        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        self.receipt(host, operation, {"outcome": "task_created", "agent_task_id": "fixture-task"})
+        self.wait_op(operation, "running")
+        goals = self.profile / "goals.json"
+
+        def handoff_goal():
+            return next(goal for goal in json.loads(goals.read_text())["goals"]
+                        if goal["task_id"] == operation)
+
+        self.assertEqual(handoff_goal()["status"], "active")
+        fault = self.profile / "goals.next"
+        fault.mkdir()
+        self.status(host, operation, "fixture-task", "completed", "passed")
+        completed = self.wait_op(operation, "succeeded")
+        self.assertTrue(completed["op"]["receipt"]["verified"])
+        # The subsequent review crosses the same stream after the goal write attempt.
+        self.assertEqual(self.view(host, context, plan_id)["fix"]["state"], "completed")
+        self.assertEqual(handoff_goal()["status"], "active")
+        ledger = (self.profile / "operations.json").read_bytes()
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.stop()
+        fault.rmdir()
+        self.start()
+        again = self.host("plan-host")
+        same_context = again.context("build", "alpha")
+        self.assertEqual(self.view(again, same_context, plan_id)["fix"]["state"], "completed")
+        # Startup restores the watched result without another executor report.
+        self.assertEqual(handoff_goal()["status"], "fulfilled")
+        self.assertEqual(handoff_goal()["outcome"]["status"], "succeeded")
+        self.assertEqual(handoff_goal()["outcome"]["revision"], completed["binding"]["reports"])
+        self.assertEqual((self.profile / "operations.json").read_bytes(), ledger)
+        self.assertEqual(len(self.requests()), 1)
 
 
 if __name__ == "__main__":

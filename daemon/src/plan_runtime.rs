@@ -4,9 +4,9 @@
 use crate::operation_log::{Binding, Log};
 use companion_protocol::{
     strict_json, ContextRef, PlanCatalogEntry, PlanNodeCounts, PlanNodeView, PlanOperationProof,
-    PlanReceiptView,
+    PlanReceiptView, MAX_HANDOFF_GOAL,
 };
-use jagent::planning::TaskPlan;
+use jagent::planning::{AgentRole, TaskPlan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +19,7 @@ const MAX_PLAN_BYTES: usize = 16 * 1024;
 const MAX_PLANS: usize = 16;
 const MAX_NODES: usize = 32;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_PENDING_BYTES: u64 = 4096;
 
 #[derive(Clone, Debug)]
 pub struct Selection {
@@ -64,6 +65,18 @@ struct Book {
     retirements: BTreeMap<String, Retirement>,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingHandoff {
+    plan_id: String,
+    node_id: String,
+    operation_id: String,
+    context: ContextRef,
+    args_digest: String,
+    before_book_sha256: String,
+    after_book_sha256: String,
+}
+
 pub struct Store {
     path: PathBuf,
     book: Option<Book>,
@@ -91,6 +104,28 @@ fn same_project(a: &ContextRef, b: &ContextRef) -> bool {
 }
 fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id && a.pane_id == b.pane_id && a.project_id == b.project_id
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = path.with_extension("next");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&temp)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("plan temporary file is not regular"));
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(temp, path)?;
+    File::open(path.parent().expect("profile directory"))?.sync_all()
 }
 
 /// Bind every proof page to the exact read-only snapshot, including unresolved
@@ -200,6 +235,10 @@ impl Store {
     /// Upgrade existing node bindings before ordinary history may retire them.
     /// Missing or mismatched owner records remain unknown and grant no proof.
     pub fn retain_existing_operations(&mut self, log: &mut Log) -> Result<(), &'static str> {
+        if let Err(error) = self.recover_pending_handoff(log) {
+            self.book = None;
+            return Err(error);
+        }
         self.complete_retirements(log)?;
         let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
         for saved in book.plans.values() {
@@ -216,37 +255,160 @@ impl Store {
         Ok(())
     }
 
-    fn persist(&mut self, mut next: Book) -> Result<(), &'static str> {
+    fn encode_book(mut next: Book) -> Result<(Book, Vec<u8>), &'static str> {
         next.schema =
             if next.schema == 3 || next.plans.values().any(|saved| saved.control.is_some()) {
                 3
             } else {
                 2
             };
-        let result = (|| -> std::io::Result<()> {
-            let bytes = serde_json::to_vec(&next).map_err(std::io::Error::other)?;
-            if bytes.len() as u64 > MAX_FILE_BYTES {
-                return Err(std::io::Error::other("plan_store_full"));
-            }
-            let temp = self.path.with_extension("next");
-            let mut file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            fs::rename(temp, &self.path)?;
-            File::open(self.path.parent().expect("profile directory"))?.sync_all()
-        })();
-        if result.is_err() {
+        let bytes = serde_json::to_vec(&next).map_err(|_| "plan_store_unavailable")?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err("plan_store_full");
+        }
+        Ok((next, bytes))
+    }
+
+    fn persist(&mut self, next: Book) -> Result<(), &'static str> {
+        let (next, bytes) = Self::encode_book(next)?;
+        self.persist_encoded(next, &bytes)
+    }
+
+    fn persist_encoded(&mut self, next: Book, bytes: &[u8]) -> Result<(), &'static str> {
+        if write_atomic(&self.path, bytes).is_err() {
             self.book = None;
             return Err("plan_store_unavailable");
         }
         self.book = Some(next);
         Ok(())
+    }
+
+    fn pending_path(&self) -> PathBuf {
+        self.path.with_file_name("plans-handoff.json")
+    }
+
+    fn persist_pending_handoff(&mut self, pending: &PendingHandoff) -> Result<(), &'static str> {
+        let path = self.pending_path();
+        let bytes = serde_json::to_vec(pending).map_err(|_| "plan_store_unavailable")?;
+        if bytes.len() as u64 > MAX_PENDING_BYTES {
+            return Err("plan_store_full");
+        }
+        if !matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            || write_atomic(&path, &bytes).is_err()
+        {
+            self.book = None;
+            return Err("plan_store_unavailable");
+        }
+        Ok(())
+    }
+
+    fn clear_pending_handoff(&mut self) -> Result<(), &'static str> {
+        if fs::remove_file(self.pending_path())
+            .and_then(|_| File::open(self.path.parent().expect("profile directory"))?.sync_all())
+            .is_err()
+        {
+            self.book = None;
+            return Err("plan_store_unavailable");
+        }
+        Ok(())
+    }
+
+    fn book_with_binding(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        binding: NodeBinding,
+    ) -> Result<Book, &'static str> {
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        let saved = next.plans.get_mut(plan_id).ok_or("plan_not_found")?;
+        if saved.bindings.insert(node_id.into(), binding).is_some() {
+            return Err("plan_node_not_ready");
+        }
+        Ok(next)
+    }
+
+    fn recover_pending_handoff(&mut self, log: &mut Log) -> Result<(), &'static str> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.pending_path())
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("plan_store_unavailable"),
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return Err("plan_store_unavailable");
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_PENDING_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "plan_store_unavailable")?;
+        let mismatch = "plan_handoff_recovery_mismatch";
+        if bytes.len() as u64 > MAX_PENDING_BYTES || strict_json::parse(&bytes).is_err() {
+            return Err(mismatch);
+        }
+        let pending: PendingHandoff = serde_json::from_slice(&bytes).map_err(|_| mismatch)?;
+        let hex = |s: &str| s.len() == 64 && s.bytes().all(|byte| byte.is_ascii_hexdigit());
+        if !companion_protocol::valid_context(&pending.context)
+            || !companion_protocol::identifier(&pending.operation_id)
+            || !pending.args_digest.strip_prefix("sha256:").is_some_and(hex)
+            || !hex(&pending.before_book_sha256)
+            || !hex(&pending.after_book_sha256)
+        {
+            return Err(mismatch);
+        }
+        if log.failed() {
+            return Err("operation_log_unavailable");
+        }
+        let saved = self.saved(&pending.plan_id, &pending.context)?;
+        if !graph(&saved.plan_json)?
+            .tasks()
+            .iter()
+            .any(|task| task.id().as_str() == pending.node_id)
+        {
+            return Err(mismatch);
+        }
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        let current = sha256(&serde_json::to_vec(book).map_err(|_| "plan_store_unavailable")?);
+        let binding = NodeBinding {
+            operation_id: pending.operation_id.clone(),
+            context: pending.context.clone(),
+        };
+        let update = if current == pending.before_book_sha256 {
+            let next = self.book_with_binding(&pending.plan_id, &pending.node_id, binding)?;
+            let (next, bytes) = Self::encode_book(next)?;
+            if sha256(&bytes) != pending.after_book_sha256 {
+                return Err(mismatch);
+            }
+            Some((next, bytes))
+        } else if current == pending.after_book_sha256
+            && saved.bindings.get(&pending.node_id).is_some_and(|node| {
+                node.operation_id == binding.operation_id && node.context == binding.context
+            })
+        {
+            None
+        } else {
+            return Err(mismatch);
+        };
+
+        if log.get(&pending.operation_id).is_none() {
+            if update.is_none() {
+                return Err(mismatch);
+            }
+            return self.clear_pending_handoff();
+        }
+        // A durable marker can only exist before the handoff leaves the daemon.
+        // Recovery records cancellation, then restores the original node binding.
+        log.cancel_undelivered_plan_handoff(
+            &pending.operation_id,
+            &pending.context,
+            &pending.args_digest,
+        )?;
+        if let Some((next, bytes)) = update {
+            self.persist_encoded(next, &bytes)?;
+        }
+        self.clear_pending_handoff()
     }
 
     pub fn create(&mut self, context: &ContextRef, json: &str) -> Result<String, &'static str> {
@@ -618,8 +780,8 @@ impl Store {
     }
 
     /// Called only after the ordinary proposal identity/digest approval checks.
-    /// Persistence precedes delivery. Failure leaves an undelivered operation
-    /// for inspection; reopening never dispatches it or rebinds the node.
+    /// Complete both durable records and remove the recovery marker before
+    /// delivery. Recovery never sends a handoff.
     pub fn dispatch_handoff(
         &mut self,
         selection: Option<Selection>,
@@ -628,9 +790,10 @@ impl Store {
         goal: &str,
         binding: Binding,
         log: &mut Log,
-    ) -> Result<String, &'static str> {
+    ) -> Result<(String, String), &'static str> {
         let Some(selection) = selection else {
-            return log.dispatch_bound("agent.handoff", goal, binding);
+            let operation = log.dispatch_bound("agent.handoff", goal, binding)?;
+            return Ok((operation, goal.to_owned()));
         };
         if selection.context != *context {
             return Err("plan_selection_stale");
@@ -645,22 +808,72 @@ impl Store {
         {
             return Err("plan_binding_context_mismatch");
         }
-        let op = log.dispatch_bound("agent.handoff", goal, binding)?;
-        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
-        next.plans
-            .get_mut(&selection.plan_id)
-            .ok_or("plan_not_found")?
-            .bindings
-            .insert(
-                selection.node_id,
-                NodeBinding {
-                    operation_id: op.clone(),
-                    context: context.clone(),
-                },
-            );
-        self.persist(next)?;
-        log.retain_for_plan(&op)?;
-        Ok(op)
+        let saved = self.saved(&selection.plan_id, context)?;
+        let plan = graph(&saved.plan_json)?;
+        let task = plan
+            .tasks()
+            .iter()
+            .find(|task| task.id().as_str() == selection.node_id)
+            .ok_or("plan_node_not_ready")?;
+        let role = match task.role() {
+            AgentRole::Architect => "architect",
+            AgentRole::Research => "research",
+            AgentRole::Coding => "coding",
+            AgentRole::Testing => "testing",
+            AgentRole::Review => "review",
+            AgentRole::Optimization => "optimization",
+        };
+        let description = task.description();
+        let goal =
+            format!("Plan role: {role}\nPlan task: {description}\n\nReviewed proposal:\n{goal}");
+        if goal.len() > MAX_HANDOFF_GOAL
+            || goal
+                .chars()
+                .any(|character| character.is_control() && character != '\n')
+        {
+            return Err("plan_handoff_goal_invalid");
+        }
+
+        let op = Log::allocate_operation_id()?;
+        if log.get(&op).is_some() {
+            return Err("operation_id_unavailable");
+        }
+        let next = self.book_with_binding(
+            &selection.plan_id,
+            &selection.node_id,
+            NodeBinding {
+                operation_id: op.clone(),
+                context: context.clone(),
+            },
+        )?;
+        let (next, bytes) = Self::encode_book(next)?;
+        let before = serde_json::to_vec(self.book.as_ref().ok_or("plan_store_unavailable")?)
+            .map_err(|_| "plan_store_unavailable")?;
+        self.persist_pending_handoff(&PendingHandoff {
+            plan_id: selection.plan_id,
+            node_id: selection.node_id,
+            operation_id: op.clone(),
+            context: context.clone(),
+            args_digest: format!("sha256:{}", sha256(goal.as_bytes())),
+            before_book_sha256: sha256(&before),
+            after_book_sha256: sha256(&bytes),
+        })?;
+        if let Err(error) = log.prepare_plan_handoff(op.clone(), &goal, binding) {
+            if log.failed() {
+                self.book = None;
+            } else {
+                self.clear_pending_handoff()?;
+            }
+            return Err(error);
+        }
+        self.persist_encoded(next, &bytes)?;
+        if let Err(error) = log.retain_for_plan(&op) {
+            self.book = None;
+            return Err(error);
+        }
+        self.clear_pending_handoff()?;
+        log.dispatch_prepared_plan_handoff(&op)?;
+        Ok((op, goal))
     }
 }
 
@@ -719,14 +932,117 @@ mod tests {
     }
 
     #[test]
-    fn only_exact_verified_bound_receipt_unlocks_dependency() {
+    fn failed_binding_write_recovers_original_undelivered_operation() {
         let path = directory();
+        let id;
+        let operation_id;
+        let pending;
+        {
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            id = store.create(&context(), plan()).unwrap();
+            fs::create_dir(path.join("plans.next")).unwrap();
+            assert_eq!(
+                store.dispatch_handoff(
+                    Some(selection(&id, "build")),
+                    &context(),
+                    ("proposal-a", "digest-a"),
+                    "Build",
+                    binding(),
+                    &mut log,
+                ),
+                Err("plan_store_unavailable")
+            );
+            let ledger = fs::read_to_string(path.join("operations.json")).unwrap();
+            let ledger: serde_json::Value = serde_json::from_str(&ledger).unwrap();
+            let records = ledger["records"].as_array().unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["op"]["state"], "authorized");
+            operation_id = records[0]["op"]["operation_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(log.host_disconnected(&context().host_id).is_empty());
+            assert_eq!(log.binding(&operation_id).unwrap().reports, 0);
+            pending = fs::read(store.pending_path()).unwrap();
+        }
+        fs::remove_dir(path.join("plans.next")).unwrap();
+        {
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            let mut wrong: PendingHandoff = serde_json::from_slice(&pending).unwrap();
+            wrong.args_digest = format!("sha256:{}", "f".repeat(64));
+            let wrong = serde_json::to_vec(&wrong).unwrap();
+            fs::write(store.pending_path(), &wrong).unwrap();
+            let ledger = fs::read(path.join("operations.json")).unwrap();
+            assert_eq!(
+                store.retain_existing_operations(&mut log),
+                Err("plan_handoff_recovery_mismatch")
+            );
+            assert!(store.book.is_none());
+            assert_eq!(log.get(&operation_id).unwrap().state, State::Cancelled);
+            assert_eq!(fs::read(path.join("operations.json")).unwrap(), ledger);
+            assert_eq!(fs::read(store.pending_path()).unwrap(), wrong);
+            fs::write(store.pending_path(), &pending).unwrap();
+        }
         let mut store = Store::open(&path);
-        let mut log = Log::memory();
-        let id = store.create(&context(), plan()).unwrap();
+        let mut log = Log::open(&path);
+        store.retain_existing_operations(&mut log).unwrap();
+        let (_, nodes) = store.view(&id, &context(), &log).unwrap();
+        let build = nodes.iter().find(|node| node.node_id == "build").unwrap();
+        assert_eq!(build.operation_id.as_deref(), Some(operation_id.as_str()));
+        assert_eq!(build.state, "cancelled");
+        assert_eq!(state(&store, &id, "test", &log), "blocked");
+        assert_eq!(log.get(&operation_id).unwrap().state, State::Cancelled);
+        assert_eq!(log.binding(&operation_id).unwrap().created, None);
+        assert!(store.select(&selection(&id, "build"), &log).is_err());
+        // A second recovery after the plan write is idempotent, including the
+        // ledger bytes from the already cancelled and pinned operation.
+        let ledger = fs::read(path.join("operations.json")).unwrap();
+        fs::write(store.pending_path(), pending).unwrap();
+        drop(store);
+        drop(log);
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        store.retain_existing_operations(&mut log).unwrap();
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), ledger);
+        assert!(!store.pending_path().exists());
+        let digest = store.retirement_digest(&id, &context(), &log).unwrap();
+        store.retire(&id, &context(), &digest, &mut log).unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn failed_operation_write_releases_unrecorded_intent_after_reopen() {
+        let path = directory();
+        let id;
+        {
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            id = store.create(&context(), plan()).unwrap();
+            fs::create_dir(path.join("operations.next")).unwrap();
+            assert_eq!(
+                store.dispatch_handoff(
+                    Some(selection(&id, "build")),
+                    &context(),
+                    ("proposal-a", "digest-a"),
+                    "Build",
+                    binding(),
+                    &mut log,
+                ),
+                Err("operation_log_unavailable")
+            );
+            assert!(store.pending_path().is_file());
+            assert!(!path.join("operations.json").exists());
+        }
+        fs::remove_dir(path.join("operations.next")).unwrap();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        store.retain_existing_operations(&mut log).unwrap();
+        assert!(!store.pending_path().exists());
         assert_eq!(state(&store, &id, "build", &log), "ready");
-        assert!(store.select(&selection(&id, "test"), &log).is_err());
-        let operation = store
+        assert!(!path.join("operations.json").exists());
+        store
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),
@@ -736,6 +1052,124 @@ mod tests {
                 &mut log,
             )
             .unwrap();
+        assert!(!store.pending_path().exists());
+        assert_eq!(state(&store, &id, "build", &log), "in_flight");
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn pending_handoff_fifo_refuses_recovery_without_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = directory();
+        let mut store = Store::open(&path);
+        let pending_path = store.pending_path();
+        let fifo = std::ffi::CString::new(pending_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut log = Log::open(&path);
+        assert_eq!(
+            store.retain_existing_operations(&mut log),
+            Err("plan_store_unavailable")
+        );
+        assert!(store.book.is_none());
+        assert!(!path.join("operations.json").exists());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn full_plan_book_leaves_approved_node_and_ledger_unchanged() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let context = ContextRef {
+            host_id: "h".repeat(120),
+            pane_id: "p".repeat(120),
+            task_id: Some("t".repeat(120)),
+            project_id: Some("j".repeat(120)),
+            revision: 7,
+        };
+        let binding = Binding {
+            host_id: context.host_id.clone(),
+            project_id: context.project_id.clone(),
+            origin_revision: Some(context.revision),
+            ..Default::default()
+        };
+        let tasks: Vec<_> = (0..MAX_NODES)
+            .map(|index| {
+                serde_json::json!({"id": format!("n{index}"), "role": "testing",
+                    "description": "\"".repeat(220), "dependencies": []})
+            })
+            .collect();
+        // Every graph fits the wire limit. Its quotes are escaped again when
+        // stored in the book, leaving little space for owner bindings.
+        let graph = serde_json::json!({"schema_version": 1, "tasks": tasks}).to_string();
+        let plans: Vec<_> = (0..MAX_PLANS)
+            .map(|_| store.create(&context, &graph).unwrap())
+            .collect();
+        let file = path.join("plans.json");
+        let ledger = path.join("operations.json");
+        for index in 0..crate::operation_log::MAX_OPERATIONS {
+            let mut approved = selection(
+                &plans[index / MAX_NODES],
+                &format!("n{}", index % MAX_NODES),
+            );
+            approved.context = context.clone();
+            let before = fs::read(&file).unwrap();
+            let operations = fs::read(&ledger).ok();
+            if let Err(error) = store.dispatch_handoff(
+                Some(approved.clone()),
+                &context,
+                ("proposal-a", "digest-a"),
+                "Run the test",
+                binding.clone(),
+                &mut log,
+            ) {
+                assert_eq!(error, "plan_store_full");
+                assert_eq!(fs::read(&file).unwrap(), before);
+                assert_eq!(fs::read(&ledger).ok(), operations);
+                store.select(&approved, &log).unwrap();
+                let retire = plans.last().unwrap();
+                let digest = store.retirement_digest(retire, &context, &log).unwrap();
+                store.retire(retire, &context, &digest, &mut log).unwrap();
+                store
+                    .dispatch_handoff(
+                        Some(approved),
+                        &context,
+                        ("proposal-a", "digest-a"),
+                        "Run the test",
+                        binding,
+                        &mut log,
+                    )
+                    .unwrap();
+                fs::remove_dir_all(path).unwrap();
+                return;
+            }
+        }
+        panic!("the fixture never reached the plan book's byte limit");
+    }
+
+    #[test]
+    fn only_exact_verified_bound_receipt_unlocks_dependency() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::memory();
+        let id = store.create(&context(), plan()).unwrap();
+        assert_eq!(state(&store, &id, "build", &log), "ready");
+        assert!(store.select(&selection(&id, "test"), &log).is_err());
+        let (operation, goal) = store
+            .dispatch_handoff(
+                Some(selection(&id, "build")),
+                &context(),
+                ("proposal-a", "digest-a"),
+                "Build",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        assert_eq!(
+            log.get(&operation).unwrap().args_digest,
+            format!("sha256:{:x}", Sha256::digest(goal.as_bytes()))
+        );
         assert_eq!(state(&store, &id, "build", &log), "in_flight");
         assert!(log
             .report(&operation, "other-host", State::Succeeded, None, None, None)
@@ -786,7 +1220,7 @@ mod tests {
         let mut store = Store::open(&path);
         let mut log = Log::open(&path);
         let id = store.create(&context(), plan()).unwrap();
-        let operation = store
+        let (operation, _) = store
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),
@@ -875,7 +1309,7 @@ mod tests {
         let mut store = Store::open(&path);
         let mut log = Log::open(&path);
         let id = store.create(&context(), plan()).unwrap();
-        let operation = store
+        let (operation, _) = store
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),
@@ -915,6 +1349,10 @@ mod tests {
         legacy["schema"] = serde_json::json!(2);
         legacy.as_object_mut().unwrap().remove("retained");
         legacy.as_object_mut().unwrap().remove("plan_pins");
+        legacy["records"][0]["binding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("terminal_detail");
         fs::write(
             path.join("operations.json"),
             serde_json::to_vec(&legacy).unwrap(),
@@ -1015,7 +1453,7 @@ mod tests {
         let mut log = Log::open(&path);
         let id = store.create(&context(), plan()).unwrap();
         let unstarted_digest = store.retirement_digest(&id, &context(), &log).unwrap();
-        let op = store
+        let (op, _) = store
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),
@@ -1057,7 +1495,7 @@ mod tests {
             let mut store = Store::open(&path);
             let mut log = Log::open(&path);
             let id = store.create(&context(), plan()).unwrap();
-            let op = store
+            let (op, _) = store
                 .dispatch_handoff(
                     Some(selection(&id, "build")),
                     &context(),
@@ -1109,7 +1547,7 @@ mod tests {
         let mut store = Store::open(&path);
         let mut log = Log::open(&path);
         let id = store.create(&context(), plan()).unwrap();
-        let op = store
+        let (op, _) = store
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),

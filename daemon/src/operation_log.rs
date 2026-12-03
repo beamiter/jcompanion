@@ -30,6 +30,10 @@ pub struct Binding {
     pub created: Option<String>,
     /// Monotonic counter of reported states, used as the world-fact revision.
     pub reports: u64,
+    /// Exact terminal owner evidence. A receipt only carries a verification
+    /// bit; distinct validation states can share that same receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_detail: Option<(AgentTaskState, AgentValidation)>,
 }
 
 #[derive(Clone, Debug)]
@@ -61,7 +65,7 @@ struct File2 {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct File3 {
+struct LedgerFile {
     schema: u32,
     records: VecDeque<Record>,
     retained: BTreeMap<String, Record>,
@@ -106,7 +110,7 @@ impl Log {
 
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("operations.json");
-        let loaded = (|| -> Result<File3, ()> {
+        let loaded = (|| -> Result<LedgerFile, ()> {
             match OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW)
@@ -122,7 +126,7 @@ impl Log {
                     let file = match v["schema"].as_u64() {
                         Some(1) => {
                             let file: File1 = serde_json::from_slice(&b).map_err(|_| ())?;
-                            File3 {
+                            LedgerFile {
                                 schema: 3,
                                 records: file
                                     .operations
@@ -134,13 +138,13 @@ impl Log {
                         }
                         Some(2) => {
                             let file: File2 = serde_json::from_slice(&b).map_err(|_| ())?;
-                            File3 {
+                            LedgerFile {
                                 schema: 3,
                                 records: file.records,
                                 ..Default::default()
                             }
                         }
-                        Some(3) => serde_json::from_slice::<File3>(&b).map_err(|_| ())?,
+                        Some(3 | 4) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
                     if file.records.len() > MAX_OPERATIONS
@@ -148,6 +152,29 @@ impl Log {
                         || file.plan_pins.len() > MAX_PLAN_PROOFS
                     {
                         return Err(());
+                    }
+                    for record in file.records.iter().chain(file.retained.values()) {
+                        if record.binding.as_ref().is_some_and(|binding| {
+                            binding
+                                .terminal_detail
+                                .is_some_and(|(task_state, validation)| {
+                                    file.schema < 4
+                                        || record.op.tool != "agent.handoff"
+                                        || binding.created.is_none()
+                                        || !matches!(
+                                            (record.op.state, task_state),
+                                            (State::Succeeded, AgentTaskState::Completed)
+                                                | (State::Failed, AgentTaskState::Failed)
+                                                | (State::Cancelled, AgentTaskState::Cancelled)
+                                        )
+                                        || record.op.receipt.as_ref().is_some_and(|receipt| {
+                                            receipt.verified
+                                                != (validation == AgentValidation::Passed)
+                                        })
+                                })
+                        }) {
+                            return Err(());
+                        }
                     }
                     let mut identities = BTreeSet::new();
                     for record in &file.records {
@@ -182,7 +209,7 @@ impl Log {
                     }
                     Ok(file)
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(File3 {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LedgerFile {
                     schema: 3,
                     ..Default::default()
                 }),
@@ -252,8 +279,17 @@ impl Log {
         }
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
-            let bytes = serde_json::to_vec(&File3 {
-                schema: 3,
+            let schema = if self
+                .bindings
+                .values()
+                .any(|binding| binding.terminal_detail.is_some())
+            {
+                4
+            } else {
+                3
+            };
+            let bytes = serde_json::to_vec(&LedgerFile {
+                schema,
                 retained: self.retained.clone(),
                 plan_pins: self.plan_pins.clone(),
                 records: self
@@ -290,7 +326,13 @@ impl Log {
     /// Record proposed → authorized → dispatched and persist it before the
     /// executor runs. Refuses when the ledger cannot be written.
     pub fn dispatch(&mut self, tool: &str, arguments: &str) -> Result<String, &'static str> {
-        self.dispatch_record(tool, arguments, None)
+        self.dispatch_record(tool, arguments, None, None)
+    }
+
+    pub(crate) fn allocate_operation_id() -> Result<String, &'static str> {
+        crate::storage::random_id()
+            .map(|id| format!("op-{id}"))
+            .map_err(|_| "operation_id_unavailable")
     }
 
     fn dispatch_record(
@@ -298,19 +340,24 @@ impl Log {
         tool: &str,
         arguments: &str,
         binding: Option<Binding>,
+        prepared_plan_id: Option<String>,
     ) -> Result<String, &'static str> {
         if self.failed {
             return Err("operation_log_unavailable");
         }
-        let id = format!(
-            "op-{}",
-            crate::storage::random_id().map_err(|_| "operation_id_unavailable")?
-        );
+        let prepare_only = prepared_plan_id.is_some();
+        let id = prepared_plan_id.map_or_else(Self::allocate_operation_id, Ok)?;
+        if self.get(&id).is_some() {
+            return Err("operation_id_unavailable");
+        }
         let digest = format!("sha256:{:x}", Sha256::digest(arguments.as_bytes()));
         let mut op = Operation::propose(&id, tool, &digest);
         op.advance(State::Authorized, None)
-            .and_then(|_| op.advance(State::Dispatched, None))
             .map_err(|_| "operation_state")?;
+        if !prepare_only {
+            op.advance(State::Dispatched, None)
+                .map_err(|_| "operation_state")?;
+        }
         if self.ops.len() >= MAX_OPERATIONS {
             // Drop the oldest settled record; never an unsettled one.
             match self.ops.iter().position(|o| o.state.terminal()) {
@@ -522,7 +569,94 @@ impl Log {
         binding: Binding,
     ) -> Result<String, &'static str> {
         // Persist dispatch and its recovery authority in the same atomic record.
-        self.dispatch_record(tool, arguments, Some(binding))
+        self.dispatch_record(tool, arguments, Some(binding), None)
+    }
+
+    /// Reserve the operation whose exact identity was used to size the plan
+    /// update. A partial plan transaction has no executor to report outcomes.
+    pub(crate) fn prepare_plan_handoff(
+        &mut self,
+        id: String,
+        arguments: &str,
+        binding: Binding,
+    ) -> Result<(), &'static str> {
+        self.dispatch_record("agent.handoff", arguments, Some(binding), Some(id))
+            .map(|_| ())
+    }
+
+    /// Called only after the plan binding, pin and marker removal are durable.
+    pub(crate) fn dispatch_prepared_plan_handoff(&mut self, id: &str) -> Result<(), &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        if !self.plan_pins.contains(id) {
+            return Err("plan_operation_unbound");
+        }
+        let op = self
+            .ops
+            .iter_mut()
+            .find(|op| {
+                op.operation_id == id && op.tool == "agent.handoff" && op.state == State::Authorized
+            })
+            .ok_or("plan_operation_unbound")?;
+        op.advance(State::Dispatched, None)
+            .map_err(|_| "operation_state")?;
+        self.persist();
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(())
+    }
+
+    /// Settle a handoff proven by the plan journal to predate delivery. Pin it
+    /// in the same write so history cannot drop it during a second recovery.
+    pub(crate) fn cancel_undelivered_plan_handoff(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        args_digest: &str,
+    ) -> Result<(), &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        let matches = self.bindings.get(id).is_some_and(|binding| {
+            binding.host_id == context.host_id
+                && binding.project_id == context.project_id
+                && binding.origin_revision == Some(context.revision)
+                && binding.created.is_none()
+                && binding.reports == 0
+        });
+        if !matches {
+            return Err("plan_handoff_recovery_mismatch");
+        }
+        if !self.plan_pins.contains(id) && self.plan_pins.len() >= MAX_PLAN_PROOFS {
+            return Err("plan_proof_limit");
+        }
+        let op = self
+            .ops
+            .iter_mut()
+            .find(|op| op.operation_id == id)
+            .ok_or("plan_handoff_recovery_mismatch")?;
+        if op.tool != "agent.handoff"
+            || op.idempotency_key != id
+            || op.args_digest != args_digest
+            || op.receipt.is_some()
+            || !matches!(op.state, State::Authorized | State::Cancelled)
+        {
+            return Err("plan_handoff_recovery_mismatch");
+        }
+        let changed = op.state != State::Cancelled;
+        if changed {
+            op.advance(State::Cancelled, None)
+                .map_err(|_| "plan_handoff_recovery_mismatch")?;
+        }
+        if self.plan_pins.insert(id.into()) || changed {
+            self.persist();
+        }
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(())
     }
 
     /// Apply a report from the bound executor. Replayed receipts do not
@@ -557,7 +691,10 @@ impl Log {
             {
                 return Ok(None);
             }
-            if op.state == to && op.receipt == receipt {
+            if op.state == to
+                && op.receipt == receipt
+                && (binding.terminal_detail.is_none() || binding.terminal_detail == detail)
+            {
                 return Ok(None);
             }
             return Err("handoff_receipt_mismatch");
@@ -567,6 +704,9 @@ impl Log {
             .iter_mut()
             .find(|o| o.operation_id == id)
             .ok_or("handoff_unknown_operation")?;
+        if op.state == State::Authorized {
+            return Err("handoff_not_dispatched");
+        }
         // A reconnecting host always sends TaskCreated before the current
         // status. An identical settled association has already accepted it.
         if (op.state.terminal() || op.state == State::Running)
@@ -582,6 +722,15 @@ impl Log {
         }
         if detail.is_some() && binding.created.is_none() {
             return Err("handoff_task_not_created");
+        }
+        // The transient report cache is empty after restart. Compare durable
+        // detail as well as the receipt so genuine evidence changes still
+        // invalidate reviews, but an exact retransmission does not.
+        if op.state.terminal()
+            && op.state == to
+            && (detail.is_none() || binding.terminal_detail == detail)
+        {
+            return Ok(None);
         }
         let report = Report {
             state: to,
@@ -599,6 +748,9 @@ impl Log {
         let binding = self.bindings.get_mut(id).expect("checked");
         if binding.created.is_none() {
             binding.created = created.map(str::to_owned);
+        }
+        if to.terminal() && detail.is_some() {
+            binding.terminal_detail = detail;
         }
         binding.reports = binding.reports.saturating_add(1);
         let out = binding.clone();
@@ -693,7 +845,7 @@ mod tests {
             )
             .unwrap();
         log.retain_for_plan(&id).unwrap();
-        let mut file: File3 =
+        let mut file: LedgerFile =
             serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
         let record = file.records.pop_front().unwrap();
         file.retained.insert(id.clone(), record.clone());
@@ -715,6 +867,69 @@ mod tests {
     }
 
     /// A09: a crash after dispatch leaves an unknown operation, never a re-send.
+    #[test]
+    fn archived_terminal_detail_is_compared_without_changing_the_proof() {
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "fixture",
+                Binding {
+                    host_id: "owner".into(),
+                    origin_revision: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        log.report(&id, "owner", State::Running, None, Some("task"), None)
+            .unwrap();
+        let receipt = Receipt {
+            executor: "owner".into(),
+            reference: "task".into(),
+            verified: false,
+        };
+        let failed = Some((AgentTaskState::Failed, AgentValidation::Failed));
+        log.report(
+            &id,
+            "owner",
+            State::Failed,
+            Some(receipt.clone()),
+            Some("task"),
+            failed,
+        )
+        .unwrap();
+        for _ in 0..MAX_OPERATIONS {
+            let op = log.dispatch("fixture", "").unwrap();
+            log.settle(&op, true, "fixture");
+        }
+        assert!(log.retained.contains_key(&id));
+        let binding = log.binding(&id).unwrap().clone();
+        assert_eq!(
+            log.report(
+                &id,
+                "owner",
+                State::Failed,
+                Some(receipt.clone()),
+                Some("task"),
+                failed
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            log.report(
+                &id,
+                "owner",
+                State::Failed,
+                Some(receipt),
+                Some("task"),
+                Some((AgentTaskState::Failed, AgentValidation::Inconclusive))
+            ),
+            Err("handoff_receipt_mismatch")
+        );
+        assert_eq!(log.binding(&id), Some(&binding));
+    }
+
     #[test]
     fn dispatched_before_running_and_unknown_after_a_crash() {
         let d = dir();
@@ -765,7 +980,7 @@ mod tests {
             .dispatch_bound("agent.handoff", "goal", binding.clone())
             .unwrap();
         assert_eq!(log.persistence_attempts, 1);
-        let file: File3 =
+        let file: LedgerFile =
             serde_json::from_slice(&fs::read(d.join("operations.json")).unwrap()).unwrap();
         assert_eq!(file.records[0].op.state, State::Dispatched);
         assert_eq!(file.records[0].binding.as_ref(), Some(&binding));
