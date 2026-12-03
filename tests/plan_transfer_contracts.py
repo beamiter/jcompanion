@@ -105,7 +105,17 @@ class TransferContracts(selection.SelectionContracts):
         chosen = self.bind(receiver, self.typed_request(destination, plan_id, receiver_proposal, review, node="verify"))
         self.assertEqual(chosen["status"], "plan_node_selected")
         self.assertEqual(self.approve_selection(receiver, destination, chosen["selection_id"])["status"], "handoff_sent")
-        new_operation = receiver.until("agent_handoff")["handoff"]["operation_id"]
+        handoff = receiver.until("agent_handoff")["handoff"]
+        new_operation = handoff["operation_id"]
+        heading, evidence, _ = handoff["goal"].split("\n", 2)
+        self.assertEqual(heading, "Verified plan prerequisites")
+        self.assertEqual(json.loads(evidence), [{
+            "node_id": "fix",
+            "operation_id": old_operation,
+            "task_id": "old-executor-task",
+            "executor": original["host_id"],
+            "report_revision": self.record(old_operation)["binding"]["reports"],
+        }])
         self.assertNotEqual(old_operation, new_operation)
         self.receipt(receiver, new_operation, dict(outcome="task_created", agent_task_id="new-executor-task"))
         self.status(receiver, new_operation, "new-executor-task", "completed", "passed")

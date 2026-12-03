@@ -77,6 +77,15 @@ struct PendingHandoff {
     after_book_sha256: String,
 }
 
+#[derive(Serialize)]
+struct VerifiedPrerequisite<'a> {
+    node_id: &'a str,
+    operation_id: &'a str,
+    task_id: &'a str,
+    executor: &'a str,
+    report_revision: u64,
+}
+
 pub struct Store {
     path: PathBuf,
     book: Option<Book>,
@@ -140,6 +149,73 @@ pub fn evidence_digest(
     let bytes = serde_json::to_vec(&(id, context, plan_json, nodes, control_revision))
         .expect("serializable plan evidence");
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn require_ready(nodes: &[PlanNodeView], node_id: &str) -> Result<(), &'static str> {
+    if nodes
+        .iter()
+        .any(|node| node.node_id == node_id && node.state == "ready")
+    {
+        Ok(())
+    } else {
+        Err("plan_node_not_ready")
+    }
+}
+
+fn with_prerequisites(
+    goal: String,
+    task: &jagent::planning::PlanTask,
+    nodes: &[PlanNodeView],
+) -> Result<String, &'static str> {
+    if task.dependencies().is_empty() {
+        return Ok(goal);
+    }
+    let mut prerequisites = Vec::with_capacity(task.dependencies().len());
+    for dependency in task.dependencies() {
+        let node = nodes
+            .iter()
+            .find(|node| node.node_id == dependency.as_str() && node.state == "completed")
+            .ok_or("plan_dependency_evidence_unavailable")?;
+        let operation_id = node
+            .operation_id
+            .as_deref()
+            .ok_or("plan_dependency_evidence_unavailable")?;
+        let proof = node
+            .proof
+            .as_ref()
+            .ok_or("plan_dependency_evidence_unavailable")?;
+        let receipt = proof
+            .receipt
+            .as_ref()
+            .filter(|receipt| {
+                receipt.verified && proof.task_id.as_deref() == Some(receipt.reference.as_str())
+            })
+            .ok_or("plan_dependency_evidence_unavailable")?;
+        prerequisites.push(VerifiedPrerequisite {
+            node_id: &node.node_id,
+            operation_id,
+            task_id: &receipt.reference,
+            executor: &receipt.executor,
+            report_revision: proof.report_revision,
+        });
+    }
+    // The same PlanNodeView fields are covered by the reviewed evidence
+    // digest. The separate shell receipt can change without that digest.
+    let evidence = serde_json::to_string(&prerequisites).expect("serializable prerequisites");
+    let context = format!("Verified plan prerequisites\n{evidence}\n\n");
+    if context.len() + goal.len() <= MAX_HANDOFF_GOAL {
+        return Ok(context + &goal);
+    }
+    let digest = sha256(evidence.as_bytes());
+    let context = format!(
+        "Verified plan prerequisites\n{{\"count\":{},\"sha256\":\"{digest}\"}}\n\n",
+        prerequisites.len()
+    );
+    if context.len() + goal.len() <= MAX_HANDOFF_GOAL {
+        return Ok(context + &goal);
+    }
+    // Tight legacy handoff goals can still use the full plan review for proof.
+    Ok(goal)
 }
 
 impl Store {
@@ -773,13 +849,7 @@ impl Store {
 
     pub fn select(&self, selection: &Selection, log: &Log) -> Result<(), &'static str> {
         let (_, nodes) = self.view(&selection.plan_id, &selection.context, log)?;
-        if !nodes
-            .iter()
-            .any(|node| node.node_id == selection.node_id && node.state == "ready")
-        {
-            return Err("plan_node_not_ready");
-        }
-        Ok(())
+        require_ready(&nodes, &selection.node_id)
     }
 
     /// Called only after the ordinary proposal identity/digest approval checks.
@@ -804,15 +874,15 @@ impl Store {
         if selection.proposal_id != approval.0 || selection.digest != approval.1 {
             return Err("plan_approval_mismatch");
         }
-        self.select(&selection, log)?;
+        let (plan_json, nodes) = self.view(&selection.plan_id, context, log)?;
+        require_ready(&nodes, &selection.node_id)?;
         if binding.host_id != context.host_id
             || binding.project_id != context.project_id
             || binding.origin_revision != Some(context.revision)
         {
             return Err("plan_binding_context_mismatch");
         }
-        let saved = self.saved(&selection.plan_id, context)?;
-        let plan = graph(&saved.plan_json)?;
+        let plan = graph(&plan_json)?;
         let task = plan
             .tasks()
             .iter()
@@ -836,6 +906,7 @@ impl Store {
         {
             return Err("plan_handoff_goal_invalid");
         }
+        let goal = with_prerequisites(goal, task, &nodes)?;
 
         let op = Log::allocate_operation_id()?;
         if log.get(&op).is_some() {
@@ -1155,7 +1226,7 @@ mod tests {
     fn only_exact_verified_bound_receipt_unlocks_dependency() {
         let path = directory();
         let mut store = Store::open(&path);
-        let mut log = Log::memory();
+        let mut log = Log::open(&path);
         let id = store.create(&context(), plan()).unwrap();
         assert_eq!(state(&store, &id, "build", &log), "ready");
         assert!(store.select(&selection(&id, "test"), &log).is_err());
@@ -1169,6 +1240,10 @@ mod tests {
                 &mut log,
             )
             .unwrap();
+        assert_eq!(
+            goal,
+            "Plan role: coding\nPlan task: Build\n\nReviewed proposal:\nBuild"
+        );
         assert_eq!(
             log.get(&operation).unwrap().args_digest,
             format!("sha256:{:x}", Sha256::digest(goal.as_bytes()))
@@ -1202,9 +1277,12 @@ mod tests {
         .unwrap();
         assert_eq!(state(&store, &id, "build", &log), "completed");
         assert_eq!(state(&store, &id, "test", &log), "ready");
-        let reopened = Store::open(&path);
+        drop(store);
+        drop(log);
+        let mut reopened = Store::open(&path);
+        let mut log = Log::open(&path);
         assert_eq!(state(&reopened, &id, "test", &log), "ready");
-        assert!(store
+        assert!(reopened
             .dispatch_handoff(
                 Some(selection(&id, "build")),
                 &context(),
@@ -1214,7 +1292,83 @@ mod tests {
                 &mut log
             )
             .is_err());
+        let (verification, goal) = reopened
+            .dispatch_handoff(
+                Some(selection(&id, "test")),
+                &context(),
+                ("proposal-a", "digest-a"),
+                "Verify the build",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        let (summary, authored) = goal
+            .strip_prefix("Verified plan prerequisites\n")
+            .unwrap()
+            .split_once("\n\n")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(summary).unwrap(),
+            serde_json::json!([{
+                "node_id": "build", "operation_id": operation, "task_id": "task-a",
+                "executor": "host-a", "report_revision": 2,
+            }])
+        );
+        assert_eq!(
+            authored,
+            "Plan role: testing\nPlan task: Test\n\nReviewed proposal:\nVerify the build"
+        );
+        assert_eq!(
+            log.get(&verification).unwrap().args_digest,
+            format!("sha256:{}", sha256(goal.as_bytes()))
+        );
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn prerequisite_context_respects_the_existing_goal_budget() {
+        let plan = graph(plan()).unwrap();
+        let dependent = &plan.tasks()[1];
+        let nodes = [PlanNodeView {
+            node_id: "build".into(),
+            operation_id: Some("op-a".repeat(20)),
+            state: "completed".into(),
+            proof: Some(PlanOperationProof {
+                origin: context(),
+                task_id: Some("task-a".into()),
+                owner_state: "succeeded".into(),
+                report_revision: 2,
+                receipt: Some(PlanReceiptView {
+                    executor: "host-a".into(),
+                    reference: "task-a".into(),
+                    verified: true,
+                }),
+            }),
+        }];
+        let authored = "a".repeat(MAX_HANDOFF_GOAL - 128);
+        let goal = with_prerequisites(authored.clone(), dependent, &nodes).unwrap();
+        let (summary, suffix) = goal
+            .strip_prefix("Verified plan prerequisites\n")
+            .unwrap()
+            .split_once("\n\n")
+            .unwrap();
+        let parsed = serde_json::from_str::<serde_json::Value>(summary).unwrap();
+        let full = with_prerequisites(String::new(), dependent, &nodes).unwrap();
+        let full_receipts = full
+            .strip_prefix("Verified plan prerequisites\n")
+            .unwrap()
+            .strip_suffix("\n\n")
+            .unwrap();
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["sha256"], sha256(full_receipts.as_bytes()));
+        assert_eq!(suffix, authored);
+        assert!(goal.len() <= MAX_HANDOFF_GOAL);
+
+        let at_limit = "a".repeat(MAX_HANDOFF_GOAL);
+        assert_eq!(
+            with_prerequisites(at_limit.clone(), dependent, &nodes),
+            Ok(at_limit)
+        );
     }
 
     #[test]

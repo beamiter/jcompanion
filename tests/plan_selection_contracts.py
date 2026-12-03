@@ -59,14 +59,21 @@ class SelectionContracts(runtime.PlanContracts):
         ]
         host, context, first, plan_id = self.prepare(responses=3, tasks=tasks)
 
-        def handoff(node, proposal):
+        def handoff(node, proposal, prerequisites=None):
             review = self.reviewed(host, context, plan_id)
             selected = self.bind(host, self.typed_request(context, plan_id, proposal, review, node=node["id"]))
             self.assertEqual(selected["status"], "plan_node_selected")
             approved = self.approve_selection(host, context, selected["selection_id"])
             self.assertEqual(approved["status"], "handoff_sent")
             task = host.until("agent_handoff")["handoff"]
-            self.assertEqual(task["goal"],
+            authored = task["goal"]
+            if prerequisites is not None:
+                heading, evidence, authored = authored.split("\n", 2)
+                self.assertEqual(heading, "Verified plan prerequisites")
+                self.assertEqual(json.loads(evidence), prerequisites)
+                self.assertTrue(authored.startswith("\n"))
+                authored = authored[1:]
+            self.assertEqual(authored,
                 f"Plan role: {node['role']}\nPlan task: {node['description']}\n\n"
                 f"Reviewed proposal:\n{proposal['change']['goal']}")
             record = self.wait_op(task["operation_id"], "dispatched")["op"]
@@ -94,7 +101,10 @@ class SelectionContracts(runtime.PlanContracts):
         self.assertTrue(self.wait_op(fix, "succeeded")["op"]["receipt"]["verified"])
         self.assertEqual(self.view(host, context, plan_id)["review"]["state"], "ready")
 
-        review, _ = handoff(tasks[2], self.another(host, context, "review-verified-branches"))
+        review, _ = handoff(tasks[2], self.another(host, context, "review-verified-branches"), [
+            dict(node_id="fix", operation_id=fix, task_id="branch-fix", executor="plan-host", report_revision=2),
+            dict(node_id="verify", operation_id=verify, task_id="branch-verify", executor="plan-host", report_revision=2),
+        ])
         self.assertEqual({row["op"]["operation_id"] for row in self.ops()}, {fix, verify, review})
         self.assertEqual(self.approve_selection(host, context, first_selection)["status"], "plan_selection_stale")
         self.receipt(host, review, {"outcome": "task_created", "agent_task_id": "branch-review"})
