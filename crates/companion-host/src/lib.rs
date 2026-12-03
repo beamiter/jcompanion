@@ -18,6 +18,7 @@ pub mod voice_text;
 #[cfg(target_os = "linux")]
 pub mod wayland_owner;
 pub mod work_card;
+pub mod workspace_review;
 pub use companion_core::geometry::{choose, Placement};
 pub use companion_protocol::*;
 pub use dialogue_save::DialogueSave;

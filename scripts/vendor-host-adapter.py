@@ -58,7 +58,7 @@ for package in packages:
  else:
   cargo+=''.join(git_dep(p) for p in ['companion-protocol','companion-client','companion-core','eva-character-atlas'])
   cargo+='serde = { version = "1", features = ["derive"] }\nserde_json = "1"\n'
-  cargo+='uuid = { version = "~1.26.0", features = ["v4"] }\nlibc = "0.2"\n'
+  cargo+='uuid = { version = "~1.26.0", features = ["v4"] }\nlibc = "0.2"\nsha2 = "0.10"\n'
   cargo+='\n[target.\'cfg(target_os = "linux")\'.dependencies]\nwayland-client = { version = "~0.31.15", features = ["system"] }\nwayland-scanner = "~0.31.11"\n'
  inputs[prefix+'Cargo.toml']=cargo.encode()
  inputs[prefix+'upstream-Cargo.toml']=(root/'crates'/package/'Cargo.toml').read_bytes()

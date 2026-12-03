@@ -14,6 +14,11 @@ The authority returns `WorkspaceContextProgress` with next index 0 and received 
 
 Send `WorkspaceContextReview` after the final acknowledged chunk. `WorkspaceContextReview` replies with the exact context, packet ID, source conversation, packet revision, digest, random review ID, material count and text-byte count. Compare every field with the locally previewed packet before making approval available. Beginning another upload replaces the previous upload and review. `WorkspaceContextCancel` with the original context and packet ID immediately discards a dismissed preview.
 
+Native adapters can use `companion_host::workspace_review::Review` to serialize,
+chunk and acknowledge the exact packet, then validate the coordinator's review
+and produce a single submit request. Each adapter still owns selection and
+source revalidation through its actual Workspace host before sending.
+
 The user submits through `DialogueStartWorkspace` with question text, exact context, packet ID, review ID and digest. This consumes the review once before the ordinary Provider admission and budget checks. A failed or unknown request requires a fresh review, after checking the existing turn outcome. There is no automatic Provider dispatch during upload or preview.
 
 Uploads expire after 60 seconds, and the coordinator tick discards their retained bytes even when the connected host remains idle. A changed context, desktop lock or observer loss, withdrawal, disconnect, invalid chunk or mismatched review invalidates pending access. A later unlocked observer cannot revive a previously reviewed packet. The packet's project must match the current nonempty project. The source conversation and packet revision must match the upload declaration.
