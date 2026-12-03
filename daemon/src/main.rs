@@ -19,6 +19,7 @@ mod proactivity_policy;
 mod provider_check;
 mod provider_controls;
 mod providers;
+mod shell_validation;
 mod storage;
 mod task_authority;
 mod task_facts;
@@ -4204,6 +4205,11 @@ fn run() -> io::Result<()> {
                     .any(|peer| peer.host.as_ref().is_some_and(|host| host.id == host_id))
             };
             if let Some((candidate, evidence)) = worker.poll() {
+                handoff_recovery::retain_shell_validation(
+                    &mut operations,
+                    &candidate,
+                    evidence.as_ref(),
+                );
                 if !active(&candidate.binding.host_id) {
                     let verification = evidence
                         .as_ref()
@@ -4252,7 +4258,7 @@ fn run() -> io::Result<()> {
                     }
                 }
             }
-            worker.refresh(|| operations.recovery_candidates(active));
+            worker.refresh(|| operations.inspection_candidates(active));
         }
         for (peer_id, notice_id) in proactive_revoked.drain(..) {
             if let Some(peer) = peers

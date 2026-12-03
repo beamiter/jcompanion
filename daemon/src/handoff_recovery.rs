@@ -30,6 +30,8 @@ pub struct Evidence {
     sequence: u64,
     pub status: Option<AgentTaskState>,
     pub validation: Option<AgentValidation>,
+    #[serde(default)]
+    shell_validation: Option<crate::shell_validation::Receipt>,
 }
 
 #[derive(Deserialize)]
@@ -195,11 +197,26 @@ pub fn apply(
     Some((binding, fact?, state))
 }
 
+/// Retain provenance independently of the lifecycle owned by the reporting
+/// host. A shell exit alone cannot complete a task or unblock a plan node.
+pub fn retain_shell_validation(
+    operations: &mut crate::operation_log::Log,
+    candidate: &RecoveryCandidate,
+    evidence: Option<&Evidence>,
+) {
+    let Some(receipt) = evidence.and_then(|proof| proof.shell_validation.as_ref()) else {
+        return;
+    };
+    let _ = operations.record_shell_validation(candidate, receipt.clone());
+}
+
 pub struct Worker {
     requests: SyncSender<RecoveryCandidate>,
     results: Receiver<ProbeResult>,
     next_probe: Instant,
     cursor: usize,
+    cold_cursor: usize,
+    polls: u8,
     pending: bool,
 }
 
@@ -224,6 +241,8 @@ impl Worker {
             results,
             next_probe: Instant::now(),
             cursor: 0,
+            cold_cursor: 0,
+            polls: 0,
             pending: false,
         })
     }
@@ -234,20 +253,32 @@ impl Worker {
         Some(result)
     }
 
-    pub fn refresh(&mut self, candidates: impl FnOnce() -> Vec<RecoveryCandidate>) {
+    pub fn refresh(
+        &mut self,
+        candidates: impl FnOnce() -> (Vec<RecoveryCandidate>, Vec<RecoveryCandidate>),
+    ) {
         let now = Instant::now();
         if self.pending || self.next_probe > now {
             return;
         }
         self.next_probe = now + PROBE_INTERVAL;
-        let entries = candidates();
+        let (recent, retained) = candidates();
+        self.polls = self.polls.wrapping_add(1);
+        // Keep current task/recovery polling responsive when hundreds of old
+        // plan proofs remain pinned, while still revisiting retained bindings.
+        let (entries, cursor) =
+            if recent.is_empty() || (!retained.is_empty() && self.polls.is_multiple_of(8)) {
+                (retained, &mut self.cold_cursor)
+            } else {
+                (recent, &mut self.cursor)
+            };
         if entries.is_empty() {
             return;
         }
-        let index = self.cursor % entries.len();
+        let index = *cursor % entries.len();
         if let Some(candidate) = entries.into_iter().nth(index) {
             self.pending = self.requests.try_send(candidate).is_ok();
-            self.cursor = self.cursor.wrapping_add(1);
+            *cursor = cursor.wrapping_add(1);
         }
     }
 }
@@ -356,17 +387,70 @@ fn connect(socket: &std::path::Path) -> Option<UnixStream> {
 }
 
 fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Evidence> {
-    let mut stream = connect(socket)?;
     let binding = json!({
         "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
         "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
     });
-    let command = match candidate.binding.created.as_ref() {
-        Some(task_id) => {
-            json!({"InspectEvaHandoff": {"id": null, "task_id": task_id, "binding": binding}})
+    let result = query(
+        socket,
+        json!({"InspectEvaHandoffWithShellValidation": {"binding": binding}}),
+    );
+    let (reply, shell_supported) = match result {
+        Some(Ok(reply)) => (reply, true),
+        // Older hosts close the socket when they cannot decode a new command.
+        // A fresh legacy query can still prove only the original task status.
+        Some(Err(_)) | None => {
+            let command = match candidate.binding.created.as_ref() {
+                Some(task_id) => {
+                    json!({"InspectEvaHandoff": {"id": null, "task_id": task_id, "binding": binding}})
+                }
+                None => json!({"InspectEvaHandoffByOperation": {"binding": binding}}),
+            };
+            (query(socket, command)?.ok()?, false)
         }
-        None => json!({"InspectEvaHandoffByOperation": {"binding": binding}}),
     };
+    let WorkspaceReply::EvaHandoff {
+        evidence: Some(mut evidence),
+    } = reply
+    else {
+        return None;
+    };
+    // A legacy status query grants no shell provenance, even if a peer adds
+    // an unexpected optional field to its reply.
+    if !shell_supported {
+        evidence.shell_validation = None;
+    }
+    let exact_id = match candidate.binding.created.as_deref() {
+        Some(id) => evidence.task_id == id,
+        None => {
+            evidence.task_id.len() == 36
+                && evidence
+                    .task_id
+                    .bytes()
+                    .enumerate()
+                    .all(|(index, byte)| match index {
+                        8 | 13 | 18 | 23 => byte == b'-',
+                        _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
+                    })
+        }
+    };
+    (exact_id
+        && !evidence.workspace_id.is_empty()
+        && !evidence.incarnation.is_empty()
+        && evidence.sequence > 0
+        && evidence.status.is_some() == evidence.validation.is_some()
+        && evidence.shell_validation.as_ref().is_none_or(|receipt| {
+            receipt.valid_for(&candidate.operation_id)
+                && receipt.matches_validation(evidence.validation)
+        }))
+    .then_some(evidence)
+}
+
+fn query(
+    socket: &std::path::Path,
+    command: serde_json::Value,
+) -> Option<Result<WorkspaceReply, String>> {
+    let mut stream = connect(socket)?;
     let request = json!({"Command": {"version": 2, "command": command}});
     let mut request = serde_json::to_vec(&request).ok()?;
     request.push(b'\n');
@@ -390,38 +474,17 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
         }
     }
     let parsed = strict_json::parse(&bytes).ok()?;
-    let Response::Reply(Ok(WorkspaceReply::EvaHandoff {
-        evidence: Some(evidence),
-    })) = serde_json::from_value(parsed).ok()?
-    else {
-        return None;
-    };
-    let exact_id = match candidate.binding.created.as_deref() {
-        Some(id) => evidence.task_id == id,
-        None => {
-            evidence.task_id.len() == 36
-                && evidence
-                    .task_id
-                    .bytes()
-                    .enumerate()
-                    .all(|(index, byte)| match index {
-                        8 | 13 | 18 | 23 => byte == b'-',
-                        _ => matches!(byte, b'0'..=b'9' | b'a'..=b'f'),
-                    })
-        }
-    };
-    (exact_id
-        && !evidence.workspace_id.is_empty()
-        && !evidence.incarnation.is_empty()
-        && evidence.sequence > 0
-        && evidence.status.is_some() == evidence.validation.is_some())
-    .then_some(evidence)
+    let Response::Reply(result) = serde_json::from_value(parsed).ok()?;
+    Some(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::operation_log::{Binding, Log};
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
 
     const TASK: &str = "11111111-1111-1111-1111-111111111111";
 
@@ -464,7 +527,100 @@ mod tests {
             sequence: 2,
             status: Some(AgentTaskState::Created),
             validation: Some(AgentValidation::NotRun),
+            shell_validation: None,
         }
+    }
+
+    fn workspace_probe_reply(shell: serde_json::Value, legacy: bool) -> Option<Evidence> {
+        let directory = std::env::temp_dir().join(format!(
+            "eva-shell-probe-{}",
+            crate::storage::random_id().unwrap()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.join("host.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let (log, candidate) = lost_draft(true);
+        let operation = candidate.operation_id.clone();
+        let response = std::thread::spawn(move || {
+            let mut shell = shell;
+            if shell["origin_operation_id"] == "$operation" {
+                shell["origin_operation_id"] = operation.clone().into();
+            }
+            for index in 0..=usize::from(legacy) {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut stream).read_line(&mut request).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                let kind = if index == 0 {
+                    "InspectEvaHandoffWithShellValidation"
+                } else {
+                    "InspectEvaHandoff"
+                };
+                assert_eq!(
+                    request["Command"]["command"][kind]["binding"]["operation_id"],
+                    operation
+                );
+                let reply = if legacy && index == 0 {
+                    json!({"Reply":{"Err":"unknown workspace command"}})
+                } else {
+                    json!({"Reply":{"Ok":{"EvaHandoff":{"evidence":{
+                        "workspace_id":"workspace", "task_id":TASK, "incarnation":"incarnation",
+                        "sequence":3, "status":"ready_for_review", "validation":"passed",
+                        "shell_validation":shell
+                    }}}}})
+                };
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        let result = inspect(&socket, &candidate);
+        response.join().unwrap();
+        drop(log);
+        fs::remove_dir_all(directory).unwrap();
+        result
+    }
+
+    #[test]
+    fn workspace_shell_query_keeps_legacy_status_without_claiming_provenance() {
+        let evidence = workspace_probe_reply(serde_json::Value::Null, true).unwrap();
+        assert!(evidence.shell_validation.is_none());
+        assert_eq!(evidence.validation, Some(AgentValidation::Passed));
+    }
+
+    #[test]
+    fn authenticated_workspace_receipt_keeps_exact_operation_and_shell_attempt() {
+        let evidence = workspace_probe_reply(
+            json!({
+                "schema_version":1, "origin_operation_id":"$operation",
+                "validation_operation_id":"11111111-1111-4111-8111-111111111111",
+                "run_id":"validation-22222222-2222-4222-8222-222222222222",
+                "validation_attempt":1, "started_at_ms":10, "completed_at_ms":15,
+                "duration_ms":5, "exit_code":0
+            }),
+            false,
+        )
+        .unwrap();
+        let receipt = evidence.shell_validation.unwrap();
+        assert!(receipt.origin_operation_id.starts_with("op-"));
+        assert_eq!(receipt.validation_attempt, 1);
+        assert_eq!(receipt.exit_code, 0);
+        assert_eq!(evidence.status, Some(AgentTaskState::ReadyForReview));
+    }
+
+    #[test]
+    fn malformed_or_unbound_shell_provenance_fails_closed() {
+        let wrong_origin = json!({
+            "schema_version":1, "origin_operation_id":"another-operation",
+            "validation_operation_id":"11111111-1111-4111-8111-111111111111",
+            "run_id":"validation-22222222-2222-4222-8222-222222222222",
+            "validation_attempt":1, "started_at_ms":10, "completed_at_ms":15,
+            "duration_ms":5, "exit_code":0
+        });
+        assert!(workspace_probe_reply(wrong_origin.clone(), false).is_none());
+        let mut raw_command = wrong_origin;
+        raw_command["command"] = "unexpected executable content".into();
+        assert!(workspace_probe_reply(raw_command, false).is_none());
     }
 
     #[test]

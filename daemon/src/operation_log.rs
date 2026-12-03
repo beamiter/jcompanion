@@ -34,6 +34,20 @@ pub struct Binding {
     /// bit; distinct validation states can share that same receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) terminal_detail: Option<(AgentTaskState, AgentValidation)>,
+    /// Latest authenticated jsh validation receipt. This never settles a task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shell_validation: Option<crate::shell_validation::Receipt>,
+}
+
+impl Binding {
+    fn same_runtime_report(&self, other: &Self) -> bool {
+        self.host_id == other.host_id
+            && self.project_id == other.project_id
+            && self.origin_revision == other.origin_revision
+            && self.created == other.created
+            && self.reports == other.reports
+            && self.terminal_detail == other.terminal_detail
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -144,7 +158,7 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3 | 4) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=5) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
                     if file.records.len() > MAX_OPERATIONS
@@ -154,6 +168,17 @@ impl Log {
                         return Err(());
                     }
                     for record in file.records.iter().chain(file.retained.values()) {
+                        if record.binding.as_ref().is_some_and(|binding| {
+                            binding.shell_validation.as_ref().is_some_and(|receipt| {
+                                file.schema < 5
+                                    || record.op.tool != "agent.handoff"
+                                    || binding.created.is_none()
+                                    || binding.origin_revision.is_none()
+                                    || !receipt.valid_for(&record.op.operation_id)
+                            })
+                        }) {
+                            return Err(());
+                        }
                         if record.binding.as_ref().is_some_and(|binding| {
                             binding
                                 .terminal_detail
@@ -280,6 +305,12 @@ impl Log {
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
             let schema = if self
+                .bindings
+                .values()
+                .any(|binding| binding.shell_validation.is_some())
+            {
+                5
+            } else if self
                 .bindings
                 .values()
                 .any(|binding| binding.terminal_detail.is_some())
@@ -506,6 +537,7 @@ impl Log {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn recovery_candidates(&self, active: impl Fn(&str) -> bool) -> Vec<RecoveryCandidate> {
         if self.failed {
             return Vec::new();
@@ -531,10 +563,96 @@ impl Log {
     /// A delayed workspace read may only affect the operation revision it
     /// inspected. An original host can reconnect and publish newer evidence.
     pub fn recovery_current(&self, candidate: &RecoveryCandidate) -> bool {
-        self.bindings.get(&candidate.operation_id) == Some(&candidate.binding)
+        self.inspection_current(candidate)
             && self
                 .get(&candidate.operation_id)
                 .is_some_and(|operation| matches!(operation.state, State::Unknown | State::Running))
+    }
+
+    /// Include current and settled task bindings so normal live hosts can
+    /// retain validation provenance without changing their report authority.
+    pub fn inspection_candidates(
+        &self,
+        active: impl Fn(&str) -> bool,
+    ) -> (Vec<RecoveryCandidate>, Vec<RecoveryCandidate>) {
+        if self.failed {
+            return (Vec::new(), Vec::new());
+        }
+        let candidate = |operation: &Operation| {
+            let binding = self.bindings.get(&operation.operation_id)?;
+            let recovery = matches!(operation.state, State::Unknown | State::Running)
+                && !active(&binding.host_id);
+            // A completed task cannot start another validation attempt. Its
+            // retained provenance is stable once the matching receipt arrived.
+            let completed_with_proof = operation.state == State::Succeeded
+                && binding
+                    .terminal_detail
+                    .is_some_and(|(state, _)| state == AgentTaskState::Completed)
+                && binding.shell_validation.is_some();
+            if operation.tool != "agent.handoff"
+                || binding.origin_revision.is_none()
+                || (!recovery && binding.created.is_none())
+                || operation.state == State::Authorized
+                || completed_with_proof
+            {
+                return None;
+            }
+            Some(RecoveryCandidate {
+                operation_id: operation.operation_id.clone(),
+                binding: binding.clone(),
+            })
+        };
+        (
+            self.ops.iter().filter_map(candidate).collect(),
+            self.retained
+                .values()
+                .filter_map(|record| candidate(&record.op))
+                .collect(),
+        )
+    }
+
+    pub fn inspection_current(&self, candidate: &RecoveryCandidate) -> bool {
+        !self.failed
+            && self
+                .bindings
+                .get(&candidate.operation_id)
+                .is_some_and(|binding| binding.same_runtime_report(&candidate.binding))
+            && self.get(&candidate.operation_id).is_some()
+    }
+
+    pub fn record_shell_validation(
+        &mut self,
+        candidate: &RecoveryCandidate,
+        receipt: crate::shell_validation::Receipt,
+    ) -> Result<bool, &'static str> {
+        if !self.inspection_current(candidate)
+            || !receipt.valid_for(&candidate.operation_id)
+            || candidate.binding.created.is_none()
+            || candidate.binding.origin_revision.is_none()
+            || self.get(&candidate.operation_id).is_none_or(|operation| {
+                operation.tool != "agent.handoff" || operation.state == State::Authorized
+            })
+        {
+            return Err("shell_validation_binding_changed");
+        }
+        let binding = self.bindings.get_mut(&candidate.operation_id).unwrap();
+        if let Some(previous) = &binding.shell_validation {
+            if previous == &receipt {
+                return Ok(false);
+            }
+            if receipt.validation_attempt <= previous.validation_attempt {
+                return Err("shell_validation_attempt_changed");
+            }
+        }
+        binding.shell_validation = Some(receipt);
+        if let Some(record) = self.retained.get_mut(&candidate.operation_id) {
+            record.binding = Some(binding.clone());
+        }
+        self.persist();
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(true)
     }
 
     pub fn recovery_unverified(&mut self, candidate: &RecoveryCandidate) -> Option<Binding> {
@@ -796,6 +914,160 @@ mod tests {
         fs::create_dir(&p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         p
+    }
+
+    #[test]
+    fn shell_validation_is_durable_idempotent_and_cannot_settle_an_operation() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved task",
+                Binding {
+                    host_id: "host".into(),
+                    origin_revision: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.report(&id, "host", State::Running, None, Some("task"), None)
+            .unwrap();
+        let candidate = log.inspection_candidates(|_| true).0.remove(0);
+        let receipt = crate::shell_validation::Receipt {
+            schema_version: 1,
+            origin_operation_id: id.clone(),
+            validation_operation_id: "11111111-1111-4111-8111-111111111111".into(),
+            run_id: "validation-22222222-2222-4222-8222-222222222222".into(),
+            validation_attempt: 1,
+            started_at_ms: 10,
+            completed_at_ms: 15,
+            duration_ms: 5,
+            exit_code: 0,
+        };
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone()),
+            Ok(true)
+        );
+        assert!(log.recovery_current(&candidate));
+        assert_eq!(log.get(&id).unwrap().state, State::Running);
+        assert!(log.get(&id).unwrap().receipt.is_none());
+        assert_eq!(log.binding(&id).unwrap().reports, candidate.binding.reports);
+        let bytes = fs::read(path.join("operations.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["schema"],
+            5
+        );
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone()),
+            Ok(false)
+        );
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), bytes);
+        let mut conflict = receipt.clone();
+        conflict.exit_code = 7;
+        assert_eq!(
+            log.record_shell_validation(&candidate, conflict.clone()),
+            Err("shell_validation_attempt_changed")
+        );
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), bytes);
+        conflict.validation_attempt = 2;
+        assert_eq!(
+            log.record_shell_validation(&candidate, conflict.clone()),
+            Ok(true)
+        );
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt),
+            Err("shell_validation_attempt_changed")
+        );
+        drop(log);
+        let mut restored = Log::open(&path);
+        assert!(!restored.failed());
+        assert_eq!(
+            restored.binding(&id).unwrap().shell_validation,
+            Some(conflict.clone())
+        );
+        let current = restored.inspection_candidates(|_| true).0.remove(0);
+        restored
+            .report(
+                &id,
+                "host",
+                State::Running,
+                None,
+                Some("task"),
+                Some((AgentTaskState::Working, AgentValidation::Running)),
+            )
+            .unwrap();
+        conflict.validation_attempt = 3;
+        assert_eq!(
+            restored.record_shell_validation(&current, conflict),
+            Err("shell_validation_binding_changed")
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retained_plan_provenance_survives_history_eviction_and_rejects_old_schema() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved task",
+                Binding {
+                    host_id: "host".into(),
+                    origin_revision: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        log.report(&id, "host", State::Running, None, Some("task"), None)
+            .unwrap();
+        log.report(
+            &id,
+            "host",
+            State::Succeeded,
+            Some(Receipt {
+                executor: "host".into(),
+                reference: "task".into(),
+                verified: true,
+            }),
+            Some("task"),
+            Some((AgentTaskState::Completed, AgentValidation::Passed)),
+        )
+        .unwrap();
+        for _ in 0..MAX_OPERATIONS {
+            let other = log.dispatch("list_goals", "{}").unwrap();
+            log.settle(&other, true, "fixture");
+        }
+        let candidate = log.inspection_candidates(|_| true).1.remove(0);
+        let proof: crate::shell_validation::Receipt = serde_json::from_value(serde_json::json!({
+            "schema_version":1, "origin_operation_id":id,
+            "validation_operation_id":"11111111-1111-4111-8111-111111111111",
+            "run_id":"validation-22222222-2222-4222-8222-222222222222",
+            "validation_attempt":1, "started_at_ms":10, "completed_at_ms":15,
+            "duration_ms":5, "exit_code":0
+        }))
+        .unwrap();
+        assert_eq!(
+            log.record_shell_validation(&candidate, proof.clone()),
+            Ok(true)
+        );
+        drop(log);
+        let restored = Log::open(&path);
+        assert!(!restored.failed());
+        assert_eq!(restored.binding(&id).unwrap().shell_validation, Some(proof));
+        assert!(restored.get(&id).unwrap().verified_success());
+        drop(restored);
+        let file = path.join("operations.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        data["schema"] = 4.into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        assert!(Log::open(&path).failed());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
