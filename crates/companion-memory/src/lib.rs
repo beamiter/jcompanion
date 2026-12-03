@@ -106,6 +106,49 @@ pub struct EntryMetadata {
     pub provenance: Provenance,
     /// A pre-upgrade correction can have no trustworthy modification time.
     pub updated_at: Option<u64>,
+    pub confidence: Option<Confidence>,
+}
+
+/// An explicit user assessment of this exact entry revision.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Confidence {
+    pub permille: u16,
+    pub assessed_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life_ms: Option<u64>,
+}
+impl Confidence {
+    /// Halve the retrieval weight for each complete, explicitly chosen interval.
+    /// A future assessment has zero elapsed age after a wall-clock correction.
+    pub fn effective_permille(&self, now: u64) -> u16 {
+        let periods = self
+            .half_life_ms
+            .and_then(|half_life| now.saturating_sub(self.assessed_at).checked_div(half_life))
+            .unwrap_or(0)
+            .min(16) as u32;
+        self.permille.checked_shr(periods).unwrap_or(0)
+    }
+}
+
+fn decode_confidence(
+    permille: Option<i64>,
+    assessed: Option<i64>,
+    half_life: Option<i64>,
+) -> Result<Option<Confidence>> {
+    match (permille, assessed, half_life) {
+        (None, None, None) => Ok(None),
+        (Some(value @ 0..=1000), Some(assessed), half_life)
+            if assessed >= 0 && half_life.is_none_or(|value| value > 0) =>
+        {
+            Ok(Some(Confidence {
+                permille: value as u16,
+                assessed_at: assessed as u64,
+                half_life_ms: half_life.map(|value| value as u64),
+            }))
+        }
+        _ => Err(Error::Invalid("memory confidence")),
+    }
 }
 fn origin_str(o: Origin) -> &'static str {
     match o {
@@ -174,6 +217,13 @@ pub enum Change {
         id: i64,
         expected_revision: u64,
     },
+    SetConfidence {
+        id: i64,
+        expected_revision: u64,
+        confidence_permille: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        half_life_ms: Option<u64>,
+    },
     Clear {
         scope: Scope,
     },
@@ -184,6 +234,8 @@ pub struct Review {
     pub digest: String,
     pub change: Change,
     pub generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<Entry>,
 }
 /// Private, single-use approval bound to exact reviewed change and store generation.
 pub struct Approved {
@@ -285,6 +337,20 @@ impl Store {
                  updated INTEGER NOT NULL
              );",
         )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entry_confidence_decay(
+            entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL, half_life_ms INTEGER NOT NULL CHECK(half_life_ms>0)
+        );",
+        )?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS entry_confidence(
+                 entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                 revision INTEGER NOT NULL,
+                 permille INTEGER NOT NULL CHECK(permille BETWEEN 0 AND 1000),
+                 assessed INTEGER NOT NULL CHECK(assessed>=0)
+             );",
+        )?;
         let generation: i64 = db.query_row(
             "SELECT value FROM settings WHERE key='generation'",
             [],
@@ -364,7 +430,9 @@ impl Store {
         {
             return Err(Error::Invalid("memory provenance"));
         }
-        if matches!(change, Change::Put { .. }) && database_paused(&self.db)? {
+        if matches!(change, Change::Put { .. } | Change::SetConfidence { .. })
+            && database_paused(&self.db)?
+        {
             return Err(Error::Paused);
         }
         if self.pending.len() >= 32 {
@@ -397,17 +465,53 @@ impl Store {
             } if *id <= 0 || *expected_revision == 0 || *expected_revision >= i64::MAX as u64 => {
                 return Err(Error::Invalid("memory target"))
             }
+            Change::SetConfidence {
+                id,
+                expected_revision,
+                confidence_permille,
+                half_life_ms,
+            } if *id <= 0
+                || *expected_revision == 0
+                || *expected_revision >= i64::MAX as u64
+                || confidence_permille.is_some_and(|value| value > 1000)
+                || half_life_ms.is_some_and(|value| value == 0 || value > i64::MAX as u64)
+                || (half_life_ms.is_some() && confidence_permille.is_none()) =>
+            {
+                return Err(Error::Invalid("memory confidence target"));
+            }
             Change::Clear { scope } => {
                 scope.key()?;
             }
             _ => {}
         }
+        let target = match &change {
+            Change::SetConfidence {
+                id,
+                expected_revision,
+                ..
+            } => {
+                let entry = self.get(*id)?.ok_or(Error::Conflict)?;
+                if entry.revision != *expected_revision {
+                    return Err(Error::Conflict);
+                }
+                Some(entry)
+            }
+            _ => None,
+        };
         self.next = self
             .next
             .checked_add(1)
             .ok_or(Error::Invalid("review id exhausted"))?;
         // Default provenance keeps the original digest shape.
-        let bytes = if provenance == Provenance::default() {
+        let bytes = if target.is_some() {
+            serde_json::to_vec(&(
+                self.next,
+                self.generation,
+                &change,
+                "confidence_target",
+                &target,
+            ))
+        } else if provenance == Provenance::default() {
             serde_json::to_vec(&(self.next, self.generation, &change))
         } else {
             serde_json::to_vec(&(self.next, self.generation, &change, &provenance))
@@ -418,6 +522,7 @@ impl Store {
             digest: format!("{:x}", Sha256::digest(bytes)),
             change,
             generation: self.generation,
+            target,
         };
         self.pending.insert(review.id, review.clone());
         self.provenance.insert(review.id, provenance);
@@ -427,7 +532,8 @@ impl Store {
     /// No model-facing endpoint is allowed to call this method automatically.
     pub fn approve(&mut self, id: u64, digest: &str) -> Result<Approved> {
         let r = self.pending.get(&id).ok_or(Error::StaleReview)?;
-        if (matches!(r.change, Change::Put { .. }) && database_paused(&self.db)?)
+        if (matches!(r.change, Change::Put { .. } | Change::SetConfidence { .. })
+            && database_paused(&self.db)?)
             || r.digest != digest
             || r.generation != self.generation
         {
@@ -445,7 +551,11 @@ impl Store {
     }
     pub fn commit(&mut self, approved: Approved, now: u64) -> Result<()> {
         let tx = self.db.transaction()?;
-        if matches!(approved.review.change, Change::Put { .. }) && database_paused(&tx)? {
+        if matches!(
+            approved.review.change,
+            Change::Put { .. } | Change::SetConfidence { .. }
+        ) && database_paused(&tx)?
+        {
             return Err(Error::Paused);
         }
         if approved.store_id != self.store_id || approved.review.generation != self.generation {
@@ -468,6 +578,13 @@ impl Store {
         )?;
         if actual as u64 != self.generation {
             return Err(Error::Conflict);
+        }
+        if let Some(expected) = &approved.review.target {
+            let current = tx.query_row("SELECT id,scope,key,value,source,revision,created,expires FROM entries WHERE id=?1",
+                                       [expected.id], decode_row).optional()?;
+            if current.as_ref() != Some(expected) {
+                return Err(Error::Conflict);
+            }
         }
         match approved.review.change {
             Change::Put {
@@ -515,6 +632,47 @@ impl Store {
                      ON CONFLICT(entry_id) DO UPDATE SET revision=excluded.revision, updated=excluded.updated",
                     params![id, revision, now as i64],
                 )?;
+                tx.execute("DELETE FROM entry_confidence WHERE entry_id=?1", [id])?;
+                tx.execute("DELETE FROM entry_confidence_decay WHERE entry_id=?1", [id])?;
+            }
+            Change::SetConfidence {
+                id,
+                expected_revision,
+                confidence_permille,
+                half_life_ms,
+            } => {
+                let updated: Option<i64> = tx.query_row(
+                    "SELECT COALESCE(u.updated,CASE WHEN e.revision=1 THEN e.created END)
+                     FROM entries e LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
+                     WHERE e.id=?1 AND e.revision=?2",
+                    params![id, expected_revision as i64], |row| row.get(0),
+                ).optional()?.flatten();
+                if tx.execute(
+                    "UPDATE entries SET revision=revision+1 WHERE id=?1 AND revision=?2",
+                    params![id, expected_revision as i64],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                let revision = expected_revision + 1;
+                tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
+                tx.execute("DELETE FROM entry_updates WHERE entry_id=?1", [id])?;
+                if let Some(updated) = updated {
+                    tx.execute(
+                        "INSERT INTO entry_updates(entry_id,revision,updated) VALUES(?1,?2,?3)",
+                        params![id, revision as i64, updated],
+                    )?;
+                }
+                tx.execute("DELETE FROM entry_confidence WHERE entry_id=?1", [id])?;
+                tx.execute("DELETE FROM entry_confidence_decay WHERE entry_id=?1", [id])?;
+                if let Some(permille) = confidence_permille {
+                    tx.execute("INSERT INTO entry_confidence(entry_id,revision,permille,assessed) VALUES(?1,?2,?3,?4)",
+                               params![id, revision as i64, permille, now as i64])?;
+                }
+                if let Some(half_life) = half_life_ms {
+                    tx.execute("INSERT INTO entry_confidence_decay(entry_id,revision,half_life_ms) VALUES(?1,?2,?3)",
+                               params![id,revision as i64,half_life as i64])?;
+                }
             }
             Change::Delete {
                 id,
@@ -576,6 +734,23 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, Provenance)>> {
+        Ok(self
+            .retrieve_assessed(scope, query, now, limit)?
+            .into_iter()
+            .map(|(entry, metadata)| (entry, metadata.provenance))
+            .collect())
+    }
+
+    /// Confidence and provenance share the value's revision and SQLite snapshot.
+    /// Unknown confidence has neutral retrieval weight 500; equal weights keep
+    /// the established reviewed-body recency and stable ID ordering.
+    pub fn retrieve_assessed(
+        &self,
+        scope: &Scope,
+        query: &str,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<(Entry, EntryMetadata)>> {
         // The pause decision and the rows must come from the same SQLite snapshot.
         let tx = self.db.unchecked_transaction()?;
         if database_paused(&tx)? {
@@ -591,12 +766,17 @@ impl Store {
         }
         let mut statement = tx.prepare(
             "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
-                    e.origin,e.kind,e.source_refs
+                    e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms
              FROM entries e LEFT JOIN entry_updates u
                ON u.entry_id=e.id AND u.revision=e.revision
+             LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
+             LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
              WHERE e.scope=?1 AND (e.expires IS NULL OR e.expires>?2)
                AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR instr(lower(e.value),lower(?3))>0)
-             ORDER BY COALESCE(u.updated,e.created) DESC,e.id DESC LIMIT ?4",
+             ORDER BY CASE WHEN c.permille IS NULL THEN 500
+               WHEN d.half_life_ms IS NULL OR ?2<=c.assessed THEN c.permille
+               ELSE c.permille >> MIN(16,(?2-c.assessed)/d.half_life_ms) END DESC,
+               COALESCE(u.updated,e.created) DESC,e.id DESC LIMIT ?4",
         )?;
         let rows = statement.query_map(
             params![scope.key()?, now as i64, query, limit as i64],
@@ -606,14 +786,27 @@ impl Store {
                     r.get::<_, String>(8)?,
                     r.get::<_, String>(9)?,
                     r.get::<_, String>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, Option<i64>>(13)?,
+                    r.get::<_, Option<i64>>(14)?,
                 ))
             },
         )?;
         rows.map(|row| {
-            let (entry, origin, kind, refs) = row?;
+            let (entry, origin, kind, refs, updated, confidence, assessed, half_life) = row?;
+            let timestamp =
+                updated.or_else(|| (entry.revision == 1).then_some(entry.created_at as i64));
             Ok((
                 validate_entry(entry)?,
-                decode_provenance(&origin, &kind, &refs)?,
+                EntryMetadata {
+                    provenance: decode_provenance(&origin, &kind, &refs)?,
+                    updated_at: timestamp
+                        .map(u64::try_from)
+                        .transpose()
+                        .map_err(|_| Error::Invalid("memory timestamp"))?,
+                    confidence: decode_confidence(confidence, assessed, half_life)?,
+                },
             ))
         })
         .collect()
@@ -725,8 +918,10 @@ impl Store {
         let row = self
             .db
             .query_row(
-                "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated FROM entries e
+                "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated,c.permille,c.assessed,d.half_life_ms FROM entries e
              LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
+             LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
+             LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
              WHERE e.id=?1 AND e.scope=?2 AND e.revision=?3",
                 params![entry.id, entry.scope.key()?, entry.revision as i64],
                 |r| {
@@ -736,11 +931,15 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                        r.get::<_, Option<i64>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((origin, kind, refs, created, updated)) = row else {
+        let Some((origin, kind, refs, created, updated, confidence, assessed, half_life)) = row
+        else {
             return Ok(None);
         };
         let timestamp = updated.or_else(|| (entry.revision == 1).then_some(created));
@@ -751,6 +950,7 @@ impl Store {
         Ok(Some(EntryMetadata {
             provenance: decode_provenance(&origin, &kind, &refs)?,
             updated_at,
+            confidence: decode_confidence(confidence, assessed, half_life)?,
         }))
     }
 }
@@ -807,6 +1007,393 @@ mod tests {
             expected_revision: None,
             expires_at: None,
         }
+    }
+
+    fn commit_change(store: &mut Store, change: Change, now: u64) {
+        let review = store.propose(change).unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, now).unwrap();
+    }
+
+    #[test]
+    fn reviewed_confidence_changes_ranking_without_relabeling_body_age() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "original"), 10);
+        let mut later = put(Scope::Global, "newer note");
+        if let Change::Put { key, .. } = &mut later {
+            *key = "other".into();
+        }
+        commit_change(&mut store, later, 20);
+        let original = store.get(1).unwrap().unwrap();
+        let review = store
+            .propose(Change::SetConfidence {
+                id: original.id,
+                expected_revision: original.revision,
+                confidence_permille: Some(900),
+                half_life_ms: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            store.approve(review.id, &"0".repeat(64)),
+            Err(Error::StaleReview)
+        ));
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 30).unwrap();
+        let (entry, metadata) = store
+            .retrieve_assessed(&Scope::Global, "", 40, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.id, original.id);
+        assert_eq!((entry.value.as_str(), entry.revision), ("original", 2));
+        assert_eq!(metadata.updated_at, Some(10));
+        assert_eq!(
+            metadata.confidence,
+            Some(Confidence {
+                permille: 900,
+                assessed_at: 30,
+                half_life_ms: None,
+            })
+        );
+        assert_eq!(
+            store
+                .list_page(&Scope::Global, "", 40, 2, None, true)
+                .unwrap()
+                .entries[0]
+                .id,
+            2
+        );
+        assert!(matches!(
+            store.propose(Change::SetConfidence {
+                id: original.id,
+                expected_revision: 1,
+                confidence_permille: Some(1000),
+                half_life_ms: None,
+            }),
+            Err(Error::Conflict)
+        ));
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: entry.id,
+                expected_revision: entry.revision,
+                confidence_permille: Some(0),
+                half_life_ms: None,
+            },
+            42,
+        );
+        assert_eq!(store.retrieve(&Scope::Global, "", 43, 1).unwrap()[0].id, 2);
+    }
+
+    #[test]
+    fn body_corrections_and_older_writers_retire_previous_confidence() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "first body"), 10);
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(950),
+                half_life_ms: None,
+            },
+            20,
+        );
+        let mut correction = put(Scope::Global, "corrected body");
+        if let Change::Put {
+            expected_revision, ..
+        } = &mut correction
+        {
+            *expected_revision = Some(2);
+        }
+        commit_change(&mut store, correction, 30);
+        let (entry, metadata) = store
+            .retrieve_assessed(&Scope::Global, "", 40, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.revision, 3);
+        assert_eq!(entry.value, "corrected body");
+        assert!(metadata.confidence.is_none());
+        assert_eq!(metadata.updated_at, Some(30));
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 3,
+                confidence_permille: Some(1000),
+                half_life_ms: None,
+            },
+            50,
+        );
+        store
+            .db
+            .execute(
+                "UPDATE entries SET value='older writer body',revision=revision+1 WHERE id=1",
+                [],
+            )
+            .unwrap();
+        let (entry, metadata) = store
+            .retrieve_assessed(&Scope::Global, "", 60, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.revision, 5);
+        assert_eq!(entry.value, "older writer body");
+        assert!(metadata.confidence.is_none());
+        assert!(metadata.updated_at.is_none());
+        assert_eq!(
+            store.entry_metadata(&entry).unwrap().unwrap().confidence,
+            None
+        );
+    }
+
+    #[test]
+    fn confidence_keeps_expiry_scope_pause_and_schema_two_compatibility() {
+        let mut store = Store::in_memory().unwrap();
+        let mut expiring = put(Scope::Project("alpha".into()), "temporary knowledge");
+        if let Change::Put { expires_at, .. } = &mut expiring {
+            *expires_at = Some(100);
+        }
+        commit_change(&mut store, expiring, 10);
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(1000),
+                half_life_ms: None,
+            },
+            20,
+        );
+        assert!(store
+            .retrieve_assessed(&Scope::Project("beta".into()), "", 30, 4)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .retrieve_assessed(&Scope::Project("alpha".into()), "", 100, 4)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT value FROM settings WHERE key='schema'", [], |r| r
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            2
+        );
+        assert!(store
+            .propose(Change::SetConfidence {
+                id: 1,
+                expected_revision: 2,
+                confidence_permille: Some(1001),
+                half_life_ms: None,
+            })
+            .is_err());
+        store.set_paused(true).unwrap();
+        assert!(matches!(
+            store.propose(Change::SetConfidence {
+                id: 1,
+                expected_revision: 2,
+                confidence_permille: None,
+                half_life_ms: None,
+            }),
+            Err(Error::Paused)
+        ));
+        assert!(matches!(
+            store.retrieve_assessed(&Scope::Project("alpha".into()), "", 30, 4),
+            Err(Error::Paused)
+        ));
+        assert_eq!(
+            store
+                .entry_metadata(&store.get(1).unwrap().unwrap())
+                .unwrap()
+                .unwrap()
+                .confidence
+                .unwrap()
+                .permille,
+            1000
+        );
+    }
+
+    #[test]
+    fn confidence_review_binds_the_body_across_reuse_and_nonconforming_writer_changes() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "first body"), 10);
+        let old = store.get(1).unwrap().unwrap();
+        commit_change(
+            &mut store,
+            Change::Delete {
+                id: 1,
+                expected_revision: 1,
+            },
+            20,
+        );
+        commit_change(&mut store, put(Scope::Global, "replacement body"), 30);
+        let review = store
+            .propose(Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(900),
+                half_life_ms: None,
+            })
+            .unwrap();
+        let target = review.target.as_ref().unwrap();
+        assert_eq!(target.id, old.id);
+        assert_eq!(target.revision, old.revision);
+        assert_ne!(target.value, old.value);
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE entries SET value='changed outside the review' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(store.commit(approved, 40), Err(Error::Conflict)));
+        assert!(store
+            .entry_metadata(&store.get(1).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .confidence
+            .is_none());
+    }
+
+    #[test]
+    fn reviewed_half_life_matches_sql_ranking_at_boundaries_and_future_times() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "aging knowledge"), 10);
+        let mut later = put(Scope::Global, "neutral newer knowledge");
+        if let Change::Put { key, .. } = &mut later {
+            *key = "later".into();
+        }
+        commit_change(&mut store, later, 30);
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(1000),
+                half_life_ms: Some(100),
+            },
+            50,
+        );
+        let confidence = store
+            .entry_metadata(&store.get(1).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .confidence
+            .unwrap();
+        for (now, weight, first) in [
+            (0, 1000, 1),
+            (49, 1000, 1),
+            (50, 1000, 1),
+            (149, 1000, 1),
+            (150, 500, 2),
+            (250, 250, 2),
+            (i64::MAX as u64, 0, 2),
+        ] {
+            assert_eq!(confidence.effective_permille(now), weight, "now={now}");
+            assert_eq!(
+                store.retrieve_assessed(&Scope::Global, "", now, 2).unwrap()[0]
+                    .0
+                    .id,
+                first,
+                "now={now}"
+            );
+        }
+        assert_eq!(confidence.effective_permille(u64::MAX), 0);
+        let current = store.get(1).unwrap().unwrap();
+        assert_eq!(current.value, "aging knowledge");
+        assert_eq!(
+            store.entry_metadata(&current).unwrap().unwrap().updated_at,
+            Some(10)
+        );
+        store
+            .db
+            .execute("UPDATE entries SET revision=revision+1 WHERE id=1", [])
+            .unwrap();
+        assert!(store
+            .entry_metadata(&store.get(1).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .confidence
+            .is_none());
+        assert_eq!(store.retrieve(&Scope::Global, "", 150, 1).unwrap()[0].id, 2);
+    }
+
+    #[test]
+    fn half_life_is_reviewed_bounded_and_optional_for_existing_assessments() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "existing assessment"), 10);
+        for (score, half_life) in [
+            (Some(900), Some(0)),
+            (Some(900), Some(i64::MAX as u64 + 1)),
+            (None, Some(10)),
+        ] {
+            assert!(store
+                .propose(Change::SetConfidence {
+                    id: 1,
+                    expected_revision: 1,
+                    confidence_permille: score,
+                    half_life_ms: half_life
+                })
+                .is_err());
+        }
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(900),
+                half_life_ms: None,
+            },
+            20,
+        );
+        store
+            .db
+            .execute("DROP TABLE entry_confidence_decay", [])
+            .unwrap();
+        let mut store = Store::from_connection(store.db).unwrap();
+        let confidence = store
+            .entry_metadata(&store.get(1).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .confidence
+            .unwrap();
+        assert!(confidence.half_life_ms.is_none());
+        assert_eq!(confidence.effective_permille(u64::MAX), 900);
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 2,
+                confidence_permille: Some(900),
+                half_life_ms: Some(100),
+            },
+            30,
+        );
+        let mut correction = put(Scope::Global, "corrected assessment body");
+        if let Change::Put {
+            expected_revision, ..
+        } = &mut correction
+        {
+            *expected_revision = Some(3);
+        }
+        commit_change(&mut store, correction, 40);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT COUNT(*) FROM entry_confidence_decay", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert!(store
+            .entry_metadata(&store.get(1).unwrap().unwrap())
+            .unwrap()
+            .unwrap()
+            .confidence
+            .is_none());
     }
     #[test]
     fn retrieval_prioritizes_reviewed_corrections_without_changing_management_cursor() {

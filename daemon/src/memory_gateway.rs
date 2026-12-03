@@ -25,7 +25,19 @@ fn error(e: memory::Error) -> String {
     }
     .into()
 }
-fn management_metadata(metadata: memory::EntryMetadata) -> MemoryManagementMetadata {
+fn confidence_view(value: memory::Confidence, now: u64) -> MemoryConfidence {
+    MemoryConfidence {
+        permille: value.permille,
+        assessed_at: value.assessed_at,
+        half_life_ms: value.half_life_ms,
+        effective_permille: value.half_life_ms.map(|_| value.effective_permille(now)),
+    }
+}
+fn management_metadata(
+    metadata: memory::EntryMetadata,
+    confidence: bool,
+    now: u64,
+) -> MemoryManagementMetadata {
     let provenance = metadata.provenance;
     MemoryManagementMetadata {
         kind: match provenance.kind {
@@ -41,6 +53,11 @@ fn management_metadata(metadata: memory::EntryMetadata) -> MemoryManagementMetad
         },
         source_refs: provenance.source_refs,
         updated_at: metadata.updated_at,
+        confidence: if confidence {
+            metadata.confidence.map(|value| confidence_view(value, now))
+        } else {
+            None
+        },
     }
 }
 fn allowed(scope: &MemoryScope, c: &ContextRef) -> bool {
@@ -86,7 +103,7 @@ impl Gateway {
         request: &Request,
         now: u64,
     ) -> Result<Reply, String> {
-        self.handle_for_host(peer, current, request, now, false)
+        self.handle_for_host(peer, current, request, now, false, false)
     }
     pub fn handle_for_host(
         &mut self,
@@ -95,6 +112,7 @@ impl Gateway {
         request: &Request,
         now: u64,
         list_metadata: bool,
+        confidence_supported: bool,
     ) -> Result<Reply, String> {
         let granted = self.grants.get(&peer).cloned().unwrap_or_default();
         let s = self.store.as_mut().ok_or("memory_unavailable")?;
@@ -185,10 +203,9 @@ impl Gateway {
                         .map(|entry| {
                             Ok(MemoryManagementEntry {
                                 entry: convert(entry)?,
-                                metadata: s
-                                    .entry_metadata(entry)
-                                    .map_err(error)?
-                                    .map(management_metadata),
+                                metadata: s.entry_metadata(entry).map_err(error)?.map(|metadata| {
+                                    management_metadata(metadata, confidence_supported, now)
+                                }),
                             })
                         })
                         .collect::<Result<Vec<_>, String>>()?;
@@ -218,16 +235,21 @@ impl Gateway {
                 context, change, ..
             } => {
                 validate(context)?;
+                if matches!(change, MemoryChange::SetConfidence { .. }) && !confidence_supported {
+                    return Err("memory_confidence_not_negotiated".into());
+                }
                 let scope = match change {
                     MemoryChange::Put { scope, .. } | MemoryChange::Clear { scope } => {
                         scope.clone()
                     }
-                    MemoryChange::Delete { id, .. } => convert(
-                        &s.get(*id)
-                            .map_err(error)?
-                            .ok_or("memory_entry_missing")?
-                            .scope,
-                    )?,
+                    MemoryChange::Delete { id, .. } | MemoryChange::SetConfidence { id, .. } => {
+                        convert(
+                            &s.get(*id)
+                                .map_err(error)?
+                                .ok_or("memory_entry_missing")?
+                                .scope,
+                        )?
+                    }
                 };
                 if !allowed(&scope, context) && !granted.contains(&scope) {
                     return Err("memory_scope_denied".into());
@@ -312,8 +334,19 @@ impl Gateway {
             if !allowed(scope, context) {
                 return Err("memory_scope_denied".into());
             }
-            for entry in s.retrieve(&convert(scope)?, "", now, 4).map_err(error)? {
-                let text = serde_json::to_string(&entry).map_err(|_| "memory_schema")?;
+            for (entry, metadata) in s
+                .retrieve_assessed(&convert(scope)?, "", now, 4)
+                .map_err(error)?
+            {
+                let text = if let Some(confidence) = metadata.confidence {
+                    let mut value = serde_json::to_value(&entry).map_err(|_| "memory_schema")?;
+                    value["user_confidence"] =
+                        serde_json::to_value(confidence_view(confidence, now))
+                            .map_err(|_| "memory_schema")?;
+                    serde_json::to_string(&value).map_err(|_| "memory_schema")?
+                } else {
+                    serde_json::to_string(&entry).map_err(|_| "memory_schema")?
+                };
                 bytes += text.len();
                 if bytes > 4096 {
                     return Err("memory_context_budget_narrow_scope".into());
@@ -352,10 +385,11 @@ impl Gateway {
             if !allowed(scope, context) {
                 return Err("memory_scope_denied".into());
             }
-            for (entry, prov) in s
-                .retrieve_evidenced(&convert(scope)?, query, now, 4)
+            for (entry, metadata) in s
+                .retrieve_assessed(&convert(scope)?, query, now, 4)
                 .map_err(error)?
             {
+                let prov = metadata.provenance;
                 let text = format!("{}: {}", entry.key, entry.value);
                 bytes += text.len();
                 if bytes > 4096 {
@@ -374,6 +408,7 @@ impl Gateway {
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_default(),
                     sources: prov.source_refs,
+                    confidence: metadata.confidence.map(|value| confidence_view(value, now)),
                     text,
                 })
             }
@@ -583,7 +618,8 @@ mod tests {
             panic!("legacy peer must get a legacy page");
         };
         assert_eq!(
-            g.handle_for_host(1, Some(&ctx), &list, 20, true).unwrap(),
+            g.handle_for_host(1, Some(&ctx), &list, 20, true, false)
+                .unwrap(),
             Reply::MemoryListWithMetadata {
                 context: ctx.clone(),
                 scope: scope.clone(),
@@ -596,6 +632,7 @@ mod tests {
                         origin: MemoryManagementOrigin::EvaSuggestion,
                         source_refs: vec!["evt:task:failed".into()],
                         updated_at: Some(20),
+                        confidence: None,
                     }),
                 }],
             }
@@ -603,7 +640,7 @@ mod tests {
         let mut stale = ctx.clone();
         stale.revision += 1;
         assert_eq!(
-            g.handle_for_host(1, Some(&stale), &list, 20, true)
+            g.handle_for_host(1, Some(&stale), &list, 20, true, false)
                 .unwrap_err(),
             "memory_stale_context"
         );

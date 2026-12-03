@@ -50,7 +50,52 @@ migrated in place by one additive transaction (existing entries become user
 notes without sources); a failure leaves it at schema 1. An older coordinator
 refuses schema 2 rather than guessing ("unsupported memory schema"), so rolling
 back the binary disables memory instead of corrupting it. The wire
-`MemoryEntry` is unchanged; provenance is not yet shown in host memory pages.
+`MemoryEntry` keeps its original fields. Hosts can request provenance through
+`MemoryManagementMetadataV1`.
+
+## Reviewed confidence
+
+An entry can carry an explicit user assessment from 0 to 1000 permille. The
+existing propose, review and approve flow binds the target entry revision and
+the exact assessment. `MemoryConfidenceV1` negotiates the `SetConfidence`
+change and optional confidence metadata. Legacy metadata frames keep their
+existing serialized fields.
+
+```sh
+jcompaniond --memory-confidence 42 --scope project:my-project --value 750 \
+  --half-life-ms 2592000000 \
+  --socket /path/to/the/local/eva.sock
+```
+
+The CLI connects through the authenticated host IPC. It reviews management
+access when needed, displays the exact entry and change with terminal-safe
+Unicode escaping, and asks for approval. Use `--value unknown` to clear an
+assessment. Cancelling preserves the stored entry. Global, project and task
+scopes use the existing management permission flow.
+
+Confidence and its assessment timestamp are stored beside the exact entry
+revision. A confidence edit advances that revision and preserves the recorded
+body-update time. The review contains the exact target body, and commit checks
+that body again. A body correction clears its prior assessment and derived
+state. An older schema-2 writer's revision change makes any older assessment
+ineligible for retrieval. The additive sidecar keeps the database at schema 2.
+
+Model retrieval sorts confidence weight first, then the reviewed body-update
+time and stable ID. Unknown confidence has neutral weight 500 and remains
+unknown in metadata. The confidence weight never changes expiry or scope.
+Management pagination keeps its stable descending-ID cursor. Consented text
+contexts carry the optional user assessment. Retrieval consent and pause keep
+their existing authority.
+
+`--half-life-ms` opts into an explicitly reviewed decay interval. The effective
+retrieval weight halves after each complete interval from the assessment time.
+A base weight of 900 becomes 450 after one interval and 225 after two. The
+stored assessment stays at 900. Context and management metadata carry both the
+chosen interval and current effective weight. A future timestamp has zero
+elapsed age, and integer shifts bound very old weights at zero. Omitting the
+interval keeps a fixed weight. Clearing confidence removes its decay policy.
+Expiry is checked before ranking. Older schema-2 writers keep their original
+data format, and stale revision-bound decay sidecars are ignored.
 
 ## Storage and limits
 
@@ -77,7 +122,13 @@ Run `cargo test -p companion-memory` and
 Tests cover scope isolation, proposals versus committed memory, exact digest
 approval, stale/cross-store approval, record CAS, DB-write failure, expiry,
 pause, literal keyword search, persistent reopening, concurrent-generation
-conflicts, deletion of derived records and pagination of expired records.
+conflicts, deletion of derived records, pagination of expired records,
+confidence ranking, decay boundaries and future timestamps, body-revision
+invalidation and schema-2 compatibility.
 These are database/API tests, not native UI or live model validation.
+
+`tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
+the actual CLI, including unnegotiated clients, corrections, cancellation,
+restart, project isolation and retrieval revocation.
 
 Dependency API: <https://docs.rs/rusqlite/0.41.1/rusqlite/>.

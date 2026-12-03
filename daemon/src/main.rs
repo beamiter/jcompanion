@@ -10,6 +10,7 @@ mod goal_store;
 mod handoff_recovery;
 mod host_admission;
 mod memory_gateway;
+mod memory_operator;
 mod operation_log;
 mod plan_operator;
 mod plan_runtime;
@@ -70,6 +71,7 @@ struct Peer {
     last_activity: u64,
     context: Option<ContextRef>,
     memory_management_metadata: bool,
+    memory_confidence: bool,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
     selection: Option<(SelectionEvidence, bool, Instant)>,
@@ -369,6 +371,7 @@ fn main() {
         Some("--provider-check") => provider_check::run(arguments),
         Some("--plan-review") => plan_operator::run(false, arguments),
         Some("--plan-retire") => plan_operator::run(true, arguments),
+        Some("--memory-confidence") => memory_operator::run(arguments),
         _ => run(),
     };
     if let Err(e) = result {
@@ -618,6 +621,7 @@ fn run() -> io::Result<()> {
                             last_activity: start.elapsed().as_millis() as u64,
                             context: None,
                             memory_management_metadata: false,
+                            memory_confidence: false,
                             memory_scopes: vec![],
                             memory_grant_until: None,
                             selection: None,
@@ -888,6 +892,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ConversationSourcesV1);
                                 p.memory_management_metadata =
                                     features.contains(&HostFeature::MemoryManagementMetadataV1);
+                                p.memory_confidence =
+                                    features.contains(&HostFeature::MemoryConfidenceV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -2054,6 +2060,7 @@ fn run() -> io::Result<()> {
                                         &request,
                                         unix_millis(),
                                         p.memory_management_metadata,
+                                        p.memory_confidence,
                                     )
                                     .unwrap_or_else(|error| Reply::MemoryResult {
                                         review_id: None,
@@ -5250,7 +5257,7 @@ fn run_tool(
                                             scope: m.scope.clone(),
                                         },
                                     );
-                                    serde_json::json!({"evidence_id": id, "kind": m.kind, "origin": m.origin, "cited_sources": m.sources, "text": m.text})
+                                    m.model_view(&id)
                                 })
                                 .collect();
                             ToolResult {

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Isolated curl subprocess fixtures for an exact normal coordinator binary.
+"""Normal coordinator subprocess tests in an offline curl fixture namespace.
 
-The real coordinator resolves synthetic credentials and runs its normal HTTP
-worker. A private mount replaces curl, and a separate network namespace keeps
-the fixture offline. This supplies local process/accounting evidence.
+This supplies synthetic process, credential-reference and accounting evidence.
+Real Responses API acceptance uses its separately authorized live runner.
 """
 
 import argparse
@@ -12,73 +11,95 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
 
 SYNTHETIC_CREDENTIAL = "synthetic-local-curl-fixture-never-a-real-key"
 ENDPOINT = "https://api.openai.com/v1/responses"
-PROFILE_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_PROFILE"
-GENERATION_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_REQUEST_BASE"
-PARENT_NETWORK_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_PARENT_NETWORK"
+MODE_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE"
+NETWORK_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_PARENT_NETWORK"
+CURL_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_CURL_SHA256"
+SOURCE_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_SOURCE_SHA256"
+UID_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_UID"
+GID_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_GID"
+HOST_USERS_ENV = "JCOMPANION_LOCAL_CURL_FIXTURE_HOST_USERS"
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def make_wrapper(binary, output):
-    binary = binary.resolve(strict=True)
-    source = Path(__file__).resolve(strict=True)
+def require_isolation():
+    if (os.environ.get(MODE_ENV) != "1"
+            or os.readlink("/proc/self/ns/net") == os.environ[NETWORK_ENV]
+            or digest("/usr/bin/curl") != os.environ[CURL_ENV]
+            or digest(__file__) != os.environ[SOURCE_ENV]
+            or os.geteuid() != int(os.environ[UID_ENV])
+            or os.getegid() != int(os.environ[GID_ENV])):
+        raise ValueError("local curl fixture isolation changed")
+    if os.environ[HOST_USERS_ENV] == "1":
+        status = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines())
+        if (status["NoNewPrivs"].strip() != "1"
+                or any(int(status[field].strip(), 16) != 0
+                       for field in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"))):
+            raise ValueError("privileged fixture setup retained process privileges")
+
+
+def configure_synthetic_credentials(environment):
+    require_isolation()
+    environment.pop("EVA_COMPANION_FIXTURE_TRANSPORT", None)
+    environment["EVA_COMPANION_OPENAI_API_KEY"] = SYNTHETIC_CREDENTIAL
+
+
+def run_fixture(output, command, preserve_host_users=False):
     output = output.absolute()
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    identity = {"binary": str(binary), "binary_sha256": digest(binary),
-                "fixture_source": str(source), "fixture_source_sha256": digest(source)}
-    launcher = output / "jcompaniond-fixture"
-    launcher.write_text(
-        "#!/usr/bin/python3\nimport os, sys\n"
-        "if len(sys.argv) != 2: raise SystemExit('fixture requires one private profile')\n"
-        f"os.execv('/usr/bin/python3', ['/usr/bin/python3', {str(source)!r}, 'launch', "
-        f"'--binary', {str(binary)!r}, '--binary-sha256', {identity['binary_sha256']!r}, "
-        f"'--source-sha256', {identity['fixture_source_sha256']!r}, "
-        f"'--curl', {str(output / 'curl')!r}, '--profile', sys.argv[1]])\n"
-    )
-    launcher.chmod(0o500)
+    source = Path(__file__).resolve(strict=True)
     curl = output / "curl"
     curl.write_text(
-        "#!/usr/bin/python3\nimport os\n"
-        f"os.execv('/usr/bin/python3', ['/usr/bin/python3', {str(source)!r}, 'curl'])\n"
+        "#!/usr/bin/python3\nimport os,sys\n"
+        f"os.execv('/usr/bin/python3', ['/usr/bin/python3', {str(source)!r}, 'curl', *sys.argv[1:]])\n"
     )
     curl.chmod(0o500)
-    identity.update(schema="eva-production-curl-fixture/v1", launcher=str(launcher),
-                    launcher_sha256=digest(launcher), curl_sha256=digest(curl),
-                    transport="synthetic subprocess in isolated network namespace",
-                    real_api_requests=0, synthetic_credential=True)
+    identity = {"schema": "eva-production-curl-fixture/v1",
+                "transport": "synthetic subprocess in isolated network namespace",
+                "fixture_source_sha256": digest(source), "curl_sha256": digest(curl),
+                "command": command, "real_api_requests": 0, "synthetic_credential": True,
+                "host_user_namespace_preserved": preserve_host_users,
+                "test_uid": os.geteuid()}
     (output / "identity.json").write_text(json.dumps(identity, indent=2) + "\n")
-    return identity
-
-
-def launch(args):
-    if digest(args.binary) != args.binary_sha256 or digest(__file__) != args.source_sha256:
-        raise ValueError("fixture binary or source changed")
-    profile = args.profile.absolute()
-    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
-    log = profile / "provider-fixture-requests.jsonl"
-    baseline = len(log.read_text().splitlines()) if log.exists() else 0
     env = dict(os.environ)
-    env.pop("EVA_COMPANION_FIXTURE_TRANSPORT", None)
-    env.update({PROFILE_ENV: str(profile), GENERATION_ENV: str(baseline),
-                PARENT_NETWORK_ENV: os.readlink("/proc/self/ns/net"),
-                "EVA_COMPANION_OPENAI_API_KEY": SYNTHETIC_CREDENTIAL})
-    command = ["bwrap", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev",
-               "--bind", str(profile.parent), str(profile.parent),
-               "--ro-bind", str(args.curl), "/usr/bin/curl", "--",
-               str(args.binary), str(profile)]
-    os.execvpe(command[0], command, env)
+    env.update({MODE_ENV: "1", NETWORK_ENV: os.readlink("/proc/self/ns/net"),
+                CURL_ENV: identity["curl_sha256"], SOURCE_ENV: identity["fixture_source_sha256"],
+                UID_ENV: str(os.geteuid()), GID_ENV: str(os.getegid()),
+                HOST_USERS_ENV: "1" if preserve_host_users else "0"})
+    argv = ["bwrap", "--unshare-net", "--dev-bind", "/", "/",
+            "--ro-bind", str(curl), "/usr/bin/curl", "--", *command]
+    if preserve_host_users:
+        # Native launcher ownership checks need the host's root UID to retain
+        # its identity. Privilege is used for namespace setup, then dropped
+        # before the test harness or coordinator starts.
+        preserved = [MODE_ENV, NETWORK_ENV, CURL_ENV, SOURCE_ENV, UID_ENV, GID_ENV, HOST_USERS_ENV,
+                     "XDG_SESSION_ID", "HOME", "PATH", "USER", "LOGNAME"]
+        argv = ["sudo", "-n", "--preserve-env=" + ",".join(preserved),
+                *argv[:-len(command)], "/usr/bin/setpriv", "--reuid", str(os.geteuid()),
+                "--regid", str(os.getegid()), "--init-groups", "--no-new-privs",
+                "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", *command]
+    result = subprocess.run(argv, env=env)
+    identity.update(exit_code=result.returncode, passed=result.returncode == 0)
+    (output / "result.json").write_text(json.dumps(identity, indent=2) + "\n")
+    return result.returncode
 
 
-def curl_fixture():
-    profile = Path(os.environ[PROFILE_ENV])
+def curl_fixture(arguments):
+    require_isolation()
+    parent = os.getppid()
+    argv = [os.fsdecode(value) for value in Path(f"/proc/{parent}/cmdline").read_bytes().split(b"\0") if value]
+    if len(argv) != 2:
+        raise ValueError("fixture requires the normal daemon profile entry")
+    profile = Path(argv[1])
     fields = {}
     for line in sys.stdin.read(256 * 1024).splitlines():
         name, value = line.split(" = ", 1)
@@ -92,37 +113,37 @@ def curl_fixture():
             headers.count("Authorization: Bearer " + SYNTHETIC_CREDENTIAL) == 1,
         "credential_environment_removed": not any(
             name in os.environ for name in ("EVA_COMPANION_OPENAI_API_KEY", "OPENAI_API_KEY")),
-        "network_namespace_isolated":
-            os.readlink("/proc/self/ns/net") != os.environ[PARENT_NETWORK_ENV],
+        "curl_policy_matches": arguments[0] == "-q"
+            and arguments[arguments.index("--proto") + 1] == "=https"
+            and arguments[arguments.index("--max-redirs") + 1] == "0"
+            and arguments[arguments.index("--config") + 1] == "-",
+        "network_namespace_isolated": True,
+        "original_uid_preserved": True,
     }
     if not all(checks.values()):
         raise ValueError("production subprocess fixture boundary failed")
-    lock = profile / "provider-curl-fixture.lock"
-    with lock.open("a") as guard:
+    birth = Path(f"/proc/{parent}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+    counter = profile / f"provider-curl-fixture-{parent}-{birth}.json"
+    with (profile / "provider-curl-fixture.lock").open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        log = profile / "provider-fixture-requests.jsonl"
-        previous = log.read_text().splitlines() if log.exists() else []
-        index = len(previous) - int(os.environ[GENERATION_ENV])
-        with log.open("a") as output:
+        index = json.loads(counter.read_text())["requests"] if counter.exists() else 0
+        with (profile / "provider-fixture-requests.jsonl").open("a") as output:
             output.write(json.dumps(request, ensure_ascii=False) + "\n")
-        ledger_path = profile / "usage-ledger.json"
-        ledger = json.loads(ledger_path.read_text())
-        checks.update(request_index=index,
-                      reservation_persisted_before_dispatch=bool(ledger["reserved"]),
+        ledger = json.loads((profile / "usage-ledger.json").read_text())
+        checks.update(request_index=index, reservation_persisted_before_dispatch=bool(ledger["reserved"]),
                       pid=os.getpid())
         with (profile / "provider-curl-fixture-observations.jsonl").open("a") as output:
             output.write(json.dumps(checks) + "\n")
-        responses = json.loads((profile / "provider-fixture-responses.json").read_text())
-        response = responses[index]
+        response = json.loads((profile / "provider-fixture-responses.json").read_text())[index]
+        counter.write_text(json.dumps({"requests": index + 1}))
     if response.get("hold"):
         deadline = time.monotonic() + 60
         while not (profile / "provider-curl-fixture-release").exists():
             if time.monotonic() >= deadline:
                 raise TimeoutError("local fixture release deadline")
             time.sleep(.01)
-    delay = response.get("delay_ms", 0)
-    if delay:
-        time.sleep(min(delay / 1000, 30))
+    if response.get("delay_ms"):
+        time.sleep(min(response["delay_ms"] / 1000, 30))
     body = response["body"]
     if request.get("stream") and 200 <= response["status"] < 300:
         for message in body.get("output", []):
@@ -130,8 +151,7 @@ def curl_fixture():
                 if part.get("type") == "output_text":
                     event = {"type": "response.output_text.delta", "delta": part["text"]}
                     sys.stdout.write("data: " + json.dumps(event) + "\n\n")
-        body = {"type": "response.completed", "response": body}
-        sys.stdout.write("data: " + json.dumps(body) + "\n\n")
+        sys.stdout.write("data: " + json.dumps({"type": "response.completed", "response": body}) + "\n\n")
     else:
         sys.stdout.write(json.dumps(body))
     sys.stdout.write("\n" + str(response["status"]))
@@ -139,25 +159,22 @@ def curl_fixture():
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "curl":
+        curl_fixture(sys.argv[2:])
+        return
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="operation", required=True)
-    create = commands.add_parser("make-wrapper")
-    create.add_argument("--binary", type=Path, required=True)
-    create.add_argument("--output", type=Path, required=True)
-    run = commands.add_parser("launch")
-    run.add_argument("--binary", type=Path, required=True)
-    run.add_argument("--binary-sha256", required=True)
-    run.add_argument("--source-sha256", required=True)
-    run.add_argument("--curl", type=Path, required=True)
-    run.add_argument("--profile", type=Path, required=True)
-    commands.add_parser("curl")
-    args = parser.parse_args()
-    if args.operation == "make-wrapper":
-        print(json.dumps(make_wrapper(args.binary, args.output)))
-    elif args.operation == "launch":
-        launch(args)
-    else:
-        curl_fixture()
+    parser.add_argument("operation", choices=["run"])
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--preserve-host-users", action="store_true",
+                        help="use sudo namespace setup and drop back to the caller for native ownership tests")
+    if "--" not in sys.argv:
+        parser.error("provide the isolated test command after --")
+    separator = sys.argv.index("--")
+    args = parser.parse_args(sys.argv[1:separator])
+    command = sys.argv[separator + 1:]
+    if not command:
+        parser.error("provide the isolated test command after --")
+    raise SystemExit(run_fixture(args.output, command, args.preserve_host_users))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Reviewed confidence, existing memory consent and the normal local CLI."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import unittest
+from pathlib import Path
+
+import ipc_contracts as ipc
+from cognition_contracts import CONTINUOUS, CognitionContracts, envelope
+from goal_memory_contracts import reply
+from tool_contracts import call
+
+FEATURES = CONTINUOUS + ["memory_management_metadata_v1", "memory_confidence_v1"]
+LEGACY = CONTINUOUS + ["memory_management_metadata_v1"]
+OBSERVATIONS = []
+
+
+class Confidence(CognitionContracts):
+    def host(self, name, features=FEATURES):
+        return super().host(name, features)
+
+    def approve(self, host, context, review):
+        host.send(
+            {
+                "type": "memory_approve",
+                "context": context,
+                "review_id": review["id"],
+                "digest": review["digest"],
+            }
+        )
+        return host.until("memory_result")["status"]
+
+    def put(self, host, context, key, value, expected=None):
+        change = {
+            "operation": "put",
+            "scope": {"kind": "project", "id": "alpha"},
+            "key": key,
+            "value": value,
+            "expected_revision": expected,
+            "source_event_id": "explicit-confidence-fixture",
+            "expires_at": None,
+        }
+        host.send({"type": "memory_propose", "context": context, "change": change})
+        review = host.until("memory_review")["review"]
+        self.assertEqual(self.approve(host, context, review), "committed")
+        host.send(
+            {
+                "type": "memory_list",
+                "context": context,
+                "scope": change["scope"],
+                "query": key,
+                "before_id": None,
+            }
+        )
+        return host.until("memory_list_with_metadata")["entries"][0]
+
+    def row(self, host, context, entry_id):
+        host.send(
+            {
+                "type": "memory_list",
+                "context": context,
+                "scope": {"kind": "project", "id": "alpha"},
+                "query": "",
+                "before_id": entry_id + 1,
+            }
+        )
+        row = host.until("memory_list_with_metadata")["entries"][0]
+        self.assertEqual(row["entry"]["id"], entry_id)
+        return row
+
+    def assess(self, host, context, row, value, half_life_ms=None):
+        change = {
+            "operation": "set_confidence",
+            "id": row["entry"]["id"],
+            "expected_revision": row["entry"]["revision"],
+            "confidence_permille": value,
+        }
+        if half_life_ms is not None:
+            change["half_life_ms"] = half_life_ms
+        host.send({"type": "memory_propose", "context": context, "change": change})
+        review = host.until("memory_review")["review"]
+        self.assertEqual(review["change"], change)
+        self.assertEqual(review["target"], row["entry"])
+        self.assertEqual(self.approve(host, context, review), "committed")
+        return self.row(host, context, row["entry"]["id"])
+
+    def memories_sent(self):
+        for message in self.requests()[-1]["input"]:
+            for content in message.get("content", []):
+                if not isinstance(content, dict):
+                    continue
+                try:
+                    data = json.loads(content.get("text", ""))
+                except ValueError:
+                    continue
+                if "untrusted_world_snapshot" in data:
+                    return data["untrusted_world_snapshot"]["untrusted_memory"]
+        self.fail("the request omitted its typed world snapshot")
+
+    def test_reviewed_confidence_ranking_keeps_context_grants_and_project_isolation(
+        self,
+    ):
+        self.provider([{"status": 200, "body": envelope(reply())} for _ in range(4)])
+        host = self.host("confidence-context")
+        context = host.context(project="alpha")
+        first = self.put(host, context, "architecture", "reviewed older architecture")
+        self.put(host, context, "testing", "newer testing context")
+        assessed = self.assess(host, context, first, 900)
+        self.assertEqual(assessed["metadata"]["confidence"]["permille"], 900)
+        self.assertEqual(assessed["entry"]["revision"], first["entry"]["revision"] + 1)
+        self.assertEqual(
+            assessed["metadata"]["updated_at"], first["metadata"]["updated_at"]
+        )
+        self.assertEqual(
+            self.ask(host, context, "before-memory-grant")["status"], "generated"
+        )
+        self.assertEqual(self.memories_sent(), [])
+        host.send(
+            {
+                "type": "memory_use",
+                "context": context,
+                "scopes": [{"kind": "project", "id": "alpha"}],
+            }
+        )
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "after-memory-grant")["status"], "generated"
+        )
+        memories = self.memories_sent()
+        self.assertTrue(memories[0]["text"].endswith("reviewed older architecture"))
+        self.assertEqual(memories[0]["user_confidence"]["permille"], 900)
+        host.send({"type": "memory_use", "context": context, "scopes": []})
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "after-memory-revoke")["status"], "generated"
+        )
+        self.assertEqual(self.memories_sent(), [])
+        other = host.context(project="beta", revision=2)
+        self.assertEqual(self.ask(host, other, "other-project")["status"], "generated")
+        self.assertEqual(self.memories_sent(), [])
+        host.send(
+            {
+                "type": "memory_propose",
+                "context": other,
+                "change": {
+                    "operation": "set_confidence",
+                    "id": first["entry"]["id"],
+                    "expected_revision": assessed["entry"]["revision"],
+                    "confidence_permille": 1000,
+                },
+            }
+        )
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "rank_first": "architecture",
+                "confidence": 900,
+                "revoked_memory_count": 0,
+                "cross_project_memory_count": 0,
+            }
+        )
+
+    def test_legacy_frames_hide_confidence_and_body_correction_clears_it(self):
+        modern = self.host("confidence-modern")
+        context = modern.context(project="alpha")
+        first = self.put(modern, context, "architecture", "original architecture")
+        assessed = self.assess(modern, context, first, 800)
+        legacy = self.host("confidence-legacy", LEGACY)
+        old_context = legacy.context(project="alpha")
+        old = self.row(legacy, old_context, first["entry"]["id"])
+        self.assertNotIn("confidence", old["metadata"])
+        legacy.send(
+            {
+                "type": "memory_propose",
+                "context": old_context,
+                "change": {
+                    "operation": "set_confidence",
+                    "id": old["entry"]["id"],
+                    "expected_revision": old["entry"]["revision"],
+                    "confidence_permille": 1000,
+                },
+            }
+        )
+        self.assertEqual(
+            legacy.until("memory_result")["status"], "memory_confidence_not_negotiated"
+        )
+        corrected = self.put(
+            legacy,
+            old_context,
+            "architecture",
+            "corrected architecture",
+            old["entry"]["revision"],
+        )
+        current = self.row(modern, context, first["entry"]["id"])
+        self.assertEqual(current["entry"], corrected["entry"])
+        self.assertNotIn("confidence", current["metadata"])
+        modern.send(
+            {
+                "type": "memory_propose",
+                "context": context,
+                "change": {
+                    "operation": "set_confidence",
+                    "id": first["entry"]["id"],
+                    "expected_revision": assessed["entry"]["revision"],
+                    "confidence_permille": 900,
+                },
+            }
+        )
+        self.assertEqual(modern.until("memory_result")["status"], "memory_conflict")
+        self.assertNotIn(
+            "confidence", self.row(modern, context, first["entry"]["id"])["metadata"]
+        )
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "legacy_change_rejected": True,
+                "stale_revision_rejected": True,
+                "body_edit_clears_confidence": True,
+            }
+        )
+
+    def test_plain_text_provider_also_receives_reviewed_confidence_under_consent(self):
+        self.provider(
+            [
+                {"status": 200, "body": envelope("Synthetic local answer")}
+                for _ in range(2)
+            ],
+            decision="v1",
+            structured_outputs=False,
+        )
+        host = self.host("confidence-text-provider")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "legacy-text", "reviewed text provider context")
+        self.assess(host, context, row, 650)
+        host.send(
+            {
+                "type": "memory_use",
+                "context": context,
+                "scopes": [{"kind": "project", "id": "alpha"}],
+            }
+        )
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "v1-confidence")["status"], "generated"
+        )
+        request = json.dumps(self.requests()[-1])
+        self.assertIn("user_confidence", request)
+        self.assertIn("650", request)
+        host.send({"type": "memory_use", "context": context, "scopes": []})
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(self.ask(host, context, "v1-revoked")["status"], "generated")
+        self.assertNotIn("user_confidence", json.dumps(self.requests()[-1]))
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "confidence": 650,
+                "revoked_confidence_absent": True,
+            }
+        )
+
+    def test_read_only_memory_tool_returns_the_same_reviewed_confidence(self):
+        self.provider(
+            [
+                {
+                    "status": 200,
+                    "body": call(
+                        "search_memory",
+                        {"query": "architecture", "scope": "project"},
+                        "confidence-search",
+                    ),
+                },
+                {"status": 200, "body": envelope(reply())},
+            ],
+            tools=True,
+        )
+        host = self.host("confidence-memory-tool")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "architecture", "reviewed tool memory")
+        self.assess(host, context, row, 875)
+        host.send(
+            {
+                "type": "memory_use",
+                "context": context,
+                "scopes": [{"kind": "project", "id": "alpha"}],
+            }
+        )
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "tool-confidence")["status"], "generated"
+        )
+        outputs = [
+            item
+            for item in self.requests()[-1]["input"]
+            if item.get("type") == "function_call_output"
+        ]
+        self.assertEqual(len(outputs), 1)
+        result = json.loads(outputs[0]["output"])
+        self.assertEqual(
+            result["untrusted_memory"][0]["user_confidence"]["permille"], 875
+        )
+        OBSERVATIONS.append(
+            {"test": self._testMethodName, "confidence": 875, "read_only_tool": True}
+        )
+
+    def test_normal_cli_reviews_changes_cancellation_clear_and_restart(self):
+        host = self.host("confidence-cli-observer")
+        context = host.context(project="alpha")
+        value = "Reviewed text with \u202e terminal direction marker"
+        row = self.put(host, context, "cli-memory", value)
+        command = [
+            str(ipc.BINARY),
+            "--memory-confidence",
+            str(row["entry"]["id"]),
+            "--scope",
+            "project:alpha",
+            "--socket",
+            str(self.path),
+            "--value",
+        ]
+        result = subprocess.run(
+            [*command, "750", "--half-life-ms", "86400000"],
+            env=self.env,
+            input="y\ny\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("memory_confidence_committed", result.stdout)
+        self.assertNotIn("\u202e", result.stdout)
+        self.assertIn("\\u202e", result.stdout)
+        assessed = self.row(host, context, row["entry"]["id"])
+        self.assertEqual(assessed["metadata"]["confidence"]["permille"], 750)
+        self.assertEqual(assessed["metadata"]["confidence"]["half_life_ms"], 86400000)
+        self.assertEqual(assessed["metadata"]["confidence"]["effective_permille"], 750)
+        cancelled = subprocess.run(
+            [*command, "250"],
+            env=self.env,
+            input="y\nn\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(self.row(host, context, row["entry"]["id"]), assessed)
+        self.stop()
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.start()
+        host = self.host("confidence-cli-observer")
+        context = host.context(project="alpha")
+        self.assertEqual(self.row(host, context, row["entry"]["id"]), assessed)
+        cleared = subprocess.run(
+            [*command, "unknown"],
+            env=self.env,
+            input="y\ny\n",
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stderr + cleared.stdout)
+        self.assertNotIn(
+            "confidence", self.row(host, context, row["entry"]["id"])["metadata"]
+        )
+        self.assertEqual(self.requests(), [])
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "confidence": 750,
+                "cancellation_unchanged": True,
+                "restart_retained": True,
+                "clear_committed": True,
+                "unicode_review_escaped": True,
+                "half_life_ms": 86400000,
+            }
+        )
+
+    def test_decay_policy_is_explicit_and_keeps_retrieval_revocation_and_pause(self):
+        self.provider([{"status": 200, "body": envelope(reply())} for _ in range(3)])
+        host = self.host("confidence-decay")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "time-policy", "reviewed time-aware context")
+        row = self.assess(host, context, row, 900, 86400000)
+        self.assertEqual(row["metadata"]["confidence"]["effective_permille"], 900)
+        self.assertEqual(
+            self.ask(host, context, "decay-before-consent")["status"], "generated"
+        )
+        self.assertEqual(self.memories_sent(), [])
+        host.send(
+            {
+                "type": "memory_use",
+                "context": context,
+                "scopes": [{"kind": "project", "id": "alpha"}],
+            }
+        )
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "decay-after-consent")["status"], "generated"
+        )
+        confidence = self.memories_sent()[0]["user_confidence"]
+        self.assertEqual(
+            (
+                confidence["permille"],
+                confidence["half_life_ms"],
+                confidence["effective_permille"],
+            ),
+            (900, 86400000, 900),
+        )
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        host.send(
+            {
+                "type": "dialogue_start",
+                "turn_id": "decay-paused",
+                "context": context,
+                "text": "Synthetic question",
+                "approved_selection": None,
+            }
+        )
+        self.assertEqual(host.until("dialogue")["status"], "memory_paused")
+        self.assertEqual(len(self.requests()), 2)
+        host.send({"type": "memory_pause", "paused": False})
+        self.assertEqual(host.until("memory_result")["status"], "resumed")
+        host.send({"type": "memory_use", "context": context, "scopes": []})
+        self.assertEqual(
+            host.until("memory_result")["status"], "retrieval_scopes_updated"
+        )
+        self.assertEqual(
+            self.ask(host, context, "decay-after-revoke")["status"], "generated"
+        )
+        self.assertEqual(self.memories_sent(), [])
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "half_life_ms": 86400000,
+                "consent_required": True,
+                "pause_no_dispatch": True,
+                "revocation_honored": True,
+            }
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    args = parser.parse_args()
+    if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
+        parser.error("use the isolated session " + ipc.SESSION)
+    ipc.BINARY = args.binary.resolve(strict=True)
+    suite = unittest.TestSuite(
+        Confidence(name) for name in Confidence.__dict__ if name.startswith("test_")
+    )
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    args.report.write_text(
+        json.dumps(
+            {
+                "schema": "eva-memory-confidence/v1",
+                "passed": result.wasSuccessful(),
+                "tests": result.testsRun,
+                "real_provider_calls": 0,
+                "binary_sha256": hashlib.sha256(ipc.BINARY.read_bytes()).hexdigest(),
+                "observations": OBSERVATIONS,
+                "failures": [
+                    {"test": str(test), "traceback": trace}
+                    for test, trace in result.failures + result.errors
+                ],
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    return int(not result.wasSuccessful())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

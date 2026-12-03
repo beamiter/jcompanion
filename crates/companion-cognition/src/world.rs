@@ -96,7 +96,20 @@ pub struct MemoryItem {
     /// `user` or `eva_suggestion` (approved by the user).
     pub origin: String,
     pub sources: Vec<String>,
+    pub confidence: Option<companion_protocol::MemoryConfidence>,
     pub text: String,
+}
+impl MemoryItem {
+    pub fn model_view(&self, evidence_id: &str) -> Value {
+        let mut memory = json!({
+            "evidence_id": evidence_id, "kind": self.kind, "origin": self.origin,
+            "cited_sources": self.sources, "text": self.text,
+        });
+        if let Some(confidence) = &self.confidence {
+            memory["user_confidence"] = json!(confidence);
+        }
+        memory
+    }
 }
 
 /// The asking context. Project identity comes from explicit binding, never cwd.
@@ -317,13 +330,7 @@ impl Snapshot {
         json!({
             "current_task_ref": self.current_task_ref,
             "observed_facts": self.facts,
-            "untrusted_memory": self.memories.iter().map(|(id, m)| json!({
-                "evidence_id": id,
-                "kind": m.kind,
-                "origin": m.origin,
-                "cited_sources": m.sources,
-                "text": m.text,
-            })).collect::<Vec<_>>(),
+            "untrusted_memory": self.memories.iter().map(|(id, m)| m.model_view(id)).collect::<Vec<_>>(),
             "untrusted_selected_text": self.selection.as_ref().map(|(id, text)| json!({"evidence_id": id, "text": text})),
             "valid_target_refs": self.targets,
             "valid_evidence_ids": self.evidence.keys().collect::<Vec<_>>(),
@@ -359,6 +366,7 @@ pub(crate) mod tests {
             kind: "preference".into(),
             origin: "user".into(),
             sources: vec![],
+            confidence: None,
             text: text.into(),
         }
     }

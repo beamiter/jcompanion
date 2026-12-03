@@ -88,6 +88,7 @@ fn memory() -> MemoryItem {
         kind: "project_knowledge".into(),
         origin: "user".into(),
         sources: vec!["fixture:user:1".into()],
+        confidence: None,
         text: MEMORY_TEXT.into(),
     }
 }

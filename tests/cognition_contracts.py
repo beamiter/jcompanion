@@ -103,6 +103,9 @@ class CognitionContracts(legacy.DaemonContracts):
         config.chmod(0o600)
         (self.profile / "provider-fixture-responses.json").write_text(json.dumps(responses))
         self.env["EVA_COMPANION_FIXTURE_TRANSPORT"] = "1"
+        if os.environ.get("JCOMPANION_LOCAL_CURL_FIXTURE") == "1":
+            from production_curl_fixture import configure_synthetic_credentials
+            configure_synthetic_credentials(self.env)
         self.start()
 
     def requests(self):

@@ -1,0 +1,29 @@
+{
+  "passed": true,
+  "binary_sha256": "e43eccee276a78a78f89191e99d5e945dd481687a1a7b6698017079c29ac5c06",
+  "manifest_sha256": "f82c4bc53298f2d25d92f3a0e0bb3ac96445bd33c9e0a36d938ab1f7fdb52d91",
+  "report_sha256": "a6002c00ae5e2d062ad34fea8bb8c352f60b194d8afc8eba7aa73aa440e50b67",
+  "checks": {
+    "api.read_tools": "passed",
+    "api.strict": "passed",
+    "api.text": "passed",
+    "api.usage": "passed"
+  },
+  "actual_requests": 6,
+  "http_statuses": [
+    200,
+    200,
+    200,
+    200,
+    200,
+    200
+  ],
+  "estimated_micro_usd": 667,
+  "unknown_billing": 0,
+  "invoice_verified": false,
+  "model": "gpt-6-luna",
+  "local_budget_micro_usd": 30000,
+  "accounted_request_count": 6,
+  "report_scope": "openai_live",
+  "local_receipt_store": "organism-acceptance/f82c4bc53298f2d25d92f3a0e0bb3ac96445bd33c9e0a36d938ab1f7fdb52d91"
+}

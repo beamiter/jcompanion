@@ -430,6 +430,7 @@ mod tests {
             origin: MemoryManagementOrigin::EvaSuggestion,
             source_refs: vec!["evt:confirmed".into()],
             updated_at: Some(1_700_000_300_000),
+            confidence: None,
         });
         let details = memory_detail_lines(&row);
         assert!(details.contains(&"Eva suggestion · Preference".to_owned()));

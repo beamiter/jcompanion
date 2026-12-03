@@ -82,6 +82,38 @@ Ledger states distinguish generated, displayed, actual audibly-played duration a
 
 `cargo test -p companion-openai --offline` tests **synthetic frozen fixtures, not live API behavior**. Daemon provider tests use an explicitly labeled mock transport and cover idle zero requests, one inflight, cancellation, deduplication, timeout, 429, budget exhaustion and stale-context display rejection. No test normally reads a real key or sends a request.
 
+### Normal daemon with a local subprocess fixture
+
+The normal optimized daemon can exercise credential resolution, its fixed curl
+arguments, request admission and durable accounting in a private network
+namespace. The helper mounts a synthetic curl executable inside that namespace
+and supplies synthetic credential material through the existing configuration.
+Its checks bind the helper source, executable, invoking UID and network
+namespace. The daemon uses its ordinary provider path, including the official
+endpoint restriction and Authorization over stdin.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 -B tests/production_curl_fixture.py run \
+  --output /path/to/new-local-fixture \
+  -- python3 -B tests/production_provider_contracts.py \
+    --binary /path/to/normal/jcompaniond --report /path/to/local-report.json
+```
+
+The contract covers an owned 0600 file, missing/unsafe/symlink rejection before
+curl, a persisted reservation before dispatch, and a private process-group
+crash. Restart preserves the unknown local reserve once, keeps the interrupted
+dialogue historical, rejects an old-boot replay and starts zero replacement
+requests. Response bytes and accounting usage are synthetic.
+
+Native Workspace tests additionally depend on root-owned executable ancestors.
+The helper's optional `--preserve-host-users` uses passwordless sudo for private
+namespace setup and then `setpriv` to run the test command as its original UID
+and GID with no-new-privs and empty capability sets. Mount and network changes
+exist for that fixture's process lifetime. This preserves the native ownership
+checks. Exact binaries and original test assertions are the acceptance inputs.
+Real TLS, account capability and service billing are
+verified through the separately approved live acceptance route below.
+
 ### Reviewable acceptance plan (recommended for a new paid run)
 
 The [Responses acceptance guide](../../docs/responses-acceptance.md) provides a
