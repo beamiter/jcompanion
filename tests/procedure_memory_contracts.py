@@ -48,13 +48,16 @@ class ProcedureContracts(goals.GoalMemoryContracts):
     def test_user_procedure_keeps_type_and_legacy_notes_after_restart_and_revoke(self):
         text = "Inspect fixture output before the explicit packaging step."
         self.provider([{"status": 200, "body": goals.cog.envelope(goals.reply())} for _ in range(2)])
-        host = self.host("procedure-user")
+        features = goals.FULL + ["memory_management_metadata_v1", "memory_typed_v1"]
+        host = self.host("procedure-user", features)
+        self.assertEqual(host.features, features)
         context = host.context(project="alpha")
         scope = dict(kind="project", id="alpha")
         change = dict(operation="put", scope=scope, key="release-method", value=text,
                       source_event_id="user-procedure-review", expected_revision=None, expires_at=None)
         host.send(dict(type="memory_propose_typed", context=context, change=change, kind="procedure"))
         typed = host.until("memory_typed_review")
+        self.assertEqual(typed["context"], context)
         self.assertEqual(typed["kind"], "procedure")
         self.assertEqual(typed["review"]["change"], change)
         self.assertEqual(self.entries(), [])
@@ -74,7 +77,8 @@ class ProcedureContracts(goals.GoalMemoryContracts):
         self.peers.clear()
         self.stop()
         self.start()
-        host = self.host("procedure-user")
+        host = self.host("procedure-user", features)
+        self.assertEqual(host.features, features)
         context = host.context(project="alpha")
         listed, before = [], None
         while True:
