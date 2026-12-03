@@ -458,9 +458,9 @@ pub(crate) mod tests {
         second.scope = MemoryScope::Project("p".into());
         let snapshot = World::default()
             .snapshot(scope("h", Some("p"), None))
-            .with_memories(&[first.clone()])
+            .with_memories(std::slice::from_ref(&first))
             .unwrap()
-            .with_memories(&[second.clone()])
+            .with_memories(std::slice::from_ref(&second))
             .unwrap();
         assert_eq!(
             snapshot.memories,
