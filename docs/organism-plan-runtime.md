@@ -128,6 +128,13 @@ After reviewing a plan, a delegated host that negotiated `PlanRepairV1` can send
 
 The operator approves the repair through the ordinary proposal review. Approval rechecks the exact failure receipt and the current plan projection. A newly observed validation receipt, changed plan control or disconnected review requires a new proposal. A coordinator restart also expires the pending proposal. A successful approval creates a separate Agent task draft with a fresh operation ID. The original failed task and its plan binding retain their authority. Explicit validation and acceptance of the original task determine when its dependents are ready.
 
+With a current Workspace host, run the progression fixture with
+`--reviewed-repair-application` to exercise preview and explicit transfer of
+the accepted repair into the original Verify worktree. Add
+`--repair-git-refusal` to test a pending receipt after Git refuses the change
+and the Workspace host restarts. The cases retain the real jsh validation
+receipts and use isolated Provider fixtures.
+
 ## Explicit plan-control transfer
 
 A current admitted host pane can export a plan to another authenticated current pane in the same nonempty project. Both WorkCards can remain admitted while the unique native Eva body follows its normal presentation authority. Copy the receiver's exact serialized `ContextRef`, including its current revision, into the source's transfer action.

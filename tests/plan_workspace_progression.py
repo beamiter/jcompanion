@@ -7,6 +7,7 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -51,6 +52,13 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
     def setUp(self):
         super().setUp()
         self.nodes_started = {}
+        self.output = (
+            args.output / self._testMethodName
+            if args.repair_git_refusal
+            else args.output
+        )
+        if self.output != args.output:
+            self.output.mkdir(mode=0o700)
         self.proof = {"scope": __doc__, "steps": []}
         self.addCleanup(self.archive)
 
@@ -65,20 +73,20 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
             ),
         ]:
             if path.is_file():
-                shutil.copyfile(path, args.output / name)
+                shutil.copyfile(path, self.output / name)
         for node, row in self.nodes_started.items():
             if (row["profile"] / "invocations").exists():
                 shutil.copyfile(
                     row["profile"] / "invocations",
-                    args.output / (node + "-provider-starts.jsonl"),
+                    self.output / (node + "-provider-starts.jsonl"),
                 )
-        (args.output / "progress.json").write_text(
+        (self.output / "progress.json").write_text(
             json.dumps(self.proof, indent=2) + "\n"
         )
 
     def record(self, name, value):
         self.proof["steps"].append(name)
-        (args.output / (name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
+        (self.output / (name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
 
     def close_origin(self):
         if self.peer is not None:
@@ -470,6 +478,405 @@ print(
         self.assertIsNone(row["op"]["receipt"])
         return row
 
+    def start_workspace(self):
+        process = super().start_workspace()
+        self.workspace_process = process
+        return process
+
+    def workspace_schema_version(self):
+        database = self.workspace / "workspace.sqlite3"
+        connection = sqlite3.connect(
+            database.as_uri() + "?mode=ro", uri=True, timeout=2
+        )
+        try:
+            rows = connection.execute("SELECT version FROM schema_version").fetchall()
+        finally:
+            connection.close()
+        self.assertEqual(len(rows), 1)
+        return rows[0][0]
+
+    def repair_application_review(self, target, source):
+        reply = self.workspace_command(
+            {
+                "InspectNativeRepair": {
+                    "target": target["session"],
+                    "source": source["session"],
+                }
+            }
+        )
+        return reply["NativeRepairReview"]["review"]
+
+    def repair_application_receipt(self, target, operation):
+        reply = self.workspace_command(
+            {
+                "InspectNativeRepairReceipt": {
+                    "target": target["session"],
+                    "operation": operation,
+                }
+            }
+        )
+        return reply["NativeRepairReceipt"].get("receipt")
+
+    def apply_reviewed_repair(self, target):
+        source = self.nodes_started["repair"]
+        expected_before = self.execution_counts()
+        parent_before = self.git(target["worktree"], "rev-parse", "HEAD")
+        source_head = self.git(source["worktree"], "rev-parse", "HEAD")
+        oracle = (target["worktree"] / "expected.txt").read_bytes()
+        target_snapshot = self.workspace_command(
+            {"InspectNative": {"id": target["session"]}}
+        )["Native"]["snapshot"]
+        source_snapshot = self.workspace_command(
+            {"InspectNative": {"id": source["session"]}}
+        )["Native"]["snapshot"]
+        self.assertEqual(target_snapshot["task"]["validation"]["status"], "failed")
+        self.assertEqual(target_snapshot["task"]["validation"]["attempt"], 2)
+        self.assertEqual(source_snapshot["task"]["status"], "completed")
+        self.assertEqual(source_snapshot["task"]["validation"]["status"], "passed")
+        self.assertFalse(target_snapshot["live"] or target_snapshot["ownership_locked"])
+        self.assertFalse(source_snapshot["live"] or source_snapshot["ownership_locked"])
+        target_report = self.workspace_command(
+            {"InspectResult": {"id": target["session"]}}
+        )["Result"]["report"]
+        self.assertTrue(target_report.get("can_review_repair", False))
+        review = self.repair_application_review(target, source)
+        evidence = review["evidence"]
+        expected_evidence = {
+            "target": target["session"],
+            "source": source["session"],
+            "target_sequence": target_snapshot["sequence"],
+            "source_sequence": source_snapshot["sequence"],
+            "target_incarnation": target_snapshot["incarnation"],
+            "source_incarnation": source_snapshot["incarnation"],
+            "target_head": parent_before,
+            "repair_head": source_head,
+            "target_fingerprint": target_snapshot["validation"]["evidence"][
+                "fingerprint"
+            ],
+            "source_fingerprint": source_snapshot["validation"]["evidence"][
+                "fingerprint"
+            ],
+            "target_validation_run_id": target_snapshot["validation"]["run_id"],
+            "source_validation_run_id": source_snapshot["validation"]["run_id"],
+            "target_validation_attempt": 2,
+            "source_validation_attempt": 1,
+        }
+        self.assertEqual(evidence, expected_evidence)
+        self.assertTrue(review["digest"])
+        self.assertIn("fixture.c", review["diff"])
+        self.assertNotIn("expected.txt", review["diff"])
+        self.assertEqual(self.execution_counts(), expected_before)
+        self.record("repair-application-reviewed", review)
+
+        # Deliberately edit and restore only this fixture-owned source file.
+        # A digest for the previous clean worktree cannot authorize any mutation.
+        original = (target["worktree"] / "fixture.c").read_bytes()
+        dirty = original + b"\n/* owned stale-review negative */\n"
+        (target["worktree"] / "fixture.c").write_bytes(dirty)
+        stale_request = {
+            "ControlNative": {
+                "control": target["control"],
+                "operation": str(uuid.uuid4()),
+                "action": {
+                    "ApplyReviewedRepair": {
+                        "source": source["session"],
+                        "expected_sequence": evidence["target_sequence"],
+                        "review_digest": review["digest"],
+                    }
+                },
+            }
+        }
+        rejected = self.workspace_command(stale_request, expect_error=True)
+        self.assertEqual(
+            self.git(target["worktree"], "rev-parse", "HEAD"), parent_before
+        )
+        self.assertEqual((target["worktree"] / "fixture.c").read_bytes(), dirty)
+        self.assertEqual(self.git(source["worktree"], "rev-parse", "HEAD"), source_head)
+        (target["worktree"] / "fixture.c").write_bytes(original)
+        self.assertEqual(self.git(target["worktree"], "status", "--porcelain"), "")
+        self.assertEqual(self.execution_counts(), expected_before)
+        self.record(
+            "stale-application-review-rejected",
+            {"error": rejected, "head": parent_before},
+        )
+
+        review = self.repair_application_review(target, source)
+        operation = str(uuid.uuid4())
+        self.assertIsNone(self.repair_application_receipt(target, operation))
+        action = {
+            "ApplyReviewedRepair": {
+                "source": source["session"],
+                "expected_sequence": review["evidence"]["target_sequence"],
+                "review_digest": review["digest"],
+            }
+        }
+        request = {
+            "ControlNative": {
+                "control": target["control"],
+                "operation": operation,
+                "action": action,
+            }
+        }
+        receipt = self.workspace_command(request)["NativeRepairReceipt"]["receipt"]
+        self.assertEqual(
+            receipt,
+            {
+                "operation": operation,
+                "evidence": review["evidence"],
+                "digest": review["digest"],
+                "applied": True,
+            },
+        )
+        self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), source_head)
+        self.assertEqual(
+            (target["worktree"] / "fixture.c").read_bytes(),
+            (source["worktree"] / "fixture.c").read_bytes(),
+        )
+        self.assertEqual(
+            (target["worktree"] / "fixture-build").read_bytes(),
+            (source["worktree"] / "fixture-build").read_bytes(),
+        )
+        self.assertEqual((target["worktree"] / "expected.txt").read_bytes(), oracle)
+        self.assertEqual(self.execution_counts(), expected_before)
+        reflog = self.git(
+            target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"
+        )
+        replay = self.workspace_command(request)["NativeRepairReceipt"]["receipt"]
+        self.assertEqual(replay, receipt)
+        self.assertEqual(self.workspace_schema_version(), 6)
+        self.record(
+            "completed-application-schema",
+            {"sqlite_schema_version": 6, "receipt_applied": True},
+        )
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            reflog,
+        )
+        collision = json.loads(json.dumps(request))
+        collision["ControlNative"]["action"]["ApplyReviewedRepair"]["review_digest"] = (
+            "0" * 64
+        )
+        error = self.workspace_command(collision, expect_error=True)
+        self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), source_head)
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            reflog,
+        )
+        self.assertEqual(self.execution_counts(), expected_before)
+        current = self.workspace_command({"InspectNative": {"id": target["session"]}})[
+            "Native"
+        ]["snapshot"]
+        self.assertEqual(current["task"]["status"], "ready_for_review")
+        self.assertEqual(current["task"]["validation"]["status"], "inconclusive")
+        self.assertEqual(current["task"]["validation"]["attempt"], 2)
+        self.assertFalse(current["live"] or current["ownership_locked"])
+        result = self.workspace_command({"InspectResult": {"id": target["session"]}})[
+            "Result"
+        ]["report"]
+        self.assertFalse(result["validation_current"])
+        self.assertFalse(result.get("can_review_repair", False))
+        self.record(
+            "repair-applied-once",
+            {
+                "receipt": receipt,
+                "collision_error": error,
+                "snapshot": current,
+                "result": result,
+            },
+        )
+
+        # Restart only the owned, idle Workspace host. Receipt lookup is read-only
+        # and occurs before any new control attachment, validation or apply call.
+        self.stop_workspace(self.workspace_process)
+        self.start_workspace()
+        recovered = self.repair_application_receipt(target, operation)
+        self.assertEqual(recovered, receipt)
+        self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), source_head)
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            reflog,
+        )
+        self.assertEqual(self.execution_counts(), expected_before)
+        restored = self.workspace_command({"InspectNative": {"id": target["session"]}})[
+            "Native"
+        ]["snapshot"]
+        self.assertEqual(restored["task"]["status"], "ready_for_review")
+        self.assertEqual(restored["task"]["validation"]["attempt"], 2)
+        self.assertEqual(restored["task"]["validation"]["status"], "inconclusive")
+        attached = self.workspace_command(
+            {
+                "AttachNative": {
+                    "id": target["session"],
+                    "incarnation": restored["incarnation"],
+                    "view": "plan-repair-application-after-restart",
+                }
+            }
+        )["Native"]
+        self.assertIsNotNone(attached["control"])
+        self.assertNotEqual(attached["control"], target["control"])
+        target["control"] = attached["control"]
+        self.record(
+            "applied-receipt-after-host-restart",
+            {
+                "receipt": recovered,
+                "snapshot": restored,
+                "execution_counts": self.execution_counts(),
+            },
+        )
+        return receipt
+
+    def exercise_pending_repair_boundary(self, target):
+        source = self.nodes_started["repair"]
+        review = self.repair_application_review(target, source)
+        self.record("pending-boundary-authorized-review", review)
+        before = self.execution_counts()
+        head = self.git(target["worktree"], "rev-parse", "HEAD")
+        reflog = self.git(
+            target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"
+        )
+        preserved = {
+            name: (target["worktree"] / name).read_bytes()
+            for name in ("fixture.c", "fixture-build", "expected.txt")
+        }
+        lock = Path(
+            self.git(target["worktree"], "rev-parse", "--git-path", "index.lock")
+        )
+        if not lock.is_absolute():
+            lock = target["worktree"] / lock
+        lock = lock.resolve()
+        common = Path(
+            self.git(target["worktree"], "rev-parse", "--git-common-dir")
+        ).resolve()
+        self.assertTrue(lock.is_relative_to(common))
+        self.assertEqual(lock.name, "index.lock")
+        descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        identity = os.fstat(descriptor)
+        operation = str(uuid.uuid4())
+        os.write(
+            descriptor, ("Owned repair refusal fixture " + operation + "\n").encode()
+        )
+        os.fsync(descriptor)
+        try:
+            request = {
+                "ControlNative": {
+                    "control": target["control"],
+                    "operation": operation,
+                    "action": {
+                        "ApplyReviewedRepair": {
+                            "source": source["session"],
+                            "expected_sequence": review["evidence"]["target_sequence"],
+                            "review_digest": review["digest"],
+                        }
+                    },
+                }
+            }
+            error = self.workspace_command(request, expect_error=True)
+            receipt = self.repair_application_receipt(target, operation)
+            self.assertEqual(
+                receipt,
+                {
+                    "operation": operation,
+                    "evidence": review["evidence"],
+                    "digest": review["digest"],
+                    "applied": False,
+                },
+            )
+            self.assertIn("index.lock", error)
+            self.assertEqual(self.workspace_schema_version(), 7)
+            self.record(
+                "pending-application-schema-before-restart",
+                {"sqlite_schema_version": 7, "receipt_applied": False},
+            )
+            self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), head)
+            self.assertEqual(
+                self.git(
+                    target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"
+                ),
+                reflog,
+            )
+            for name, content in preserved.items():
+                self.assertEqual((target["worktree"] / name).read_bytes(), content)
+            self.assertEqual(self.execution_counts(), before)
+            self.record(
+                "git-index-refusal-left-pending",
+                {
+                    "error": error,
+                    "receipt": receipt,
+                    "index_lock": str(lock),
+                    "target_head": head,
+                    "execution_counts": before,
+                },
+            )
+        finally:
+            os.close(descriptor)
+            current = lock.stat()
+            self.assertEqual(
+                (current.st_dev, current.st_ino, current.st_uid),
+                (identity.st_dev, identity.st_ino, os.geteuid()),
+            )
+            lock.unlink()
+        self.assertFalse(lock.exists())
+        # This is intentionally after a Git refusal, not a kill during the syscall.
+        self.stop_workspace(self.workspace_process)
+        self.start_workspace()
+        recovered = self.repair_application_receipt(target, operation)
+        self.assertEqual(recovered, receipt)
+        self.assertFalse(recovered["applied"])
+        self.assertEqual(self.workspace_schema_version(), 7)
+        self.record(
+            "pending-application-schema-after-restart",
+            {"sqlite_schema_version": 7, "receipt_applied": False},
+        )
+        self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), head)
+        self.assertEqual(
+            self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
+            reflog,
+        )
+        entries = self.workspace_command(
+            {"NativeCatalog": {"after": None, "limit": 8}}
+        )["NativeCatalog"]["entries"]
+        entry = next(row for row in entries if row["id"] == target["session"])
+        denied = self.workspace_command(
+            {
+                "AttachNative": {
+                    "id": target["session"],
+                    "incarnation": entry["incarnation"],
+                    "view": "pending-repair-read-only-witness",
+                }
+            },
+            expect_error=True,
+        )
+        self.assertIn("repair", denied.lower())
+        self.assertEqual(self.repair_application_receipt(target, operation), receipt)
+        for name, content in preserved.items():
+            self.assertEqual((target["worktree"] / name).read_bytes(), content)
+        self.assertEqual(self.execution_counts(), before)
+        self.record(
+            "pending-repair-after-host-restart",
+            {
+                "boundary": "host-restart-after-Git-refusal",
+                "receipt": recovered,
+                "fresh_catalog_entry": entry,
+                "attach_error": denied,
+                "head": head,
+                "execution_counts": self.execution_counts(),
+                "apply_retried": False,
+            },
+        )
+        self.proof.update(
+            passed=True,
+            boundary="host-restart-after-Git-refusal",
+            pending_receipt_preserved=True,
+            ref_and_reflog_unchanged=True,
+            oracle_and_implementation_unchanged=True,
+            fresh_attach_denied=True,
+            apply_retried=False,
+            provider_requests=2,
+            native_provider_starts=3,
+            validation_runs=before["validation_runs"],
+            automatic_repair=False,
+        )
+
     def execution_counts(self):
         return {
             "model_requests": len(self.requests()),
@@ -696,7 +1103,7 @@ print(
         )
         return failed_again, failed_again_op
 
-    def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
+    def exercise_reviewed_cycle(self, *, application=False, refusal=False):
         self.start_workspace()
         repo, base = self.prepare_repo()
         tasks = [
@@ -846,29 +1253,51 @@ print(
         failed, failed_op = self.exercise_repair_proposals(
             plan_id, verify, failed_op, repo
         )
-        # Explicit operator application of the separately reviewed implementation repair.
-        # The repair handoff and its acceptance never changed this parent worktree.
-        self.git(
-            verify["worktree"],
-            "-c",
-            "user.name=Fixture reviewer",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "cherry-pick",
-            self.reviewed_repair_commit,
-        )
-        self.record(
-            "manual-verifier-correction",
-            {
-                "manual_fixture_correction": True,
-                "operator_action": "explicit cherry-pick after separate repair review",
-                "accepted_repair_commit": self.reviewed_repair_commit,
-                "head": self.git(verify["worktree"], "rev-parse", "HEAD"),
-                "new_provider_start": False,
-            },
-        )
+        if refusal:
+            self.exercise_pending_repair_boundary(verify)
+            self.assertEqual(self.plan_nodes(plan_id)["close"]["state"], "blocked")
+            PROOFS.append(self.proof)
+            return
+        if application:
+            applied = self.apply_reviewed_repair(verify)
+            self.assertEqual(self.plan_nodes(plan_id)["close"]["state"], "blocked")
+            self.assertIsNone(
+                self.unaccepted_operation(verify["operation"])["op"]["receipt"]
+            )
+            self.record(
+                "explicit-workspace-repair-application",
+                {
+                    "operation": applied["operation"],
+                    "review_digest": applied["digest"],
+                    "applied_head": self.git(verify["worktree"], "rev-parse", "HEAD"),
+                    "provider_restart": False,
+                    "validation_repeated": False,
+                },
+            )
+        else:
+            # Explicit operator application of the separately reviewed implementation repair.
+            # The repair handoff and its acceptance never changed this parent worktree.
+            self.git(
+                verify["worktree"],
+                "-c",
+                "user.name=Fixture reviewer",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "cherry-pick",
+                self.reviewed_repair_commit,
+            )
+            self.record(
+                "manual-verifier-correction",
+                {
+                    "manual_fixture_correction": True,
+                    "operator_action": "explicit cherry-pick after separate repair review",
+                    "accepted_repair_commit": self.reviewed_repair_commit,
+                    "head": self.git(verify["worktree"], "rev-parse", "HEAD"),
+                    "new_provider_start": False,
+                },
+            )
         passed, passed_op = self.validate("verify", verify, 3, "passed")
         self.assertEqual(
             verify["marker"].read_text().splitlines(), ["verify", "verify", "verify"]
@@ -909,11 +1338,18 @@ print(
             parent_failed_attempts_before_manual_correction=2,
             dispatched_nodes=2,
             undispatched_ready_sentinel="close",
-            manual_correction=True,
+            manual_correction=not application,
+            explicit_workspace_repair_application=application,
             automatic_repair=False,
             build_head=reviewed_head,
         )
         PROOFS.append(self.proof)
+
+    def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
+        self.exercise_reviewed_cycle(application=args.reviewed_repair_application)
+
+    def test_repair_git_refusal_survives_host_restart(self):
+        self.exercise_reviewed_cycle(refusal=True)
 
 
 def main():
@@ -923,6 +1359,16 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
         parser.add_argument("--" + name + "-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--reviewed-repair-application",
+        action="store_true",
+        help="Replace explicit operator cherry-pick with the reviewed Workspace operation",
+    )
+    parser.add_argument(
+        "--repair-git-refusal",
+        action="store_true",
+        help="Also test pending repair receipt after owned Git-index refusal and host restart",
+    )
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
         parser.error(f"launch with XDG_SESSION_ID={ipc.SESSION}")
@@ -942,11 +1388,17 @@ def main():
     suite = unittest.TestSuite(
         [ReviewedCycle("test_reviewed_failure_repair_is_separate_and_attempt_fenced")]
     )
+    if args.repair_git_refusal:
+        suite.addTest(ReviewedCycle("test_repair_git_refusal_survives_host_restart"))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {
         "passed": result.wasSuccessful(),
         "tests": result.testsRun,
         "scope": __doc__,
+        "modes": {
+            "reviewed_repair_application": args.reviewed_repair_application,
+            "repair_git_refusal": args.repair_git_refusal,
+        },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,
         "gui_processes": False,
