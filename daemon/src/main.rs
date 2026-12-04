@@ -27,6 +27,7 @@ mod storage;
 mod task_authority;
 mod task_facts;
 mod usage_ledger;
+mod validation_notices;
 mod voice_text;
 mod wayland_owner;
 mod workspace_context;
@@ -511,6 +512,7 @@ fn run() -> io::Result<()> {
     let mut proactivity = proactivity_policy::Policy::default();
     let mut proactivity_dirty = false;
     let mut proactive_revoked = Vec::new();
+    let mut validation_notices = validation_notices::Notices::default();
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
@@ -4168,6 +4170,16 @@ fn run() -> io::Result<()> {
                                 let result = if !p.delegation {
                                     Err("delegation_not_negotiated")
                                 } else if task_state == AgentTaskState::Archived {
+                                    if operations.binding(&operation_id).is_some_and(|binding| {
+                                        binding.host_id == h.id
+                                            && binding.created.as_deref() == Some(&agent_task_id)
+                                    }) {
+                                        revoke_validation_notice(
+                                            validation_notices.clear(&operation_id),
+                                            &mut delivered,
+                                            &mut proactive_revoked,
+                                        );
+                                    }
                                     Ok(None)
                                 } else {
                                     operations.report(
@@ -4185,6 +4197,19 @@ fn run() -> io::Result<()> {
                                         reason: reason.into(),
                                     })?,
                                     Ok(Some(binding)) => {
+                                        if matches!(
+                                            validation,
+                                            AgentValidation::NotRun
+                                                | AgentValidation::Running
+                                                | AgentValidation::Passed
+                                                | AgentValidation::Cancelled
+                                        ) {
+                                            revoke_validation_notice(
+                                                validation_notices.clear(&operation_id),
+                                                &mut delivered,
+                                                &mut proactive_revoked,
+                                            );
+                                        }
                                         if validation != AgentValidation::Running || !op.terminal()
                                         {
                                             feedback.validation(
@@ -4572,11 +4597,27 @@ fn run() -> io::Result<()> {
                     .any(|peer| peer.host.as_ref().is_some_and(|host| host.id == host_id))
             };
             if let Some((candidate, evidence)) = worker.poll() {
-                handoff_recovery::retain_shell_validation(
-                    &mut operations,
-                    &candidate,
-                    evidence.as_ref(),
-                );
+                let proof = evidence.as_ref();
+                let has_failure =
+                    proof.is_some_and(handoff_recovery::Evidence::has_failed_shell_validation);
+                if operations.inspection_current(&candidate) && proof.is_some() && !has_failure {
+                    revoke_validation_notice(
+                        validation_notices.clear(&candidate.operation_id),
+                        &mut delivered,
+                        &mut proactive_revoked,
+                    );
+                }
+                if let Some(receipt) =
+                    handoff_recovery::retain_shell_validation(&mut operations, &candidate, proof)
+                        .filter(|_| has_failure)
+                {
+                    revoke_validation_notice(
+                        validation_notices
+                            .record(receipt.clone(), start.elapsed().as_millis() as u64),
+                        &mut delivered,
+                        &mut proactive_revoked,
+                    );
+                }
                 if !active(&candidate.binding.host_id) {
                     let verification = evidence
                         .as_ref()
@@ -5127,6 +5168,142 @@ fn run() -> io::Result<()> {
         }
         if now.saturating_sub(last_tick) >= 100 {
             last_tick = now;
+            let policy_now = proactivity_now(start);
+            let proactive_body = state
+                .possible_body
+                .as_ref()
+                .filter(|_| {
+                    desktop_usable
+                        && !state.quiet
+                        && state.phase == Phase::Active
+                        && provider.proactivity() != Proactivity::Quiet
+                })
+                .and_then(|body| {
+                    peers.iter().find(|(_, peer)| {
+                        peer.admission.admitted
+                            && !peer.withdrawing
+                            && !peer.delivery_failed
+                            && peer.proactivity_controls
+                            && peer.notices
+                            && peer.host.as_ref().is_some_and(|host| {
+                                host.id == body.host_id && host.incarnation == body.incarnation
+                            })
+                    })
+                })
+                .map(|(&id, _)| id);
+            let mut retired_notices = Vec::new();
+            for (operation, entry) in validation_notices.entries_mut() {
+                let binding = operations.binding(operation).filter(|binding| {
+                    !operations.failed()
+                        && binding.shell_validation.as_ref() == Some(&entry.receipt)
+                        && operations.get(operation).is_some_and(|op| {
+                            use companion_cognition::operation::State;
+                            matches!(op.state, State::Running | State::Unknown)
+                        })
+                });
+                let Some(binding) = binding else {
+                    retired_notices.push(operation.to_owned());
+                    continue;
+                };
+                let recipient = proactive_body
+                    .filter(|_| !proactivity.suppresses(operation, policy_now))
+                    .and_then(|id| peers.get_mut(&id).map(|peer| (id, peer)))
+                    .filter(|(_, peer)| {
+                        peer.host
+                            .as_ref()
+                            .is_some_and(|host| host.id == binding.host_id)
+                    })
+                    .and_then(|(id, peer)| {
+                        let context = peer.context.clone().filter(|context| {
+                            operation_context_matches(context, operation, binding)
+                        })?;
+                        Some((id, peer, context))
+                    });
+                if let Some(shown) = &entry.displayed {
+                    if !recipient.as_ref().is_some_and(|(id, _, context)| {
+                        *id == shown.peer && context == &shown.context
+                    }) {
+                        retired_notices.push(operation.to_owned());
+                    }
+                    continue;
+                }
+                if !entry.pending(now) {
+                    retired_notices.push(operation.to_owned());
+                    continue;
+                }
+                let Some((peer_id, peer, context)) = recipient else {
+                    continue;
+                };
+                let attempt = entry.receipt.validation_attempt;
+                let cause = format!("{}:validation_failed:{attempt}", task_ref(operation));
+                let conditions = Conditions {
+                    now_ms: now,
+                    proactivity: provider.proactivity(),
+                    desktop_usable,
+                    voice_active: state.voice_lease.is_some(),
+                    inflight: provider.active_turn().is_some()
+                        || provider.background_turn().is_some(),
+                    budget: companion_cognition::budget::State::Normal,
+                    last_input_ms: (peer.input || peer.selecting).then_some(now),
+                    focus_mode: state.quiet,
+                    relevant: true,
+                };
+                if !matches!(
+                    limiter.evaluate(
+                        Trigger::ValidationFailed,
+                        &cause,
+                        Observed::New,
+                        &conditions
+                    ),
+                    Wake::Cognize { .. }
+                ) {
+                    continue;
+                }
+                notice_seq += 1;
+                let notice = Notice {
+                    notice_id: format!("notice-{notice_seq}"),
+                    context: context.clone(),
+                    task_ref: task_ref(operation),
+                    mode: "report_status".into(),
+                    text: format!(
+                        "任务的第 {attempt} 次验证失败，退出码为 {}。",
+                        entry.receipt.exit_code,
+                    ),
+                    explanation: "Workspace 已核对这次 jsh 验证的完成回执与验证进程。可以在任务面板查看结果。".into(),
+                    evidence_refs: vec![format!(
+                        "evt:validation:{}:{}", operation, entry.receipt.validation_operation_id
+                    )],
+                    offer: None,
+                };
+                if valid_notice(&notice) {
+                    limiter.dispatched(&cause, now);
+                    entry.displayed = Some(validation_notices::Displayed {
+                        peer: peer_id,
+                        notice_id: notice.notice_id.clone(),
+                        context,
+                    });
+                    if delivered.len() >= 64 {
+                        delivered.clear();
+                    }
+                    delivered.insert(
+                        notice.notice_id.clone(),
+                        Delivered {
+                            peer: peer_id,
+                            cause,
+                            displayed: false,
+                            proactive_task: Some(operation.to_owned()),
+                        },
+                    );
+                    peer.queue(&Reply::CognitionNotice { notice })?;
+                }
+            }
+            for operation in retired_notices {
+                revoke_validation_notice(
+                    validation_notices.clear(&operation),
+                    &mut delivered,
+                    &mut proactive_revoked,
+                );
+            }
             for (&peer_id, p) in &mut peers {
                 let (Some(host), Some(monitor)) = (p.host.as_ref(), p.agent_progress.as_mut())
                 else {
@@ -5161,11 +5338,7 @@ fn run() -> io::Result<()> {
                     };
                     let context = p.context.as_ref().filter(|context| {
                         can_notify
-                            && context.project_id == binding.project_id
-                            && (binding.project_id.is_some()
-                                || context.task_id.as_deref() == Some(operation)
-                                || (context.task_id.is_some()
-                                    && context.task_id == binding.created))
+                            && operation_context_matches(context, operation, binding)
                             && !proactivity.suppresses(operation, proactivity_now(start))
                     });
                     let Some(context) = context else {
@@ -5887,6 +6060,28 @@ struct Delivered {
     proactive_task: Option<String>,
 }
 
+fn revoke_validation_notice(
+    displayed: Option<validation_notices::Displayed>,
+    delivered: &mut HashMap<String, Delivered>,
+    revoked: &mut Vec<(u64, String)>,
+) {
+    if let Some(displayed) = displayed {
+        delivered.remove(&displayed.notice_id);
+        revoked.push((displayed.peer, displayed.notice_id));
+    }
+}
+
+fn operation_context_matches(
+    context: &ContextRef,
+    operation: &str,
+    binding: &operation_log::Binding,
+) -> bool {
+    context.project_id == binding.project_id
+        && (binding.project_id.is_some()
+            || context.task_id.as_deref() == Some(operation)
+            || (context.task_id.is_some() && context.task_id == binding.created))
+}
+
 fn proactivity_now(start: Instant) -> u64 {
     companion_voice::boottime_ns()
         .map(|ns| ns / 1_000_000)
@@ -5908,6 +6103,7 @@ fn trigger_name(t: Trigger) -> &'static str {
     match t {
         Trigger::TaskFailed => "task_failed",
         Trigger::AgentProgressIdle => "agent_progress_idle",
+        Trigger::ValidationFailed => "validation_failed",
         Trigger::TaskNeedsReview => "task_needs_review",
         Trigger::TaskSucceeded => "task_succeeded",
         Trigger::TaskRunning => "task_running",

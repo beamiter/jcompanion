@@ -19,6 +19,16 @@ OBSERVATIONS = []
 
 
 class ShellValidation(recovery.Recovery):
+    def host(self, name, features=recovery.delegation.FULL):
+        if getattr(self, "notice_enabled", False):
+            features = [*features, "proactivity_controls_v1"]
+        return super().host(name, features)
+
+    def provider(self, responses, proactivity=None, **extra):
+        if getattr(self, "notice_enabled", False):
+            proactivity = "companion"
+        return super().provider(responses, proactivity, **extra)
+
     def wait_shell_receipt(self, operation, attempt):
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -29,13 +39,24 @@ class ShellValidation(recovery.Recovery):
             time.sleep(.02)
         self.fail("the authenticated Workspace shell receipt was not retained")
 
-    def exercise_exit(self, exit_code):
+    def exercise_exit(self, exit_code, *, proactive=False, successful_retry=False):
+        self.notice_enabled = proactive
+        validation_attempt = 1
         self.start_workspace()
-        host, _, handoff = self.handed_off(body=False)
+        host, context, handoff = self.handed_off(body=False)
+        if proactive:
+            token = host.acquire()
+            host.send(dict(type="presented", token=token))
         operation = handoff["operation_id"]
         marker = self.root / "validation-count"
+        retry_marker = self.root / "validation-success"
+        retry = (
+            "/usr/bin/test -f " + shlex.quote(str(retry_marker)) + " && exit 0; "
+            if successful_retry else ""
+        )
         recipe = {"shell": str(JSH), "command": (
-            "printf 'validated\\n' >> " + shlex.quote(str(marker)) + f"; exit {exit_code}"
+            "printf 'validated\\n' >> " + shlex.quote(str(marker)) + "; "
+            + retry + f"exit {exit_code}"
         )}
         task, profile, session, _ = self.launch_fixture(
             handoff, correct_revision=True, validation=recipe, save_without_launch=True,
@@ -83,25 +104,86 @@ class ShellValidation(recovery.Recovery):
                          "shell provenance changed the existing validation projection")
         self.assertNotIn("shell_validation", legacy)
         self.assertNotIn("validated", json.dumps(proof))
+        notice = None
+        if proactive:
+            if exit_code:
+                notice = host.until("cognition_notice", lambda reply:
+                                    reply["notice"]["task_ref"] == f"task:{operation}",
+                                    timeout=5)["notice"]
+                self.assertEqual(notice["mode"], "report_status")
+                self.assertIn("验证失败", notice["text"])
+                self.assertIsNone(notice["offer"])
+                self.assertEqual(notice["context"], context)
+                self.assertEqual(len(self.requests()), self.provider_baseline,
+                                 "verified local notice consumed another model request")
+            else:
+                self.none_within(host, "cognition_notice", .6)
+        if successful_retry:
+            self.assertIsNotNone(notice)
+            retry_marker.touch()
+            ready = self.await_native(session, lambda s: (
+                s["can_start_validation"] and not s["ownership_locked"]
+            ))
+            self.act(control, {"Validate": {"expected_sequence": ready["sequence"]}})
+            validated = self.await_native(session, lambda s: (
+                s["task"]["validation"]["status"] == "passed" and not s["ownership_locked"]
+            ))
+            validation_attempt = 2
+            row, proof = self.wait_shell_receipt(operation, validation_attempt)
+            self.assertEqual(proof["exit_code"], 0)
+            self.assertEqual(proof["run_id"], validated["validation"]["run_id"])
+            revoked = host.until("cognition_notice_revoked", timeout=3)
+            self.assertEqual(revoked["notice_id"], notice["notice_id"])
+            self.assertIsNone(row["op"]["receipt"])
+            self.assertEqual(row["op"]["state"], "running")
+            self.assertEqual(marker.read_text().splitlines(), ["validated"] * validation_attempt)
+            self.assertEqual(len(self.requests()), self.provider_baseline)
         ledger = self.profile / "operations.json"
         before_replay = ledger.read_bytes()
         time.sleep(1.2)
         self.assertEqual(ledger.read_bytes(), before_replay, "exact poll replay rewrote the ledger")
+        if proactive:
+            self.none_within(host, "cognition_notice", .4)
+            if notice and not successful_retry:
+                host.context("foreign-task", "foreign-project", revision=2)
+                revoked = host.until("cognition_notice_revoked", timeout=3)
+                self.assertEqual(revoked["notice_id"], notice["notice_id"])
+                host.context("build", "alpha", revision=3)
+                self.none_within(host, "cognition_notice", .6)
+            host.send(dict(type="withdraw_intent", connection_nonce=host.nonce,
+                           intent=1, previous_token=token))
+            self.assertEqual(host.until("revoke")["token"], token)
+            host.send(dict(type="retired", token=token, presentation_serial=1))
+            host.until("retirement_accepted", lambda reply: reply["token"] == token)
+            host.until("withdrawal_ready", lambda reply: reply["intent"] == 1)
         self.crash_coordinator()
         self.start()
-        self.host("shell-proof-observer")
-        restored, restored_proof = self.wait_shell_receipt(operation, 1)
+        observer = self.host(host.name if proactive else "shell-proof-observer")
+        if proactive:
+            token = observer.acquire()
+            observer.send(dict(type="presented", token=token))
+            observer.context("build", "alpha", revision=4)
+            self.receipt(observer, operation, {"outcome": "task_created", "agent_task_id": task})
+        restored, restored_proof = self.wait_shell_receipt(operation, validation_attempt)
         self.assertEqual(restored_proof, proof)
         self.assertIsNone(restored["op"]["receipt"])
-        self.assertEqual(marker.read_text().splitlines(), ["validated"])
+        self.assertEqual(marker.read_text().splitlines(), ["validated"] * validation_attempt)
         self.assertEqual(json.loads(ledger.read_text())["schema"], 5)
         self.assertEqual(len((profile / "invocations").read_text().splitlines()), 1)
+        if proactive:
+            self.none_within(observer, "cognition_notice", .6)
         OBSERVATIONS.append({
             "exit_code": exit_code, "operation_id": operation, "task_id": task,
             "shell_validation": proof, "active_origin_retained": True,
             "privacy_validation": evidence["validation"], "restart_retained": True,
-            "stable_replay": True, "validation_executions": 1, "task_provider_starts": 1,
+            "stable_replay": True, "validation_executions": validation_attempt,
+            "task_provider_starts": 1,
             "lifecycle_state": restored["op"]["state"],
+            **({"proactive": True, "local_failure_notices": int(notice is not None),
+                "project_withdrawal": notice is not None and not successful_retry,
+                "successful_attempt_withdrawal": successful_retry,
+                "restart_notice_replay": False,
+                "provider_requests": len(self.requests())} if proactive else {}),
         })
 
     def test_zero_exit_receipt_is_retained_while_origin_remains_connected(self):
@@ -109,6 +191,15 @@ class ShellValidation(recovery.Recovery):
 
     def test_nonzero_exit_receipt_is_retained_without_accepting_the_task(self):
         self.exercise_exit(7)
+
+    def test_verified_failed_attempt_notifies_once_and_withdraws_on_project_change(self):
+        self.exercise_exit(7, proactive=True)
+
+    def test_verified_zero_exit_never_emits_a_failure_notice(self):
+        self.exercise_exit(0, proactive=True)
+
+    def test_later_successful_attempt_withdraws_failure_without_accepting_the_task(self):
+        self.exercise_exit(7, proactive=True, successful_retry=True)
 
 
 def main():

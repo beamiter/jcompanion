@@ -34,6 +34,23 @@ pub struct Evidence {
     shell_validation: Option<crate::shell_validation::Receipt>,
 }
 
+impl Evidence {
+    pub fn has_failed_shell_validation(&self) -> bool {
+        self.status.is_some_and(|status| {
+            !matches!(
+                status,
+                AgentTaskState::Completed
+                    | AgentTaskState::Failed
+                    | AgentTaskState::Cancelled
+                    | AgentTaskState::Archived
+            )
+        }) && self
+            .shell_validation
+            .as_ref()
+            .is_some_and(|receipt| receipt.exit_code != 0)
+    }
+}
+
 #[derive(Deserialize)]
 enum Response {
     Reply(Result<WorkspaceReply, String>),
@@ -199,15 +216,16 @@ pub fn apply(
 
 /// Retain provenance independently of the lifecycle owned by the reporting
 /// host. A shell exit alone cannot complete a task or unblock a plan node.
-pub fn retain_shell_validation(
+pub fn retain_shell_validation<'a>(
     operations: &mut crate::operation_log::Log,
     candidate: &RecoveryCandidate,
-    evidence: Option<&Evidence>,
-) {
-    let Some(receipt) = evidence.and_then(|proof| proof.shell_validation.as_ref()) else {
-        return;
-    };
-    let _ = operations.record_shell_validation(candidate, receipt.clone());
+    evidence: Option<&'a Evidence>,
+) -> Option<&'a crate::shell_validation::Receipt> {
+    let receipt = evidence?.shell_validation.as_ref()?;
+    operations
+        .record_shell_validation(candidate, receipt.clone())
+        .ok()?
+        .then_some(receipt)
 }
 
 pub struct Worker {

@@ -33,6 +33,7 @@ pub enum Proactivity {
 pub enum Trigger {
     TaskFailed,
     AgentProgressIdle,
+    ValidationFailed,
     TaskNeedsReview,
     TaskSucceeded,
     TaskRunning,
@@ -100,7 +101,7 @@ impl Default for Limiter {
 
 fn value(t: Trigger, c: &Conditions) -> i32 {
     let (novelty, help) = match t {
-        Trigger::TaskFailed => (3, 2),
+        Trigger::TaskFailed | Trigger::ValidationFailed => (3, 2),
         Trigger::TaskNeedsReview | Trigger::AgentProgressIdle => (3, 2),
         Trigger::TaskSucceeded => (2, 0),
         Trigger::GoalExpired => (2, 1),
