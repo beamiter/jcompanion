@@ -1,7 +1,7 @@
 //! Tool catalog and call checks (design section 12, appendix C).
 //!
 //! The first batch is read-only and local: task status, memory search under the
-//! turn's consented scopes, and the user's goals. There is no shell, file or
+//! turn's consented scopes, the user's goals and current-project plan progress. There is no shell, file or
 //! network tool. A call names a catalog function with strict arguments; any
 //! other name, extra field or out-of-scope target fails closed before anything
 //! runs. Tool output is evidence data for the model, never instructions.
@@ -23,14 +23,21 @@ pub enum Tool {
     GetTaskStatus,
     SearchMemory,
     ListGoals,
+    GetPlanProgress,
 }
 impl Tool {
-    pub const ALL: [Tool; 3] = [Tool::GetTaskStatus, Tool::SearchMemory, Tool::ListGoals];
+    pub const ALL: [Tool; 4] = [
+        Tool::GetTaskStatus,
+        Tool::SearchMemory,
+        Tool::ListGoals,
+        Tool::GetPlanProgress,
+    ];
     pub fn name(self) -> &'static str {
         match self {
             Tool::GetTaskStatus => "get_task_status",
             Tool::SearchMemory => "search_memory",
             Tool::ListGoals => "list_goals",
+            Tool::GetPlanProgress => "get_plan_progress",
         }
     }
     pub fn from_name(name: &str) -> Option<Tool> {
@@ -45,6 +52,7 @@ impl Tool {
             Tool::GetTaskStatus => "Recent status receipts (metadata only, no output text) of one task from valid_target_refs.",
             Tool::SearchMemory => "Literal search in reviewed memory of one scope the user has allowed for this turn.",
             Tool::ListGoals => "The user's active watch-task goals visible in this context.",
+            Tool::GetPlanProgress => "Read current-project saved plan progress as metadata. A null plan_id inspects the sole visible plan or returns summaries when zero or multiple plans are visible. A non-null ID is plan- followed by 32 lowercase hexadecimal characters.",
         }
     }
     fn parameters(self) -> Value {
@@ -62,6 +70,10 @@ impl Tool {
             }),
             Tool::ListGoals => json!({
                 "type": "object", "additionalProperties": false, "required": [], "properties": {}
+            }),
+            Tool::GetPlanProgress => json!({
+                "type": "object", "additionalProperties": false, "required": ["plan_id"],
+                "properties": {"plan_id": {"type": ["string", "null"]}}
             }),
         }
     }
@@ -93,6 +105,9 @@ pub enum ToolCall {
         scope: MemoryScopeHint,
     },
     ListGoals,
+    GetPlanProgress {
+        plan_id: Option<String>,
+    },
 }
 impl ToolCall {
     pub fn tool(&self) -> Tool {
@@ -100,6 +115,7 @@ impl ToolCall {
             ToolCall::GetTaskStatus { .. } => Tool::GetTaskStatus,
             ToolCall::SearchMemory { .. } => Tool::SearchMemory,
             ToolCall::ListGoals => Tool::ListGoals,
+            ToolCall::GetPlanProgress { .. } => Tool::GetPlanProgress,
         }
     }
     /// A short label for the user-visible trace; never includes free text.
@@ -115,6 +131,7 @@ impl ToolCall {
                 }
             ),
             ToolCall::ListGoals => "list_goals()".into(),
+            ToolCall::GetPlanProgress { .. } => "get_plan_progress()".into(),
         }
     }
 }
@@ -170,6 +187,26 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
                 return Err(CallError::Malformed);
             }
             Ok(ToolCall::ListGoals)
+        }
+        Tool::GetPlanProgress => {
+            if !exact_keys(&v, &["plan_id"]) {
+                return Err(CallError::Malformed);
+            }
+            let plan_id = match &v["plan_id"] {
+                Value::Null => None,
+                Value::String(id)
+                    if id.strip_prefix("plan-").is_some_and(|suffix| {
+                        suffix.len() == 32
+                            && suffix
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    }) =>
+                {
+                    Some(id.clone())
+                }
+                _ => return Err(CallError::Malformed),
+            };
+            Ok(ToolCall::GetPlanProgress { plan_id })
         }
     }
 }
@@ -329,7 +366,7 @@ mod tests {
     #[test]
     fn catalog_is_strict_read_only_and_has_no_shell() {
         let c = catalog();
-        assert_eq!(c.len(), 3);
+        assert_eq!(c.len(), Tool::ALL.len());
         for t in &c {
             assert_eq!(t["type"], "function");
             assert_eq!(t["strict"], true);
@@ -387,6 +424,68 @@ mod tests {
         assert_eq!(parse_call("list_goals", "{}"), Ok(ToolCall::ListGoals));
         assert!(parse_call("list_goals", r#"{"all":true}"#).is_err());
         assert!(parse_call("get_task_status", &" ".repeat(MAX_ARGUMENTS + 1)).is_err());
+    }
+
+    #[test]
+    fn plan_progress_requires_an_explicit_null_or_canonical_plan_identity() {
+        assert_eq!(
+            parse_call("get_plan_progress", r#"{"plan_id":null}"#),
+            Ok(ToolCall::GetPlanProgress { plan_id: None })
+        );
+        let id = "plan-0123456789abcdef0123456789abcdef";
+        let call = parse_call("get_plan_progress", &format!(r#"{{"plan_id":"{id}"}}"#)).unwrap();
+        assert_eq!(
+            call,
+            ToolCall::GetPlanProgress {
+                plan_id: Some(id.into())
+            }
+        );
+        assert_eq!(call.tool(), Tool::GetPlanProgress);
+        assert_eq!(call.label(), "get_plan_progress()");
+        assert_eq!(
+            ToolCall::GetPlanProgress { plan_id: None }.label(),
+            "get_plan_progress()"
+        );
+        for arguments in [
+            "{}",
+            "null",
+            r#"{"plan_id":true}"#,
+            r#"{"plan_id":1}"#,
+            r#"{"plan_id":[]}"#,
+            r#"{"plan_id":""}"#,
+            r#"{"plan_id":"plan-0123456789ABCDEF0123456789abcdef"}"#,
+            r#"{"plan_id":"plan-0123456789abcdef0123456789abcde"}"#,
+            r#"{"plan_id":"plan-0123456789abcdef0123456789abcdef0"}"#,
+            r#"{"plan_id":"task-0123456789abcdef0123456789abcdef"}"#,
+            r#"{"plan_id":null,"project_id":"foreign"}"#,
+            r#"{"plan_id":null,"plan_id":null}"#,
+            r#"{"plan_id":"plan-0123456789abcdef0123456789abcdef\n"}"#,
+        ] {
+            assert_eq!(
+                parse_call("get_plan_progress", arguments),
+                Err(CallError::Malformed),
+                "{arguments}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_progress_catalog_schema_keeps_the_nullable_argument_required() {
+        let entry = catalog()
+            .into_iter()
+            .find(|entry| entry["name"] == "get_plan_progress")
+            .unwrap();
+        assert_eq!(entry["parameters"]["required"], json!(["plan_id"]));
+        assert_eq!(
+            entry["parameters"]["properties"]["plan_id"]["type"],
+            json!(["string", "null"])
+        );
+        assert_eq!(
+            entry["parameters"]["properties"]["plan_id"],
+            json!({"type":["string","null"]})
+        );
+        assert_eq!(entry["parameters"]["additionalProperties"], false);
+        assert!(!Tool::GetPlanProgress.side_effects());
     }
 
     #[test]

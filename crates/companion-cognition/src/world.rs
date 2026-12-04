@@ -87,6 +87,11 @@ pub enum Evidence {
         revision: u64,
         material_id: String,
     },
+    /// The exact scoped plan detail or catalog digest observed by a local tool.
+    PlanProgress {
+        plan_id: Option<String>,
+        digest: String,
+    },
 }
 
 /// One consented memory entry offered to the model. Provenance labels are

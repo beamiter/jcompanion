@@ -21,6 +21,7 @@ const MAX_PLANS: usize = 16;
 const MAX_NODES: usize = 32;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
 const MAX_PENDING_BYTES: u64 = 4096;
+const MAX_CONVERSATION_PROGRESS_BYTES: usize = 3900;
 
 #[derive(Clone, Debug)]
 pub struct Selection {
@@ -148,6 +149,39 @@ fn same_project(a: &ContextRef, b: &ContextRef) -> bool {
 }
 fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id && a.pane_id == b.pane_id && a.project_id == b.project_id
+}
+
+fn plan_status(nodes: &[PlanNodeView], has_bindings: bool) -> (PlanNodeCounts, &'static str) {
+    let mut counts = PlanNodeCounts::default();
+    for node in nodes {
+        match node.state.as_str() {
+            "ready" => counts.ready += 1,
+            "blocked" => counts.blocked += 1,
+            "in_flight" => counts.in_flight += 1,
+            "completed" => counts.completed += 1,
+            "failed" => counts.failed += 1,
+            "cancelled" => counts.cancelled += 1,
+            _ => counts.unknown += 1,
+        }
+    }
+    let state = if counts.unknown > 0 {
+        "unknown"
+    } else if counts.in_flight > 0 {
+        "in_flight"
+    } else if counts.failed > 0 {
+        "failed"
+    } else if counts.cancelled > 0 {
+        "cancelled"
+    } else if counts.completed == nodes.len() as u32 {
+        "completed"
+    } else if !has_bindings {
+        "unstarted"
+    } else if counts.ready > 0 {
+        "ready"
+    } else {
+        "blocked"
+    };
+    (counts, state)
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -613,36 +647,8 @@ impl Store {
             };
             match self.view(id, context, log) {
                 Ok((_, nodes)) => {
-                    let mut counts = PlanNodeCounts::default();
-                    for node in &nodes {
-                        match node.state.as_str() {
-                            "ready" => counts.ready += 1,
-                            "blocked" => counts.blocked += 1,
-                            "in_flight" => counts.in_flight += 1,
-                            "completed" => counts.completed += 1,
-                            "failed" => counts.failed += 1,
-                            "cancelled" => counts.cancelled += 1,
-                            _ => counts.unknown += 1,
-                        }
-                    }
-                    entry.state = if counts.unknown > 0 {
-                        "unknown"
-                    } else if counts.in_flight > 0 {
-                        "in_flight"
-                    } else if counts.failed > 0 {
-                        "failed"
-                    } else if counts.cancelled > 0 {
-                        "cancelled"
-                    } else if counts.completed == entry.node_count {
-                        "completed"
-                    } else if saved.bindings.is_empty() {
-                        "unstarted"
-                    } else if counts.ready > 0 {
-                        "ready"
-                    } else {
-                        "blocked"
-                    }
-                    .into();
+                    let (counts, state) = plan_status(&nodes, !saved.bindings.is_empty());
+                    entry.state = state.into();
                     entry.counts = Some(counts);
                     entry.retirable = self.retirement_digest(id, context, log).is_ok();
                 }
@@ -651,6 +657,116 @@ impl Store {
             catalog.push(entry);
         }
         Ok(catalog)
+    }
+
+    /// Project only current controller-visible plan status for an explicit
+    /// cognition turn. Author text and executor identities remain local.
+    pub fn conversation_progress(
+        &self,
+        context: &ContextRef,
+        log: &Log,
+        plan_id: Option<&str>,
+    ) -> Result<(serde_json::Value, String), &'static str> {
+        if context.project_id.is_none() {
+            return Err("project_scope_required");
+        }
+        if log.failed() {
+            return Err("operation_log_unavailable");
+        }
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        let visible: Vec<_> = book
+            .plans
+            .iter()
+            .filter(|(_, saved)| same_scope(controller(saved), context))
+            .collect();
+        let selected = match plan_id {
+            Some(id) => Some(
+                visible
+                    .iter()
+                    .find(|(candidate, _)| candidate.as_str() == id)
+                    .ok_or("plan_not_visible")?
+                    .0
+                    .as_str(),
+            ),
+            None if visible.len() == 1 => Some(visible[0].0.as_str()),
+            None => None,
+        };
+        let mut summaries = Vec::new();
+        let mut stamps = Vec::new();
+        let mut detail = None;
+        for (id, saved) in visible
+            .into_iter()
+            .filter(|(id, _)| plan_id.is_none_or(|requested| id.as_str() == requested))
+        {
+            let (plan_json, nodes) = self.view(id, context, log)?;
+            let (counts, state) = plan_status(&nodes, !saved.bindings.is_empty());
+            stamps.push(serde_json::json!([
+                id,
+                controller(saved),
+                saved.control_revision,
+                evidence_digest(id, context, &plan_json, &nodes, saved.control_revision,),
+            ]));
+            let mut summary = serde_json::json!({
+                "plan_id": id,
+                "state": state,
+                "node_count": nodes.len(),
+                "counts": counts,
+            });
+            if selected == Some(id.as_str()) {
+                let plan = graph(&plan_json)?;
+                if plan.tasks().len() != nodes.len() {
+                    return Err("invalid_plan_projection");
+                }
+                let ordinals: BTreeMap<_, _> = nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| (node.node_id.as_str(), (index + 1, node.state.as_str())))
+                    .collect();
+                let mut rows = Vec::new();
+                for (index, (task, node)) in plan.tasks().iter().zip(&nodes).enumerate() {
+                    if task.id().as_str() != node.node_id {
+                        return Err("invalid_plan_projection");
+                    }
+                    let mut blockers = Vec::new();
+                    for dependency in task.dependencies() {
+                        let (ordinal, state) = ordinals
+                            .get(dependency.as_str())
+                            .ok_or("invalid_plan_projection")?;
+                        if *state != "completed" {
+                            blockers.push(*ordinal);
+                        }
+                    }
+                    rows.push(serde_json::json!([
+                        index + 1,
+                        task.role(),
+                        node.state,
+                        blockers,
+                    ]));
+                }
+                summary["node_columns"] =
+                    serde_json::json!(["ordinal", "role", "state", "blocked_by"]);
+                summary["nodes"] = serde_json::json!(rows);
+                detail = Some(summary);
+            } else {
+                summaries.push(summary);
+            }
+        }
+        let output = detail.unwrap_or_else(|| {
+            serde_json::json!({
+                "selection_required": summaries.len() > 1,
+                "plans": summaries,
+            })
+        });
+        if serde_json::to_vec(&output)
+            .map_err(|_| "plan_progress_unavailable")?
+            .len()
+            > MAX_CONVERSATION_PROGRESS_BYTES
+        {
+            return Err("plan_progress_too_large");
+        }
+        let stamp = serde_json::to_vec(&(context, plan_id, stamps, &output))
+            .map_err(|_| "plan_progress_unavailable")?;
+        Ok((output, sha256(&stamp)))
     }
 
     pub fn view(
@@ -1129,6 +1245,256 @@ mod tests {
             .find(|view| view.node_id == node)
             .unwrap()
             .state
+    }
+
+    #[test]
+    fn conversation_progress_uses_ordinals_and_preserves_read_only_scope() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let log = Log::open(&path);
+        let id = store.create(&context(), plan()).unwrap();
+        let before = fs::read(path.join("plans.json")).unwrap();
+        let (progress, stamp) = store.conversation_progress(&context(), &log, None).unwrap();
+        assert_eq!(progress["plan_id"], id);
+        assert_eq!(progress["state"], "unstarted");
+        assert_eq!(progress["counts"]["ready"], 1);
+        assert_eq!(progress["counts"]["blocked"], 1);
+        assert_eq!(
+            progress["nodes"],
+            serde_json::json!([[1, "coding", "ready", []], [2, "testing", "blocked", [1]]])
+        );
+        let encoded = serde_json::to_string(&progress).unwrap();
+        for author_data in [
+            r#""build""#,
+            r#""test""#,
+            "Build",
+            "host-a",
+            "pane-a",
+            "project-a",
+        ] {
+            assert!(!encoded.contains(author_data), "{author_data}");
+        }
+        assert_eq!(
+            store.conversation_progress(&context(), &log, None).unwrap(),
+            (progress.clone(), stamp.clone())
+        );
+        let mut revised = context();
+        revised.revision += 1;
+        let (same_progress, revised_stamp) =
+            store.conversation_progress(&revised, &log, None).unwrap();
+        assert_eq!(same_progress, progress);
+        assert_ne!(revised_stamp, stamp);
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), before);
+        assert!(!path.join("operations.json").exists());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn conversation_progress_reuses_verified_completion_and_dependency_projection() {
+        for verified in [false, true] {
+            let path = directory();
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            let id = store.create(&context(), plan()).unwrap();
+            let (operation, _) = store
+                .dispatch_handoff(
+                    Some(selection(&id, "build")),
+                    &context(),
+                    ("proposal-a", "digest-a"),
+                    "Build",
+                    binding(),
+                    &mut log,
+                )
+                .unwrap();
+            log.report(
+                &operation,
+                "host-a",
+                State::Running,
+                None,
+                Some("task-a"),
+                None,
+            )
+            .unwrap();
+            let (_, running_stamp) = store
+                .conversation_progress(&context(), &log, Some(&id))
+                .unwrap();
+            log.report(
+                &operation,
+                "host-a",
+                State::Succeeded,
+                Some(Receipt {
+                    executor: "host-a".into(),
+                    reference: "task-a".into(),
+                    verified,
+                }),
+                Some("task-a"),
+                Some((
+                    AgentTaskState::Completed,
+                    if verified {
+                        AgentValidation::Passed
+                    } else {
+                        AgentValidation::NotRun
+                    },
+                )),
+            )
+            .unwrap();
+            let (progress, completed_stamp) = store
+                .conversation_progress(&context(), &log, Some(&id))
+                .unwrap();
+            assert_ne!(completed_stamp, running_stamp);
+            let expected = if verified {
+                serde_json::json!([[1, "coding", "completed", []], [2, "testing", "ready", []]])
+            } else {
+                serde_json::json!([[1, "coding", "unknown", []], [2, "testing", "blocked", [1]]])
+            };
+            assert_eq!(progress["nodes"], expected);
+            assert_eq!(progress["counts"]["completed"], u32::from(verified));
+            assert_eq!(progress["counts"]["unknown"], u32::from(!verified));
+            let before = fs::read(path.join("operations.json")).unwrap();
+            store.conversation_progress(&context(), &log, None).unwrap();
+            assert_eq!(fs::read(path.join("operations.json")).unwrap(), before);
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn conversation_progress_set_control_and_retirement_changes_invalidate_stamps() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::memory();
+        let (empty, _) = store.conversation_progress(&context(), &log, None).unwrap();
+        assert_eq!(
+            empty,
+            serde_json::json!({"plans":[], "selection_required":false})
+        );
+        let id = store.create(&context(), plan()).unwrap();
+        let (detail, initial) = store.conversation_progress(&context(), &log, None).unwrap();
+        let (_, selected_initial) = store
+            .conversation_progress(&context(), &log, Some(&id))
+            .unwrap();
+        for changed in [
+            ContextRef {
+                host_id: "other-host".into(),
+                ..context()
+            },
+            ContextRef {
+                pane_id: "other-pane".into(),
+                ..context()
+            },
+            ContextRef {
+                project_id: Some("other-project".into()),
+                ..context()
+            },
+        ] {
+            assert_eq!(
+                store.conversation_progress(&changed, &log, Some(&id)),
+                Err("plan_not_visible")
+            );
+        }
+        let personal = ContextRef {
+            project_id: None,
+            ..context()
+        };
+        assert_eq!(
+            store.conversation_progress(&personal, &log, None),
+            Err("project_scope_required")
+        );
+        assert_eq!(
+            store.conversation_progress(&context(), &log, Some("plan-not-found")),
+            Err("plan_not_visible")
+        );
+        let second = store.create(&context(), plan()).unwrap();
+        let (catalog, multiple) = store.conversation_progress(&context(), &log, None).unwrap();
+        assert_ne!(multiple, initial);
+        assert_eq!(catalog["selection_required"], true);
+        assert_eq!(catalog["plans"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            store
+                .conversation_progress(&context(), &log, Some(&id))
+                .unwrap()
+                .0,
+            detail
+        );
+
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            ..context()
+        };
+        let (graph, nodes) = store.view(&id, &context(), &log).unwrap();
+        let proof = evidence_digest(&id, &context(), &graph, &nodes, 0);
+        store
+            .transfer_control(&id, &context(), &receiver, 0, &proof, &log)
+            .unwrap();
+        assert_eq!(
+            store.conversation_progress(&context(), &log, Some(&id)),
+            Err("plan_not_visible")
+        );
+        let (graph, nodes) = store.view(&id, &receiver, &log).unwrap();
+        let proof = evidence_digest(&id, &receiver, &graph, &nodes, 1);
+        store
+            .transfer_control(&id, &receiver, &context(), 1, &proof, &log)
+            .unwrap();
+        let (_, returned) = store
+            .conversation_progress(&context(), &log, Some(&id))
+            .unwrap();
+        assert_ne!(returned, selected_initial);
+        let retire = store.retirement_digest(&id, &context(), &log).unwrap();
+        store.retire(&id, &context(), &retire, &mut log).unwrap();
+        assert_eq!(
+            store.conversation_progress(&context(), &log, Some(&id)),
+            Err("plan_not_visible")
+        );
+        assert_eq!(
+            store
+                .conversation_progress(&context(), &log, None)
+                .unwrap()
+                .0["plan_id"],
+            second
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn conversation_progress_compact_dag_and_full_catalog_fit_the_tool_budget() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let log = Log::memory();
+        let tasks: Vec<_> = (0..MAX_NODES)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("private-node-{index:02}"),
+                    "role": "optimization",
+                    "description": "Private task description",
+                    "dependencies": (0..index).map(|dependency| {
+                        format!("private-node-{dependency:02}")
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let graph = serde_json::json!({"schema_version":1, "tasks":tasks}).to_string();
+        let id = store.create(&context(), &graph).unwrap();
+        let (progress, stamp) = store
+            .conversation_progress(&context(), &log, Some(&id))
+            .unwrap();
+        assert_eq!(progress["nodes"].as_array().unwrap().len(), MAX_NODES);
+        assert_eq!(
+            progress["nodes"][31][3].as_array().unwrap().len(),
+            MAX_NODES - 1
+        );
+        let wrapped = serde_json::json!({
+            "untrusted_plan_progress": progress,
+            "evidence_id": format!("evt:plan:{stamp}"),
+        });
+        let encoded = serde_json::to_vec(&wrapped).unwrap();
+        assert!(encoded.len() < 4096);
+        assert!(!String::from_utf8(encoded).unwrap().contains("private-node"));
+        for _ in 1..MAX_PLANS {
+            store.create(&context(), &graph).unwrap();
+        }
+        let (catalog, _) = store.conversation_progress(&context(), &log, None).unwrap();
+        assert_eq!(catalog["plans"].as_array().unwrap().len(), MAX_PLANS);
+        assert!(serde_json::to_vec(&catalog).unwrap().len() < 3900);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

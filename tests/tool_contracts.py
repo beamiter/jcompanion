@@ -70,7 +70,7 @@ class ToolContracts(cog.CognitionContracts):
         self.assertIn("使用的工具：get_task_status(task:build) ✓", reply["reply"])
         first, second = self.requests()
         self.assertEqual([t["name"] for t in first["tools"]],
-                         ["get_task_status", "search_memory", "list_goals"])
+                         ["get_task_status", "search_memory", "list_goals", "get_plan_progress"])
         self.assertFalse(first["parallel_tool_calls"])
         # Stateless continuation: encrypted reasoning, the call, then its real output.
         carried = second["input"][3:]
@@ -191,6 +191,56 @@ class ToolContracts(cog.CognitionContracts):
         [request] = self.requests()
         self.assertNotIn("tools", request)
         self.assertEqual(self.operations(), [])
+
+    def test_plan_progress_is_scoped_to_its_turn_and_expires_when_plans_change(self):
+        answer = final(mode="reply", utterance="plan-derived-answer", evidence_refs=[])
+        self.provider([
+            {"status": 200, "body": call("get_plan_progress", {"plan_id": None}, "progress-1")},
+            {"status": 200, "body": answer},
+            {"status": 200, "body": call("get_plan_progress", {"plan_id": None}, "progress-2")},
+            {"status": 200, "body": answer, "delay_ms": 1500},
+        ], tools=True)
+        host = self.host("plan-progress", cog.FULL + [
+            "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1",
+        ])
+        ctx = host.context(project="alpha")
+        graph = json.dumps(dict(schema_version=1, tasks=[
+            dict(id="private-author-node", role="coding", description="private-author-description",
+                 dependencies=[]),
+        ]))
+
+        def create_plan():
+            host.send(dict(type="plan_create", context=ctx, plan_json=graph))
+            result = host.until("plan_result")
+            self.assertEqual(result["status"], "plan_saved")
+            return result["plan_id"]
+
+        plan_id = create_plan()
+        self.assertEqual(self.ask(host, ctx, "plan-first", "current-plan-question")["status"], "generated")
+        requests = self.requests()
+        output = json.loads(self.outputs(requests[1])[0]["output"])
+        self.assertEqual(output["untrusted_plan_progress"]["plan_id"], plan_id)
+        self.assertEqual(output["untrusted_plan_progress"]["nodes"], [[1, "coding", "ready", []]])
+        self.assertNotIn("private-author", json.dumps(requests))
+
+        host.send(dict(type="dialogue_start", turn_id="plan-late", context=ctx,
+                       text="Check the current plan again", approved_selection=None))
+        self.assertEqual(host.until("dialogue")["status"], "generating")
+        log = self.profile / "provider-fixture-requests.jsonl"
+        deadline = time.monotonic() + 2
+        while log.read_bytes().count(b"\n") < 4:
+            if time.monotonic() >= deadline:
+                self.fail("the plan continuation never reached the fixture")
+            time.sleep(.01)
+        next_request = json.dumps(self.requests()[2])
+        for value in ("current-plan-question", "plan-derived-answer", "untrusted_plan_progress"):
+            self.assertNotIn(value, next_request)
+        self.assertNotEqual(create_plan(), plan_id)
+        late = host.until("dialogue", lambda r: r["turn_id"] == "plan-late")
+        self.assertEqual(late["status"], "decision_rejected_stale_evidence")
+        self.assertIsNone(late["reply"])
+        self.assertEqual([(op["tool"], op["state"]) for op in self.operations()],
+                         [("get_plan_progress", "succeeded")] * 2)
 
     def test_one_shot_selection_and_its_reasoning_never_leave_the_tool_turn(self):
         self.tools([

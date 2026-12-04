@@ -128,6 +128,23 @@ XDG_SESSION_ID=eva-fault-test python3 tests/plan_catalog_contracts.py \
   --binary target/debug/jcompaniond --report /tmp/plan-catalog-ipc.json
 ```
 
+## Plan progress in Eva dialogue
+
+An explicit decision v2 dialogue with local tools enabled can call
+`get_plan_progress`. The tool reads plans controlled by the current host, pane
+and project. A null `plan_id` selects the only visible plan or returns the
+visible summaries. A visible plan ID selects that plan directly.
+
+The detailed view lists node ordinals, roles, states and blocking dependencies.
+Readiness comes from the same verified operation receipts as the plan panel.
+The tool sends status metadata for this dialogue turn and records the read in
+the operation ledger. Plan descriptions and operation payloads stay local.
+
+Eva checks the plan evidence again before a follow-up model request or final
+answer. A changed context, control revision or plan projection can invalidate
+the turn. Plan progress answers are withheld from conversation reuse. Node
+selection and execution continue through the existing approval flow.
+
 ## Reviewed node delegation
 
 A native host obtains a current Agent task suggestion from `ProposalBoard::handoff_proposal`. The shared `PlanSelectionController::begin_selection` combines that exact proposal ID, proposal digest and context with a ready node and the displayed `ReviewedPlan::evidence_digest()`. It creates `PlanSelectReviewed` with a fresh request ID. The coordinator returns `PlanSelectionResult` echoing every selected field, a status and an opaque selection ID for a successful binding.

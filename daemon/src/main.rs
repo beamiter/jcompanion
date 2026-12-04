@@ -44,7 +44,7 @@ use companion_cognition::{
     tools::{self as tool, ToolCall, ToolResult},
     trigger::{Conditions, Limiter, Proactivity, Trigger, Wake},
     validate::{self, RuntimeView},
-    world::{task_evidence_id, task_ref, Observed, Scope, TaskEvent, World},
+    world::{task_evidence_id, task_ref, Evidence, Observed, Scope, TaskEvent, World},
 };
 use companion_core::{
     behavior::{Facts, FocusPolicy, Motion, Scheduler, Work},
@@ -4794,6 +4794,14 @@ fn run() -> io::Result<()> {
                             .and_then(|p| p.host.as_ref())
                             .is_some_and(|h| Some(h.id.as_str()) == body_host),
                 };
+                if !plan_progress_current(
+                    &env,
+                    view.context.filter(|_| desktop_usable),
+                    &plans,
+                    &operations,
+                ) {
+                    return Err(validate::Reject::StaleEvidence);
+                }
                 validate::commit(&env, d, &view)
             };
             while let Some(c) = provider.poll(&mut check) {
@@ -4823,7 +4831,13 @@ fn run() -> io::Result<()> {
                     cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
                     continue;
                 };
-                if call.name == tool::Tool::SearchMemory.name() {
+                if !plan_progress_current(env, origin.context.as_ref(), &plans, &operations) {
+                    cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
+                    continue;
+                }
+                if call.name == tool::Tool::SearchMemory.name()
+                    || call.name == tool::Tool::GetPlanProgress.name()
+                {
                     origin.conversations.withhold(&completion.turn_id);
                 }
                 if origin.dialogue_progress {
@@ -4841,10 +4855,13 @@ fn run() -> io::Result<()> {
                     call,
                     env,
                     origin.memory_sources(Instant::now()),
-                    &world,
-                    goals.book(),
-                    &memories,
-                    &mut operations,
+                    ToolState {
+                        world: &world,
+                        goals: goals.book(),
+                        memories: &memories,
+                        plans: &plans,
+                        operations: &mut operations,
+                    },
                 );
                 if let Err(error) =
                     provider.submit_tool_output(&completion.turn_id, &result.text(), label)
@@ -6097,6 +6114,32 @@ fn decision_proposals(
 fn goal_visible(g: &Goal, c: &ContextRef) -> bool {
     tool::book_visible(g, c)
 }
+
+fn plan_progress_current(
+    env: &validate::RuntimeEnvelope,
+    context: Option<&ContextRef>,
+    plans: &plan_runtime::Store,
+    log: &operation_log::Log,
+) -> bool {
+    env.evidence.values().all(|fact| match fact {
+        Evidence::PlanProgress { plan_id, digest } => {
+            context == Some(&env.context)
+                && plans
+                    .conversation_progress(&env.context, log, plan_id.as_deref())
+                    .is_ok_and(|(_, current)| current == *digest)
+        }
+        _ => true,
+    })
+}
+
+struct ToolState<'a> {
+    world: &'a World,
+    goals: Option<&'a GoalBook>,
+    memories: &'a memory_gateway::Gateway,
+    plans: &'a plan_runtime::Store,
+    operations: &'a mut operation_log::Log,
+}
+
 /// Run one model-requested tool against local state, inside the turn's scope.
 /// Every call is written to the operation ledger as dispatched before it runs
 /// and settled after; unknown names or malformed arguments run nothing.
@@ -6104,10 +6147,7 @@ fn run_tool(
     call: &companion_openai::FunctionCall,
     env: &mut validate::RuntimeEnvelope,
     scopes: &[MemoryScope],
-    world: &World,
-    goals: Option<&GoalBook>,
-    memories: &memory_gateway::Gateway,
-    operations: &mut operation_log::Log,
+    state: ToolState<'_>,
 ) -> (ToolResult, String) {
     let parsed = match tool::parse_call(&call.name, &call.arguments) {
         Ok(p) => p,
@@ -6120,16 +6160,47 @@ fn run_tool(
         }
     };
     let label = parsed.label();
-    let op = match operations.dispatch(parsed.tool().name(), &call.arguments) {
+    let op = match state
+        .operations
+        .dispatch(parsed.tool().name(), &call.arguments)
+    {
         Ok(op) => op,
         Err(reason) => return (ToolResult::refused(reason), format!("{label} ✗")),
     };
     let context = env.context.clone();
     let mut result = match &parsed {
         ToolCall::GetTaskStatus { task_ref } => {
-            tool::task_status(world, Scope::of(&context), &env.targets, task_ref)
+            tool::task_status(state.world, Scope::of(&context), &env.targets, task_ref)
         }
-        ToolCall::ListGoals => tool::goals(goals, &context),
+        ToolCall::ListGoals => tool::goals(state.goals, &context),
+        ToolCall::GetPlanProgress { plan_id } => {
+            match state
+                .plans
+                .conversation_progress(&context, state.operations, plan_id.as_deref())
+            {
+                Ok((progress, digest)) => {
+                    let id = format!("plan-progress:{digest}");
+                    let output =
+                        serde_json::json!({"evidence_id": id, "untrusted_plan_progress": progress});
+                    if output.to_string().len() > tool::MAX_OUTPUT {
+                        ToolResult::refused("output_too_large")
+                    } else {
+                        ToolResult {
+                            output,
+                            evidence: std::collections::BTreeMap::from([(
+                                id,
+                                Evidence::PlanProgress {
+                                    plan_id: plan_id.clone(),
+                                    digest,
+                                },
+                            )]),
+                            ok: true,
+                        }
+                    }
+                }
+                Err(reason) => ToolResult::refused(reason),
+            }
+        }
         ToolCall::SearchMemory { query, scope } => {
             let scope = match scope {
                 MemoryScopeHint::Global => Some(MemoryScope::Global),
@@ -6139,7 +6210,7 @@ fn run_tool(
             match scope {
                 // Only scopes the user already allowed for this pane's retrieval.
                 Some(scope) if scopes.contains(&scope) => {
-                    match memories.search_items(
+                    match state.memories.search_items(
                         &context,
                         std::slice::from_ref(&scope),
                         query,
@@ -6180,7 +6251,7 @@ fn run_tool(
     if result.ok && !env.add_evidence(std::mem::take(&mut result.evidence)) {
         result = ToolResult::refused("evidence_limit");
     }
-    operations.settle(&op, result.ok, &call.call_id);
+    state.operations.settle(&op, result.ok, &call.call_id);
     let mark = if result.ok { "✓" } else { "✗" };
     (result, format!("{label} {mark}"))
 }

@@ -107,7 +107,7 @@
 
 ## P3：只读工具循环（2026-11-04 第四轮）
 
-- `provider.json` 设 `"tools": true`（需 decision v2，缺省关闭）后，显式对话回合可调用固定的本地只读工具：`get_task_status`、`search_memory`、`list_goals`。没有 shell、文件、剪贴板或网络工具。
+- `provider.json` 设 `"tools": true`（需 decision v2，缺省关闭）后，显式对话可调用 `get_task_status`、`search_memory`、`list_goals` 和 `get_plan_progress`。计划工具与计划面板使用同一份状态。 [计划进度工具](organism-plan-runtime.md#plan-progress-in-eva-dialogue)
 - 循环按附录 C：严格 function 工具、`parallel_tool_calls:false`、每次响应至多一个调用；`store:false` 下把模型自己的加密推理项和 function_call 项原样带回，再附上真实的 `function_call_output`；每回合最多 4 次请求，最后一次 `tool_choice:"none"`，仍调用则结束回合（`provider_ToolLoop`）；回合之间取消立即结束。
 - 每次调用先以 dispatched 写入 `operations.json` 再执行，执行后以本地回执结算；只存工具名、参数摘要、状态和 call id。账本不可写就拒绝调用；崩溃后遗留的 dispatched 变为 unknown，不重跑（A09）。
 - 工具输出只作为 `function_call_output` 数据进入下一请求，固定规则不变（A13）；它返回的任务回执和记忆条目加入本回合信封，最终决策可以引用，其余仍按伪造拒绝（A04）。越界目标、未知工具、畸形参数、未授权的记忆作用域都不执行，只把错误返回模型。

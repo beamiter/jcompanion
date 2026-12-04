@@ -64,7 +64,15 @@ fn first_request_offers_only_the_strict_read_only_catalog() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["get_task_status", "search_memory", "list_goals"]);
+    assert_eq!(
+        names,
+        [
+            "get_task_status",
+            "search_memory",
+            "list_goals",
+            "get_plan_progress"
+        ]
+    );
     assert!(v["tools"]
         .as_array()
         .unwrap()

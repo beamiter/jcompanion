@@ -30,6 +30,7 @@ const MEMORY_TEXT: &str = "The fictional acceptance project uses the label PAPAY
 const GROUNDED_UTTERANCE: &str = "The task failed. The project label is PAPAYA-47.";
 const TOOLS_UTTERANCE: &str =
     "The task failed. The project label is PAPAYA-47. There are 0 active goals.";
+// Selected three-tool acceptance sequence within the four-request turn limit.
 const TOOL_NAMES: [&str; 3] = ["get_task_status", "search_memory", "list_goals"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +241,9 @@ fn synthetic_tool(prepared: &Prepared, step: usize, call: &ToolCall) -> io::Resu
             }
         }
         ToolCall::ListGoals => tools::goals(Some(&GoalBook::default()), &prepared.turn.context),
+        ToolCall::GetPlanProgress { .. } => {
+            return Err(io::Error::other("provider_acceptance_unselected_tool"));
+        }
     };
     if !result.ok {
         return Err(io::Error::other("provider_acceptance_tool_refused"));
@@ -287,6 +291,7 @@ fn plan(prepared: &Prepared) -> io::Result<Value> {
                         json!({"query":query,"scope":"project"})
                     }
                     ToolCall::ListGoals => json!({}),
+                    ToolCall::GetPlanProgress { plan_id } => json!({"plan_id":plan_id}),
                 };
                 Ok(json!({"name":TOOL_NAMES[step], "arguments":arguments,
                     "output":synthetic_tool(prepared, step, call)?.output}))
