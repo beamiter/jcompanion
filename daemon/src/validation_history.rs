@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) const MAX_ENTRIES: usize = 128;
 pub(crate) const MAX_SERIALIZED_BYTES: usize = 128 * 1024;
-const MAX_VISIBLE_ENTRIES: usize = 8;
+const MAX_VISIBLE_ENTRIES: usize = companion_cognition::tools::VALIDATION_HISTORY_PAGE_SIZE;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -194,6 +194,7 @@ pub(crate) fn project(
     fallback: impl IntoIterator<Item = Entry>,
     selected_plan: Option<(&str, u64)>,
     plan_access: &BTreeMap<String, PlanValidationGrant>,
+    cursor: Option<&str>,
 ) -> Result<(Value, String), &'static str> {
     let project_id = context
         .project_id
@@ -251,30 +252,16 @@ pub(crate) fn project(
             .then_with(|| a.operation_id.cmp(&b.operation_id))
             .then_with(|| b.attempt.cmp(&a.attempt))
     });
-    let entries: Vec<_> = matching
+    // Bind the complete authorized matching snapshot, including rows beyond this page.
+    let snapshot_entries: Vec<_> = matching
         .iter()
-        .take(MAX_VISIBLE_ENTRIES)
         .map(|entry| {
-            let mut row = json!({
-                "task_ref": format!("task:{}", entry.operation_id),
-                "attempt": entry.attempt,
-                "completed_at_ms": entry.completed_at_ms,
-                "exit_code": entry.exit_code,
-                "latest_recorded": latest.get(entry.operation_id.as_str()) == Some(&entry.attempt),
-            });
-            if let Some(finding) = &entry.finding {
-                row["finding"] = json!(finding);
-            }
-            row
+            (
+                *entry,
+                latest.get(entry.operation_id.as_str()) == Some(&entry.attempt),
+            )
         })
         .collect();
-    let output = json!({
-        "coverage":"eva_handoff_validations",
-        "matching_count":matching.len(),
-        "entries":entries,
-    });
-    // A transfer back can restore the same rows with a new control revision.
-    // Bind that revision for plan-scoped rows contributing to the response.
     let plan_stamps: BTreeMap<_, _> = matching
         .iter()
         .filter(|entry| plan_id.is_some() || entry.host_id != context.host_id)
@@ -284,7 +271,54 @@ pub(crate) fn project(
                 .map(|grant| (entry.operation_id.as_str(), grant))
         })
         .collect();
-    let bytes = serde_json::to_vec(&(context, outcome, selected_plan, &output, plan_stamps))
+    let snapshot_bytes = serde_json::to_vec(&(
+        context,
+        outcome,
+        selected_plan,
+        &snapshot_entries,
+        plan_stamps,
+    ))
+    .map_err(|_| "validation_history_unavailable")?;
+    let snapshot = format!("{:x}", Sha256::digest(snapshot_bytes));
+    let offset = if let Some(cursor) = cursor {
+        let (expected, offset) =
+            companion_cognition::tools::parse_validation_history_cursor(cursor)
+                .ok_or("validation_history_cursor_invalid")?;
+        if expected != snapshot || offset >= matching.len() {
+            return Err("validation_history_cursor_stale");
+        }
+        offset
+    } else {
+        0
+    };
+    let entries: Vec<_> = snapshot_entries
+        .iter()
+        .skip(offset)
+        .take(MAX_VISIBLE_ENTRIES)
+        .map(|(entry, latest_recorded)| {
+            let mut row = json!({
+                "task_ref": format!("task:{}", entry.operation_id),
+                "attempt": entry.attempt,
+                "completed_at_ms": entry.completed_at_ms,
+                "exit_code": entry.exit_code,
+                "latest_recorded": latest_recorded,
+            });
+            if let Some(finding) = &entry.finding {
+                row["finding"] = json!(finding);
+            }
+            row
+        })
+        .collect();
+    let mut output = json!({
+        "coverage":"eva_handoff_validations",
+        "matching_count":matching.len(),
+        "entries":entries,
+    });
+    let next = offset + MAX_VISIBLE_ENTRIES;
+    if next < matching.len() {
+        output["next_cursor"] = json!(format!("vh1:{snapshot}:{next}"));
+    }
+    let bytes = serde_json::to_vec(&(&snapshot, offset, &output))
         .map_err(|_| "validation_history_unavailable")?;
     Ok((output, format!("{:x}", Sha256::digest(bytes))))
 }
@@ -321,7 +355,228 @@ mod tests {
         history: &VecDeque<Entry>,
         fallback: impl IntoIterator<Item = Entry>,
     ) -> Result<(Value, String), &'static str> {
-        project(context, outcome, history, fallback, None, &BTreeMap::new())
+        project(
+            context,
+            outcome,
+            history,
+            fallback,
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn pages_cover_the_complete_snapshot_without_repeats_and_replay_stably() {
+        let history = (1..=25).map(|attempt| entry(attempt, 7)).collect();
+        let mut cursor = None;
+        let mut attempts = Vec::new();
+        let mut proofs = Vec::new();
+        loop {
+            let page = project(
+                &context(),
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                None,
+                &BTreeMap::new(),
+                cursor.as_deref(),
+            )
+            .unwrap();
+            assert_eq!(
+                page,
+                project(
+                    &context(),
+                    ValidationHistoryOutcome::All,
+                    &history,
+                    [],
+                    None,
+                    &BTreeMap::new(),
+                    cursor.as_deref()
+                )
+                .unwrap()
+            );
+            assert_eq!(page.0["matching_count"], 25);
+            assert!(page.0["entries"].as_array().unwrap().len() <= 8);
+            attempts.extend(
+                page.0["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["attempt"].as_u64().unwrap()),
+            );
+            proofs.push(page.1);
+            cursor = page.0["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(attempts, (1..=25).rev().collect::<Vec<_>>());
+        assert_eq!(proofs.len(), 4);
+        assert!(proofs.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    #[test]
+    fn cursors_reject_changed_hidden_entries_scope_filters_and_bad_offsets() {
+        let mut history: VecDeque<_> = (1..=10).map(|attempt| entry(attempt, 7)).collect();
+        let first = project(
+            &context(),
+            ValidationHistoryOutcome::All,
+            &history,
+            [],
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let cursor = first.0["next_cursor"].as_str().unwrap();
+        history[0].completed_at_ms += 1;
+        assert_eq!(
+            project(
+                &context(),
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                None,
+                &BTreeMap::new(),
+                Some(cursor)
+            ),
+            Err("validation_history_cursor_stale")
+        );
+        history[0].completed_at_ms -= 1;
+        let mut other_context = context();
+        other_context.revision += 1;
+        assert_eq!(
+            project(
+                &other_context,
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                None,
+                &BTreeMap::new(),
+                Some(cursor)
+            ),
+            Err("validation_history_cursor_stale")
+        );
+        assert_eq!(
+            project(
+                &context(),
+                ValidationHistoryOutcome::Failed,
+                &history,
+                [],
+                None,
+                &BTreeMap::new(),
+                Some(cursor)
+            ),
+            Err("validation_history_cursor_stale")
+        );
+        for invalid in ["vh1:invalid:8", "", "vh1:invalid:0"] {
+            assert_eq!(
+                project(
+                    &context(),
+                    ValidationHistoryOutcome::All,
+                    &history,
+                    [],
+                    None,
+                    &BTreeMap::new(),
+                    Some(invalid)
+                ),
+                Err("validation_history_cursor_invalid")
+            );
+        }
+        let beyond_end = cursor.rsplit_once(':').unwrap().0.to_owned() + ":16";
+        assert_eq!(
+            project(
+                &context(),
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                None,
+                &BTreeMap::new(),
+                Some(&beyond_end)
+            ),
+            Err("validation_history_cursor_stale")
+        );
+    }
+
+    #[test]
+    fn unauthorized_rows_do_not_change_local_page_identity() {
+        let history: VecDeque<_> = (1..=9).map(|attempt| entry(attempt, 7)).collect();
+        let before = project(
+            &context(),
+            ValidationHistoryOutcome::All,
+            &history,
+            [],
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        let mut foreign = entry(10, 7);
+        foreign.host_id = "foreign".into();
+        let after = project(
+            &context(),
+            ValidationHistoryOutcome::All,
+            &history,
+            [foreign],
+            None,
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn transferred_page_cursors_bind_selected_plan_and_control_aba() {
+        let history: VecDeque<_> = (1..=9).map(|attempt| entry(attempt, 7)).collect();
+        let mut viewer = context();
+        viewer.host_id = "controller".into();
+        let mut grants = BTreeMap::from([(
+            entry(1, 7).operation_id,
+            PlanValidationGrant {
+                plan_id: "plan-one".into(),
+                control_revision: 1,
+                origin: context(),
+                task_id: "task".into(),
+            },
+        )]);
+        let first = project(
+            &viewer,
+            ValidationHistoryOutcome::All,
+            &history,
+            [],
+            Some(("plan-one", 1)),
+            &grants,
+            None,
+        )
+        .unwrap();
+        let cursor = first.0["next_cursor"].as_str().unwrap();
+        assert_eq!(
+            project(
+                &viewer,
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                None,
+                &grants,
+                Some(cursor)
+            ),
+            Err("validation_history_cursor_stale")
+        );
+        grants.values_mut().next().unwrap().control_revision = 3;
+        assert_eq!(
+            project(
+                &viewer,
+                ValidationHistoryOutcome::All,
+                &history,
+                [],
+                Some(("plan-one", 3)),
+                &grants,
+                Some(cursor)
+            ),
+            Err("validation_history_cursor_stale")
+        );
     }
 
     #[test]
@@ -423,6 +678,7 @@ mod tests {
             [passed],
             None,
             &grants,
+            None,
         )
         .unwrap();
         assert_eq!(rows["matching_count"], 2);
@@ -438,6 +694,7 @@ mod tests {
             [],
             Some(("plan-one", 1)),
             &grants,
+            None,
         )
         .unwrap();
         assert_eq!(selected["matching_count"], 1);
@@ -451,6 +708,7 @@ mod tests {
             [],
             None,
             &grants,
+            None,
         )
         .unwrap();
         assert_eq!(returned, rows);
@@ -463,6 +721,7 @@ mod tests {
             [],
             Some(("plan-one", 1)),
             &grants,
+            None,
         )
         .unwrap();
         let (_, empty_after) = project(
@@ -472,6 +731,7 @@ mod tests {
             [],
             Some(("plan-one", 3)),
             &grants,
+            None,
         )
         .unwrap();
         assert_ne!(empty_before, empty_after);
@@ -484,7 +744,8 @@ mod tests {
                 &history,
                 [],
                 None,
-                &grants
+                &grants,
+                None
             )
             .unwrap()
             .0,

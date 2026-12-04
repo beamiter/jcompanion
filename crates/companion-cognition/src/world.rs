@@ -104,6 +104,7 @@ pub enum Evidence {
     ProjectValidationHistory {
         outcome: ValidationHistoryOutcome,
         plan_id: Option<String>,
+        cursor: Option<String>,
         digest: String,
     },
 }

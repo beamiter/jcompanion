@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Model requests per turn, including the final one.
 pub const MAX_ROUNDS: usize = 4;
+pub const VALIDATION_HISTORY_PAGE_SIZE: usize = 8;
 pub const MAX_ARGUMENTS: usize = 2048;
 pub const MAX_OUTPUT: usize = 4096;
 pub const MAX_QUERY: usize = 128;
@@ -58,7 +59,7 @@ impl Tool {
             Tool::SearchMemory => "Literal search in reviewed memory of one scope the user has allowed for this turn.",
             Tool::ListGoals => "The user's active watch-task goals visible in this context.",
             Tool::GetPlanProgress => "Read current-project saved plan progress as metadata. A null plan_id inspects the sole visible plan or returns summaries when zero or multiple plans are visible. A non-null ID is plan- followed by 32 lowercase hexadecimal characters.",
-            Tool::GetProjectValidationHistory => "Read authenticated validation metadata for the current host's project and verified plans explicitly transferred to this pane. Select an exact visible plan with plan_id, or use null for local and transferred-plan scopes. A non-null ID is plan- followed by 32 lowercase hexadecimal characters. Outcome passed selects exit code zero, failed selects nonzero exits, and all selects both.",
+            Tool::GetProjectValidationHistory => "Read authenticated validation metadata for the current host's project and verified plans explicitly transferred to this pane. Select an exact visible plan with plan_id, or use null for local and transferred-plan scopes. A non-null ID is plan- followed by 32 lowercase hexadecimal characters. Outcome passed selects exit code zero, failed selects nonzero exits, and all selects both. Use cursor null for a fresh snapshot; continue only with the next cursor returned by that snapshot.",
         }
     }
     fn parameters(self) -> Value {
@@ -82,10 +83,11 @@ impl Tool {
                 "properties": {"plan_id": {"type": ["string", "null"]}}
             }),
             Tool::GetProjectValidationHistory => json!({
-                "type": "object", "additionalProperties": false, "required": ["outcome", "plan_id"],
+                "type": "object", "additionalProperties": false, "required": ["outcome", "plan_id", "cursor"],
                 "properties": {
                     "outcome": {"type": "string", "enum": ["all", "passed", "failed"]},
-                    "plan_id": {"type": ["string", "null"]}
+                    "plan_id": {"type": ["string", "null"]},
+                    "cursor": {"type": ["string", "null"]}
                 }
             }),
         }
@@ -124,6 +126,7 @@ pub enum ToolCall {
     GetProjectValidationHistory {
         outcome: ValidationHistoryOutcome,
         plan_id: Option<String>,
+        cursor: Option<String>,
     },
 }
 impl ToolCall {
@@ -166,6 +169,26 @@ pub enum CallError {
 fn exact_keys(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
+}
+
+/// Parse a snapshot-bound validation history continuation offset.
+pub fn parse_validation_history_cursor(cursor: &str) -> Option<(&str, usize)> {
+    let rest = cursor.strip_prefix("vh1:")?;
+    let (digest, offset) = rest.split_once(':')?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || offset.is_empty()
+        || offset.len() > 3
+        || offset.starts_with('0')
+        || !offset.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let offset: usize = offset.parse().ok()?;
+    (offset <= 768 && offset.is_multiple_of(VALIDATION_HISTORY_PAGE_SIZE))
+        .then_some((digest, offset))
 }
 
 fn nullable_plan_id(value: &Value) -> Result<Option<String>, CallError> {
@@ -234,7 +257,10 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
             Ok(ToolCall::GetPlanProgress { plan_id })
         }
         Tool::GetProjectValidationHistory => {
-            if !exact_keys(&v, &["outcome"]) && !exact_keys(&v, &["outcome", "plan_id"]) {
+            if !exact_keys(&v, &["outcome"])
+                && !exact_keys(&v, &["outcome", "plan_id"])
+                && !exact_keys(&v, &["outcome", "plan_id", "cursor"])
+            {
                 return Err(CallError::Malformed);
             }
             let outcome = match v["outcome"].as_str() {
@@ -244,7 +270,18 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
                 _ => return Err(CallError::Malformed),
             };
             let plan_id = nullable_plan_id(&v["plan_id"])?;
-            Ok(ToolCall::GetProjectValidationHistory { outcome, plan_id })
+            let cursor = match &v["cursor"] {
+                Value::Null => None,
+                Value::String(cursor) if parse_validation_history_cursor(cursor).is_some() => {
+                    Some(cursor.clone())
+                }
+                _ => return Err(CallError::Malformed),
+            };
+            Ok(ToolCall::GetProjectValidationHistory {
+                outcome,
+                plan_id,
+                cursor,
+            })
         }
     }
 }
@@ -542,7 +579,8 @@ mod tests {
                 call,
                 ToolCall::GetProjectValidationHistory {
                     outcome,
-                    plan_id: None
+                    plan_id: None,
+                    cursor: None
                 }
             );
             assert_eq!(
@@ -563,7 +601,8 @@ mod tests {
                 selected,
                 ToolCall::GetProjectValidationHistory {
                     outcome,
-                    plan_id: Some("plan-0123456789abcdef0123456789abcdef".into())
+                    plan_id: Some("plan-0123456789abcdef0123456789abcdef".into()),
+                    cursor: None
                 }
             );
             assert_eq!(selected.label(), "get_project_validation_history()");
@@ -615,6 +654,83 @@ mod tests {
     }
 
     #[test]
+    fn validation_history_cursor_is_canonical_bounded_and_snapshot_bound() {
+        let digest = "a1".repeat(32);
+        for offset in [8, 16, 760, 768] {
+            let cursor = format!("vh1:{digest}:{offset}");
+            assert_eq!(
+                parse_validation_history_cursor(&cursor),
+                Some((digest.as_str(), offset))
+            );
+            assert_eq!(
+                parse_call(
+                    "get_project_validation_history",
+                    &format!(r#"{{"outcome":"all","plan_id":null,"cursor":"{cursor}"}}"#)
+                ),
+                Ok(ToolCall::GetProjectValidationHistory {
+                    outcome: ValidationHistoryOutcome::All,
+                    plan_id: None,
+                    cursor: Some(cursor)
+                })
+            );
+        }
+        assert_eq!(
+            parse_call(
+                "get_project_validation_history",
+                r#"{"outcome":"all","plan_id":null,"cursor":null}"#
+            ),
+            parse_call("get_project_validation_history", r#"{"outcome":"all"}"#)
+        );
+        for offset in [
+            "0",
+            "00",
+            "08",
+            "1",
+            "7",
+            "9",
+            "769",
+            "776",
+            "800",
+            "9999999999999999999999",
+            "+8",
+            "-8",
+            "8 ",
+            "8:8",
+            "٨",
+        ] {
+            assert!(
+                parse_validation_history_cursor(&format!("vh1:{digest}:{offset}")).is_none(),
+                "{offset}"
+            );
+        }
+        for cursor in [
+            format!("vh2:{digest}:8"),
+            format!("vh1:{}:8", digest.to_uppercase()),
+            format!("vh1:{}:8", &digest[..63]),
+            format!("vh1:{digest}a:8"),
+            format!("vh1:{digest}:8\n"),
+        ] {
+            assert!(parse_validation_history_cursor(&cursor).is_none());
+        }
+        for args in [
+            r#"{"outcome":"all","cursor":null}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":false}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":8}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":[]}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":{}}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":""}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":null,"cursor":null}"#,
+            r#"{"outcome":"all","plan_id":null,"cursor":null,"extra":null}"#,
+        ] {
+            assert_eq!(
+                parse_call("get_project_validation_history", args),
+                Err(CallError::Malformed),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
     fn project_validation_history_catalog_is_a_strict_read_only_filter() {
         let entry = catalog()
             .into_iter()
@@ -623,10 +739,11 @@ mod tests {
         assert_eq!(
             entry["parameters"],
             json!({
-                "type":"object", "additionalProperties":false, "required":["outcome","plan_id"],
+                "type":"object", "additionalProperties":false, "required":["outcome","plan_id","cursor"],
                 "properties":{
                     "outcome":{"type":"string","enum":["all","passed","failed"]},
-                    "plan_id":{"type":["string","null"]}
+                    "plan_id":{"type":["string","null"]},
+                    "cursor":{"type":["string","null"]}
                 }
             })
         );

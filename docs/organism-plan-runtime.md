@@ -160,11 +160,16 @@ Select a visible `plan_id` to focus the query on that plan's handoffs. A null
 selector includes the host's project history and the proven handoffs of plans
 currently transferred to this pane.
 
-The tool returns up to eight matching attempts in recorded completion-time
-order, with their exit codes and any verified failure classification. `passed`
-selects exit code zero and `failed` selects nonzero exits. `latest_recorded`
-identifies the most recent recorded attempt for the same handoff across all
-outcomes.
+The tool returns up to eight matching attempts per page in recorded
+completion-time order, with their exit codes and any verified failure
+classification. `passed` selects exit code zero and `failed` selects nonzero
+exits. `latest_recorded` identifies the most recent recorded attempt for the
+same handoff across all outcomes.
+
+Start with a null `cursor`. When more records are available, pass the returned
+`next_cursor` with the same outcome and plan selection. It identifies a
+stable view of all the matching records and the pane's current access. Changes
+to the records, plan control or dialogue context can require a fresh first page.
 
 The operation ledger keeps a bounded journal of the 128 most recently recorded
 authenticated results. Advancing a validation preserves earlier attempts in

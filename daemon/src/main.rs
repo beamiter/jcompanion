@@ -6192,6 +6192,7 @@ fn scoped_evidence_current(
         Evidence::ProjectValidationHistory {
             outcome,
             plan_id,
+            cursor,
             digest,
         } => {
             same_context
@@ -6199,6 +6200,7 @@ fn scoped_evidence_current(
                     &env.context,
                     *outcome,
                     plan_id.as_deref(),
+                    cursor.as_deref(),
                     plans,
                     log,
                 )
@@ -6212,10 +6214,19 @@ fn project_validation_history(
     context: &ContextRef,
     outcome: ValidationHistoryOutcome,
     plan_id: Option<&str>,
+    cursor: Option<&str>,
     plans: &plan_runtime::Store,
     log: &operation_log::Log,
 ) -> Result<(serde_json::Value, String), &'static str> {
-    let plan_access = plans.validation_history_access(context, log, plan_id)?;
+    let plan_access = plans
+        .validation_history_access(context, log, plan_id)
+        .map_err(|reason| {
+            if cursor.is_some() && matches!(reason, "plan_not_visible" | "project_scope_required") {
+                "validation_history_cursor_stale"
+            } else {
+                reason
+            }
+        })?;
     let selected_plan = plan_id
         .map(|id| {
             plans
@@ -6223,7 +6234,7 @@ fn project_validation_history(
                 .map(|revision| (id, revision))
         })
         .transpose()?;
-    log.project_validation_history(context, outcome, selected_plan, &plan_access)
+    log.project_validation_history(context, outcome, selected_plan, &plan_access, cursor)
 }
 
 fn scoped_tool_result(
@@ -6301,11 +6312,16 @@ fn run_tool(
                 digest,
             },
         ),
-        ToolCall::GetProjectValidationHistory { outcome, plan_id } => scoped_tool_result(
+        ToolCall::GetProjectValidationHistory {
+            outcome,
+            plan_id,
+            cursor,
+        } => scoped_tool_result(
             project_validation_history(
                 &context,
                 *outcome,
                 plan_id.as_deref(),
+                cursor.as_deref(),
                 state.plans,
                 state.operations,
             ),
@@ -6314,6 +6330,7 @@ fn run_tool(
             |digest| Evidence::ProjectValidationHistory {
                 outcome: *outcome,
                 plan_id: plan_id.clone(),
+                cursor: cursor.clone(),
                 digest,
             },
         ),
