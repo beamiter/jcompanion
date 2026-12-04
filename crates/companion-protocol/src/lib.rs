@@ -92,6 +92,9 @@ pub enum HostFeature {
     /// Local observations addressed to the current project.
     /// Requires proactivity controls.
     ProjectNoticesV1,
+    /// Local observations of authenticated terminal host exits.
+    /// Requires proactivity controls.
+    TerminalHostNoticesV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -128,6 +131,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&ProjectNoticesV1) && !features.contains(&ProactivityControlsV1) {
         return false;
     }
+    if features.contains(&TerminalHostNoticesV1) && !features.contains(&ProactivityControlsV1) {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -156,6 +162,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         ConversationCompactionV1,
         AgentTaskProgressV1,
         ProjectNoticesV1,
+        TerminalHostNoticesV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -377,8 +384,8 @@ pub const MAX_NOTICE_EVIDENCE: usize = 8;
 pub struct Notice {
     pub notice_id: String,
     pub context: ContextRef,
-    /// Notice subject. `task:<id>` for task notices, or `project:<id>` for
-    /// local project observations on a negotiated connection.
+    /// Notice subject. `task:<id>` for task notices, `project:<id>` for
+    /// project observations, or `host:<id>` for terminal host observations.
     pub task_ref: String,
     /// Decision mode, e.g. `report_status` or `offer_help`.
     pub mode: String,
@@ -399,14 +406,15 @@ fn notice_ref(s: &str) -> bool {
 }
 /// Hosts check every received notice; an invalid one is dropped, never shown.
 pub fn valid_notice(n: &Notice) -> bool {
-    let scoped_project = n.task_ref.strip_prefix("project:").is_some_and(|project| {
-        n.context.project_id.as_deref() == Some(project)
-            && n.mode == "report_status"
-            && n.offer.is_none()
-    });
+    let status_only = n.mode == "report_status" && n.offer.is_none();
+    let scoped_project = status_only
+        && n.task_ref
+            .strip_prefix("project:")
+            .is_some_and(|project| n.context.project_id.as_deref() == Some(project));
+    let host_observation = status_only && n.task_ref.strip_prefix("host:").is_some_and(identifier);
     identifier(&n.notice_id)
         && valid_context(&n.context)
-        && (task_ref_ok(&n.task_ref) || scoped_project)
+        && (task_ref_ok(&n.task_ref) || scoped_project || host_observation)
         && identifier(&n.mode)
         && notice_text(&n.text, MAX_NOTICE_TEXT)
         && notice_text(&n.explanation, MAX_NOTICE_EXPLANATION)
@@ -2586,6 +2594,22 @@ mod host_feature_tests {
             offer: Some("交给 Agent 检查".into()),
         }
     }
+    #[test]
+    fn terminal_exit_notices_have_a_bounded_status_only_subject() {
+        let mut exit = notice();
+        exit.task_ref = "host:terminal-a".into();
+        exit.offer = None;
+        assert!(valid_notice(&exit));
+        exit.mode = "offer_help".into();
+        assert!(!valid_notice(&exit));
+        exit.mode = "report_status".into();
+        exit.offer = Some("Restart".into());
+        assert!(!valid_notice(&exit));
+        exit.offer = None;
+        exit.task_ref = format!("host:{}", "x".repeat(129));
+        assert!(!valid_notice(&exit));
+    }
+
     #[test]
     fn notices_are_bounded_and_carry_no_control_bytes() {
         assert!(valid_notice(&notice()));

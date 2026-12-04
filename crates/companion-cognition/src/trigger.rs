@@ -35,6 +35,7 @@ pub enum Trigger {
     AgentProgressIdle,
     ValidationFailed,
     ProjectDependencyConflict,
+    TerminalHostExit,
     TaskNeedsReview,
     TaskSucceeded,
     TaskRunning,
@@ -102,7 +103,7 @@ impl Default for Limiter {
 
 fn value(t: Trigger, c: &Conditions) -> i32 {
     let (novelty, help) = match t {
-        Trigger::TaskFailed | Trigger::ValidationFailed => (3, 2),
+        Trigger::TaskFailed | Trigger::ValidationFailed | Trigger::TerminalHostExit => (3, 2),
         Trigger::TaskNeedsReview
         | Trigger::AgentProgressIdle
         | Trigger::ProjectDependencyConflict => (3, 2),

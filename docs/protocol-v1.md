@@ -31,6 +31,8 @@ With `conversation_sources_v1`, `ConversationContext.used_turns` carries the use
 
 `project_notices_v1` requires proactivity controls and follows `agent_task_progress_v1`. It lets a host display a local project notice through `CognitionNotice`. The legacy `task_ref` field carries the subject `project:<id>`, which must match the notice context's project. Project notices use `report_status` and carry evidence references for the observation.
 
+`terminal_host_notices_v1` follows project notices and requires proactivity controls. A local `CognitionNotice` can carry the subject `host:<id>` with `report_status`. The daemon confirms process exit using the authenticated socket's Linux peer pidfd after an unplanned disconnect. When Linux retains the original process's wait status, the notice can include its terminating signal. A surviving host can see the notice in the same project, or in a personal context for an unprojected source. The retirement protocol requires a separate surface receipt.
+
 `cognition_proposal_v1` adds `CognitionProposal`, `CognitionProposalResult` and `Goals` replies and `CognitionProposalApprove`, `CognitionProposalDecline`, `WatchTask`, `GoalCancel` and `GoalList` requests. [Proposals and goals](cards-and-consent.md#proposals-and-goals)
 
 `cognition_notice_v1` adds display-only `CognitionNotice` and `CognitionNoticeWithdrawn` replies and `CognitionNoticeDisplayed` and `CognitionNoticeDismissed` acknowledgements. [Proactive notices](cards-and-consent.md#proactive-notices)

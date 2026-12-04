@@ -27,6 +27,9 @@ mod shell_validation;
 mod storage;
 mod task_authority;
 mod task_facts;
+mod terminal_exit_notices;
+mod terminal_losses;
+mod terminal_process;
 mod usage_ledger;
 mod validation_notices;
 mod voice_text;
@@ -68,6 +71,7 @@ struct Peer {
     operator: Option<String>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
+    terminal_process: Option<terminal_process::ProcessProbe>,
     native_x11_loss: bool,
     native_xid: Option<u32>,
     owner_diagnostics: x11_loss::DiagnosticPeer,
@@ -90,6 +94,7 @@ struct Peer {
     provider_controls: bool,
     proactivity_controls: bool,
     project_notices: bool,
+    terminal_host_notices: bool,
     conversation_transfer: bool,
     compositor: bool,
     focused: bool,
@@ -517,6 +522,7 @@ fn run() -> io::Result<()> {
     let mut validation_notices = validation_notices::Notices::default();
     let mut project_dependency_worker = None::<project_dependencies::Worker>;
     let mut project_dependency_notice = project_dependencies::NoticeState::default();
+    let mut terminal_exit_notices = terminal_exit_notices::Monitor::default();
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
@@ -635,6 +641,11 @@ fn run() -> io::Result<()> {
                                 .is_some()
                                 .then(|| x11_loss::Owner::observe(pid))
                                 .flatten(),
+                            terminal_process: terminal_process::ProcessProbe::capture(
+                                s.as_raw_fd(),
+                                pid,
+                                &executable,
+                            ),
                             native_x11_loss: false,
                             native_xid: None,
                             owner_diagnostics: Default::default(),
@@ -657,6 +668,7 @@ fn run() -> io::Result<()> {
                             provider_controls: false,
                             proactivity_controls: false,
                             project_notices: false,
+                            terminal_host_notices: false,
                             conversation_transfer: false,
                             compositor: false,
                             focused: false,
@@ -911,6 +923,13 @@ fn run() -> io::Result<()> {
                             p.events.insert(e.event_id);
                             p.host = Some(host.clone());
                             p.compositor = compositor;
+                            for displayed in terminal_exit_notices.reconnected(&host.id) {
+                                revoke_local_notice(
+                                    Some((displayed.peer, displayed.notice_id)),
+                                    &mut delivered,
+                                    &mut proactive_revoked,
+                                );
+                            }
                             if let Request::HelloWithFeatures { features, .. } = &e.body {
                                 // decode() admits only supported ordered sets;
                                 // accept exactly what this host requested.
@@ -943,6 +962,11 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProactivityControlsV1);
                                 p.project_notices =
                                     features.contains(&HostFeature::ProjectNoticesV1);
+                                p.terminal_host_notices =
+                                    features.contains(&HostFeature::TerminalHostNoticesV1);
+                                if !p.terminal_host_notices {
+                                    p.terminal_process = None;
+                                }
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
                                 if features.contains(&HostFeature::AgentTaskProgressV1) {
@@ -976,6 +1000,7 @@ fn run() -> io::Result<()> {
                                     connection_nonce: nonce,
                                 })?;
                             } else {
+                                p.terminal_process = None;
                                 p.queue(&Reply::Accepted {
                                     boot_id: state.boot_id.clone(),
                                     companion_id: state.companion_id.clone(),
@@ -4534,7 +4559,7 @@ fn run() -> io::Result<()> {
             }
             plan_selections.drop_peer(id);
             plan_transfers.invalidate_peer(id);
-            if let Some(p) = peers.remove(&id) {
+            if let Some(mut p) = peers.remove(&id) {
                 native_loss.disconnected(id);
                 proposals.retain(|_, pp| pp.peer != id);
                 memories.invalidate(id);
@@ -4555,6 +4580,25 @@ fn run() -> io::Result<()> {
                     trace_voice(debug_voice, provider.ledger.disconnect_voice(&source));
                 }
                 if let Some(h) = p.host {
+                    if p.terminal_host_notices && p.admission.admitted && !p.withdrawing {
+                        if let (Some(context), Some(probe)) =
+                            (p.context.take(), p.terminal_process.take())
+                        {
+                            if let Some(displayed) = terminal_exit_notices.disconnected(
+                                id,
+                                h.clone(),
+                                context,
+                                probe,
+                                start.elapsed().as_millis() as u64,
+                            ) {
+                                revoke_local_notice(
+                                    Some((displayed.peer, displayed.notice_id)),
+                                    &mut delivered,
+                                    &mut proactive_revoked,
+                                );
+                            }
+                        }
+                    }
                     if !peers
                         .values()
                         .any(|peer| peer.host.as_ref().is_some_and(|host| host.id == h.id))
@@ -5175,6 +5219,46 @@ fn run() -> io::Result<()> {
         }
         if now.saturating_sub(last_tick) >= 100 {
             last_tick = now;
+            let (revoked, exit_notices) = terminal_exit_notices.tick(
+                &peers,
+                terminal_exit_notices::View {
+                    now_ms: now,
+                    proactivity: provider.proactivity(),
+                    desktop_usable,
+                    focus_mode: state.quiet,
+                    voice_active: state.voice_lease.is_some(),
+                    inflight: provider.active_turn().is_some()
+                        || provider.background_turn().is_some(),
+                },
+                &mut limiter,
+                &mut notice_seq,
+            );
+            for displayed in revoked {
+                revoke_local_notice(
+                    Some((displayed.peer, displayed.notice_id)),
+                    &mut delivered,
+                    &mut proactive_revoked,
+                );
+            }
+            for delivery in exit_notices {
+                if let Some(peer) = peers.get_mut(&delivery.peer) {
+                    if delivered.len() >= 64 {
+                        delivered.clear();
+                    }
+                    delivered.insert(
+                        delivery.notice.notice_id.clone(),
+                        Delivered {
+                            peer: delivery.peer,
+                            cause: delivery.cause,
+                            displayed: false,
+                            proactive_task: None,
+                        },
+                    );
+                    peer.queue(&Reply::CognitionNotice {
+                        notice: delivery.notice,
+                    })?;
+                }
+            }
             let policy_now = proactivity_now(start);
             let proactive_body = state
                 .possible_body
@@ -6242,6 +6326,7 @@ fn trigger_name(t: Trigger) -> &'static str {
         Trigger::AgentProgressIdle => "agent_progress_idle",
         Trigger::ValidationFailed => "validation_failed",
         Trigger::ProjectDependencyConflict => "project_dependency_conflict",
+        Trigger::TerminalHostExit => "terminal_host_exit",
         Trigger::TaskNeedsReview => "task_needs_review",
         Trigger::TaskSucceeded => "task_succeeded",
         Trigger::TaskRunning => "task_running",
