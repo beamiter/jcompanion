@@ -268,6 +268,11 @@ pub struct Review {
 }
 
 impl Review {
+    /// Display a repair control for a current reviewed node with an executor task.
+    pub fn can_propose_repair(&self, node: &PlanNodeView) -> bool {
+        self.nodes.contains(node) && repair_candidate(node)
+    }
+
     pub fn prepared_goal_label(&self, node: &PlanNodeView) -> Option<&'static str> {
         let operation = node.operation_id.as_deref()?;
         node.proof.as_ref()?;
@@ -2040,6 +2045,15 @@ fn bind_dropdown_id(id: &str) -> bool {
     !id.starts_with("repair-")
 }
 
+fn repair_candidate(node: &PlanNodeView) -> bool {
+    node.operation_id.is_some()
+        && node
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.task_id.is_some())
+        && matches!(node.state.as_str(), "failed" | "in_flight" | "unknown")
+}
+
 fn repair_request(
     controller: &PlanController,
     context: &ContextRef,
@@ -2053,9 +2067,9 @@ fn repair_request(
     if !review
         .nodes()
         .iter()
-        .any(|node| node.node_id == node_id && node.operation_id.is_some())
+        .any(|node| node.node_id == node_id && repair_candidate(node))
     {
-        return Err("Choose a bound node from this exact plan review.".into());
+        return Err("Choose a node with a reviewed executor task that can be repaired.".into());
     }
     Ok(Request::PlanRepairPropose {
         context: review.context().clone(),
@@ -2194,6 +2208,34 @@ mod repair_tests {
         assert!(bind_dropdown_id("proposal-example"));
         assert!(outcome("plan_repair_proposed").contains("before approving"));
         assert!(outcome("plan_repair_stale").contains("Review the plan again"));
+    }
+
+    #[test]
+    fn repair_controls_follow_the_exact_reviewed_executor_task() {
+        let controller = reviewed();
+        let observed = controller.reviewed().unwrap();
+        let review = Review {
+            plan_id: observed.plan_id().into(),
+            graph: observed.graph().clone(),
+            nodes: observed.nodes().to_vec(),
+            prepared_goal_checks: vec![],
+            retirement_digest: None,
+        };
+        let node = &review.nodes[0];
+        assert!(review.can_propose_repair(node));
+
+        let mut stale = node.clone();
+        stale.proof.as_mut().unwrap().report_revision += 1;
+        assert!(repair_candidate(&stale));
+        assert!(!review.can_propose_repair(&stale));
+        for state in ["ready", "blocked", "completed", "cancelled"] {
+            let mut ineligible = node.clone();
+            ineligible.state = state.into();
+            assert!(!repair_candidate(&ineligible));
+        }
+        let mut missing = node.clone();
+        missing.proof.as_mut().unwrap().task_id = None;
+        assert!(!repair_candidate(&missing));
     }
 }
 
