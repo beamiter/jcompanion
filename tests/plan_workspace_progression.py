@@ -19,6 +19,7 @@ import delegation_contracts as delegation
 import handoff_workspace_recovery as recovery
 import ipc_contracts as ipc
 import plan_selection_contracts as selection
+from plan_operator_contracts import OperatorPeer
 
 args: argparse.Namespace
 PROOFS = []
@@ -1219,6 +1220,77 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             command, env=self.env, text=True, capture_output=True, timeout=20
         )
 
+    def transfer_report_control(self, source, context, plan_id, receiver, destination):
+        review = self.reviewed(source, context, plan_id)
+        source.send({"type": "plan_transfer_export", "context": context, "plan_id": plan_id,
+                     "evidence_digest": review["evidence_digest"], "receiver": destination})
+        offer = source.until("plan_transfer_offer")
+        self.assertEqual(offer["status"], "plan_transfer_offered")
+        return offer
+
+    def claim_report_control(self, source, receiver, destination, offer):
+        receiver.send({"type": "plan_transfer_claim", "context": destination, "code": offer["code"]})
+        self.assertEqual(receiver.until("plan_transfer_result")["status"], "plan_transfer_claimed")
+        source.until("plan_control_transferred")
+
+    def exercise_transferred_report(self, plan_id, sealed, stable):
+        if self.peer is None:
+            self.connect_origin()
+        source = self.peer
+        receiver = self.host("report-receiver")
+        destination = receiver.context("report-view", self.context["project_id"], pane="report-pane")
+        third = self.host("report-third")
+        third_context = third.context("third-report-view", self.context["project_id"], pane="third-pane")
+        denied = self.plan_cli("--plan-report-read", plan_id, context=destination)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("plan_scope_mismatch", denied.stderr)
+        offer = self.transfer_report_control(source, self.context, plan_id, receiver, destination)
+        pending = self.plan_cli("--plan-report-read", plan_id, context=destination)
+        self.assertNotEqual(pending.returncode, 0)
+        self.assertIn("plan_scope_mismatch", pending.stderr)
+        self.claim_report_control(source, receiver, destination, offer)
+        accepted = self.plan_cli("--plan-report-read", plan_id, context=destination)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(accepted.stdout, sealed.stdout)
+        for context in (dict(destination, pane_id="wrong-pane"), dict(destination, project_id="wrong-project")):
+            wrong = self.plan_cli("--plan-report-read", plan_id, context=context)
+            self.assertNotEqual(wrong.returncode, 0)
+        operator = OperatorPeer(self.path)
+        self.addCleanup(operator.close)
+        operator.send({"type": "plan_report_read", "plan_id": plan_id, "context": destination,
+                       "offset": 0, "report_digest": None})
+        page = operator.until("plan_report_page")
+        self.assertIsNotNone(page["next_offset"], "real schema3 report must span multiple pages")
+        expected_digest = hashlib.sha256(sealed.stdout.rstrip("\n").encode()).hexdigest()
+        self.assertEqual(page["digest"], expected_digest)
+        self.assertTrue(sealed.stdout.startswith(page["data"]))
+        away = self.transfer_report_control(receiver, destination, plan_id, third, third_context)
+        self.claim_report_control(receiver, third, third_context, away)
+        self.assertNotEqual(self.plan_cli("--plan-report-read", plan_id, context=destination).returncode, 0)
+        third_read = self.plan_cli("--plan-report-read", plan_id, context=third_context)
+        self.assertEqual(third_read.returncode, 0, third_read.stderr)
+        self.assertEqual(third_read.stdout, sealed.stdout)
+        returned = self.transfer_report_control(third, third_context, plan_id, receiver, destination)
+        self.claim_report_control(third, receiver, destination, returned)
+        operator.send({"type": "plan_report_read", "plan_id": plan_id, "context": destination,
+                       "offset": page["next_offset"], "report_digest": page["digest"]})
+        rejected = operator.until("plan_result")
+        self.assertEqual(rejected["status"], "plan_report_cursor_stale")
+        fresh = self.plan_cli("--plan-report-read", plan_id, context=destination)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(fresh.stdout, sealed.stdout)
+        permanent = self.plan_cli("--plan-report-read", plan_id)
+        self.assertEqual(permanent.returncode, 0, permanent.stderr)
+        self.assertEqual(permanent.stdout, sealed.stdout)
+        self.assertEqual(self.execution_counts(), stable)
+        self.record("transferred-report-live-scope-and-aba", {
+            "report_digest": expected_digest, "first_page": page,
+            "stale_continuation": rejected, "accepted_bytes_equal": True,
+            "source_archive_retained": True, "pending_offer_denied": True,
+            "execution_counts": stable,
+        })
+        return destination
+
     def refuse_unfinished_report(self, plan_id, label):
         before = self.execution_counts()
         review = self.plan_cli("--plan-review", plan_id)
@@ -1467,6 +1539,11 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(json.loads(read.stdout), report)
         self.assertEqual(self.execution_counts(), stable)
         self.record("verified-plan-report-sealed", report)
+        retirement_context = self.context
+        verify_transfer = args.transferred_plan_report and application_receipt is not None
+        if verify_transfer:
+            self.assertEqual(report["schema_version"], 3)
+            retirement_context = self.exercise_transferred_report(plan_id, sealed, stable)
         self.crash_coordinator()
         self.start()
         self.peer = None
@@ -1474,12 +1551,21 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(read.returncode, 0, read.stderr)
         self.assertEqual(json.loads(read.stdout), report)
         self.assertEqual(self.execution_counts(), stable)
-        latest = self.plan_cli("--plan-review", plan_id)
+        if verify_transfer:
+            borrowed = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
+            self.assertEqual(borrowed.returncode, 0, borrowed.stderr)
+            self.assertEqual(borrowed.stdout, sealed.stdout)
+        latest = self.plan_cli("--plan-review", plan_id, context=retirement_context)
         self.assertEqual(latest.returncode, 0, latest.stderr)
         retirement = json.loads(latest.stdout)["retirement_digest"]
         self.assertTrue(retirement)
-        retired = self.plan_cli("--plan-retire", plan_id, digest=retirement)
+        retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context, digest=retirement)
         self.assertEqual(retired.returncode, 0, retired.stderr)
+        if verify_transfer:
+            revoked = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
+            self.assertNotEqual(revoked.returncode, 0)
+            self.assertIn("plan_scope_mismatch", revoked.stderr)
+            self.record("retired-report-revokes-borrower", {"error": revoked.stderr})
         archived = self.plan_cli("--plan-report-read", plan_id)
         self.assertEqual(archived.returncode, 0, archived.stderr)
         self.assertEqual(json.loads(archived.stdout), report)
@@ -2044,7 +2130,14 @@ def main():
         action="store_true",
         help="Run a real reviewed/validated Close node and seal/read its durable official report",
     )
+    parser.add_argument(
+        "--transferred-plan-report",
+        action="store_true",
+        help="Verify borrowed report access and stale pagination after explicit transfers",
+    )
     args = parser.parse_args()
+    if args.transferred_plan_report and not (args.verified_plan_report and args.reviewed_repair_application):
+        parser.error("--transferred-plan-report requires --verified-plan-report and --reviewed-repair-application")
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
         parser.error(f"launch with XDG_SESSION_ID={ipc.SESSION}")
     for name in ("daemon", "workspace", "jsh"):

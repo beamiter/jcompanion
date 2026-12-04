@@ -75,6 +75,7 @@ struct Peer {
     admission: host_admission::Admission,
     desktop: Option<String>,
     operator: Option<String>,
+    transferred_report_cursor: Option<plan_report::TransferredReportCursor>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     terminal_process: Option<terminal_process::ProcessProbe>,
@@ -643,6 +644,7 @@ fn run() -> io::Result<()> {
                             admission: host_admission::Admission::default(),
                             desktop: None,
                             operator: None,
+                            transferred_report_cursor: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
                             native_owner: desktop_exe
                                 .is_some()
@@ -1183,11 +1185,13 @@ fn run() -> io::Result<()> {
                                     report_digest,
                                 } => {
                                     let reply = plan_reports
-                                        .read_page(
+                                        .read_page_with_access(
                                             plan_id.clone(),
                                             context,
                                             offset,
                                             report_digest.as_deref(),
+                                            &plans,
+                                            &mut p.transferred_report_cursor,
                                         )
                                         .unwrap_or_else(|status| Reply::PlanResult {
                                             plan_id: Some(plan_id),

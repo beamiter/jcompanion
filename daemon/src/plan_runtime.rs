@@ -609,6 +609,59 @@ impl Store {
         Ok(saved)
     }
 
+    /// A sealed report may be read by its exact current transferred controller.
+    /// This grants observation only; archival authority remains with the sealer.
+    pub(crate) fn transferred_report_revision<'a>(
+        &self,
+        plan_id: &str,
+        requester: &ContextRef,
+        sealed_context: &ContextRef,
+        sealed_revision: u64,
+        sealed_plan_json: &str,
+        sealed_nodes: impl Iterator<Item = &'a PlanNodeView>,
+    ) -> Option<u64> {
+        if !companion_protocol::valid_context(requester)
+            || !companion_protocol::valid_context(sealed_context)
+            || !same_project(requester, sealed_context)
+        {
+            return None;
+        }
+        let book = self.book.as_ref()?;
+        if book.retirements.contains_key(plan_id) {
+            return None;
+        }
+        let saved = book.plans.get(plan_id)?;
+        let control = saved.control.as_ref()?;
+        if !same_scope(control, requester)
+            || !same_project(&saved.origin, sealed_context)
+            || saved.control_revision <= sealed_revision
+            || saved.plan_json != sealed_plan_json
+        {
+            return None;
+        }
+        let graph = graph(&saved.plan_json).ok()?;
+        let nodes: Vec<_> = sealed_nodes.take(MAX_NODES + 1).collect();
+        if nodes.len() != graph.tasks().len()
+            || nodes.len() != saved.bindings.len()
+            || graph.tasks().iter().zip(nodes).any(|(task, node)| {
+                if task.id().as_str() != node.node_id {
+                    return true;
+                }
+                let Some(binding) = saved.bindings.get(&node.node_id) else {
+                    return true;
+                };
+                node.operation_id.as_deref() != Some(binding.operation_id.as_str())
+                    || node
+                        .proof
+                        .as_ref()
+                        .is_none_or(|proof| proof.origin != binding.context)
+            })
+        {
+            return None;
+        }
+        Some(saved.control_revision)
+    }
+
     /// Read-only discovery for one host/pane/project scope. The daemon checks
     /// the exact currently observed context revision before calling this view.
     pub fn catalog(
@@ -1417,6 +1470,208 @@ mod tests {
         log.record_shell_validation(&candidate, receipt, None)
             .unwrap();
         (id, operation)
+    }
+
+    #[test]
+    fn transferred_report_grant_tracks_exact_binding_current_control_and_retirement() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let authored = r#"{"schema_version":1,"tasks":[{"id":"build","role":"coding","description":"Build","dependencies":[]}]}"#;
+        let id = store.create(&context(), authored).unwrap();
+        let (op, _) = store
+            .dispatch_handoff(
+                Some(selection(&id, "build")),
+                &context(),
+                ("proposal-a", "digest-a"),
+                "Build",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        log.report(&op, "host-a", State::Running, None, Some("task-a"), None)
+            .unwrap();
+        log.report(
+            &op,
+            "host-a",
+            State::Succeeded,
+            Some(Receipt {
+                executor: "host-a".into(),
+                reference: "task-a".into(),
+                verified: true,
+            }),
+            None,
+            Some((AgentTaskState::Completed, AgentValidation::Passed)),
+        )
+        .unwrap();
+        let (sealed_graph, sealed_nodes) = store.view(&id, &context(), &log).unwrap();
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            pane_id: "receiver-pane".into(),
+            ..context()
+        };
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                1,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        for changed in [
+            ContextRef {
+                pane_id: "wrong-pane".into(),
+                ..receiver.clone()
+            },
+            ContextRef {
+                project_id: Some("foreign".into()),
+                ..receiver.clone()
+            },
+            ContextRef {
+                project_id: None,
+                ..receiver.clone()
+            },
+        ] {
+            assert_eq!(
+                store.transferred_report_revision(
+                    &id,
+                    &changed,
+                    &context(),
+                    0,
+                    &sealed_graph,
+                    sealed_nodes.iter()
+                ),
+                None
+            );
+        }
+        let mut changed_nodes = sealed_nodes.clone();
+        changed_nodes[0].proof.as_mut().unwrap().origin.revision += 1;
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                changed_nodes.iter()
+            ),
+            None
+        );
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                std::iter::empty()
+            ),
+            None
+        );
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &format!("{sealed_graph} "),
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        let next = ContextRef {
+            host_id: "next-controller".into(),
+            ..receiver.clone()
+        };
+        transfer_history_plan(&mut store, &id, &receiver, &next, &log);
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        transfer_history_plan(&mut store, &id, &next, &receiver, &log);
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            Some(3)
+        );
+        drop(store);
+        let mut store = Store::open(&path);
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            Some(3)
+        );
+        let retirement = store.retirement_digest(&id, &receiver, &log).unwrap();
+        store.retire(&id, &receiver, &retirement, &mut log).unwrap();
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        store.book = None;
+        assert_eq!(
+            store.transferred_report_revision(
+                &id,
+                &receiver,
+                &context(),
+                0,
+                &sealed_graph,
+                sealed_nodes.iter()
+            ),
+            None
+        );
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

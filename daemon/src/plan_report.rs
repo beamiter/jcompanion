@@ -20,6 +20,15 @@ pub struct Archive {
     directory: PathBuf,
 }
 
+/// A connection-local borrowed read, never durable execution authority.
+#[derive(Clone, Debug)]
+pub(crate) struct TransferredReportCursor {
+    plan_id: String,
+    context: ContextRef,
+    control_revision: u64,
+    report_digest: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Report {
@@ -172,11 +181,7 @@ impl Archive {
         Ok(())
     }
 
-    fn load(
-        &self,
-        plan_id: &str,
-        context: &ContextRef,
-    ) -> Result<Option<(Report, String)>, &'static str> {
+    fn load_validated(&self, plan_id: &str) -> Result<Option<(Report, String)>, &'static str> {
         if !self.directory_present()? {
             return Ok(None);
         }
@@ -250,10 +255,22 @@ impl Archive {
         {
             return Err("plan_report_unreadable");
         }
-        if !same_scope(&report.context, context) {
+        Ok(Some((report, bytes)))
+    }
+
+    fn load(
+        &self,
+        plan_id: &str,
+        context: &ContextRef,
+    ) -> Result<Option<(Report, String)>, &'static str> {
+        let loaded = self.load_validated(plan_id)?;
+        if loaded
+            .as_ref()
+            .is_some_and(|(report, _)| !same_scope(&report.context, context))
+        {
             return Err("plan_scope_mismatch");
         }
-        Ok(Some((report, bytes)))
+        Ok(loaded)
     }
 
     pub fn seal(
@@ -343,7 +360,71 @@ impl Archive {
             .map_err(|_| "plan_report_store_unavailable")
     }
 
-    pub fn read_page(
+    pub(crate) fn read_page_with_access(
+        &self,
+        plan_id: String,
+        context: ContextRef,
+        offset: u32,
+        report_digest: Option<&str>,
+        plans: &plan_runtime::Store,
+        cursor: &mut Option<TransferredReportCursor>,
+    ) -> Result<Reply, &'static str> {
+        let result = (|| {
+            if offset != 0 && report_digest.is_none() {
+                return Err("invalid_plan_report_cursor");
+            }
+            let (report, bytes) = self
+                .load_validated(&plan_id)?
+                .ok_or("plan_report_not_found")?;
+            let digest = sha256(bytes.as_bytes());
+            if same_scope(&report.context, &context) {
+                *cursor = None;
+                return Self::page(plan_id, context, offset, report_digest, &bytes, digest);
+            }
+            let revision = plans
+                .transferred_report_revision(
+                    &plan_id,
+                    &context,
+                    &report.context,
+                    report.control_revision,
+                    &report.plan_json,
+                    report.nodes.iter().map(|accepted| &accepted.node),
+                )
+                .ok_or("plan_scope_mismatch")?;
+            if offset != 0
+                && !cursor.as_ref().is_some_and(|previous| {
+                    previous.plan_id == plan_id
+                        && previous.context == context
+                        && previous.control_revision == revision
+                        && previous.report_digest == digest
+                })
+            {
+                return Err("plan_report_cursor_stale");
+            }
+            let reply = Self::page(
+                plan_id.clone(),
+                context.clone(),
+                offset,
+                report_digest,
+                &bytes,
+                digest.clone(),
+            )?;
+            *cursor = Some(TransferredReportCursor {
+                plan_id,
+                context,
+                control_revision: revision,
+                report_digest: digest,
+            });
+            Ok(reply)
+        })();
+        if result.is_err() {
+            *cursor = None;
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn read_page(
         &self,
         plan_id: String,
         context: ContextRef,
@@ -357,6 +438,17 @@ impl Archive {
             .load(&plan_id, &context)?
             .ok_or("plan_report_not_found")?;
         let digest = sha256(bytes.as_bytes());
+        Self::page(plan_id, context, offset, report_digest, &bytes, digest)
+    }
+
+    fn page(
+        plan_id: String,
+        context: ContextRef,
+        offset: u32,
+        report_digest: Option<&str>,
+        bytes: &str,
+        digest: String,
+    ) -> Result<Reply, &'static str> {
         if report_digest.is_some_and(|requested| requested != digest) {
             return Err("plan_report_changed");
         }
@@ -510,6 +602,209 @@ mod tests {
                 }),
             }],
         }
+    }
+
+    fn borrowed_store(
+        profile: &Path,
+        report: &Report,
+        receiver: &ContextRef,
+        revision: u64,
+    ) -> plan_runtime::Store {
+        let bindings: serde_json::Map<String, serde_json::Value> = report
+            .nodes
+            .iter()
+            .map(|accepted| {
+                (
+                    accepted.node.node_id.clone(),
+                    serde_json::json!({
+                        "operation_id":accepted.node.operation_id.as_ref().unwrap(),
+                        "context":accepted.node.proof.as_ref().unwrap().origin,
+                    }),
+                )
+            })
+            .collect();
+        let book = serde_json::json!({"schema":3,"plans":{
+            report.plan_id.clone(): {"origin":report.context,"control":receiver,
+                "control_revision":revision,"plan_json":report.plan_json,"bindings":bindings}
+        },"retirements":{}});
+        plan_runtime::write_atomic(
+            &profile.join("plans.json"),
+            serde_json::to_vec(&book).unwrap().as_slice(),
+        )
+        .unwrap();
+        plan_runtime::Store::open(profile)
+    }
+
+    #[test]
+    fn borrowed_report_pages_require_the_same_live_controller_epoch_and_connection() {
+        let profile = Profile::new();
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let mut report = report_with_repair();
+        report.plan_json = graph(12);
+        let first = report.nodes[0].node.clone();
+        report.nodes = (0..12)
+            .map(|index| {
+                let mut node = first.clone();
+                node.node_id = format!("node-{index}");
+                if index != 0 {
+                    node.operation_id = Some(format!("op-{index:032x}"));
+                    let proof = node.proof.as_mut().unwrap();
+                    proof.task_id = Some(format!("task-{index}"));
+                    proof.receipt.as_mut().unwrap().reference = format!("task-{index}");
+                }
+                AcceptedNode {
+                    node,
+                    shell_validation: None,
+                }
+            })
+            .collect();
+        // Keep the original node operation unique across all test nodes.
+        report.nodes[1].node.operation_id = Some(format!("op-{}", "f".repeat(32)));
+        let nodes: Vec<_> = report
+            .nodes
+            .iter()
+            .map(|accepted| accepted.node.clone())
+            .collect();
+        report.evidence_digest = plan_runtime::evidence_digest(
+            &report.plan_id,
+            &report.context,
+            &report.plan_json,
+            &nodes,
+            report.control_revision,
+        );
+        let bytes = report_bytes(&report);
+        assert!(bytes.len() > PAGE_BYTES);
+        plan_runtime::write_atomic(&archive.path(&report.plan_id), bytes.as_bytes()).unwrap();
+        let mut receiver = report.context.clone();
+        receiver.host_id = "receiving-terminal".into();
+        receiver.pane_id = "receiving-pane".into();
+        let plans = borrowed_store(&profile.0, &report, &receiver, 1);
+        let mut cursor = None;
+        let Reply::PlanReportPage {
+            digest,
+            data,
+            next_offset: Some(next),
+            ..
+        } = archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                0,
+                None,
+                &plans,
+                &mut cursor,
+            )
+            .unwrap()
+        else {
+            panic!("first borrowed page")
+        };
+        assert_eq!(data, bytes[..next as usize]);
+        assert_eq!(digest, sha256(bytes.as_bytes()));
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                next,
+                Some(&digest),
+                &plans,
+                &mut cursor
+            )
+            .is_ok());
+        let mut new_connection = None;
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                next,
+                Some(&digest),
+                &plans,
+                &mut new_connection
+            )
+            .is_err());
+        // Exact ContextRef substitution invalidates an established cursor.
+        let mut changed = receiver.clone();
+        changed.revision += 1;
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                changed,
+                next,
+                Some(&digest),
+                &plans,
+                &mut cursor
+            )
+            .is_err());
+        assert!(cursor.is_none());
+        archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                0,
+                None,
+                &plans,
+                &mut cursor,
+            )
+            .unwrap();
+        let returned = borrowed_store(&profile.0, &report, &receiver, 3);
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                next,
+                Some(&digest),
+                &returned,
+                &mut cursor
+            )
+            .is_err());
+        archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                0,
+                None,
+                &returned,
+                &mut cursor,
+            )
+            .unwrap();
+        let transferred_out = borrowed_store(&profile.0, &report, &report.context, 4);
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver.clone(),
+                next,
+                Some(&digest),
+                &transferred_out,
+                &mut cursor
+            )
+            .is_err());
+        fs::remove_file(profile.0.join("plans.json")).unwrap();
+        let retired = plan_runtime::Store::open(&profile.0);
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                receiver,
+                next,
+                Some(&digest),
+                &retired,
+                &mut cursor
+            )
+            .is_err());
+        // Permanent sealer scope retains legacy digest-only continuation after retirement.
+        assert!(archive
+            .read_page_with_access(
+                report.plan_id.clone(),
+                report.context.clone(),
+                next,
+                Some(&digest),
+                &retired,
+                &mut None
+            )
+            .is_ok());
+        assert_eq!(
+            fs::read_to_string(archive.path(&report.plan_id)).unwrap(),
+            bytes
+        );
     }
 
     #[test]
