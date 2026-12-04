@@ -86,6 +86,9 @@ pub enum HostFeature {
     /// Bounded excerpts from older exchanges, with their source IDs in the turn receipt.
     /// Requires conversation sources and context.
     ConversationCompactionV1,
+    /// Observation of the accepted native event stream of an authorized handoff.
+    /// Requires delegation and proactivity controls.
+    AgentTaskProgressV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -114,6 +117,11 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&ConversationCompactionV1) && !features.contains(&ConversationSourcesV1) {
         return false;
     }
+    if features.contains(&AgentTaskProgressV1)
+        && !(features.contains(&CognitionDelegationV1) && features.contains(&ProactivityControlsV1))
+    {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -140,6 +148,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryTypedV1,
         PlanRepairV1,
         ConversationCompactionV1,
+        AgentTaskProgressV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -992,6 +1001,15 @@ pub enum Request {
         agent_task_id: String,
         state: AgentTaskState,
         validation: AgentValidation,
+    },
+    /// Periodic report from the host's live native stream. Repeating the same
+    /// cursor confirms continued observation. A newer cursor indicates activity.
+    AgentTaskProgress {
+        operation_id: String,
+        agent_task_id: String,
+        runtime_id: String,
+        epoch: u64,
+        sequence: u64,
     },
     /// Same-UID local plan review/retirement, with no host or device authority.
     OperatorHello,
@@ -1881,6 +1899,19 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             ..
         } if !identifier(operation_id) || !identifier(agent_task_id) => {
             return Err("invalid_handoff_receipt".into())
+        }
+        Request::AgentTaskProgress {
+            operation_id,
+            agent_task_id,
+            runtime_id,
+            epoch,
+            ..
+        } if !identifier(operation_id)
+            || !identifier(agent_task_id)
+            || !identifier(runtime_id)
+            || *epoch == 0 =>
+        {
+            return Err("invalid_agent_task_progress".into());
         }
         Request::MemoryScopes { after: Some(after) }
             if !(after == "global"

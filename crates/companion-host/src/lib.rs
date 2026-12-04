@@ -159,6 +159,7 @@ pub struct HostGate {
     memory_confidence_supported: bool,
     memory_typed_supported: bool,
     plan_repair_supported: bool,
+    agent_task_progress_supported: bool,
     workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
@@ -211,6 +212,7 @@ impl HostGate {
             memory_confidence_supported: false,
             memory_typed_supported: false,
             plan_repair_supported: false,
+            agent_task_progress_supported: false,
             workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
@@ -260,6 +262,9 @@ impl HostGate {
     /// Explicit repair preparation is available only on this negotiated connection.
     pub fn plan_repair_supported(&self) -> bool {
         self.plan_repair_supported
+    }
+    pub fn agent_task_progress_supported(&self) -> bool {
+        self.agent_task_progress_supported
     }
     pub fn workspace_context_supported(&self) -> bool {
         self.workspace_context_supported
@@ -471,6 +476,7 @@ impl HostGate {
         self.memory_confidence_supported = false;
         self.memory_typed_supported = false;
         self.plan_repair_supported = false;
+        self.agent_task_progress_supported = false;
         self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
@@ -532,6 +538,8 @@ impl HostGate {
                     features.contains(&HostFeature::MemoryConfidenceV1);
                 self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
                 self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
+                self.agent_task_progress_supported =
+                    features.contains(&HostFeature::AgentTaskProgressV1);
                 self.workspace_context_supported =
                     features.contains(&HostFeature::WorkspaceContextV1);
                 self.owner_diagnostics_supported =
@@ -1075,6 +1083,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(COMMON_EXTENSIONS.iter().copied())
         .chain(delegates.then_some(HostFeature::PlanRepairV1))
         .chain(std::iter::once(HostFeature::ConversationCompactionV1))
+        .chain(delegates.then_some(HostFeature::AgentTaskProgressV1))
         .take(level.max(1))
         .collect()
 }
@@ -1883,6 +1892,8 @@ impl SharedHost {
                 && !self.gate.memory_typed_supported())
             || (matches!(request, Request::PlanRepairPropose { .. })
                 && !self.gate.plan_repair_supported())
+            || (matches!(request, Request::AgentTaskProgress { .. })
+                && !self.gate.agent_task_progress_supported())
         {
             return;
         }
@@ -2875,7 +2886,7 @@ mod modern_admission_tests {
     #[test]
     fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
         let latest = worker_features(usize::MAX, true, true);
-        let all = worker_features(latest.len() - 1, true, true);
+        let all = worker_features(latest.len() - 2, true, true);
         assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
         for reason in ["invalid_schema", "invalid_host_features"] {
             assert!(predates_features(
@@ -2968,10 +2979,18 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                let old = &all[..all.len() - 1 - usize::from(delegates)];
+                let old = &all[..all.len() - 1 - 2 * usize::from(delegates)];
                 assert!(old.ends_with(COMMON_EXTENSIONS));
                 assert_eq!(all.contains(&HostFeature::PlanRepairV1), delegates);
-                assert_eq!(all.last(), Some(&HostFeature::ConversationCompactionV1));
+                assert_eq!(all.contains(&HostFeature::AgentTaskProgressV1), delegates);
+                assert_eq!(
+                    all.last(),
+                    Some(&if delegates {
+                        HostFeature::AgentTaskProgressV1
+                    } else {
+                        HostFeature::ConversationCompactionV1
+                    })
+                );
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
                 assert_eq!(fallback.contains(&HostFeature::PlanRepairV1), delegates);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);

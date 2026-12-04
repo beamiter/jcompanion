@@ -1,4 +1,5 @@
 //! Single-threaded authority. Durable state is committed BEFORE any revoke/grant is enqueued.
+mod agent_progress;
 mod cognition_turns;
 mod conversation_context;
 mod credentials;
@@ -104,6 +105,8 @@ struct Peer {
     proposals: bool,
     /// Host negotiated `CognitionDelegationV1`: it can open its own task composer.
     delegation: bool,
+    /// Metadata from an authorized handoff's live native stream.
+    agent_progress: Option<agent_progress::Monitor>,
     /// Eva negotiated dialogue version 3 (request-bound voice text).
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
@@ -660,6 +663,7 @@ fn run() -> io::Result<()> {
                             notices: false,
                             proposals: false,
                             delegation: false,
+                            agent_progress: None,
                             voice_text: false,
                             voice_retention: None,
                             socket_fd: s.as_raw_fd(),
@@ -932,6 +936,9 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProactivityControlsV1);
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
+                                if features.contains(&HostFeature::AgentTaskProgressV1) {
+                                    p.agent_progress = Some(agent_progress::Monitor::default());
+                                }
                                 p.owner_diagnostics.negotiated =
                                     features.contains(&HostFeature::OwnerDiagnosticsV1);
                                 p.native_x11_loss = native_loss.enabled
@@ -4226,6 +4233,49 @@ fn run() -> io::Result<()> {
                                 }
                                 None
                             }
+                            Request::AgentTaskProgress {
+                                operation_id,
+                                agent_task_id,
+                                runtime_id,
+                                epoch,
+                                sequence,
+                            } => {
+                                let result = p
+                                    .agent_progress
+                                    .as_mut()
+                                    .ok_or("agent_task_progress_not_negotiated")
+                                    .and_then(|monitor| {
+                                        let binding = operations
+                                            .active_agent_progress(
+                                                &operation_id,
+                                                &h.id,
+                                                &agent_task_id,
+                                            )
+                                            .ok_or("agent_task_progress_unbound")?;
+                                        monitor.observe(
+                                            &operation_id,
+                                            &agent_progress::Sample {
+                                                revision: binding.reports,
+                                                runtime_id,
+                                                epoch,
+                                                sequence,
+                                            },
+                                            now,
+                                        )
+                                    });
+                                match result {
+                                    Ok(Some(notice_id)) => {
+                                        delivered.remove(&notice_id);
+                                        proactive_revoked.push((id, notice_id));
+                                    }
+                                    Ok(None) => {}
+                                    Err(reason) => p.queue(&Reply::OperationError {
+                                        operation: "agent_task_progress".into(),
+                                        reason: reason.into(),
+                                    })?,
+                                }
+                                None
+                            }
                             Request::CognitionNoticeDisplayed { notice_id } => {
                                 if !p.notices {
                                     p.queue(&Reply::OperationError {
@@ -5077,6 +5127,129 @@ fn run() -> io::Result<()> {
         }
         if now.saturating_sub(last_tick) >= 100 {
             last_tick = now;
+            for (&peer_id, p) in &mut peers {
+                let (Some(host), Some(monitor)) = (p.host.as_ref(), p.agent_progress.as_mut())
+                else {
+                    continue;
+                };
+                let can_notify = desktop_usable
+                    && !state.quiet
+                    && provider.proactivity() != Proactivity::Quiet
+                    && p.admission.admitted
+                    && !p.withdrawing
+                    && !p.delivery_failed
+                    && state.phase == Phase::Active
+                    && state.possible_body.as_ref().is_some_and(|body| {
+                        body.host_id == host.id && body.incarnation == host.incarnation
+                    });
+                let mut expired = Vec::new();
+                let mut notices = Vec::new();
+                for (operation, entry) in monitor.entries_mut() {
+                    let binding = operations
+                        .binding(operation)
+                        .and_then(|binding| binding.created.as_deref())
+                        .and_then(|task| {
+                            operations.active_agent_progress(operation, &host.id, task)
+                        })
+                        .filter(|binding| binding.reports == entry.sample.revision)
+                        .filter(|_| {
+                            world.is_current(operation, entry.sample.revision, TaskStatus::Running)
+                        });
+                    let Some(binding) = binding.filter(|_| entry.fresh(now)) else {
+                        expired.push(operation.to_owned());
+                        continue;
+                    };
+                    let context = p.context.as_ref().filter(|context| {
+                        can_notify
+                            && context.project_id == binding.project_id
+                            && (binding.project_id.is_some()
+                                || context.task_id.as_deref() == Some(operation)
+                                || (context.task_id.is_some()
+                                    && context.task_id == binding.created))
+                            && !proactivity.suppresses(operation, proactivity_now(start))
+                    });
+                    let Some(context) = context else {
+                        if let Some(notice_id) = entry.withdraw() {
+                            delivered.remove(&notice_id);
+                            proactive_revoked.push((peer_id, notice_id));
+                        }
+                        continue;
+                    };
+                    if !entry.ready(now) {
+                        continue;
+                    }
+                    let cause = format!("{}:progress_idle", task_ref(operation));
+                    let conditions = Conditions {
+                        now_ms: now,
+                        proactivity: provider.proactivity(),
+                        desktop_usable,
+                        voice_active: state.voice_lease.is_some(),
+                        inflight: provider.active_turn().is_some()
+                            || provider.background_turn().is_some(),
+                        // This observation is rendered locally.
+                        budget: companion_cognition::budget::State::Normal,
+                        last_input_ms: (p.input || p.selecting).then_some(now),
+                        focus_mode: state.quiet,
+                        relevant: true,
+                    };
+                    if !matches!(
+                        limiter.evaluate(
+                            Trigger::AgentProgressIdle,
+                            &cause,
+                            Observed::New,
+                            &conditions
+                        ),
+                        Wake::Cognize { .. }
+                    ) {
+                        continue;
+                    }
+                    notice_seq += 1;
+                    let notice = Notice {
+                        notice_id: format!("notice-{notice_seq}"),
+                        context: context.clone(),
+                        task_ref: task_ref(operation),
+                        mode: "report_status".into(),
+                        text: format!(
+                            "已连续 {} 分钟没有观察到这个 Agent 任务的新进展，任务仍报告为运行中。",
+                            agent_progress::INACTIVITY_MS / 60_000,
+                        ),
+                        explanation:
+                            "来源是该任务通过校验的原生运行时事件。你可以打开任务面板查看。".into(),
+                        evidence_refs: vec![task_evidence_id(
+                            operation,
+                            binding.reports,
+                            TaskStatus::Running,
+                        )],
+                        offer: None,
+                    };
+                    if valid_notice(&notice) {
+                        limiter.dispatched(&cause, now);
+                        entry.show(notice.notice_id.clone());
+                        if delivered.len() >= 64 {
+                            delivered.clear();
+                        }
+                        delivered.insert(
+                            notice.notice_id.clone(),
+                            Delivered {
+                                peer: peer_id,
+                                cause,
+                                displayed: false,
+                                proactive_task: Some(operation.to_owned()),
+                            },
+                        );
+                        notices.push(notice);
+                    }
+                }
+                for operation in expired {
+                    if let Some(notice_id) = monitor.clear(&operation) {
+                        delivered.remove(&notice_id);
+                        proactive_revoked.push((peer_id, notice_id));
+                    }
+                }
+                for notice in notices {
+                    p.queue(&Reply::CognitionNotice { notice })?;
+                }
+            }
             let (listening, playing) = companion_voice::boottime_ns()
                 .map(|now| provider.ledger.voice_facts(now))
                 .unwrap_or((false, false));
@@ -5734,6 +5907,7 @@ fn proactivity_task<'a>(
 fn trigger_name(t: Trigger) -> &'static str {
     match t {
         Trigger::TaskFailed => "task_failed",
+        Trigger::AgentProgressIdle => "agent_progress_idle",
         Trigger::TaskNeedsReview => "task_needs_review",
         Trigger::TaskSucceeded => "task_succeeded",
         Trigger::TaskRunning => "task_running",

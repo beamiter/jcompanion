@@ -27,6 +27,8 @@ With `conversation_sources_v1`, `ConversationContext.used_turns` carries the use
 
 `cognition_delegation_v1` adds `AgentHandoff` replies, `AgentHandoffReceipt` and `AgentTaskStatus` reports. [Agent handoffs](cards-and-consent.md#agent-handoffs)
 
+`agent_task_progress_v1` requires delegation and proactivity controls and follows `conversation_compaction_v1` in the host feature order. An `AgentTaskProgress` request identifies the operation, the exact native task, its runtime identity, the event stream epoch and the latest accepted activity sequence. Heartbeats repeat the last sequence while the host can still observe a live working task. The daemon uses its monotonic clock to detect sustained inactivity and revokes a reminder when it observes progress, a workflow state change or loss of observation.
+
 `cognition_proposal_v1` adds `CognitionProposal`, `CognitionProposalResult` and `Goals` replies and `CognitionProposalApprove`, `CognitionProposalDecline`, `WatchTask`, `GoalCancel` and `GoalList` requests. [Proposals and goals](cards-and-consent.md#proposals-and-goals)
 
 `cognition_notice_v1` adds display-only `CognitionNotice` and `CognitionNoticeWithdrawn` replies and `CognitionNoticeDisplayed` and `CognitionNoticeDismissed` acknowledgements. [Proactive notices](cards-and-consent.md#proactive-notices)

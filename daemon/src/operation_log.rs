@@ -453,6 +453,27 @@ impl Log {
             .or_else(|| self.retained.get(id).map(|record| &record.op))
     }
 
+    pub fn active_agent_progress(
+        &self,
+        id: &str,
+        host: &str,
+        agent_task_id: &str,
+    ) -> Option<&Binding> {
+        let op = self.get(id)?;
+        let binding = self.binding(id)?;
+        let report = self.last_reports.get(id)?;
+        (!self.failed
+            && op.tool == "agent.handoff"
+            && op.state == State::Running
+            && binding.host_id == host
+            && binding.created.as_deref() == Some(agent_task_id)
+            && matches!(
+                report.detail,
+                Some((AgentTaskState::Working, validation)) if validation != AgentValidation::Running
+            ))
+        .then_some(binding)
+    }
+
     /// Retain the authoritative operation and its exact executor binding for a
     /// durable plan. Must commit before its handoff can be delivered.
     pub fn retain_for_plan(&mut self, id: &str) -> Result<(), &'static str> {
