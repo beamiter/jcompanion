@@ -36,6 +36,8 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
             and "plan_repair_v1" not in requested
         ):
             requested.append("plan_repair_v1")
+        if features is None and name == "plan-host" and self.prepared_handoffs:
+            requested.append("plan_node_preparation_v1")
         deadline = time.monotonic() + 3
         while True:
             try:
@@ -54,8 +56,10 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 time.sleep(0.02)
 
     def setUp(self):
+        self.prepared_handoffs = False
         super().setUp()
         self.nodes_started = {}
+        self.prepared_operations = set()
         self.output = (
             args.output / self._testMethodName
             if (
@@ -107,8 +111,11 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
 
     def connect_origin(self):
         self.peer = self.host("plan-host")
-        self.context = self.peer.context("build", "alpha")
-        self.peer.task("build", 3, "failed")
+        if self.prepared_handoffs:
+            self.context = self.peer.context(project="alpha")
+        else:
+            self.context = self.peer.context("build", "alpha")
+            self.peer.task("build", 3, "failed")
 
     def plan_nodes(self, plan_id):
         self.connect_origin()
@@ -147,6 +154,7 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
         return repo, self.git(repo, "rev-parse", "HEAD")
 
     def launch_node(self, node, handoff, repo, base):
+        prepared = handoff["operation_id"] in self.prepared_operations
         worktree = self.root / "managed" / node
         worktree.parent.mkdir(mode=0o700, exist_ok=True)
         self.git(
@@ -172,25 +180,32 @@ cwd = pathlib.Path.cwd()
 node = NODE
 close_identity = CLOSE_IDENTITY
 session = sys.argv[sys.argv.index("--session-id") + 1]
+prepared_goal = PREPARED_GOAL
 
 
 def git(*args):
     return subprocess.check_output(["/usr/bin/git", *args], text=True).strip()
 
 
-with (profile / "invocations").open("a") as f:
-    f.write(
-        json.dumps(
-            {
-                "session": session,
-                "node": node,
-                "cwd": str(cwd),
-                "initial_head": git("rev-parse", "HEAD"),
-                "initial_artifact_sha256": hashlib.sha256((cwd / "fixture-build").read_bytes()).hexdigest() if (cwd / "fixture-build").exists() else None,
-            }
-        )
-        + "\n"
+if prepared_goal is not None:
+    payload = next(
+        line for line in sys.argv[-1].splitlines() if line.startswith('{"goal":')
     )
+    if json.loads(payload)["goal"] != prepared_goal:
+        raise ValueError("The Workspace launch changed the approved prepared goal")
+
+
+invocation = {
+    "session": session,
+    "node": node,
+    "cwd": str(cwd),
+    "initial_head": git("rev-parse", "HEAD"),
+    "initial_artifact_sha256": hashlib.sha256((cwd / "fixture-build").read_bytes()).hexdigest() if (cwd / "fixture-build").exists() else None,
+}
+if prepared_goal is not None:
+    invocation["prepared_goal_sha256"] = hashlib.sha256(prepared_goal.encode()).hexdigest()
+with (profile / "invocations").open("a") as f:
+    f.write(json.dumps(invocation) + "\n")
 print(
     json.dumps({"type": "system", "subtype": "init", "session_id": session}), flush=True
 )
@@ -273,6 +288,9 @@ print(
 """.replace("NODE", repr(node)).replace(
             "CLOSE_IDENTITY",
             repr(self.close_source_identity if node == "close" else None),
+        ).replace(
+            "PREPARED_GOAL",
+            repr(handoff["goal"] if prepared else None),
         )
         fake.write_text(program)
         fake.chmod(0o700)
@@ -311,7 +329,7 @@ assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/
         context = handoff["context"]
         task = {
             "id": task_id,
-            "title": "Reviewed plan " + node,
+            "title": handoff["title"] if prepared else "Reviewed plan " + node,
             "provider": "claude",
             "status": "created",
             "repo_root": str(repo),
@@ -339,6 +357,10 @@ assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/
         self.assertIsNone(saved["control"])
         self.assertFalse(saved["snapshot"]["live"])
         self.assertFalse((profile / "invocations").exists())
+        if prepared:
+            created = saved["snapshot"]["task"]
+            self.assertEqual(created["title"], handoff["title"])
+            self.assertEqual(created["brief"]["goal"], handoff["goal"])
         self.receipt(
             self.peer,
             handoff["operation_id"],
@@ -373,6 +395,15 @@ assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/
         self.await_native(
             session, lambda s: s["live"] and (profile / "ready.json").exists()
         )
+        if prepared:
+            started = json.loads((profile / "invocations").read_text().splitlines()[0])
+            self.assertEqual(
+                started["prepared_goal_sha256"],
+                hashlib.sha256(handoff["goal"].encode()).hexdigest(),
+            )
+            self.proof.setdefault("prepared_goal_at_launch", {})[node] = started[
+                "prepared_goal_sha256"
+            ]
         row = {
             "task": task_id,
             "profile": profile,
@@ -467,19 +498,51 @@ assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/
         self.record(node + "-ledger-shell-" + str(attempt), op)
         return result, op
 
+    def prepare_node(self, node, plan_id, review):
+        self.assertIsNone(self.context["task_id"])
+        before = self.execution_counts()
+        request = dict(
+            type="plan_prepare_node",
+            request_id=uuid.uuid4().hex,
+            context=self.context,
+            plan_id=plan_id,
+            node_id=node,
+            evidence_digest=review["evidence_digest"],
+        )
+        self.peer.send(request)
+        receipt = self.peer.until(
+            "plan_node_preparation_result",
+            lambda reply: reply["request_id"] == request["request_id"],
+        )
+        for key in ("context", "plan_id", "node_id", "evidence_digest"):
+            self.assertEqual(receipt[key], request[key])
+        self.assertEqual(receipt["status"], "plan_node_prepared")
+        self.assertEqual(self.execution_counts(), before)
+        self.record(node + "-prepared-draft", receipt)
+        return receipt["prepared"]
+
     def select_and_approve(self, node, proposal, plan_id):
         review = self.reviewed(self.peer, self.context, plan_id)
-        selected = self.bind(
-            self.peer,
-            self.typed_request(self.context, plan_id, proposal, review, node=node),
-        )
-        self.assertEqual(selected["status"], "plan_node_selected")
+        if self.prepared_handoffs:
+            self.assertIsNone(proposal)
+            selected = self.prepare_node(node, plan_id, review)
+        else:
+            selected = self.bind(
+                self.peer,
+                self.typed_request(self.context, plan_id, proposal, review, node=node),
+            )
+            self.assertEqual(selected["status"], "plan_node_selected")
         before = len(self.ops())
         approved = self.approve_selection(
             self.peer, self.context, selected["selection_id"]
         )
         self.assertEqual(approved["status"], "handoff_sent")
         handoff = self.peer.until("agent_handoff")["handoff"]
+        if self.prepared_handoffs:
+            self.assertEqual(approved["proposal_id"], selected["proposal_id"])
+            self.assertEqual(handoff["title"], selected["title"])
+            self.assertEqual(handoff["goal"], selected["goal"])
+            self.prepared_operations.add(handoff["operation_id"])
         self.assertEqual(len(self.ops()), before + 1)
         self.record(node + "-reviewed-handoff", handoff)
         return handoff
@@ -1896,25 +1959,31 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         }
         ready_review = self.refuse_unfinished_report(plan_id, "ready-close-cannot-seal")
         self.connect_origin()
-        declined = self.another(
-            self.peer, self.context, "explicit-close-offer-declined"
-        )
-        counts = self.execution_counts()
-        self.peer.send(
-            {
-                "type": "cognition_proposal_decline",
-                "proposal_id": declined["proposal_id"],
-            }
-        )
-        self.assertEqual(self.result(self.peer, declined["proposal_id"]), "declined")
-        self.assertEqual(self.execution_counts(), counts)
-        self.assertEqual(
-            self.view(self.peer, self.context, plan_id)["close"]["state"], "ready"
-        )
-        self.refuse_unfinished_report(plan_id, "declined-close-cannot-seal")
-        proposal = self.another(
-            self.peer, self.context, "explicit-close-offer-approved"
-        )
+        if self.prepared_handoffs:
+            review = self.reviewed(self.peer, self.context, plan_id)
+            self.prepare_node("close", plan_id, review)
+            self.refuse_unfinished_report(plan_id, "prepared-close-cannot-seal")
+            proposal = None
+        else:
+            declined = self.another(
+                self.peer, self.context, "explicit-close-offer-declined"
+            )
+            counts = self.execution_counts()
+            self.peer.send(
+                {
+                    "type": "cognition_proposal_decline",
+                    "proposal_id": declined["proposal_id"],
+                }
+            )
+            self.assertEqual(self.result(self.peer, declined["proposal_id"]), "declined")
+            self.assertEqual(self.execution_counts(), counts)
+            self.assertEqual(
+                self.view(self.peer, self.context, plan_id)["close"]["state"], "ready"
+            )
+            self.refuse_unfinished_report(plan_id, "declined-close-cannot-seal")
+            proposal = self.another(
+                self.peer, self.context, "explicit-close-offer-approved"
+            )
         handoff = self.select_and_approve("close", proposal, plan_id)
         close = self.launch_node("close", handoff, repo, accepted_head)
         starts = json.loads(
@@ -2267,7 +2336,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             verified_plan_report=True,
             accepted_plan_nodes=3,
             dispatched_nodes=3,
-            provider_requests=4,
+            provider_requests=len(self.requests()),
             native_provider_starts=4,
             undispatched_ready_sentinel=None,
             explicit_close_review=True,
@@ -2507,6 +2576,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         return failed_again, failed_again_op
 
     def exercise_reviewed_cycle(self, *, application=False, refusal=False):
+        self.prepared_handoffs = args.prepared_handoffs
         self.start_workspace()
         repo, base = self.prepare_repo()
         tasks = [
@@ -2529,9 +2599,22 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 "dependencies": ["verify"],
             },
         ]
-        self.peer, self.context, proposal, plan_id = self.prepare(
-            responses=4 if args.verified_plan_report else 2, tasks=tasks
-        )
+        if self.prepared_handoffs:
+            self.connect_origin()
+            self.peer.send(dict(
+                type="plan_create",
+                context=self.context,
+                plan_json=json.dumps(dict(schema_version=1, tasks=tasks)),
+            ))
+            result = self.peer.until("plan_result")
+            self.assertEqual(result["status"], "plan_saved")
+            self.assertEqual(self.execution_counts()["model_requests"], 0)
+            plan_id = result["plan_id"]
+            proposal = None
+        else:
+            self.peer, self.context, proposal, plan_id = self.prepare(
+                responses=4 if args.verified_plan_report else 2, tasks=tasks
+            )
         self.assertEqual(
             self.view(self.peer, self.context, plan_id)["verify"]["state"], "blocked"
         )
@@ -2582,7 +2665,9 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             json.loads((build["profile"] / "ready.json").read_text())["head"],
         )
         self.connect_origin()
-        proposal = self.another(self.peer, self.context, "explicit-verify-proposal")
+        proposal = None if self.prepared_handoffs else self.another(
+            self.peer, self.context, "explicit-verify-proposal"
+        )
         h = self.select_and_approve("verify", proposal, plan_id)
         prefix = "Verified plan prerequisites\n"
         self.assertTrue(h["goal"].startswith(prefix))
@@ -2596,13 +2681,11 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "report_revision": settled["binding"]["reports"],
         }
         self.assertEqual(predecessors, [expected])
-        self.assertTrue(
-            authored.startswith(
-                "Plan role: testing\nPlan task: "
-                + tasks[1]["description"]
-                + "\n\nReviewed proposal:\n"
-            )
-        )
+        authored_task = "Plan role: testing\nPlan task: " + tasks[1]["description"]
+        if self.prepared_handoffs:
+            self.assertEqual(authored, authored_task)
+        else:
+            self.assertTrue(authored.startswith(authored_task + "\n\nReviewed proposal:\n"))
         self.assertNotIn("shell_validation", encoded)
         verify = self.launch_node("verify", h, repo, reviewed_head)
         trace = json.loads(
@@ -2735,7 +2818,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(view["verify"]["state"], "completed")
         self.assertEqual(view["close"]["state"], "ready")
         self.assertEqual(len(self.ops()), 3)
-        self.assertEqual(len(self.requests()), 2)
+        provider_requests = 0 if self.prepared_handoffs else 2
+        self.assertEqual(len(self.requests()), provider_requests)
         for row in self.nodes_started.values():
             self.assertEqual(
                 len((row["profile"] / "invocations").read_text().splitlines()), 1
@@ -2743,7 +2827,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.proof.update(
             passed=True,
             plan_id=plan_id,
-            provider_requests=2,
+            provider_requests=provider_requests,
+            prepared_handoffs=self.prepared_handoffs,
             native_provider_starts=3,
             standalone_repair_operations=1,
             parent_failed_attempts_before_manual_correction=2,
@@ -2756,6 +2841,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         )
         if args.verified_plan_report:
             self.exercise_verified_plan_report(plan_id, verify, repo)
+            if self.prepared_handoffs:
+                self.assertEqual(self.requests(), [])
         PROOFS.append(self.proof)
 
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
@@ -3075,6 +3162,11 @@ def main():
         parser.add_argument("--" + name + "-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
+        "--prepared-handoffs",
+        action="store_true",
+        help="Run the reviewed cycle from taskless plan-node previews",
+    )
+    parser.add_argument(
         "--reviewed-repair-application",
         action="store_true",
         help="Replace explicit operator cherry-pick with the reviewed Workspace operation",
@@ -3184,6 +3276,7 @@ def main():
         "tests": result.testsRun,
         "scope": __doc__,
         "modes": {
+            "prepared_handoffs": args.prepared_handoffs,
             "reviewed_repair_application": args.reviewed_repair_application,
             "repair_git_refusal": args.repair_git_refusal,
             "repair_resolution": args.repair_resolution,
@@ -3198,7 +3291,9 @@ def main():
             "retained_report_dialogue": args.retained_report_dialogue,
         },
         "real_provider_requests": False,
-        "synthetic_coordinator_provider": True,
+        "synthetic_coordinator_provider": (
+            not args.prepared_handoffs or args.retained_report_dialogue or args.recover_plan_control
+        ),
         "gui_processes": False,
         "inputs": {
             name: {

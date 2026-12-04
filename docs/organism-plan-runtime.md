@@ -66,6 +66,8 @@ The focused tests exercise dependency readiness, exact receipts, stale scope, pe
 
 The Workspace progression fixture runs the coordinator, standalone Workspace host and jsh with local fixture Providers. It executes a reviewed Build, starts Verify from the accepted Git commit, and checks the exact prerequisite receipt in Verify's handoff. It retains a failed jsh validation attempt across coordinator restart. An explicit fixture correction, validation retry and acceptance complete the same Verify task and operation. The next review node stays undispatched. Run `python3 tests/plan_workspace_progression.py --help` for the exact binary, checksum and output arguments.
 
+Run the fixture with `--prepared-handoffs` to start from a project without task observations. It checks the prepared goal at approval, when Workspace saves the draft, and in the local fixture Provider's first launch prompt. Pair it with `--reviewed-repair-application --verified-plan-report` to cover the accepted Build, reviewed repair and Close report in one run.
+
 ## Official local operator commands
 
 The installed `jcompaniond` binary provides the operator entry points. Save the exact selected project context returned by the originating plan view in a JSON file. Its host, pane, task, project and revision identify the reviewed scope.
