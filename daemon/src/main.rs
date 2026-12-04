@@ -23,6 +23,7 @@ mod project_dependencies;
 mod provider_check;
 mod provider_controls;
 mod providers;
+mod repair_history;
 mod shell_validation;
 mod storage;
 mod task_authority;
@@ -3384,6 +3385,7 @@ fn run() -> io::Result<()> {
                                 context,
                                 digest,
                             } => {
+                                let mut approved_repair_origin = None;
                                 let plan_binding = typed_plan_approval
                                     .as_ref()
                                     .map(|(_, selection)| Ok(Some(selection.clone())))
@@ -3420,11 +3422,19 @@ fn run() -> io::Result<()> {
                                 }) {
                                     "proposal_stale".to_owned()
                                 } else if proposals.get(&proposal_id).is_some_and(|proposal| {
-                                    matches!(
-                                        &proposal.action,
-                                        ProposalAction::Handoff { repair: Some(stamp), .. }
-                                            if !plans.repair_is_current(stamp, &context, &operations)
-                                    )
+                                    let ProposalAction::Handoff {
+                                        repair: Some(stamp),
+                                        ..
+                                    } = &proposal.action
+                                    else {
+                                        return false;
+                                    };
+                                    approved_repair_origin = plans.repair_origin_if_current(
+                                        stamp,
+                                        &context,
+                                        &operations,
+                                    );
+                                    approved_repair_origin.is_none()
                                 }) {
                                     proposals.remove(&proposal_id);
                                     "plan_repair_stale".to_owned()
@@ -3477,21 +3487,34 @@ fn run() -> io::Result<()> {
                                             if !p.delegation {
                                                 "delegation_not_negotiated".to_owned()
                                             } else {
-                                                match plans.dispatch_handoff(
-                                                    plan_binding
-                                                        .clone()
-                                                        .expect("validated plan binding"),
-                                                    &context,
-                                                    (&proposal_id, &digest),
-                                                    &goal,
-                                                    operation_log::Binding {
-                                                        host_id: h.id.clone(),
-                                                        project_id: context.project_id.clone(),
-                                                        origin_revision: Some(context.revision),
-                                                        ..Default::default()
-                                                    },
-                                                    &mut operations,
-                                                ) {
+                                                let binding = operation_log::Binding {
+                                                    host_id: h.id.clone(),
+                                                    project_id: context.project_id.clone(),
+                                                    origin_revision: Some(context.revision),
+                                                    ..Default::default()
+                                                };
+                                                let dispatched = match approved_repair_origin {
+                                                    Some(origin) => operations
+                                                        .dispatch_repair(
+                                                            &goal,
+                                                            binding,
+                                                            &context,
+                                                            origin,
+                                                            unix_millis(),
+                                                        )
+                                                        .map(|operation| (operation, goal)),
+                                                    None => plans.dispatch_handoff(
+                                                        plan_binding
+                                                            .clone()
+                                                            .expect("validated plan binding"),
+                                                        &context,
+                                                        (&proposal_id, &digest),
+                                                        &goal,
+                                                        binding,
+                                                        &mut operations,
+                                                    ),
+                                                };
+                                                match dispatched {
                                                     Err(reason) => reason.to_owned(),
                                                     Ok((op, goal)) => {
                                                         proposals.remove(&proposal_id);

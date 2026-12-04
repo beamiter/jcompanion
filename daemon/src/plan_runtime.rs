@@ -109,6 +109,7 @@ pub(crate) struct RepairPreview {
     pub plan_digest: String,
     pub stamp: RepairStamp,
     pub goal: String,
+    pub origin: crate::repair_history::Origin,
 }
 
 #[derive(Serialize)]
@@ -977,11 +978,8 @@ impl Store {
             .operation_id
             .as_deref()
             .ok_or("plan_repair_unavailable")?;
-        let task_id = node
-            .proof
-            .as_ref()
-            .and_then(|proof| proof.task_id.as_deref())
-            .ok_or("plan_repair_unavailable")?;
+        let proof = node.proof.as_ref().ok_or("plan_repair_unavailable")?;
+        let task_id = proof.task_id.as_deref().ok_or("plan_repair_unavailable")?;
         let binding = log
             .binding(operation_id)
             .filter(|binding| binding.created.as_deref() == Some(task_id))
@@ -995,13 +993,8 @@ impl Store {
             .validation_finding
             .as_ref()
             .filter(|finding| finding.valid_for(shell));
-        let plan_digest = evidence_digest(
-            id,
-            context,
-            &plan,
-            &nodes,
-            self.control_revision(id, context)?,
-        );
+        let control_revision = self.control_revision(id, context)?;
+        let plan_digest = evidence_digest(id, context, &plan, &nodes, control_revision);
         // A new authenticated shell attempt does not necessarily change the
         // reviewed plan projection or the operation's report revision.
         let identity = serde_json::to_vec(&(
@@ -1013,6 +1006,7 @@ impl Store {
             finding,
         ))
         .expect("serializable repair evidence");
+        let review_digest = sha256(&identity);
         let evidence = FailedVerification {
             node_id,
             operation_id,
@@ -1029,26 +1023,51 @@ impl Store {
         };
         let text = serde_json::to_string(&evidence).expect("serializable failed verification");
         Ok(RepairPreview {
-            plan_digest,
+            plan_digest: plan_digest.clone(),
             stamp: RepairStamp {
                 plan_id: id.into(),
                 node_id: node_id.into(),
-                digest: sha256(&identity),
+                digest: review_digest.clone(),
             },
             goal: format!(
                 "Failed plan verification\n{text}\n\nReview the failed task and prepare a separate repair. Keep the verification criteria and verify the proposed fix in the repair worktree."
             ),
+            origin: crate::repair_history::Origin {
+                plan_id: id.into(),
+                node_id: node_id.into(),
+                source_operation_id: operation_id.into(),
+                source_task_id: task_id.into(),
+                source_context: proof.origin.clone(),
+                plan_digest,
+                control_revision,
+                source_args_digest: operation.args_digest.clone(),
+                review_digest,
+                shell_validation: shell.clone(),
+                validation_finding: finding.cloned(),
+            },
         })
     }
 
+    pub(crate) fn repair_origin_if_current(
+        &self,
+        stamp: &RepairStamp,
+        context: &ContextRef,
+        log: &Log,
+    ) -> Option<crate::repair_history::Origin> {
+        let preview = self
+            .repair_preview(&stamp.plan_id, &stamp.node_id, context, log)
+            .ok()?;
+        (preview.stamp == *stamp).then_some(preview.origin)
+    }
+
+    #[cfg(test)]
     pub(crate) fn repair_is_current(
         &self,
         stamp: &RepairStamp,
         context: &ContextRef,
         log: &Log,
     ) -> bool {
-        self.repair_preview(&stamp.plan_id, &stamp.node_id, context, log)
-            .is_ok_and(|preview| preview.stamp == *stamp)
+        self.repair_origin_if_current(stamp, context, log).is_some()
     }
 
     /// Move only control metadata. Node bindings and their reporting hosts
@@ -2344,6 +2363,10 @@ mod tests {
             fs::read(path.join("operations.json")).unwrap()
         );
         assert!(store.repair_is_current(&first.stamp, &context, &log));
+        assert_eq!(first.origin.source_operation_id, operation);
+        assert_eq!(first.origin.source_task_id, "verify-task");
+        assert_eq!(first.origin.source_context, context);
+        assert_eq!(first.origin.shell_validation, receipt);
 
         let compilation =
             crate::shell_validation::tests::finding(&receipt, FindingKind::CompilationFailed);
@@ -2362,6 +2385,10 @@ mod tests {
         assert_eq!(first.plan_digest, enriched.plan_digest);
         assert!(!store.repair_is_current(&first.stamp, &context, &log));
         assert!(store.repair_is_current(&enriched.stamp, &context, &log));
+        assert_eq!(
+            store.repair_origin_if_current(&enriched.stamp, &context, &log),
+            Some(enriched.origin.clone())
+        );
         assert!(!log
             .record_shell_validation(&candidate, receipt.clone(), None)
             .unwrap());

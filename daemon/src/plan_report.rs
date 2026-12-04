@@ -1,10 +1,11 @@
 //! Explicitly sealed reports of accepted plan results. Report files outlive
 //! the active plan and the operation proof released by retirement.
-use crate::{operation_log::Log, plan_runtime, shell_validation};
+use crate::{operation_log::Log, plan_runtime, repair_history, shell_validation};
 use companion_client::terminal_safe_json;
 use companion_protocol::{AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -27,6 +28,8 @@ struct Report {
     evidence_digest: String,
     control_revision: u64,
     nodes: Vec<AcceptedNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    repairs: Vec<repair_history::Record>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,6 +68,33 @@ fn verified_node(node: &PlanNodeView, context: &ContextRef) -> bool {
                             && receipt.reference == *task
                             && receipt.executor == proof.origin.host_id
                     })
+                })
+        })
+}
+
+// The journal records approval and observation, never authority to execute again.
+// Historical failed evidence need not match the later successful node receipt.
+fn verified_repairs(report: &Report) -> bool {
+    let mut operations = BTreeSet::new();
+    report.repairs.len() <= repair_history::MAX_ENTRIES
+        && report.repairs.iter().all(|repair| {
+            repair.valid()
+                && operations.insert(&repair.operation_id)
+                && repair.origin.plan_id == report.plan_id
+                && repair.origin.control_revision <= report.control_revision
+                && repair.approved_context.project_id == report.context.project_id
+                && !report.nodes.iter().any(|accepted| {
+                    accepted.node.operation_id.as_ref() == Some(&repair.operation_id)
+                })
+                && report.nodes.iter().any(|accepted| {
+                    accepted.node.node_id == repair.origin.node_id
+                        && accepted.node.operation_id.as_ref()
+                            == Some(&repair.origin.source_operation_id)
+                        && accepted.node.proof.as_ref().is_some_and(|proof| {
+                            proof.task_id.as_ref() == Some(&repair.origin.source_task_id)
+                                && proof.origin == repair.origin.source_context
+                                && proof.origin.project_id == report.context.project_id
+                        })
                 })
         })
 }
@@ -149,7 +179,8 @@ impl Archive {
             .map_err(|_| "plan_report_unreadable")?;
         let report: Report = serde_json::from_str(&bytes).map_err(|_| "plan_report_unreadable")?;
         let graph = plan_runtime::graph(&report.plan_json).map_err(|_| "plan_report_unreadable")?;
-        if report.schema_version != 1
+        if report.schema_version != if report.repairs.is_empty() { 1 } else { 2 }
+            || !verified_repairs(&report)
             || report.plan_id != plan_id
             || !companion_protocol::valid_context(&report.context)
             || report.nodes.len() != graph.tasks().len()
@@ -243,15 +274,21 @@ impl Archive {
                 }
             })
             .collect();
-        let bytes = report_bytes(&Report {
-            schema_version: 1,
+        let repairs = log.repair_records(plan_id)?;
+        let report = Report {
+            schema_version: if repairs.is_empty() { 1 } else { 2 },
             plan_id: plan_id.into(),
             context: context.clone(),
             plan_json,
             evidence_digest: evidence_digest.into(),
             control_revision,
             nodes,
-        });
+            repairs,
+        };
+        if !verified_repairs(&report) {
+            return Err("plan_report_repair_mismatch");
+        }
+        let bytes = report_bytes(&report);
         if bytes.len() > MAX_REPORT_BYTES {
             return Err("plan_report_too_large");
         }
@@ -344,6 +381,169 @@ mod tests {
         serde_json::json!({"schema_version": 1, "tasks": tasks}).to_string()
     }
 
+    fn report_with_repair() -> Report {
+        let context = context();
+        let operation = format!("op-{}", "1".repeat(32));
+        let mut origin = repair_history::Origin {
+            plan_id: "plan-repaired".into(),
+            node_id: "node-0".into(),
+            source_operation_id: operation.clone(),
+            source_task_id: "original-task".into(),
+            source_context: context.clone(),
+            plan_digest: "a".repeat(64),
+            control_revision: 0,
+            source_args_digest: format!("sha256:{}", "b".repeat(64)),
+            review_digest: String::new(),
+            shell_validation: shell_validation::Receipt {
+                schema_version: 1,
+                origin_operation_id: operation.clone(),
+                validation_operation_id: "11111111-1111-1111-1111-111111111111".into(),
+                run_id: "validation-22222222-2222-2222-2222-222222222222".into(),
+                validation_attempt: 1,
+                started_at_ms: 10,
+                completed_at_ms: 20,
+                duration_ms: 10,
+                exit_code: 1,
+            },
+            validation_finding: None,
+        };
+        origin.review_digest = sha256(
+            &serde_json::to_vec(&(
+                &origin.plan_digest,
+                &origin.node_id,
+                &origin.source_operation_id,
+                &origin.source_args_digest,
+                &origin.shell_validation,
+                &origin.validation_finding,
+            ))
+            .unwrap(),
+        );
+        let node = PlanNodeView {
+            node_id: "node-0".into(),
+            operation_id: Some(operation),
+            state: "completed".into(),
+            proof: Some(PlanOperationProof {
+                origin: context.clone(),
+                task_id: Some("original-task".into()),
+                owner_state: "succeeded".into(),
+                report_revision: 2,
+                receipt: Some(PlanReceiptView {
+                    executor: context.host_id.clone(),
+                    reference: "original-task".into(),
+                    verified: true,
+                }),
+            }),
+        };
+        let json = graph(1);
+        let evidence = plan_runtime::evidence_digest(
+            "plan-repaired",
+            &context,
+            &json,
+            std::slice::from_ref(&node),
+            0,
+        );
+        Report {
+            schema_version: 2,
+            plan_id: "plan-repaired".into(),
+            context: context.clone(),
+            plan_json: json,
+            evidence_digest: evidence,
+            control_revision: 0,
+            nodes: vec![AcceptedNode {
+                node,
+                shell_validation: None,
+            }],
+            repairs: vec![repair_history::Record {
+                operation_id: format!("op-{}", "2".repeat(32)),
+                approved_context: context,
+                approved_at_ms: 30,
+                origin,
+                outcome: Some(repair_history::Outcome {
+                    state: companion_cognition::operation::State::Succeeded,
+                    task_id: Some("separate-repair-task".into()),
+                    verified: true,
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    fn repair_reports_are_scoped_immutable_and_keep_the_original_accepted_node() {
+        let profile = Profile::new();
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let report = report_with_repair();
+        assert!(verified_repairs(&report));
+        assert!(verified_node(&report.nodes[0].node, &report.context));
+        let bytes = report_bytes(&report);
+        plan_runtime::write_atomic(&archive.path(&report.plan_id), bytes.as_bytes()).unwrap();
+        let (stored, same_bytes) = archive
+            .load(&report.plan_id, &report.context)
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_bytes, bytes);
+        assert_eq!(stored.repairs[0], report.repairs[0]);
+        let mut foreign = report.context.clone();
+        foreign.pane_id = "other-pane".into();
+        assert!(matches!(
+            archive.load(&report.plan_id, &foreign),
+            Err("plan_scope_mismatch")
+        ));
+        // A later observation cannot rewrite the first approved seal.
+        let plans = plan_runtime::Store::open(&profile.0);
+        let log = Log::open(&profile.0);
+        assert_eq!(
+            archive.seal(
+                &plans,
+                &log,
+                &report.plan_id,
+                &report.context,
+                &report.evidence_digest
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            archive
+                .load(&report.plan_id, &report.context)
+                .unwrap()
+                .unwrap()
+                .1,
+            bytes
+        );
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs[0].origin.source_task_id = "other-task".into();
+        assert!(!verified_repairs(&altered));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs[0].origin.source_context.revision += 1;
+        assert!(!verified_repairs(&altered));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs.push(altered.repairs[0].clone());
+        assert!(!verified_repairs(&altered));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs = vec![altered.repairs[0].clone(); repair_history::MAX_ENTRIES + 1];
+        assert!(!verified_repairs(&altered));
+        let mut pending: Report = serde_json::from_str(&bytes).unwrap();
+        pending.repairs[0].outcome = None;
+        assert!(verified_repairs(&pending));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs[0].origin.control_revision = 1;
+        assert!(!verified_repairs(&altered));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.repairs[0].approved_context.project_id = Some("other-project".into());
+        assert!(!verified_repairs(&altered));
+        let mut altered: Report = serde_json::from_str(&bytes).unwrap();
+        altered.schema_version = 1;
+        plan_runtime::write_atomic(
+            &archive.path(&report.plan_id),
+            report_bytes(&altered).as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            archive.load(&report.plan_id, &report.context),
+            Err("plan_report_unreadable")
+        ));
+    }
+
     #[test]
     fn an_unfinished_plan_cannot_create_a_report_even_with_its_current_digest() {
         let profile = Profile::new();
@@ -407,10 +607,12 @@ mod tests {
                     shell_validation: None,
                 })
                 .collect(),
+            repairs: Vec::new(),
         };
         let archive = Archive::new(&profile.0);
         archive.ensure_directory().unwrap();
         let expected = report_bytes(&report);
+        assert!(!expected.contains("\"repairs\""));
         assert!(!expected.chars().any(char::is_control));
         plan_runtime::write_atomic(&archive.path(plan_id), expected.as_bytes()).unwrap();
         let archive = Archive::new(&profile.0);

@@ -3,7 +3,7 @@
 //! is written as dispatched *before* its executor runs and settled after it
 //! returns. On reopen anything still dispatched becomes unknown (to be queried,
 //! never re-sent). Only metadata is kept: no arguments, outputs or content.
-use crate::validation_history;
+use crate::{repair_history, validation_history};
 use companion_cognition::operation::{Operation, Receipt, State};
 use companion_protocol::{strict_json, AgentTaskState, AgentValidation, ContextRef};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const LIMIT: u64 = 1024 * 1024 + validation_history::MAX_SERIALIZED_BYTES as u64;
+const LIMIT: u64 = 1024 * 1024
+    + validation_history::MAX_SERIALIZED_BYTES as u64
+    + repair_history::MAX_SERIALIZED_BYTES as u64;
 pub const MAX_OPERATIONS: usize = 128;
 // At most 16 plans with 32 uniquely bound nodes each.
 pub const MAX_PLAN_PROOFS: usize = 512;
@@ -90,6 +92,8 @@ struct LedgerFile {
     plan_pins: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     validation_history: VecDeque<validation_history::Entry>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    repair_history: VecDeque<repair_history::Record>,
 }
 
 pub struct Log {
@@ -98,6 +102,7 @@ pub struct Log {
     retained: BTreeMap<String, Record>,
     plan_pins: BTreeSet<String>,
     validation_history: VecDeque<validation_history::Entry>,
+    repair_history: VecDeque<repair_history::Record>,
     bindings: std::collections::HashMap<String, Binding>,
     last_reports: std::collections::HashMap<String, Report>,
     failed: bool,
@@ -122,6 +127,7 @@ impl Log {
             retained: BTreeMap::new(),
             plan_pins: BTreeSet::new(),
             validation_history: VecDeque::new(),
+            repair_history: VecDeque::new(),
             bindings: Default::default(),
             last_reports: Default::default(),
             failed: false,
@@ -173,17 +179,37 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3..=7) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=8) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
                     if file.records.len() > MAX_OPERATIONS
                         || file.retained.len() > MAX_PLAN_PROOFS
                         || file.plan_pins.len() > MAX_PLAN_PROOFS
                         || !validation_history::valid(&file.validation_history)
+                        || !repair_history::valid(&file.repair_history)
+                        || (file.schema < 8 && !file.repair_history.is_empty())
+                        || (file.schema == 8 && file.repair_history.is_empty())
                         || (file.schema < 7 && !file.validation_history.is_empty())
                         || (file.schema == 7 && file.validation_history.is_empty())
                     {
                         return Err(());
+                    }
+                    for repair in &file.repair_history {
+                        if let Some(target) = file
+                            .records
+                            .iter()
+                            .find(|r| r.op.operation_id == repair.operation_id)
+                            .or_else(|| file.retained.get(&repair.operation_id))
+                        {
+                            let projected =
+                                Self::repair_outcome(&target.op, target.binding.as_ref(), repair)
+                                    .map_err(|_| ())?;
+                            if repair.outcome.as_ref() != Some(&projected) {
+                                return Err(());
+                            }
+                        } else if !repair.outcome.as_ref().is_some_and(|o| o.state.terminal()) {
+                            return Err(());
+                        }
                     }
                     for record in file.records.iter().chain(file.retained.values()) {
                         if record.binding.as_ref().is_some_and(|binding| {
@@ -341,6 +367,7 @@ impl Log {
                     retained: file.retained,
                     plan_pins: file.plan_pins,
                     validation_history: file.validation_history,
+                    repair_history: file.repair_history,
                     bindings,
                     last_reports: Default::default(),
                     failed: false,
@@ -354,6 +381,7 @@ impl Log {
                 retained: BTreeMap::new(),
                 plan_pins: BTreeSet::new(),
                 validation_history: VecDeque::new(),
+                repair_history: VecDeque::new(),
                 bindings: Default::default(),
                 last_reports: Default::default(),
                 failed: true,
@@ -380,12 +408,21 @@ impl Log {
         {
             self.persistence_attempts += 1;
         }
+        if self.capture_repair_outcomes().is_err() {
+            self.failed = true;
+            return;
+        }
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
+            if !repair_history::valid(&self.repair_history) {
+                return Err(std::io::Error::other("repair_history_invalid"));
+            }
             if !validation_history::valid(&self.validation_history) {
                 return Err(std::io::Error::other("validation_history_invalid"));
             }
-            let schema = if self.validation_history.is_empty() {
+            let schema = if !self.repair_history.is_empty() {
+                8
+            } else if self.validation_history.is_empty() {
                 self.ops
                     .iter()
                     .filter_map(|operation| self.bindings.get(&operation.operation_id))
@@ -415,6 +452,7 @@ impl Log {
                 retained: self.retained.clone(),
                 plan_pins: self.plan_pins.clone(),
                 validation_history: self.validation_history.clone(),
+                repair_history: self.repair_history.clone(),
                 records: self
                     .ops
                     .iter()
@@ -449,7 +487,7 @@ impl Log {
     /// Record proposed → authorized → dispatched and persist it before the
     /// executor runs. Refuses when the ledger cannot be written.
     pub fn dispatch(&mut self, tool: &str, arguments: &str) -> Result<String, &'static str> {
-        self.dispatch_record(tool, arguments, None, None)
+        self.dispatch_record(tool, arguments, None, None, None)
     }
 
     pub(crate) fn allocate_operation_id() -> Result<String, &'static str> {
@@ -464,15 +502,47 @@ impl Log {
         arguments: &str,
         binding: Option<Binding>,
         prepared_plan_id: Option<String>,
+        repair: Option<(ContextRef, repair_history::Origin, u64)>,
     ) -> Result<String, &'static str> {
         if self.failed {
             return Err("operation_log_unavailable");
         }
+        let remove_repair =
+            if repair.is_some() && self.repair_history.len() >= repair_history::MAX_ENTRIES {
+                Some(
+                    self.repair_history
+                        .iter()
+                        .position(|record| {
+                            self.get(&record.operation_id).map_or_else(
+                                || record.outcome.as_ref().is_some_and(|o| o.state.terminal()),
+                                |op| op.state.terminal(),
+                            )
+                        })
+                        .ok_or("repair_history_full")?,
+                )
+            } else {
+                None
+            };
         let prepare_only = prepared_plan_id.is_some();
         let id = prepared_plan_id.map_or_else(Self::allocate_operation_id, Ok)?;
-        if self.get(&id).is_some() {
+        if self.get(&id).is_some() || self.repair_history.iter().any(|r| r.operation_id == id) {
             return Err("operation_id_unavailable");
         }
+        let repair_record = if let Some((approved_context, origin, approved_at_ms)) = repair {
+            let record = repair_history::Record {
+                operation_id: id.clone(),
+                approved_context,
+                approved_at_ms,
+                origin,
+                outcome: None,
+            };
+            if !record.valid() {
+                return Err("repair_origin_invalid");
+            }
+            Some(record)
+        } else {
+            None
+        };
         let digest = format!("sha256:{:x}", Sha256::digest(arguments.as_bytes()));
         let mut op = Operation::propose(&id, tool, &digest);
         op.advance(State::Authorized, None)
@@ -485,6 +555,7 @@ impl Log {
             // Drop the oldest settled record; never an unsettled one.
             match self.ops.iter().position(|o| o.state.terminal()) {
                 Some(i) => {
+                    self.capture_repair_outcomes()?;
                     if let Some(old) = self.ops.get(i).filter(|old| old.tool == "agent.handoff") {
                         if let Some(entry) =
                             self.bindings.get(&old.operation_id).and_then(|binding| {
@@ -512,6 +583,12 @@ impl Log {
                 None => return Err("operation_log_full"),
             }
         }
+        if let Some(record) = repair_record {
+            if let Some(index) = remove_repair {
+                self.repair_history.remove(index);
+            }
+            self.repair_history.push_back(record);
+        }
         self.ops.push_back(op);
         if let Some(binding) = binding {
             self.bindings.insert(id.clone(), binding);
@@ -523,6 +600,135 @@ impl Log {
             return Err("operation_log_unavailable");
         }
         Ok(id)
+    }
+
+    fn repair_outcome(
+        op: &Operation,
+        binding: Option<&Binding>,
+        record: &repair_history::Record,
+    ) -> Result<repair_history::Outcome, &'static str> {
+        let binding = binding.ok_or("repair_history_unavailable")?;
+        if op.tool != "agent.handoff"
+            || op.operation_id != record.operation_id
+            || binding.host_id != record.approved_context.host_id
+            || binding.project_id != record.approved_context.project_id
+            || binding.origin_revision != Some(record.approved_context.revision)
+        {
+            return Err("repair_history_unavailable");
+        }
+        let verified = op.verified_success()
+            && binding.created.as_ref().is_some_and(|task| {
+                op.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.executor == binding.host_id && receipt.reference == *task
+                })
+            });
+        Ok(repair_history::Outcome {
+            state: op.state,
+            task_id: binding.created.clone(),
+            verified,
+        })
+    }
+
+    fn capture_repair_outcomes(&mut self) -> Result<(), &'static str> {
+        let outcomes: Vec<_> = self
+            .repair_history
+            .iter()
+            .map(|record| {
+                self.get(&record.operation_id)
+                    .map(|op| Self::repair_outcome(op, self.binding(&record.operation_id), record))
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()?;
+        for (record, outcome) in self.repair_history.iter_mut().zip(outcomes) {
+            if let Some(outcome) = outcome {
+                record.outcome = Some(outcome);
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the reviewed cause and separate dispatch in one atomic ledger write.
+    pub(crate) fn dispatch_repair(
+        &mut self,
+        goal: &str,
+        binding: Binding,
+        approved_context: &ContextRef,
+        origin: repair_history::Origin,
+        now_ms: u64,
+    ) -> Result<String, &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        if !origin.valid()
+            || !companion_protocol::valid_context(approved_context)
+            || now_ms == 0
+            || approved_context.project_id != origin.source_context.project_id
+            || (approved_context.project_id.is_none()
+                && (approved_context.host_id != origin.source_context.host_id
+                    || approved_context.pane_id != origin.source_context.pane_id))
+            || binding.host_id != approved_context.host_id
+            || binding.project_id != approved_context.project_id
+            || binding.origin_revision != Some(approved_context.revision)
+            || binding.created.is_some()
+            || binding.reports != 0
+            || binding.terminal_detail.is_some()
+            || binding.shell_validation.is_some()
+            || binding.validation_finding.is_some()
+        {
+            return Err("repair_origin_invalid");
+        }
+        let source = self
+            .get(&origin.source_operation_id)
+            .ok_or("repair_origin_stale")?;
+        let original = self
+            .binding(&origin.source_operation_id)
+            .ok_or("repair_origin_stale")?;
+        if source.tool != "agent.handoff"
+            || source.args_digest != origin.source_args_digest
+            || original.host_id != origin.source_context.host_id
+            || original.project_id != origin.source_context.project_id
+            || original.origin_revision != Some(origin.source_context.revision)
+            || original.created.as_deref() != Some(origin.source_task_id.as_str())
+            || original.shell_validation.as_ref() != Some(&origin.shell_validation)
+            || original.validation_finding != origin.validation_finding
+        {
+            return Err("repair_origin_stale");
+        }
+        self.dispatch_record(
+            "agent.handoff",
+            goal,
+            Some(binding),
+            None,
+            Some((approved_context.clone(), origin, now_ms)),
+        )
+    }
+
+    /// Caller separately verifies current plan visibility; archive rows grant no authority.
+    pub(crate) fn repair_records(
+        &self,
+        plan_id: &str,
+    ) -> Result<Vec<repair_history::Record>, &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        self.repair_history
+            .iter()
+            .filter(|record| record.origin.plan_id == plan_id)
+            .map(|record| {
+                let mut record = record.clone();
+                if let Some(op) = self.get(&record.operation_id) {
+                    record.outcome = Some(Self::repair_outcome(
+                        op,
+                        self.binding(&record.operation_id),
+                        &record,
+                    )?);
+                }
+                if !record.valid() {
+                    return Err("repair_history_unavailable");
+                }
+                Ok(record)
+            })
+            .collect()
     }
 
     /// Settle with the local executor's receipt.
@@ -866,7 +1072,7 @@ impl Log {
         binding: Binding,
     ) -> Result<String, &'static str> {
         // Persist dispatch and its recovery authority in the same atomic record.
-        self.dispatch_record(tool, arguments, Some(binding), None)
+        self.dispatch_record(tool, arguments, Some(binding), None, None)
     }
 
     /// Reserve the operation whose exact identity was used to size the plan
@@ -877,7 +1083,7 @@ impl Log {
         arguments: &str,
         binding: Binding,
     ) -> Result<(), &'static str> {
-        self.dispatch_record("agent.handoff", arguments, Some(binding), Some(id))
+        self.dispatch_record("agent.handoff", arguments, Some(binding), Some(id), None)
             .map(|_| ())
     }
 
@@ -1134,6 +1340,299 @@ mod tests {
             task_id: None,
             revision: 7,
         }
+    }
+
+    fn repair_fixture(log: &mut Log) -> (RecoveryCandidate, repair_history::Origin) {
+        let (id, candidate) = scoped_validation(log);
+        let mut shell = crate::shell_validation::tests::receipt(&id);
+        shell.exit_code = 7;
+        log.record_shell_validation(&candidate, shell.clone(), None)
+            .unwrap();
+        let mut origin = repair_history::Origin {
+            plan_id: "plan-one".into(),
+            node_id: "verify".into(),
+            source_operation_id: id.clone(),
+            source_task_id: "native-task".into(),
+            source_context: history_context(),
+            plan_digest: "a".repeat(64),
+            control_revision: 1,
+            source_args_digest: log.get(&id).unwrap().args_digest.clone(),
+            review_digest: String::new(),
+            shell_validation: shell,
+            validation_finding: None,
+        };
+        origin.review_digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    &origin.plan_digest,
+                    &origin.node_id,
+                    &origin.source_operation_id,
+                    &origin.source_args_digest,
+                    &origin.shell_validation,
+                    &origin.validation_finding
+                ))
+                .unwrap()
+            )
+        );
+        assert!(origin.valid());
+        (candidate, origin)
+    }
+
+    fn repair_binding() -> Binding {
+        Binding {
+            host_id: history_context().host_id,
+            project_id: history_context().project_id,
+            origin_revision: Some(history_context().revision),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn approved_repair_is_atomic_reopens_unknown_and_keeps_historical_failure() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (candidate, origin) = repair_fixture(&mut log);
+        let before = log.persistence_attempts;
+        let id = log
+            .dispatch_repair(
+                "separate repair",
+                repair_binding(),
+                &history_context(),
+                origin.clone(),
+                123,
+            )
+            .unwrap();
+        assert_eq!(log.persistence_attempts, before + 1);
+        assert_eq!(
+            log.get(&candidate.operation_id).unwrap().state,
+            State::Running
+        );
+        assert_eq!(log.repair_records("plan-one").unwrap()[0].origin, origin);
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
+        assert_eq!(encoded["schema"], 8);
+        assert!(!encoded.to_string().contains("separate repair"));
+        let mut newer = origin.shell_validation.clone();
+        newer.validation_attempt += 1;
+        newer.completed_at_ms += 1;
+        newer.exit_code = 0;
+        log.record_shell_validation(&candidate, newer, None)
+            .unwrap();
+        drop(log);
+        let log = Log::open(&path);
+        assert!(!log.failed());
+        let records = log.repair_records("plan-one").unwrap();
+        assert_eq!(records[0].origin, origin);
+        assert_eq!(records[0].outcome.as_ref().unwrap().state, State::Unknown);
+        assert!(!records[0].outcome.as_ref().unwrap().verified);
+        assert_eq!(log.get(&id).unwrap().state, State::Unknown);
+        assert!(log.repair_records("other-plan").unwrap().is_empty());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repair_dispatch_rejects_author_scope_and_changed_source_without_writes() {
+        let mut log = Log::memory();
+        let (candidate, origin) = repair_fixture(&mut log);
+        let before = log.persistence_attempts;
+        let mut binding = repair_binding();
+        binding.host_id = "wrong-host".into();
+        assert_eq!(
+            log.dispatch_repair("fix", binding, &history_context(), origin.clone(), 1),
+            Err("repair_origin_invalid")
+        );
+        let mut invalid = origin.clone();
+        invalid.review_digest = "b".repeat(64);
+        assert_eq!(
+            log.dispatch_repair("fix", repair_binding(), &history_context(), invalid, 1),
+            Err("repair_origin_invalid")
+        );
+        assert_eq!(log.persistence_attempts, before);
+        let mut newer = origin.shell_validation.clone();
+        newer.validation_attempt += 1;
+        newer.completed_at_ms += 1;
+        log.record_shell_validation(&candidate, newer, None)
+            .unwrap();
+        let before = log.persistence_attempts;
+        assert_eq!(
+            log.dispatch_repair("fix", repair_binding(), &history_context(), origin, 1),
+            Err("repair_origin_stale")
+        );
+        assert_eq!(log.persistence_attempts, before);
+        assert!(log.repair_history.is_empty());
+    }
+
+    #[test]
+    fn terminal_repair_archive_survives_source_and_target_operation_eviction() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (source, origin) = repair_fixture(&mut log);
+        let id = log
+            .dispatch_repair(
+                "fix",
+                repair_binding(),
+                &history_context(),
+                origin.clone(),
+                1,
+            )
+            .unwrap();
+        let mut passed = origin.shell_validation.clone();
+        passed.validation_attempt += 1;
+        passed.completed_at_ms += 1;
+        passed.exit_code = 0;
+        log.record_shell_validation(&source, passed, None).unwrap();
+        for (op, task) in [(&source.operation_id, "native-task"), (&id, "repair-task")] {
+            log.report(op, "history-host", State::Running, None, Some(task), None)
+                .unwrap();
+            log.report(
+                op,
+                "history-host",
+                State::Succeeded,
+                Some(Receipt {
+                    executor: "history-host".into(),
+                    reference: task.into(),
+                    verified: true,
+                }),
+                None,
+                Some((AgentTaskState::Completed, AgentValidation::Passed)),
+            )
+            .unwrap();
+        }
+        for _ in 0..MAX_OPERATIONS {
+            let audit = log.dispatch("audit", "metadata").unwrap();
+            log.settle(&audit, true, "done");
+        }
+        assert!(log.get(&id).is_none());
+        assert!(log.get(&source.operation_id).is_none());
+        let records = log.repair_records("plan-one").unwrap();
+        assert_eq!(records[0].origin, origin);
+        assert_eq!(records[0].outcome.as_ref().unwrap().state, State::Succeeded);
+        assert!(records[0].outcome.as_ref().unwrap().verified);
+        drop(log);
+        let log = Log::open(&path);
+        assert!(!log.failed());
+        assert_eq!(log.repair_records("plan-one").unwrap(), records);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn unprojected_repair_requires_same_host_and_pane_and_accepts_wire_node_ids() {
+        let mut log = Log::memory();
+        let (source, mut origin) = repair_fixture(&mut log);
+        origin.source_context.project_id = None;
+        origin.node_id = "验证 / compile".into();
+        origin.review_digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    &origin.plan_digest,
+                    &origin.node_id,
+                    &origin.source_operation_id,
+                    &origin.source_args_digest,
+                    &origin.shell_validation,
+                    &origin.validation_finding
+                ))
+                .unwrap()
+            )
+        );
+        assert!(origin.valid());
+        log.bindings
+            .get_mut(&source.operation_id)
+            .unwrap()
+            .project_id = None;
+        log.validation_history.clear();
+        let mut approved = history_context();
+        approved.project_id = None;
+        let mut binding = repair_binding();
+        binding.project_id = None;
+        let mut wrong_pane = approved.clone();
+        wrong_pane.pane_id = "foreign-pane".into();
+        assert_eq!(
+            log.dispatch_repair("fix", binding.clone(), &wrong_pane, origin.clone(), 1),
+            Err("repair_origin_invalid")
+        );
+        let mut wrong_host = approved.clone();
+        wrong_host.host_id = "foreign-host".into();
+        let mut foreign_binding = binding.clone();
+        foreign_binding.host_id = wrong_host.host_id.clone();
+        assert_eq!(
+            log.dispatch_repair("fix", foreign_binding, &wrong_host, origin.clone(), 1),
+            Err("repair_origin_invalid")
+        );
+        let id = log
+            .dispatch_repair("fix", binding, &approved, origin, 1)
+            .unwrap();
+        assert_eq!(log.repair_records("plan-one").unwrap()[0].operation_id, id);
+    }
+
+    #[test]
+    fn repair_dispatch_persistence_failure_never_commits_a_partial_causal_record() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (_, origin) = repair_fixture(&mut log);
+        let bytes = fs::read(path.join("operations.json")).unwrap();
+        log.path = Some(path.join("missing-directory").join("operations.json"));
+        assert_eq!(
+            log.dispatch_repair("fix", repair_binding(), &history_context(), origin, 1),
+            Err("operation_log_unavailable")
+        );
+        assert!(log.failed());
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), bytes);
+        let reopened = Log::open(&path);
+        assert!(!reopened.failed());
+        assert!(reopened.repair_records("plan-one").unwrap().is_empty());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn repair_archive_cap_evicts_terminal_rows_without_dropping_live_proof() {
+        let mut log = Log::memory();
+        let (_, origin) = repair_fixture(&mut log);
+        let live = log
+            .dispatch_repair(
+                "live",
+                repair_binding(),
+                &history_context(),
+                origin.clone(),
+                1,
+            )
+            .unwrap();
+        for now in 2..=repair_history::MAX_ENTRIES as u64 + 3 {
+            let id = log
+                .dispatch_repair(
+                    "cancelled",
+                    repair_binding(),
+                    &history_context(),
+                    origin.clone(),
+                    now,
+                )
+                .unwrap();
+            log.report(&id, "history-host", State::Cancelled, None, None, None)
+                .unwrap();
+        }
+        let records = log.repair_records("plan-one").unwrap();
+        assert_eq!(records.len(), repair_history::MAX_ENTRIES);
+        assert!(records.iter().any(|r| r.operation_id == live));
+        assert!(repair_history::valid(&log.repair_history));
+    }
+
+    #[test]
+    fn poisoned_repair_snapshot_fails_closed_on_reopen() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (_, origin) = repair_fixture(&mut log);
+        log.dispatch_repair("fix", repair_binding(), &history_context(), origin, 1)
+            .unwrap();
+        drop(log);
+        let file = path.join("operations.json");
+        let mut encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        encoded["repair_history"][0]["origin"]["shell_validation"]["exit_code"] =
+            serde_json::json!(0);
+        fs::write(&file, serde_json::to_vec(&encoded).unwrap()).unwrap();
+        assert!(Log::open(&path).failed());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
