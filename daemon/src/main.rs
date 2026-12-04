@@ -908,6 +908,9 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ConversationContextV1);
                                 p.conversation_sources =
                                     features.contains(&HostFeature::ConversationSourcesV1);
+                                if features.contains(&HostFeature::ConversationCompactionV1) {
+                                    p.conversations.enable_compaction();
+                                }
                                 p.memory_management_metadata =
                                     features.contains(&HostFeature::MemoryManagementMetadataV1);
                                 p.memory_confidence =
@@ -2601,7 +2604,8 @@ fn run() -> io::Result<()> {
                                                     prepared.withhold();
                                                 }
                                             }
-                                            let mut empty_history = Vec::new();
+                                            let mut empty_history =
+                                                companion_openai::DialogueHistory::default();
                                             let publisher = Some(dialogue::Publisher {
                                                 source_id: e.source_id.clone(),
                                                 host_incarnation: h.incarnation,

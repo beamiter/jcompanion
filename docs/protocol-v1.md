@@ -23,6 +23,8 @@ The ordered feature prefixes accepted in `HelloWithFeatures` start at `withdrawa
 
 With `conversation_sources_v1`, `ConversationContext.used_turns` carries the user and assistant text for each exchange in `used_turn_ids`, in request order after trimming. A status without `turn_id` clears the prior source preview. Lock or desktop observer loss clears it through `DialogueHistoryWithdrawn`. The optional field is omitted for older hosts and requests that included no earlier exchanges.
 
+`conversation_compaction_v1` requires conversation context and conversation sources. It follows `plan_repair_v1` in the host feature order. When negotiated, `ConversationContext.used_compacted_turn_ids` lists the older source exchanges excerpted for the provider, in chronological order. Full exchanges remain in `used_turn_ids` and `used_turns`. An empty set of compacted sources is omitted from the reply.
+
 `cognition_delegation_v1` adds `AgentHandoff` replies, `AgentHandoffReceipt` and `AgentTaskStatus` reports. [Agent handoffs](cards-and-consent.md#agent-handoffs)
 
 `cognition_proposal_v1` adds `CognitionProposal`, `CognitionProposalResult` and `Goals` replies and `CognitionProposalApprove`, `CognitionProposalDecline`, `WatchTask`, `GoalCancel` and `GoalList` requests. [Proposals and goals](cards-and-consent.md#proposals-and-goals)

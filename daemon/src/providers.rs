@@ -560,7 +560,7 @@ impl Service {
             memory,
             targets,
             publisher,
-            &mut Vec::new(),
+            &mut adapter::DialogueHistory::default(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -572,11 +572,11 @@ impl Service {
         memory: &[String],
         targets: BTreeSet<String>,
         publisher: Option<Publisher>,
-        history: &mut Vec<adapter::HistoryTurn>,
+        history: &mut adapter::DialogueHistory,
     ) -> Result<(), Error> {
         self.admit(Lane::User)?;
         let body = bounded_request(history, |history| {
-            adapter::request_with_context(&config, &turn, identity, memory, &targets, history)
+            adapter::request_with_history(&config, &turn, identity, memory, &targets, history)
         })?;
         self.dispatch(
             config,
@@ -603,7 +603,7 @@ impl Service {
             identity,
             snapshot,
             publisher,
-            &mut Vec::new(),
+            &mut adapter::DialogueHistory::default(),
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -614,12 +614,12 @@ impl Service {
         identity: &str,
         snapshot: &Snapshot,
         publisher: Option<Publisher>,
-        history: &mut Vec<adapter::HistoryTurn>,
+        history: &mut adapter::DialogueHistory,
     ) -> Result<(), Error> {
         self.admit(Lane::User)?;
         if config.tools {
             let (body, conversation) = bounded_request(history, |history| {
-                adapter::start_tools_with_context(&config, &turn, identity, snapshot, history)
+                adapter::start_tools_with_history(&config, &turn, identity, snapshot, history)
             })?;
             self.dispatch(
                 config,
@@ -639,7 +639,7 @@ impl Service {
             return Ok(());
         }
         let body = bounded_request(history, |history| {
-            adapter::request_v2_with_context(&config, &turn, identity, snapshot, history)
+            adapter::request_v2_with_history(&config, &turn, identity, snapshot, history)
         })?;
         self.dispatch(
             config,
@@ -1049,13 +1049,16 @@ impl Drop for Service {
 }
 
 fn bounded_request<T>(
-    history: &mut Vec<adapter::HistoryTurn>,
-    encode: impl Fn(&[adapter::HistoryTurn]) -> Result<T, Error>,
+    history: &mut adapter::DialogueHistory,
+    mut encode: impl FnMut(&adapter::DialogueHistory) -> Result<T, Error>,
 ) -> Result<T, Error> {
     loop {
         match encode(history) {
-            Err(Error::TooLarge) if !history.is_empty() => {
-                history.remove(0);
+            Err(Error::TooLarge) if !history.compacted.is_empty() => {
+                history.compacted.clear();
+            }
+            Err(Error::TooLarge) if !history.recent.is_empty() => {
+                history.recent.remove(0);
             }
             result => return result,
         }
@@ -1065,6 +1068,34 @@ fn bounded_request<T>(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn request_size_fallback_reports_only_dispatched_history() {
+        let pair = |id: &str| adapter::HistoryTurn {
+            turn_id: id.into(),
+            user: "Question".into(),
+            assistant: "Answer".into(),
+        };
+        let mut history = adapter::DialogueHistory {
+            recent: vec![pair("earlier"), pair("latest")],
+            ..Default::default()
+        };
+        history.compacted.include(&pair("older"));
+        let mut attempts = Vec::new();
+        bounded_request(&mut history, |history| {
+            attempts.push((!history.compacted.is_empty(), history.recent.len()));
+            if attempts.len() < 3 {
+                Err(Error::TooLarge)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, [(true, 2), (false, 2), (false, 1)]);
+        assert!(history.compacted.is_empty());
+        assert_eq!(history.recent[0].turn_id, "latest");
+    }
+
     struct Mock {
         calls: AtomicUsize,
         wait_cancel: bool,

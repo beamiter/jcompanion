@@ -214,6 +214,118 @@ class CognitionContracts(legacy.DaemonContracts):
                      evidence_refs=[], proposal=None, explanation="按这次对话。")
         return {"status": 200, "body": envelope(d), **options}
 
+    def compacted_context(self, request):
+        compacted = []
+        for message in request["input"]:
+            if message["role"] != "user" or not isinstance(message["content"], list):
+                continue
+            for part in message["content"]:
+                try:
+                    payload = json.loads(part.get("text", ""))
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(payload, dict) and "untrusted_conversation_compaction" in payload:
+                    compacted.append((message, payload["untrusted_conversation_compaction"]))
+        self.assertLessEqual(len(compacted), 1)
+        return compacted
+
+    def test_compaction_keeps_early_constraints_and_respects_project_pause_and_clear(self):
+        self.provider([self.dialogue_fixture(f"ordinary-answer-{n}") for n in range(19)],
+                      max_requests_per_session=32, daily_budget_usd=5, monthly_budget_usd=5)
+        host = self.host("compaction-context", CONTINUOUS + SOURCES + ["conversation_compaction_v1"])
+        alpha = host.context(project="compaction-alpha")
+        first_constraint = "Preserve the original explicit constraint ACME_CONSTRAINT_417."
+        for n in range(14):
+            text = first_constraint if n == 0 else f"Ordinary continuation question {n}."
+            self.assertEqual(self.ask(host, alpha, f"compact-{n}", text)["status"], "generated")
+        captured = self.requests()
+        self.assertEqual(len(captured), 14, "compaction must not dispatch additional model requests")
+        [(message, compacted)] = self.compacted_context(captured[-1])
+        self.assertLessEqual(len(json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()), 4096)
+        self.assertLessEqual(len(compacted["sources"]), 16)
+        self.assertEqual(len({source["turn_id"] for source in compacted["sources"]}), len(compacted["sources"]))
+        self.assertEqual(compacted["sources"][0]["turn_id"], "compact-0")
+        self.assertIn("ACME_CONSTRAINT_417", compacted["sources"][0]["user_excerpt"])
+        self.assertIn("ordinary-answer-0", compacted["sources"][0]["assistant_excerpt"])
+        self.assertIsInstance(compacted["sources"][0]["user_truncated"], bool)
+        self.assertIsInstance(compacted["sources"][0]["assistant_truncated"], bool)
+        self.assertIsInstance(compacted["omitted_turns"], int)
+        self.assertIn("Ordinary continuation question 13.", json.dumps(captured[-1]))
+        status = host.until("conversation_context", lambda r: r["turn_id"] == "compact-13")
+        self.assertEqual(status["used_compacted_turn_ids"], [source["turn_id"] for source in compacted["sources"]])
+        self.assertTrue(set(status["used_turn_ids"]).isdisjoint(status["used_compacted_turn_ids"]))
+
+        beta = host.context(project="compaction-beta", revision=2)
+        self.assertEqual(self.ask(host, beta, "compact-beta", "Another project's question.")["status"], "generated")
+        self.assertEqual(self.compacted_context(self.requests()[-1]), [])
+        self.assertNotIn("ACME_CONSTRAINT_417", json.dumps(self.requests()[-1]))
+        alpha = host.context(project="compaction-alpha", revision=3)
+        self.assertTrue(self.conversation_control(host, alpha, "pause")["paused"])
+        self.assertEqual(self.ask(host, alpha, "compact-paused", "PAUSED_QUESTION_417")["status"], "generated")
+        self.assertEqual(self.compacted_context(self.requests()[-1]), [])
+        self.assertNotIn("ACME_CONSTRAINT_417", json.dumps(self.requests()[-1]))
+        self.assertFalse(self.conversation_control(host, alpha, "resume")["paused"])
+        self.assertEqual(self.ask(host, alpha, "compact-resumed", "Continue the original constraints.")["status"], "generated")
+        self.assertIn("ACME_CONSTRAINT_417", json.dumps(self.requests()[-1]))
+        self.assertNotIn("PAUSED_QUESTION_417", json.dumps(self.requests()[-1]))
+        self.conversation_control(host, alpha, "clear")
+        self.assertEqual(self.ask(host, alpha, "compact-cleared", "A new conversation.")["status"], "generated")
+        self.assertEqual(self.compacted_context(self.requests()[-1]), [])
+        self.assertNotIn("ACME_CONSTRAINT_417", json.dumps(self.requests()[-1]))
+        OBSERVATIONS.append(dict(test="compaction-continuity", explicit_turns=18,
+                                 provider_requests=len(self.requests()), oldest_source="compact-0",
+                                 project_pause_clear_verified=True))
+
+    def test_compacted_selection_derivations_are_removed_when_the_grant_is_revoked(self):
+        clean = [f"clean-answer-{n}" for n in range(5)]
+        selected = [f"GRANT_DERIVED_417_{n}" for n in range(9)]
+        self.provider([self.dialogue_fixture(answer) for answer in [*clean, *selected, "after-revoke"]],
+                      max_requests_per_session=32, daily_budget_usd=5, monthly_budget_usd=5)
+        host = self.host("compaction-selection", CONTINUOUS + SOURCES + ["conversation_compaction_v1"])
+        context = host.context(project="compaction-private")
+        for n in range(5):
+            self.assertEqual(self.ask(host, context, f"clean-{n}", f"CLEAN_QUESTION_417_{n}")["status"], "generated")
+        self.review_selection(host, context, "PRIVATE_SELECTION_417", conversation=True)
+        for n in range(9):
+            self.assertEqual(self.ask(host, context, f"selected-{n}", f"GRANT_QUESTION_417_{n}")["status"], "generated")
+        [(_, compacted)] = self.compacted_context(self.requests()[-1])
+        source = next(row for row in compacted["sources"] if row["turn_id"] == "selected-0")
+        self.assertIn("GRANT_QUESTION_417_0", source["user_excerpt"])
+        self.assertIn("GRANT_DERIVED_417_0", source["assistant_excerpt"])
+        revoked = self.conversation_control(host, context, "revoke_selection")
+        self.assertIsNone(revoked["selection_expires_in_ms"])
+        self.assertEqual(self.ask(host, context, "compact-after-revoke", "Continue without the old selection.")["status"], "generated")
+        payload = json.dumps(self.requests()[-1])
+        self.assertIn("CLEAN_QUESTION_417_0", payload)
+        for private in ("PRIVATE_SELECTION_417", "GRANT_DERIVED_417", "GRANT_QUESTION_417", "selected-0"):
+            self.assertNotIn(private, payload)
+        self.assertEqual(len(self.requests()), 15)
+        OBSERVATIONS.append(dict(test="compaction-selection-revocation", provider_requests=15,
+                                 compacted_derived_source="selected-0", revoked_sources_absent=True))
+
+    def test_compaction_excludes_one_shot_selection_and_its_derived_answer(self):
+        self.provider([self.dialogue_fixture(answer) for answer in [
+            "ONE_SHOT_DERIVED_417", *[f"clean-answer-{n}" for n in range(9)],
+        ]], max_requests_per_session=32, daily_budget_usd=5, monthly_budget_usd=5)
+        host = self.host("compaction-one-shot", CONTINUOUS + SOURCES + ["conversation_compaction_v1"])
+        context = host.context(project="compaction-one-shot")
+        evidence = self.review_selection(host, context, "ONE_SHOT_SELECTION_417")
+        host.send(dict(type="dialogue_start", turn_id="one-shot-source", context=context,
+                       text="ONE_SHOT_QUESTION_417", approved_selection=evidence))
+        self.assertEqual(host.until("dialogue", lambda r: r["turn_id"] == "one-shot-source")["status"], "generating")
+        self.assertEqual(host.until("dialogue", lambda r: r["turn_id"] == "one-shot-source")["status"], "generated")
+        self.assertIn("ONE_SHOT_SELECTION_417", json.dumps(self.requests()[0]))
+        for n in range(9):
+            self.assertEqual(self.ask(host, context, f"ordinary-{n}", f"Ordinary question {n}")["status"], "generated")
+        [(_, compacted)] = self.compacted_context(self.requests()[-1])
+        self.assertIn("ordinary-0", [source["turn_id"] for source in compacted["sources"]])
+        for request in self.requests()[1:]:
+            for private in ("ONE_SHOT_SELECTION_417", "ONE_SHOT_QUESTION_417", "ONE_SHOT_DERIVED_417", "one-shot-source"):
+                self.assertNotIn(private, json.dumps(request))
+        self.assertEqual(len(self.requests()), 10)
+        OBSERVATIONS.append(dict(test="compaction-one-shot-withheld", provider_requests=10,
+                                 one_shot_source_and_derivation_absent=True))
+
     def conversation_control(self, host, context, action):
         host.send(dict(type="conversation_control", context=context, action=action))
         return host.until("conversation_context", lambda r: r["turn_id"] is None)

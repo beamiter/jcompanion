@@ -872,9 +872,8 @@ impl<W: Fn()> HostWorker<W> {
                     .join("jcompanion/eva.sock")
             });
         let mut disconnected_notice = false;
-        let mut level = FEATURES.len() + COMMON_EXTENSIONS.len() - usize::from(!self.delegates)
-            + usize::from(self.native_x11_window.is_some())
-            + usize::from(self.delegates);
+        let mut level =
+            worker_features(usize::MAX, self.delegates, self.native_x11_window.is_some()).len();
         while !self.stopped() {
             if self
                 .connected(&path, &session, &mut level, &mut disconnected_notice)
@@ -1070,6 +1069,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(native_x11.then_some(HostFeature::X11LossV1))
         .chain(COMMON_EXTENSIONS.iter().copied())
         .chain(delegates.then_some(HostFeature::PlanRepairV1))
+        .chain(std::iter::once(HostFeature::ConversationCompactionV1))
         .take(level.max(1))
         .collect()
 }
@@ -2854,7 +2854,8 @@ mod modern_admission_tests {
 
     #[test]
     fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
-        let all = worker_features(usize::MAX, true, true);
+        let latest = worker_features(usize::MAX, true, true);
+        let all = worker_features(latest.len() - 1, true, true);
         assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
         for reason in ["invalid_schema", "invalid_host_features"] {
             assert!(predates_features(
@@ -2947,14 +2948,12 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                let old = if delegates {
-                    &all[..all.len() - 1]
-                } else {
-                    &all[..]
-                };
+                let old = &all[..all.len() - 1 - usize::from(delegates)];
                 assert!(old.ends_with(COMMON_EXTENSIONS));
                 assert_eq!(all.contains(&HostFeature::PlanRepairV1), delegates);
+                assert_eq!(all.last(), Some(&HostFeature::ConversationCompactionV1));
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
+                assert_eq!(fallback.contains(&HostFeature::PlanRepairV1), delegates);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);
                 assert_eq!(fallback.last(), all.get(all.len() - 2));
                 assert_eq!(fallback, all[..all.len() - 1]);

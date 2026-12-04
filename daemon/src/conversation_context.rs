@@ -1,7 +1,7 @@
 //! Session-local working context. Durable history remains metadata-only.
 //! Reviewed selections are retained only under an explicit expiring grant.
 use crate::dialogue::{same_context, Ledger};
-use companion_openai::{HistoryTurn, UserTurn, MAX_HISTORY_BYTES, MAX_HISTORY_TURNS};
+use companion_openai::{DialogueHistory, UserTurn, MAX_HISTORY_BYTES, MAX_HISTORY_TURNS};
 use companion_protocol::{
     ContextRef, ConversationAction, HistorySource, Host, Reply, SelectionEvidence,
 };
@@ -12,6 +12,7 @@ use std::{
 };
 
 const MAX_CONVERSATIONS: usize = 32;
+const MAX_RECORDED_TURNS: usize = 64;
 const HISTORY_LIFETIME: Duration = Duration::from_secs(8 * 3600);
 const SELECTION_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const TRANSFER_LIFETIME: Duration = Duration::from_secs(5 * 60);
@@ -139,6 +140,7 @@ struct Pending {
 pub(crate) struct Conversations {
     // Oldest-used first, scoped to one authenticated host connection.
     conversations: VecDeque<Conversation>,
+    compaction: bool,
     grant: Option<Grant>,
     pending: Option<Pending>,
 }
@@ -146,7 +148,7 @@ pub(crate) struct Conversations {
 pub(crate) struct Prepared {
     pending: Pending,
     may_replay: bool,
-    pub history: Vec<HistoryTurn>,
+    pub history: DialogueHistory,
 }
 
 impl Prepared {
@@ -156,6 +158,18 @@ impl Prepared {
 }
 
 impl Conversations {
+    pub fn enable_compaction(&mut self) {
+        self.compaction = true;
+    }
+
+    fn record_limit(&self) -> usize {
+        if self.compaction {
+            MAX_RECORDED_TURNS
+        } else {
+            MAX_HISTORY_TURNS * 2
+        }
+    }
+
     pub fn export(
         &self,
         context: &ContextRef,
@@ -213,12 +227,14 @@ impl Conversations {
         }
     }
 
-    pub fn import(&mut self, context: ContextRef, exported: ExportedConversation) {
+    pub fn import(&mut self, context: ContextRef, mut exported: ExportedConversation) {
         self.conversations
             .retain(|current| !same_context(&current.scope, &context));
         if self.conversations.len() >= MAX_CONVERSATIONS {
             self.conversations.pop_front();
         }
+        let excess = exported.turns.len().saturating_sub(self.record_limit());
+        exported.turns.drain(..excess);
         self.conversations.push_back(Conversation {
             id: exported.id,
             scope: context,
@@ -330,6 +346,7 @@ impl Conversations {
         ledger: &Ledger,
         now: Instant,
     ) -> io::Result<Prepared> {
+        let compaction = self.compaction;
         let id = self.ensure(&turn.context)?.id.clone();
         let conversation = self.conversations.back().expect("ensured");
         let grant = self.grant.as_ref().filter(|grant| {
@@ -341,12 +358,14 @@ impl Conversations {
                     .as_ref()
                     .is_none_or(|evidence| evidence == &grant.evidence)
         });
-        let mut history = Vec::new();
-        let mut bytes = 0usize;
+        let mut history = DialogueHistory::default();
         if !conversation.paused {
             if let Some(grant) = grant {
                 turn.approved_selection = Some(grant.evidence.clone());
             }
+            let mut bytes = 0usize;
+            // Derive excerpts from the same eligible source turns as exact
+            // history. Nothing derived survives withdrawal of a source.
             for old in conversation.turns.iter().rev().filter(|old| {
                 now.saturating_duration_since(old.started) < HISTORY_LIFETIME
                     && old.selection_grant.as_ref().is_none_or(|consent| {
@@ -357,17 +376,18 @@ impl Conversations {
                     continue;
                 };
                 let next = bytes.saturating_add(pair.encoded_bytes());
-                if next > MAX_HISTORY_BYTES {
-                    continue;
+                if history.recent.len() < MAX_HISTORY_TURNS && next <= MAX_HISTORY_BYTES {
+                    bytes = next;
+                    history.recent.push(pair);
+                } else if compaction {
+                    history.compacted.include(&pair);
                 }
-                bytes = next;
-                history.push(pair);
-                if history.len() == MAX_HISTORY_TURNS {
+                if !compaction && history.recent.len() == MAX_HISTORY_TURNS {
                     break;
                 }
             }
         }
-        history.reverse();
+        history.recent.reverse();
         let selection_grant = grant
             .filter(|g| turn.approved_selection.as_ref() == Some(&g.evidence))
             .map(|g| g.evidence.consent_id.clone());
@@ -389,6 +409,7 @@ impl Conversations {
     }
 
     pub fn started(&mut self, prepared: Prepared) {
+        let record_limit = self.record_limit();
         let Prepared {
             pending,
             may_replay,
@@ -400,7 +421,10 @@ impl Conversations {
                 .iter_mut()
                 .find(|c| c.id == pending.conversation_id)
             {
-                if conversation.turns.len() >= MAX_HISTORY_TURNS * 2 {
+                conversation.turns.retain(|turn| {
+                    pending.turn.started.saturating_duration_since(turn.started) < HISTORY_LIFETIME
+                });
+                if conversation.turns.len() >= record_limit {
                     conversation.turns.pop_front();
                 }
                 conversation.turns.push_back(pending.turn.clone());
@@ -426,7 +450,7 @@ impl Conversations {
     pub fn status(
         &self,
         context: &ContextRef,
-        turn: Option<(&str, &[HistoryTurn], bool)>,
+        turn: Option<(&str, &DialogueHistory, bool)>,
         now: Instant,
     ) -> Option<Reply> {
         let conversation = self
@@ -444,12 +468,13 @@ impl Conversations {
                 .map(|g| (g.expires - now).as_millis() as u64),
             turn_id: turn.map(|(id, _, _)| id.to_owned()),
             used_turn_ids: turn
-                .map(|(_, history, _)| history.iter().map(|t| t.turn_id.clone()).collect())
+                .map(|(_, history, _)| history.recent.iter().map(|t| t.turn_id.clone()).collect())
                 .unwrap_or_default(),
             used_turns: turn
                 .filter(|(_, _, sources)| *sources)
                 .map(|(_, history, _)| {
                     history
+                        .recent
                         .iter()
                         .map(|t| HistorySource {
                             turn_id: t.turn_id.clone(),
@@ -459,6 +484,9 @@ impl Conversations {
                         .collect()
                 })
                 .unwrap_or_default(),
+            used_compacted_turn_ids: turn
+                .map(|(_, history, _)| history.compacted.turn_ids().map(str::to_owned).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -467,6 +495,7 @@ impl Conversations {
 mod tests {
     use super::*;
     use crate::dialogue::Route;
+    use companion_openai::HistoryTurn;
 
     fn context() -> ContextRef {
         ContextRef {
@@ -573,6 +602,7 @@ mod tests {
     fn history_keeps_recent_complete_pairs_within_the_serialized_budget() {
         let now = Instant::now();
         let mut conversations = Conversations::default();
+        conversations.enable_compaction();
         let mut ledger = Ledger::default();
         let context = context();
         for i in 0..10 {
@@ -587,9 +617,13 @@ mod tests {
         }
         let mut current = user_turn("next", &context);
         let p = conversations.prepare(&mut current, &ledger, now).unwrap();
-        assert_eq!(p.history.len(), MAX_HISTORY_TURNS);
-        assert_eq!(p.history.first().unwrap().turn_id, "t4");
-        assert_eq!(p.history.last().unwrap().turn_id, "t9");
+        assert_eq!(p.history.recent.len(), MAX_HISTORY_TURNS);
+        assert_eq!(p.history.recent.first().unwrap().turn_id, "t4");
+        assert_eq!(p.history.recent.last().unwrap().turn_id, "t9");
+        assert_eq!(
+            p.history.compacted.turn_ids().collect::<Vec<_>>(),
+            ["t0", "t1", "t2", "t3"]
+        );
         let oversized = "\u{1}".repeat(8192);
         record(
             &mut conversations,
@@ -600,19 +634,24 @@ mod tests {
             now,
         );
         let p = conversations.prepare(&mut current, &ledger, now).unwrap();
-        assert!(p.history.iter().all(|pair| pair.turn_id != "over"));
+        assert!(p.history.recent.iter().all(|pair| pair.turn_id != "over"));
+        assert!(p.history.compacted.turn_ids().any(|id| id == "over"));
         assert!(
             p.history
+                .recent
                 .iter()
                 .map(HistoryTurn::encoded_bytes)
                 .sum::<usize>()
                 <= MAX_HISTORY_BYTES
         );
-        assert!(conversations
+        conversations.withhold("over");
+        let p = conversations.prepare(&mut current, &ledger, now).unwrap();
+        assert!(p.history.compacted.turn_ids().all(|id| id != "over"));
+        let expired = conversations
             .prepare(&mut current, &ledger, now + HISTORY_LIFETIME)
-            .unwrap()
-            .history
-            .is_empty());
+            .unwrap();
+        assert!(expired.history.recent.is_empty());
+        assert!(expired.history.compacted.is_empty());
     }
 
     #[test]
@@ -633,7 +672,7 @@ mod tests {
         let mut turn = user_turn("following", &context);
         let p = conversations.prepare(&mut turn, &ledger, now).unwrap();
         assert!(turn.approved_selection.is_some());
-        assert_eq!(p.history[0].assistant, "derived");
+        assert_eq!(p.history.recent[0].assistant, "derived");
         conversations.started(p);
         let next_revision = ContextRef {
             revision: 2,
@@ -650,11 +689,11 @@ mod tests {
         // Viewing the original scope again cannot resurrect the revoked material.
         let mut turn = user_turn("unbound", &context);
         let p = conversations.prepare(&mut turn, &ledger, now).unwrap();
-        assert!(turn.approved_selection.is_none() && p.history.is_empty());
+        assert!(turn.approved_selection.is_none() && p.history.recent.is_empty());
         conversations.grant(selection(&context), now).unwrap();
         let p = conversations
             .prepare(&mut turn, &ledger, now + SELECTION_LIFETIME)
             .unwrap();
-        assert!(turn.approved_selection.is_none() && p.history.is_empty());
+        assert!(turn.approved_selection.is_none() && p.history.recent.is_empty());
     }
 }
