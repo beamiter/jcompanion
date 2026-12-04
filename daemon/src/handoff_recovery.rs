@@ -32,9 +32,24 @@ pub struct Evidence {
     pub validation: Option<AgentValidation>,
     #[serde(default)]
     shell_validation: Option<crate::shell_validation::Receipt>,
+    // Decode this independently so malformed typed findings cannot discard an
+    // otherwise authenticated generic shell failure.
+    #[serde(default)]
+    validation_finding: Option<serde_json::Value>,
 }
 
 impl Evidence {
+    pub fn validation_finding(&self) -> Option<crate::shell_validation::Finding> {
+        if self.validation != Some(AgentValidation::Failed) {
+            return None;
+        }
+        let finding: crate::shell_validation::Finding =
+            serde_json::from_value(self.validation_finding.clone()?).ok()?;
+        finding
+            .valid_for(self.shell_validation.as_ref()?)
+            .then_some(finding)
+    }
+
     pub fn has_failed_shell_validation(&self) -> bool {
         self.status.is_some_and(|status| {
             !matches!(
@@ -409,10 +424,19 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
         "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
         "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
     });
-    let result = query(
+    let typed = query(
         socket,
-        json!({"InspectEvaHandoffWithShellValidation": {"binding": binding}}),
+        json!({"InspectEvaHandoffWithValidationFindings": {"binding": binding}}),
     );
+    let typed_supported = matches!(&typed, Some(Ok(_)));
+    let result = if typed_supported {
+        typed
+    } else {
+        query(
+            socket,
+            json!({"InspectEvaHandoffWithShellValidation": {"binding": binding}}),
+        )
+    };
     let (reply, shell_supported) = match result {
         Some(Ok(reply)) => (reply, true),
         // Older hosts close the socket when they cannot decode a new command.
@@ -437,6 +461,9 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
     // an unexpected optional field to its reply.
     if !shell_supported {
         evidence.shell_validation = None;
+    }
+    if !typed_supported {
+        evidence.validation_finding = None;
     }
     let exact_id = match candidate.binding.created.as_deref() {
         Some(id) => evidence.task_id == id,
@@ -546,10 +573,19 @@ mod tests {
             status: Some(AgentTaskState::Created),
             validation: Some(AgentValidation::NotRun),
             shell_validation: None,
+            validation_finding: None,
         }
     }
 
     fn workspace_probe_reply(shell: serde_json::Value, legacy: bool) -> Option<Evidence> {
+        workspace_probe_reply_fields(shell, None, legacy)
+    }
+
+    fn workspace_probe_reply_fields(
+        shell: serde_json::Value,
+        finding: Option<serde_json::Value>,
+        legacy: bool,
+    ) -> Option<Evidence> {
         let directory = std::env::temp_dir().join(format!(
             "eva-shell-probe-{}",
             crate::storage::random_id().unwrap()
@@ -566,27 +602,40 @@ mod tests {
             if shell["origin_operation_id"] == "$operation" {
                 shell["origin_operation_id"] = operation.clone().into();
             }
-            for index in 0..=usize::from(legacy) {
+            let mut finding = finding;
+            if let Some(value) = finding.as_mut() {
+                if value.get("origin_operation_id") == Some(&json!("$operation")) {
+                    value["origin_operation_id"] = operation.clone().into();
+                }
+            }
+            let typed = finding.is_some();
+            let requests = if typed { 1 } else { 2 + usize::from(legacy) };
+            for index in 0..requests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = String::new();
                 BufReader::new(&mut stream).read_line(&mut request).unwrap();
                 let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-                let kind = if index == 0 {
-                    "InspectEvaHandoffWithShellValidation"
-                } else {
-                    "InspectEvaHandoff"
+                let kind = match index {
+                    0 => "InspectEvaHandoffWithValidationFindings",
+                    1 => "InspectEvaHandoffWithShellValidation",
+                    _ => "InspectEvaHandoff",
                 };
                 assert_eq!(
                     request["Command"]["command"][kind]["binding"]["operation_id"],
                     operation
                 );
-                let reply = if legacy && index == 0 {
+                let reply = if (!typed && index == 0) || (legacy && index == 1) {
                     json!({"Reply":{"Err":"unknown workspace command"}})
                 } else {
+                    let validation = if shell["exit_code"].as_i64().unwrap_or(0) == 0 {
+                        "passed"
+                    } else {
+                        "failed"
+                    };
                     json!({"Reply":{"Ok":{"EvaHandoff":{"evidence":{
                         "workspace_id":"workspace", "task_id":TASK, "incarnation":"incarnation",
-                        "sequence":3, "status":"ready_for_review", "validation":"passed",
-                        "shell_validation":shell
+                        "sequence":3, "status":"ready_for_review", "validation":validation,
+                        "shell_validation":shell, "validation_finding":finding
                     }}}}})
                 };
                 writeln!(stream, "{reply}").unwrap();
@@ -624,6 +673,47 @@ mod tests {
         assert_eq!(receipt.validation_attempt, 1);
         assert_eq!(receipt.exit_code, 0);
         assert_eq!(evidence.status, Some(AgentTaskState::ReadyForReview));
+    }
+
+    #[test]
+    fn typed_query_binds_findings_and_malformed_extras_keep_generic_failure() {
+        use crate::shell_validation::FindingKind;
+
+        let mut receipt = crate::shell_validation::tests::receipt("$operation");
+        receipt.exit_code = 7;
+        receipt.validation_attempt = 3;
+        let shell = serde_json::to_value(receipt).unwrap();
+        let finding = json!({
+            "schema_version":1, "origin_operation_id":"$operation",
+            "validation_operation_id":shell["validation_operation_id"],
+            "run_id":shell["run_id"], "validation_attempt":3,
+            "kind":"compilation_failed", "count":2,
+        });
+        let evidence =
+            workspace_probe_reply_fields(shell.clone(), Some(finding.clone()), false).unwrap();
+        assert!(evidence.has_failed_shell_validation());
+        assert_eq!(
+            evidence.validation_finding().unwrap().kind,
+            FindingKind::CompilationFailed
+        );
+        for invalid in [
+            json!("unexpected raw text"),
+            json!({"kind":"unknown"}),
+            json!({"schema_version":1, "origin_operation_id":"$operation",
+                   "validation_operation_id":shell["validation_operation_id"],
+                   "run_id":shell["run_id"], "validation_attempt":2,
+                   "kind":"test_failed", "count":2}),
+            json!({"schema_version":1, "origin_operation_id":"$operation",
+                   "validation_operation_id":shell["validation_operation_id"],
+                   "run_id":shell["run_id"], "validation_attempt":3,
+                   "kind":"test_failed", "count":2, "raw_path":"/unreviewed"}),
+        ] {
+            let evidence =
+                workspace_probe_reply_fields(shell.clone(), Some(invalid), false).unwrap();
+            assert!(evidence.has_failed_shell_validation());
+            assert!(evidence.shell_validation.is_some());
+            assert!(evidence.validation_finding().is_none());
+        }
     }
 
     #[test]

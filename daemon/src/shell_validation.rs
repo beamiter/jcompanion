@@ -16,6 +16,68 @@ pub struct Receipt {
     pub exit_code: i32,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    CompilationFailed,
+    TestFailed,
+    TestRegression,
+}
+
+/// A bounded interpretation returned only by the opt-in Workspace query.
+/// The existing shell receipt remains the authority for this exact attempt.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub schema_version: u32,
+    pub origin_operation_id: String,
+    pub validation_operation_id: String,
+    pub run_id: String,
+    pub validation_attempt: u64,
+    pub kind: FindingKind,
+    pub count: u32,
+    #[serde(default)]
+    pub baseline_attempt: Option<u64>,
+}
+
+impl Finding {
+    pub fn valid_for(&self, receipt: &Receipt) -> bool {
+        self.schema_version == 1
+            && receipt.valid_for(&self.origin_operation_id)
+            && receipt.exit_code != 0
+            && self.validation_operation_id == receipt.validation_operation_id
+            && self.run_id == receipt.run_id
+            && self.validation_attempt == receipt.validation_attempt
+            && (1..=1024).contains(&self.count)
+            && match self.kind {
+                FindingKind::TestRegression => self
+                    .baseline_attempt
+                    .is_some_and(|baseline| baseline > 0 && baseline < self.validation_attempt),
+                FindingKind::CompilationFailed | FindingKind::TestFailed => {
+                    self.baseline_attempt.is_none()
+                }
+            }
+    }
+
+    pub fn notice_text(&self) -> String {
+        let attempt = self.validation_attempt;
+        let count = self.count;
+        match self.kind {
+            FindingKind::CompilationFailed => {
+                format!("任务的第 {attempt} 次验证发现编译失败，记录到 {count} 条编译错误。")
+            }
+            FindingKind::TestFailed => {
+                format!("任务的第 {attempt} 次验证发现 {count} 个测试失败。")
+            }
+            FindingKind::TestRegression => format!(
+                "任务的第 {attempt} 次验证发现 {count} 个测试回归。这些测试在第 {} 次验证中通过。",
+                self.baseline_attempt
+                    .expect("validated regression baseline"),
+            ),
+        }
+    }
+}
+
 fn canonical_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
@@ -48,7 +110,7 @@ impl Receipt {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn receipt(operation: &str) -> Receipt {
@@ -63,6 +125,58 @@ mod tests {
             duration_ms: 5,
             exit_code: 0,
         }
+    }
+
+    pub(crate) fn finding(receipt: &Receipt, kind: FindingKind) -> Finding {
+        Finding {
+            schema_version: 1,
+            origin_operation_id: receipt.origin_operation_id.clone(),
+            validation_operation_id: receipt.validation_operation_id.clone(),
+            run_id: receipt.run_id.clone(),
+            validation_attempt: receipt.validation_attempt,
+            kind,
+            count: 2,
+            baseline_attempt: (kind == FindingKind::TestRegression)
+                .then_some(receipt.validation_attempt.saturating_sub(1)),
+        }
+    }
+
+    #[test]
+    fn typed_findings_require_exact_failed_receipts_and_a_prior_regression_attempt() {
+        let mut failed = receipt("operation");
+        failed.exit_code = 7;
+        failed.validation_attempt = 3;
+        for (kind, label) in [
+            (FindingKind::CompilationFailed, "编译失败"),
+            (FindingKind::TestFailed, "测试失败"),
+            (FindingKind::TestRegression, "测试回归"),
+        ] {
+            let valid = finding(&failed, kind);
+            assert!(valid.valid_for(&failed));
+            assert!(valid.notice_text().contains(label));
+            assert!(!valid.valid_for(&receipt("operation")));
+        }
+        let valid = finding(&failed, FindingKind::TestRegression);
+        for mutate in [
+            |finding: &mut Finding| finding.schema_version = 2,
+            |finding: &mut Finding| finding.origin_operation_id = "other-operation".into(),
+            |finding: &mut Finding| finding.validation_operation_id = "other-run".into(),
+            |finding: &mut Finding| finding.run_id = "validation-other".into(),
+            |finding: &mut Finding| finding.validation_attempt = 4,
+            |finding: &mut Finding| finding.count = 0,
+            |finding: &mut Finding| finding.count = 1025,
+            |finding: &mut Finding| finding.baseline_attempt = None,
+            |finding: &mut Finding| finding.baseline_attempt = Some(0),
+            |finding: &mut Finding| finding.baseline_attempt = Some(3),
+            |finding: &mut Finding| finding.baseline_attempt = Some(4),
+        ] {
+            let mut invalid = valid.clone();
+            mutate(&mut invalid);
+            assert!(!invalid.valid_for(&failed));
+        }
+        let mut unexpected_baseline = finding(&failed, FindingKind::CompilationFailed);
+        unexpected_baseline.baseline_attempt = Some(1);
+        assert!(!unexpected_baseline.valid_for(&failed));
     }
 
     #[test]

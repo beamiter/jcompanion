@@ -69,6 +69,8 @@ The host opens its **existing** task composer prefilled. The user edits the titl
 
 With proactivity enabled, Eva can display a local notice for a newly authenticated failed jsh validation on an approved handoff. Workspace verifies the shell receipt against the validation process and its task binding. The notice includes the attempt and exit code and appears in the handoff's project or exact task context. Starting another validation, settling the task, or leaving the context withdraws the notice. Replayed receipts are deduplicated by the operation ledger.
 
+When Workspace supports the opt-in validation findings query, the same notice can identify compilation failures, failed tests or test regressions. A finding must match the exact shell receipt's operation, validation operation, run and attempt. Regression notices include the count and earlier passing attempt. Malformed or stale findings leave the verified generic failure available. The finding contains bounded counts and attempt identities, and is kept only with the current notice. The operation ledger continues to retain the original status-only shell receipt.
+
 With proactivity enabled, a host that supports project notices can surface dependency conflicts in the selected Mission. Workspace checks the registered repositories against their Cargo lock files and the Mission's explicit required pins. The notice lists the repositories that have a verified conflict. Fixing the inputs, leaving the project, or losing access to the observation withdraws the notice.
 
 ## Tools (read-only)

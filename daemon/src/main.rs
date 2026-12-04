@@ -4663,8 +4663,11 @@ fn run() -> io::Result<()> {
                         .filter(|_| has_failure)
                 {
                     revoke_validation_notice(
-                        validation_notices
-                            .record(receipt.clone(), start.elapsed().as_millis() as u64),
+                        validation_notices.record(
+                            receipt.clone(),
+                            proof.and_then(handoff_recovery::Evidence::validation_finding),
+                            start.elapsed().as_millis() as u64,
+                        ),
                         &mut delivered,
                         &mut proactive_revoked,
                     );
@@ -5474,10 +5477,7 @@ fn run() -> io::Result<()> {
                     context: context.clone(),
                     task_ref: task_ref(operation),
                     mode: "report_status".into(),
-                    text: format!(
-                        "任务的第 {attempt} 次验证失败，退出码为 {}。",
-                        entry.receipt.exit_code,
-                    ),
+                    text: entry.notice_text(),
                     explanation: "Workspace 已核对这次 jsh 验证的完成回执与验证进程。可以在任务面板查看结果。".into(),
                     evidence_refs: vec![format!(
                         "evt:validation:{}:{}", operation, entry.receipt.validation_operation_id

@@ -1,5 +1,5 @@
 //! Bounded pending and displayed notices for authenticated failed validations.
-use crate::shell_validation::Receipt;
+use crate::shell_validation::{Finding, Receipt};
 use companion_protocol::ContextRef;
 use std::collections::VecDeque;
 
@@ -14,6 +14,7 @@ pub(crate) struct Displayed {
 
 pub(crate) struct Entry {
     pub receipt: Receipt,
+    pub finding: Option<Finding>,
     pub expires_at_ms: u64,
     pub displayed: Option<Displayed>,
 }
@@ -21,6 +22,18 @@ pub(crate) struct Entry {
 impl Entry {
     pub fn pending(&self, now_ms: u64) -> bool {
         self.displayed.is_none() && now_ms < self.expires_at_ms
+    }
+
+    pub fn notice_text(&self) -> String {
+        self.finding.as_ref().map_or_else(
+            || {
+                format!(
+                    "任务的第 {} 次验证失败，退出码为 {}。",
+                    self.receipt.validation_attempt, self.receipt.exit_code
+                )
+            },
+            Finding::notice_text,
+        )
     }
 }
 
@@ -30,7 +43,12 @@ pub(crate) struct Notices(VecDeque<(String, Entry)>);
 impl Notices {
     /// The caller checks receipt freshness and current operation provenance.
     /// Return any superseded displayed notice so it can be withdrawn.
-    pub fn record(&mut self, receipt: Receipt, now_ms: u64) -> Option<Displayed> {
+    pub fn record(
+        &mut self,
+        receipt: Receipt,
+        finding: Option<Finding>,
+        now_ms: u64,
+    ) -> Option<Displayed> {
         if receipt.exit_code == 0 || !receipt.valid_for(&receipt.origin_operation_id) {
             return None;
         }
@@ -53,10 +71,12 @@ impl Notices {
         } else {
             None
         };
+        let finding = finding.filter(|finding| finding.valid_for(&receipt));
         self.0.push_back((
             receipt.origin_operation_id.clone(),
             Entry {
                 receipt,
+                finding,
                 expires_at_ms: now_ms.saturating_add(PENDING_LIFETIME_MS),
                 displayed: None,
             },
@@ -111,13 +131,16 @@ mod tests {
     #[test]
     fn duplicate_receipts_preserve_the_deadline_and_replacements_withdraw() {
         let mut notices = Notices::default();
-        notices.record(failed("op"), 10);
+        notices.record(failed("op"), None, 10);
         notices.0[0].1.displayed = Some(displayed("old"));
-        assert!(notices.record(failed("op"), 20).is_none());
+        assert!(notices.record(failed("op"), None, 20).is_none());
         assert_eq!(notices.0[0].1.expires_at_ms, 10 + PENDING_LIFETIME_MS);
         let mut replacement = failed("op");
         replacement.validation_attempt = 2;
-        assert_eq!(notices.record(replacement, 30).unwrap().notice_id, "old");
+        assert_eq!(
+            notices.record(replacement, None, 30).unwrap().notice_id,
+            "old"
+        );
         assert!(notices.0[0].1.pending(30));
         assert!(!notices.0[0].1.pending(30 + PENDING_LIFETIME_MS));
     }
@@ -126,17 +149,20 @@ mod tests {
     fn capacity_evicts_oldest_pending_before_displayed_and_returns_cleanup() {
         let mut notices = Notices::default();
         for index in 0..MAX_NOTICES {
-            notices.record(failed(&format!("op-{index}")), 0);
+            notices.record(failed(&format!("op-{index}")), None, 0);
         }
         notices.0[0].1.displayed = Some(displayed("keep"));
-        assert!(notices.record(failed("next"), 1).is_none());
+        assert!(notices.record(failed("next"), None, 1).is_none());
         assert_eq!(notices.0.len(), MAX_NOTICES);
         assert!(!notices.0.iter().any(|(operation, _)| operation == "op-1"));
         for (_, entry) in &mut notices.0 {
             entry.displayed = Some(displayed("shown"));
         }
         assert_eq!(
-            notices.record(failed("overflow"), 2).unwrap().notice_id,
+            notices
+                .record(failed("overflow"), None, 2)
+                .unwrap()
+                .notice_id,
             "shown"
         );
         assert!(notices.clear("overflow").is_none());
@@ -146,14 +172,41 @@ mod tests {
     #[test]
     fn success_or_invalid_receipts_do_not_replace_an_existing_failure() {
         let mut notices = Notices::default();
-        notices.record(failed("op"), 0);
+        notices.record(failed("op"), None, 0);
         let mut other = failed("op");
         other.exit_code = 0;
-        assert!(notices.record(other.clone(), 1).is_none());
+        assert!(notices.record(other.clone(), None, 1).is_none());
         other.exit_code = 7;
         other.schema_version = 2;
-        assert!(notices.record(other, 2).is_none());
+        assert!(notices.record(other, None, 2).is_none());
         assert_eq!(notices.0.len(), 1);
         assert_eq!(notices.0[0].1.expires_at_ms, PENDING_LIFETIME_MS);
+    }
+
+    #[test]
+    fn typed_text_is_attached_once_and_invalid_findings_preserve_generic_failure() {
+        use crate::shell_validation::{tests::finding, FindingKind};
+
+        let mut notices = Notices::default();
+        let receipt = failed("operation");
+        let typed = finding(&receipt, FindingKind::CompilationFailed);
+        notices.record(receipt.clone(), Some(typed), 0);
+        assert!(notices.0[0].1.notice_text().contains("编译失败"));
+        notices.0[0].1.displayed = Some(displayed("shown"));
+        assert!(notices.record(receipt.clone(), None, 1).is_none());
+        assert_eq!(
+            notices.0[0].1.displayed.as_ref().unwrap().notice_id,
+            "shown"
+        );
+        assert!(notices.0[0].1.notice_text().contains("编译失败"));
+
+        let mut next = receipt;
+        next.validation_attempt += 1;
+        let mut mismatched = finding(&next, FindingKind::TestFailed);
+        mismatched.run_id = "validation-stale".into();
+        let revoked = notices.record(next, Some(mismatched), 2).unwrap();
+        assert_eq!(revoked.notice_id, "shown");
+        assert!(notices.0[0].1.finding.is_none());
+        assert!(notices.0[0].1.notice_text().contains("验证失败"));
     }
 }
