@@ -16,7 +16,7 @@ pub struct Receipt {
     pub exit_code: i32,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     CompilationFailed,
@@ -26,7 +26,7 @@ pub enum FindingKind {
 
 /// A bounded interpretation returned only by the opt-in Workspace query.
 /// The existing shell receipt remains the authority for this exact attempt.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
     pub schema_version: u32,
@@ -36,7 +36,7 @@ pub struct Finding {
     pub validation_attempt: u64,
     pub kind: FindingKind,
     pub count: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_attempt: Option<u64>,
 }
 

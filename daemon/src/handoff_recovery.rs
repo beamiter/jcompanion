@@ -1,6 +1,7 @@
 //! Read-only recovery through the same-UID workspace host. A local peer can
 //! only prove the task whose durable origin is already in Eva's operation log.
 use crate::operation_log::RecoveryCandidate;
+use crate::shell_validation;
 use companion_cognition::goals::GoalBook;
 use companion_cognition::operation::{Receipt, State};
 use companion_cognition::world::TaskEvent;
@@ -31,7 +32,7 @@ pub struct Evidence {
     pub status: Option<AgentTaskState>,
     pub validation: Option<AgentValidation>,
     #[serde(default)]
-    shell_validation: Option<crate::shell_validation::Receipt>,
+    shell_validation: Option<shell_validation::Receipt>,
     // Decode this independently so malformed typed findings cannot discard an
     // otherwise authenticated generic shell failure.
     #[serde(default)]
@@ -39,11 +40,11 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub fn validation_finding(&self) -> Option<crate::shell_validation::Finding> {
+    pub fn validation_finding(&self) -> Option<shell_validation::Finding> {
         if self.validation != Some(AgentValidation::Failed) {
             return None;
         }
-        let finding: crate::shell_validation::Finding =
+        let finding: shell_validation::Finding =
             serde_json::from_value(self.validation_finding.clone()?).ok()?;
         finding
             .valid_for(self.shell_validation.as_ref()?)
@@ -235,12 +236,17 @@ pub fn retain_shell_validation<'a>(
     operations: &mut crate::operation_log::Log,
     candidate: &RecoveryCandidate,
     evidence: Option<&'a Evidence>,
-) -> Option<&'a crate::shell_validation::Receipt> {
-    let receipt = evidence?.shell_validation.as_ref()?;
+) -> Option<(
+    &'a shell_validation::Receipt,
+    Option<shell_validation::Finding>,
+)> {
+    let evidence = evidence?;
+    let receipt = evidence.shell_validation.as_ref()?;
+    let finding = evidence.validation_finding();
     operations
-        .record_shell_validation(candidate, receipt.clone())
+        .record_shell_validation(candidate, receipt.clone(), finding.clone())
         .ok()?
-        .then_some(receipt)
+        .then_some((receipt, finding))
 }
 
 pub struct Worker {

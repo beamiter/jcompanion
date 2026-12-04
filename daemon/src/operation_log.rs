@@ -37,6 +37,9 @@ pub struct Binding {
     /// Latest authenticated jsh validation receipt. This never settles a task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shell_validation: Option<crate::shell_validation::Receipt>,
+    /// The exact failed shell attempt's authenticated typed finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) validation_finding: Option<crate::shell_validation::Finding>,
 }
 
 impl Binding {
@@ -165,7 +168,7 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3..=5) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=6) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
                     if file.records.len() > MAX_OPERATIONS
@@ -175,6 +178,20 @@ impl Log {
                         return Err(());
                     }
                     for record in file.records.iter().chain(file.retained.values()) {
+                        if record.binding.as_ref().is_some_and(|binding| {
+                            binding.validation_finding.as_ref().is_some_and(|finding| {
+                                file.schema < 6
+                                    || record.op.tool != "agent.handoff"
+                                    || binding.created.is_none()
+                                    || binding.origin_revision.is_none()
+                                    || binding.shell_validation.as_ref().is_none_or(|receipt| {
+                                        !receipt.valid_for(&record.op.operation_id)
+                                            || !finding.valid_for(receipt)
+                                    })
+                            })
+                        }) {
+                            return Err(());
+                        }
                         if record.binding.as_ref().is_some_and(|binding| {
                             binding.shell_validation.as_ref().is_some_and(|receipt| {
                                 file.schema < 5
@@ -207,6 +224,20 @@ impl Log {
                         }) {
                             return Err(());
                         }
+                    }
+                    if file.schema == 6
+                        && !file
+                            .records
+                            .iter()
+                            .chain(file.retained.values())
+                            .any(|record| {
+                                record
+                                    .binding
+                                    .as_ref()
+                                    .is_some_and(|binding| binding.validation_finding.is_some())
+                            })
+                    {
+                        return Err(());
                     }
                     let mut identities = BTreeSet::new();
                     for record in &file.records {
@@ -311,21 +342,28 @@ impl Log {
         }
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
-            let schema = if self
-                .bindings
-                .values()
-                .any(|binding| binding.shell_validation.is_some())
-            {
-                5
-            } else if self
-                .bindings
-                .values()
-                .any(|binding| binding.terminal_detail.is_some())
-            {
-                4
-            } else {
-                3
-            };
+            let schema = self
+                .ops
+                .iter()
+                .filter_map(|operation| self.bindings.get(&operation.operation_id))
+                .chain(
+                    self.retained
+                        .values()
+                        .filter_map(|record| record.binding.as_ref()),
+                )
+                .map(|binding| {
+                    if binding.validation_finding.is_some() {
+                        6
+                    } else if binding.shell_validation.is_some() {
+                        5
+                    } else if binding.terminal_detail.is_some() {
+                        4
+                    } else {
+                        3
+                    }
+                })
+                .max()
+                .unwrap_or(3);
             let bytes = serde_json::to_vec(&LedgerFile {
                 schema,
                 retained: self.retained.clone(),
@@ -652,6 +690,7 @@ impl Log {
         &mut self,
         candidate: &RecoveryCandidate,
         receipt: crate::shell_validation::Receipt,
+        finding: Option<crate::shell_validation::Finding>,
     ) -> Result<bool, &'static str> {
         if !self.inspection_current(candidate)
             || !receipt.valid_for(&candidate.operation_id)
@@ -663,16 +702,23 @@ impl Log {
         {
             return Err("shell_validation_binding_changed");
         }
+        let finding = finding.filter(|finding| finding.valid_for(&receipt));
         let binding = self.bindings.get_mut(&candidate.operation_id).unwrap();
         if let Some(previous) = &binding.shell_validation {
             if previous == &receipt {
-                return Ok(false);
-            }
-            if receipt.validation_attempt <= previous.validation_attempt {
+                match (&binding.validation_finding, &finding) {
+                    (Some(previous), Some(current)) if previous != current => {
+                        return Err("shell_validation_finding_changed");
+                    }
+                    (None, Some(_)) => {}
+                    _ => return Ok(false),
+                }
+            } else if receipt.validation_attempt <= previous.validation_attempt {
                 return Err("shell_validation_attempt_changed");
             }
         }
         binding.shell_validation = Some(receipt);
+        binding.validation_finding = finding;
         if let Some(record) = self.retained.get_mut(&candidate.operation_id) {
             record.binding = Some(binding.clone());
         }
@@ -974,7 +1020,7 @@ mod tests {
             exit_code: 0,
         };
         assert_eq!(
-            log.record_shell_validation(&candidate, receipt.clone()),
+            log.record_shell_validation(&candidate, receipt.clone(), None),
             Ok(true)
         );
         assert!(log.recovery_current(&candidate));
@@ -987,24 +1033,24 @@ mod tests {
             5
         );
         assert_eq!(
-            log.record_shell_validation(&candidate, receipt.clone()),
+            log.record_shell_validation(&candidate, receipt.clone(), None),
             Ok(false)
         );
         assert_eq!(fs::read(path.join("operations.json")).unwrap(), bytes);
         let mut conflict = receipt.clone();
         conflict.exit_code = 7;
         assert_eq!(
-            log.record_shell_validation(&candidate, conflict.clone()),
+            log.record_shell_validation(&candidate, conflict.clone(), None),
             Err("shell_validation_attempt_changed")
         );
         assert_eq!(fs::read(path.join("operations.json")).unwrap(), bytes);
         conflict.validation_attempt = 2;
         assert_eq!(
-            log.record_shell_validation(&candidate, conflict.clone()),
+            log.record_shell_validation(&candidate, conflict.clone(), None),
             Ok(true)
         );
         assert_eq!(
-            log.record_shell_validation(&candidate, receipt),
+            log.record_shell_validation(&candidate, receipt, None),
             Err("shell_validation_attempt_changed")
         );
         drop(log);
@@ -1027,9 +1073,216 @@ mod tests {
             .unwrap();
         conflict.validation_attempt = 3;
         assert_eq!(
-            restored.record_shell_validation(&current, conflict),
+            restored.record_shell_validation(&current, conflict, None),
             Err("shell_validation_binding_changed")
         );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn typed_validation_enriches_once_survives_reopen_and_replaces_monotonically() {
+        use crate::shell_validation::{tests::finding, FindingKind};
+
+        let path = dir();
+        let mut log = Log::open(&path);
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved task",
+                Binding {
+                    host_id: "host".into(),
+                    origin_revision: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.report(&id, "host", State::Running, None, Some("task"), None)
+            .unwrap();
+        let candidate = log.inspection_candidates(|_| true).0.remove(0);
+        let mut receipt = crate::shell_validation::tests::receipt(&id);
+        receipt.validation_attempt = 3;
+        receipt.exit_code = 7;
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone(), None),
+            Ok(true)
+        );
+        let file = path.join("operations.json");
+        let generic: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(generic["schema"], 5);
+        let typed = finding(&receipt, FindingKind::TestRegression);
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone(), Some(typed.clone())),
+            Ok(true)
+        );
+        let bytes = fs::read(&file).unwrap();
+        let durable: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(durable["schema"], 6);
+        assert_eq!(
+            durable["records"][0]["binding"]["validation_finding"]["baseline_attempt"],
+            2
+        );
+        for repeated in [Some(typed.clone()), None] {
+            assert_eq!(
+                log.record_shell_validation(&candidate, receipt.clone(), repeated),
+                Ok(false)
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        let mut invalid = typed.clone();
+        invalid.run_id = "validation-stale".into();
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone(), Some(invalid)),
+            Ok(false)
+        );
+        let mut conflicting = typed.clone();
+        conflicting.count += 1;
+        assert_eq!(
+            log.record_shell_validation(&candidate, receipt.clone(), Some(conflicting)),
+            Err("shell_validation_finding_changed")
+        );
+        let mut stale = receipt.clone();
+        stale.validation_attempt -= 1;
+        assert_eq!(
+            log.record_shell_validation(&candidate, stale, None),
+            Err("shell_validation_attempt_changed")
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        drop(log);
+
+        let mut reopened = Log::open(&path);
+        assert!(!reopened.failed());
+        assert_eq!(
+            reopened.binding(&id).unwrap().validation_finding,
+            Some(typed)
+        );
+        assert_eq!(reopened.get(&id).unwrap().state, State::Unknown);
+        assert!(reopened.get(&id).unwrap().receipt.is_none());
+        let current = reopened.inspection_candidates(|_| true).0.remove(0);
+        let mut next = receipt;
+        next.validation_attempt += 1;
+        next.exit_code = 0;
+        assert_eq!(
+            reopened.record_shell_validation(&current, next.clone(), None),
+            Ok(true)
+        );
+        assert!(reopened.binding(&id).unwrap().validation_finding.is_none());
+        assert_eq!(reopened.binding(&id).unwrap().shell_validation, Some(next));
+        let generic: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(generic["schema"], 5);
+        assert!(generic["records"][0]["binding"]
+            .get("validation_finding")
+            .is_none());
+        drop(reopened);
+        assert!(!Log::open(&path).failed());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retained_typed_findings_choose_schema_six_and_invalid_fields_fail_closed() {
+        use crate::shell_validation::{tests::finding, FindingKind};
+
+        let path = dir();
+        let mut log = Log::open(&path);
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved task",
+                Binding {
+                    host_id: "host".into(),
+                    origin_revision: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        log.report(&id, "host", State::Running, None, Some("task"), None)
+            .unwrap();
+        let candidate = log.inspection_candidates(|_| true).0.remove(0);
+        let mut receipt = crate::shell_validation::tests::receipt(&id);
+        receipt.exit_code = 7;
+        let typed = finding(&receipt, FindingKind::CompilationFailed);
+        log.record_shell_validation(&candidate, receipt.clone(), Some(typed.clone()))
+            .unwrap();
+        log.report(
+            &id,
+            "host",
+            State::Failed,
+            Some(Receipt {
+                executor: "host".into(),
+                reference: "task".into(),
+                verified: false,
+            }),
+            Some("task"),
+            Some((AgentTaskState::Failed, AgentValidation::Failed)),
+        )
+        .unwrap();
+        for _ in 0..MAX_OPERATIONS {
+            let other = log.dispatch("list_goals", "{}").unwrap();
+            log.settle(&other, true, "fixture");
+        }
+        assert!(log.retained.contains_key(&id));
+        drop(log);
+        let restored = Log::open(&path);
+        assert!(!restored.failed());
+        assert_eq!(
+            restored.binding(&id).unwrap().validation_finding,
+            Some(typed)
+        );
+        assert_eq!(restored.get(&id).unwrap().state, State::Failed);
+        drop(restored);
+
+        let file = path.join("operations.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(original["schema"], 6);
+        for mutate in [
+            |file: &mut serde_json::Value, _: &str| file["schema"] = 5.into(),
+            |file: &mut serde_json::Value, id: &str| {
+                file["retained"][id]["binding"]["shell_validation"] = serde_json::Value::Null;
+            },
+            |file: &mut serde_json::Value, id: &str| {
+                file["retained"][id]["binding"]["validation_finding"]["origin_operation_id"] =
+                    "foreign-operation".into();
+            },
+            |file: &mut serde_json::Value, id: &str| {
+                file["retained"][id]["binding"]["validation_finding"]["count"] = 0.into();
+            },
+            |file: &mut serde_json::Value, id: &str| {
+                file["retained"][id]["binding"]["validation_finding"]["raw_command"] =
+                    "unapproved".into();
+            },
+            |file: &mut serde_json::Value, id: &str| {
+                file["retained"][id]["binding"]["validation_finding"] = serde_json::Value::Null;
+            },
+        ] {
+            let mut corrupt = original.clone();
+            mutate(&mut corrupt, &id);
+            let bytes = serde_json::to_vec(&corrupt).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            assert!(Log::open(&path).failed());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn older_metadata_only_ledger_schemas_remain_readable() {
+        let path = dir();
+        let file = path.join("operations.json");
+        for schema in 1..=5 {
+            let document = match schema {
+                1 => serde_json::json!({"schema":schema,"operations":[]}),
+                2 => serde_json::json!({"schema":schema,"records":[]}),
+                _ => serde_json::json!({
+                    "schema":schema,"records":[],"retained":{},"plan_pins":[]
+                }),
+            };
+            let bytes = serde_json::to_vec(&document).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(!Log::open(&path).failed(), "schema {schema}");
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -1078,7 +1331,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            log.record_shell_validation(&candidate, proof.clone()),
+            log.record_shell_validation(&candidate, proof.clone(), None),
             Ok(true)
         );
         drop(log);

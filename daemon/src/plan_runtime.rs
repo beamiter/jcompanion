@@ -2,6 +2,7 @@
 //! Selecting a node never launches work. Only the existing handoff approval
 //! path may dispatch, and its node binding is persisted before delivery.
 use crate::operation_log::{Binding, Log};
+use crate::shell_validation::FindingKind;
 use companion_protocol::{
     strict_json, ContextRef, PlanCatalogEntry, PlanNodeCounts, PlanNodeView, PlanOperationProof,
     PlanReceiptView, MAX_HANDOFF_GOAL,
@@ -108,6 +109,16 @@ struct FailedVerification<'a> {
     run_id: &'a str,
     validation_attempt: u64,
     exit_code: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validation_finding: Option<RepairFinding>,
+}
+
+#[derive(Serialize)]
+struct RepairFinding {
+    kind: FindingKind,
+    count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline_attempt: Option<u64>,
 }
 
 pub struct Store {
@@ -751,15 +762,19 @@ impl Store {
             .as_ref()
             .and_then(|proof| proof.task_id.as_deref())
             .ok_or("plan_repair_unavailable")?;
+        let binding = log
+            .binding(operation_id)
+            .filter(|binding| binding.created.as_deref() == Some(task_id))
+            .ok_or("plan_repair_unavailable")?;
         let (operation, shell) = log
             .get(operation_id)
-            .zip(
-                log.binding(operation_id)
-                    .filter(|binding| binding.created.as_deref() == Some(task_id))
-                    .and_then(|binding| binding.shell_validation.as_ref()),
-            )
+            .zip(binding.shell_validation.as_ref())
             .filter(|(_, shell)| shell.valid_for(operation_id) && shell.exit_code != 0)
             .ok_or("plan_repair_unavailable")?;
+        let finding = binding
+            .validation_finding
+            .as_ref()
+            .filter(|finding| finding.valid_for(shell));
         let plan_digest = evidence_digest(
             id,
             context,
@@ -775,6 +790,7 @@ impl Store {
             operation_id,
             &operation.args_digest,
             shell,
+            finding,
         ))
         .expect("serializable repair evidence");
         let evidence = FailedVerification {
@@ -785,6 +801,11 @@ impl Store {
             run_id: &shell.run_id,
             validation_attempt: shell.validation_attempt,
             exit_code: shell.exit_code,
+            validation_finding: finding.map(|finding| RepairFinding {
+                kind: finding.kind,
+                count: finding.count,
+                baseline_attempt: finding.baseline_attempt,
+            }),
         };
         let text = serde_json::to_string(&evidence).expect("serializable failed verification");
         Ok(RepairPreview {
@@ -1525,7 +1546,7 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        log.record_shell_validation(&candidate, receipt.clone())
+        log.record_shell_validation(&candidate, receipt.clone(), None)
             .unwrap();
         let original_book = fs::read(path.join("plans.json")).unwrap();
         let original_log = fs::read(path.join("operations.json")).unwrap();
@@ -1550,16 +1571,42 @@ mod tests {
         );
         assert!(store.repair_is_current(&first.stamp, &context, &log));
 
+        let compilation =
+            crate::shell_validation::tests::finding(&receipt, FindingKind::CompilationFailed);
+        assert!(log
+            .record_shell_validation(&candidate, receipt.clone(), Some(compilation))
+            .unwrap());
+        let enriched = store
+            .repair_preview(&plan, "verify", &context, &log)
+            .unwrap();
+        let enriched_evidence: serde_json::Value =
+            serde_json::from_str(enriched.goal.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(
+            enriched_evidence["validation_finding"],
+            serde_json::json!({"kind":"compilation_failed","count":2})
+        );
+        assert_eq!(first.plan_digest, enriched.plan_digest);
+        assert!(!store.repair_is_current(&first.stamp, &context, &log));
+        assert!(store.repair_is_current(&enriched.stamp, &context, &log));
+        assert!(!log
+            .record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap());
+        assert!(store.repair_is_current(&enriched.stamp, &context, &log));
+
         receipt.validation_attempt = 2;
         receipt.validation_operation_id = "33333333-3333-4333-8333-333333333333".into();
         receipt.run_id = "validation-44444444-4444-4444-8444-444444444444".into();
-        log.record_shell_validation(&candidate, receipt.clone())
+        log.record_shell_validation(&candidate, receipt.clone(), None)
             .unwrap();
         let second = store
             .repair_preview(&plan, "verify", &context, &log)
             .unwrap();
         assert_eq!(first.plan_digest, second.plan_digest);
         assert!(!store.repair_is_current(&first.stamp, &context, &log));
+        assert!(!store.repair_is_current(&enriched.stamp, &context, &log));
+        let second_evidence: serde_json::Value =
+            serde_json::from_str(second.goal.lines().nth(1).unwrap()).unwrap();
+        assert!(second_evidence.get("validation_finding").is_none());
         assert!(store.repair_is_current(&second.stamp, &context, &log));
         assert!(!store.repair_is_current(
             &second.stamp,
@@ -1574,12 +1621,34 @@ mod tests {
         receipt.validation_operation_id = "55555555-5555-4555-8555-555555555555".into();
         receipt.run_id = "validation-66666666-6666-4666-8666-666666666666".into();
         receipt.exit_code = 0;
-        log.record_shell_validation(&candidate, receipt).unwrap();
+        log.record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap();
         assert!(!store.repair_is_current(&second.stamp, &context, &log));
         assert!(matches!(
             store.repair_preview(&plan, "verify", &context, &log),
             Err("plan_repair_unavailable")
         ));
+
+        receipt.validation_attempt = 4;
+        receipt.validation_operation_id = "77777777-7777-4777-8777-777777777777".into();
+        receipt.run_id = "validation-88888888-8888-4888-8888-888888888888".into();
+        receipt.exit_code = 101;
+        let regression =
+            crate::shell_validation::tests::finding(&receipt, FindingKind::TestRegression);
+        log.record_shell_validation(&candidate, receipt, Some(regression))
+            .unwrap();
+        let regressed = store
+            .repair_preview(&plan, "verify", &context, &log)
+            .unwrap();
+        let regression_evidence: serde_json::Value =
+            serde_json::from_str(regressed.goal.lines().nth(1).unwrap()).unwrap();
+        assert_eq!(
+            regression_evidence["validation_finding"],
+            serde_json::json!({"kind":"test_regression","count":2,"baseline_attempt":3})
+        );
+        assert_eq!(second.plan_digest, regressed.plan_digest);
+        assert!(!store.repair_is_current(&second.stamp, &context, &log));
+        assert!(store.repair_is_current(&regressed.stamp, &context, &log));
         assert_eq!(state(&store, &plan, "verify", &log), "in_flight");
         assert!(log.get(&operation).unwrap().receipt.is_none());
         assert_eq!(original_book, fs::read(path.join("plans.json")).unwrap());

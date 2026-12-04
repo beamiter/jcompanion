@@ -4658,14 +4658,14 @@ fn run() -> io::Result<()> {
                         &mut proactive_revoked,
                     );
                 }
-                if let Some(receipt) =
+                if let Some((receipt, finding)) =
                     handoff_recovery::retain_shell_validation(&mut operations, &candidate, proof)
                         .filter(|_| has_failure)
                 {
                     revoke_validation_notice(
                         validation_notices.record(
                             receipt.clone(),
-                            proof.and_then(handoff_recovery::Evidence::validation_finding),
+                            finding,
                             start.elapsed().as_millis() as u64,
                         ),
                         &mut delivered,
