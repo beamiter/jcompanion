@@ -494,7 +494,8 @@ class CognitionContracts(legacy.DaemonContracts):
             "ordinary-answer", "one-use-derived", "grant-derived", "continued-answer", "source-separate",
         ]])
         origin = self.host("origin", TRANSFER)
-        target = self.host("target", TRANSFER + SOURCES)
+        features = TRANSFER + SOURCES + ["transferred_dialogue_history_v1"]
+        target = self.host("target", features)
         oc = origin.context(project="project-alpha")
         tc = target.context(project="same-directory-different-project")
         self.assertEqual(self.ask(origin, oc, "clean", "ordinary-question")["status"], "generated")
@@ -513,6 +514,8 @@ class CognitionContracts(legacy.DaemonContracts):
         code = self.export_conversation(origin, oc)
         self.import_conversation(target, tc, code, "transfer_unavailable")
         tc = target.context(project="project-alpha", revision=2)
+        self.assertEqual(target.history(tc, "context")["entries"], [])
+        previous_project_history = target.history(tc, "project")["entries"]
         self.import_conversation(target, tc, "0" * 32, "transfer_unavailable")
         self.import_conversation(target, tc, code)
         self.assertEqual(origin.until("conversation_transfer")["status"], "moved")
@@ -520,6 +523,16 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(attached["conversation_id"], original["conversation_id"])
         self.assertIsNone(attached["selection_expires_in_ms"])
         self.import_conversation(target, tc, code, "transfer_unavailable")
+
+        imported = target.history(tc, "context")
+        self.assertEqual(imported["status"], "ok")
+        [entry] = imported["entries"]
+        self.assertEqual(entry["turn_id"], "clean")
+        self.assertEqual(entry["source"], oc)
+        self.assertEqual(entry["input"], "ordinary-question")
+        self.assertIn("ordinary-answer", entry["reply"])
+        self.assertEqual(target.history(tc, "project")["entries"], previous_project_history)
+        self.assertEqual(target.history(tc, "task")["status"], "scope_unavailable")
 
         self.assertEqual(self.ask(target, tc, "continued")["status"], "generated")
         continued = target.until("conversation_context", lambda r: r["turn_id"] == "continued")
@@ -537,6 +550,24 @@ class CognitionContracts(legacy.DaemonContracts):
         fresh = origin.until("conversation_context", lambda r: r["turn_id"] == "after-move")
         self.assertNotEqual(fresh["conversation_id"], original["conversation_id"])
         self.assertEqual(fresh["used_turn_ids"], [])
+
+        revised = target.context(project="project-alpha", revision=3)
+        self.assertEqual(history_contracts.ids(target.history(revised, "context")), ["continued"])
+        self.assertEqual(target.history(revised, "context", entry["cursor"])["status"],
+                         "history_cursor_stale")
+        target.close()
+        self.peers.remove(target)
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                reconnected = self.host("target", features)
+                break
+            except legacy.PeerRejected as error:
+                if str(error) != "host_already_connected" or time.monotonic() >= deadline:
+                    raise
+                time.sleep(.01)
+        current = reconnected.context(project="project-alpha", revision=4)
+        self.assertEqual(history_contracts.ids(reconnected.history(current, "context")), ["continued"])
 
     def test_revocation_scope_change_and_lock_invalidate_unredeemed_codes(self):
         self.provider([self.dialogue_fixture("transfer-answer")])
