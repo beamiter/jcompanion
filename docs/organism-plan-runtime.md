@@ -104,7 +104,7 @@ An absent application entry means evidence was unavailable or unsupported at sea
 
 Read the archived report again after a daemon restart or plan retirement. Use the same host, pane and project scope. The original sealing scope keeps its archive access. An explicitly accepted current plan controller may also borrow read access while the transferred plan is active and its graph and node bindings match the sealed report. Ordinary retirement ends that borrowed access.
 
-A borrowed read must start at page zero on the same operator connection. Every later page checks the exact requesting context, current control revision and report digest against that connection's cursor. Transfer away, transfer out and back, context substitution, retirement or loss of the matching active plan invalidates continuation; start a fresh authorized read when appropriate. A shared project name or report digest alone never grants borrowed access. The operator CLI handles the existing wire pages; reports remain operator-only and no new execution authority is introduced.
+A borrowed read must start at page zero on the same operator connection. Every later page checks the exact requesting context, current control revision and report digest against that connection's cursor. Transfer away, transfer out and back, context substitution, retirement or loss of the matching active plan invalidates continuation. Start a fresh authorized read when appropriate. The operator CLI handles borrowed report pages under the exact transferred plan scope.
 
 ```sh
 jcompaniond --plan-report-read PLAN_ID --context /path/to/plan-context.json
@@ -136,6 +136,10 @@ jcompaniond --plan-report-list --context /path/to/plan-context.json
 ```
 
 The command reads every bounded catalog page and returns one JSON value. The catalog digest binds the requested context and the ordered set of retained grants. Requests for later pages fail if that set changes. Use an available entry's `plan_id` with `--plan-report-read` to retrieve the sealed report.
+
+In the desktop plan card, open **Retained reports**, choose **Load retained reports**, then choose an available report and select **Read retained report**. The desktop verifies the full report digest before displaying the JSON as selectable text.
+
+The admitted desktop connection negotiates `RetainedPlanReportsV1` and requests the report with the digest returned by its catalog. The coordinator checks the current host, pane, project and context revision on every request. The saved grant controls which retired plans appear. Changing context, withdrawing the desktop connection or reconnecting clears displayed report content. Seal and retirement approvals use the operator commands above.
 
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 

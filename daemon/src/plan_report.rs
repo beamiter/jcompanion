@@ -30,6 +30,19 @@ enum ScopedReportAccess {
     Retained(u64),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReportReader {
+    Operator,
+    RetainedHost,
+}
+
+struct ReadRequest<'a> {
+    plan_id: String,
+    context: ContextRef,
+    offset: u32,
+    report_digest: Option<&'a str>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScopedReportCursor {
     plan_id: String,
@@ -475,19 +488,78 @@ impl Archive {
         plans: &plan_runtime::Store,
         cursor: &mut Option<ScopedReportCursor>,
     ) -> Result<Reply, &'static str> {
+        self.read_authorized_page(
+            ReadRequest {
+                plan_id,
+                context,
+                offset,
+                report_digest,
+            },
+            plans,
+            cursor,
+            ReportReader::Operator,
+        )
+    }
+
+    pub(crate) fn read_retained_page(
+        &self,
+        plan_id: String,
+        context: ContextRef,
+        offset: u32,
+        report_digest: Option<&str>,
+        plans: &plan_runtime::Store,
+        cursor: &mut Option<ScopedReportCursor>,
+    ) -> Result<Reply, &'static str> {
+        self.read_authorized_page(
+            ReadRequest {
+                plan_id,
+                context,
+                offset,
+                report_digest,
+            },
+            plans,
+            cursor,
+            ReportReader::RetainedHost,
+        )
+    }
+
+    fn read_authorized_page(
+        &self,
+        ReadRequest {
+            plan_id,
+            context,
+            offset,
+            report_digest,
+        }: ReadRequest<'_>,
+        plans: &plan_runtime::Store,
+        cursor: &mut Option<ScopedReportCursor>,
+        reader: ReportReader,
+    ) -> Result<Reply, &'static str> {
         let result = (|| {
-            if offset != 0 && report_digest.is_none() {
+            if (offset != 0 || reader == ReportReader::RetainedHost) && report_digest.is_none() {
                 return Err("invalid_plan_report_cursor");
+            }
+            if reader == ReportReader::RetainedHost
+                && report_digest.is_none_or(|expected| {
+                    plans
+                        .retained_report_scope(&plan_id, &context, expected)
+                        .is_none()
+                })
+            {
+                return Err("plan_scope_mismatch");
             }
             let (report, bytes) = self
                 .load_validated(&plan_id)?
                 .ok_or("plan_report_not_found")?;
             let digest = sha256(bytes.as_bytes());
-            if same_scope(&report.context, &context) {
+            if reader == ReportReader::Operator && same_scope(&report.context, &context) {
                 *cursor = None;
                 return Self::page(plan_id, context, offset, report_digest, &bytes, digest);
             }
-            let access = Self::transferred_revision(plans, &report, &context)
+            let transferred = (reader == ReportReader::Operator)
+                .then(|| Self::transferred_revision(plans, &report, &context))
+                .flatten();
+            let access = transferred
                 .map(ScopedReportAccess::Transferred)
                 .or_else(|| {
                     plans

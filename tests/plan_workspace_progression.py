@@ -1241,6 +1241,97 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 self.assertIsNone(entry["label"])
         return catalog
 
+    def retained_report_host(self, context):
+        host = self.host(context["host_id"], list(delegation.FULL) + ["retained_plan_reports_v1"])
+        self.observe_report_context(host, context)
+        return host
+
+    def observe_report_context(self, host, context):
+        observed = host.context(context["task_id"], context["project_id"],
+                                revision=context["revision"], pane=context["pane_id"])
+        self.assertEqual(observed, context)
+
+    def native_report_result(self, host, context, plan_id, offset, digest, status):
+        host.send({"type": "plan_report_read", "context": context, "plan_id": plan_id,
+                   "offset": offset, "report_digest": digest})
+        result = host.until("plan_report_result")
+        self.assertEqual(result, {"type": "plan_report_result", "context": context,
+                                  "plan_id": plan_id, "offset": offset, "status": status})
+        return result
+
+    def native_report_catalog(self, host, context):
+        rows = []
+        digest = None
+        while True:
+            host.send({"type": "plan_report_catalog", "context": context,
+                       "offset": len(rows), "catalog_digest": digest})
+            page = host.until("plan_report_catalog_page")
+            self.assertEqual(page["context"], context)
+            self.assertEqual(page["offset"], len(rows))
+            self.assertRegex(page["catalog_digest"], "^[0-9a-f]{64}$")
+            if digest is not None:
+                self.assertEqual(page["catalog_digest"], digest)
+            digest = page["catalog_digest"]
+            self.assertLessEqual(len(page["reports"]), 8)
+            rows.extend(page["reports"])
+            self.assertLessEqual(len(rows), 128)
+            if page["next_offset"] is None:
+                return {"context": context, "catalog_digest": digest, "reports": rows}
+            self.assertEqual(page["next_offset"], len(rows))
+
+    def exercise_native_retained_report(self, context, plan_id, digest, sealed, stable):
+        files = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+        host = self.retained_report_host(context)
+        catalog = self.native_report_catalog(host, context)
+        entry = next(row for row in catalog["reports"] if row["plan_id"] == plan_id)
+        self.assertTrue(entry["available"])
+        self.assertEqual(entry["report_digest"], digest)
+        self.assertTrue(entry["label"].strip())
+        wrong_context = dict(context, revision=context["revision"] + 1)
+        stale = self.native_report_result(host, wrong_context, plan_id, 0, digest, "stale_context")
+        unpinned = self.native_report_result(host, context, plan_id, 0, None, "invalid_plan_report_cursor")
+
+        host.send({"type": "plan_report_read", "context": context, "plan_id": plan_id,
+                   "offset": 0, "report_digest": digest})
+        first = host.until("plan_report_page")
+        self.assertIsNotNone(first["next_offset"])
+        away = dict(context, pane_id=context["pane_id"] + "-away")
+        self.observe_report_context(host, away)
+        self.observe_report_context(host, context)
+        aba = self.native_report_result(host, context, plan_id, first["next_offset"], digest,
+                                        "plan_report_cursor_stale")
+
+        data = bytearray()
+        while True:
+            host.send({"type": "plan_report_read", "context": context, "plan_id": entry["plan_id"],
+                       "offset": len(data), "report_digest": entry["report_digest"]})
+            page = host.until("plan_report_page")
+            self.assertEqual(page["plan_id"], plan_id)
+            self.assertEqual(page["context"], context)
+            self.assertEqual(page["digest"], digest)
+            self.assertEqual(page["offset"], len(data))
+            data.extend(page["data"].encode())
+            self.assertLessEqual(len(data), 512 * 1024)
+            if page["next_offset"] is None:
+                break
+            self.assertEqual(page["next_offset"], len(data))
+        self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+        self.assertEqual(bytes(data), sealed.stdout.rstrip("\n").encode())
+        refused = []
+        for denied_context in (self.context, self.retained_third_context):
+            denied_host = self.retained_report_host(denied_context)
+            denied_catalog = self.native_report_catalog(denied_host, denied_context)
+            self.assertNotIn(plan_id, [row["plan_id"] for row in denied_catalog["reports"]])
+            refused.append(self.native_report_result(denied_host, denied_context, plan_id, 0, digest,
+                                                     "plan_scope_mismatch"))
+        self.assertEqual(files, {name: (self.profile / name).read_bytes() for name in files})
+        self.assertEqual(self.execution_counts(), stable)
+        self.record("native-retained-report-after-restart", {
+            "catalog": catalog, "exact_report_bytes": True, "byte_count": len(data),
+            "stale_context": stale, "unpinned": unpinned, "pane_aba": aba,
+            "ungranted_sealer_and_previous_controller": refused, "execution_counts": stable,
+        })
+
     def transfer_report_control(self, source, context, plan_id, receiver, destination):
         review = self.reviewed(source, context, plan_id)
         source.send({"type": "plan_transfer_export", "context": context, "plan_id": plan_id,
@@ -1697,6 +1788,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                     self.assertNotIn(plan_id, [entry["plan_id"] for entry in denied_catalog["reports"]])
                 self.assertEqual(self.execution_counts(), stable)
             self.assertEqual(catalogs["before-restart"], catalogs["after-restart"])
+            self.exercise_native_retained_report(retirement_context, plan_id,
+                                                retention["report_digest"], sealed, stable)
             self.record("retained-report-survives-retirement-and-restart", {
                 "preview": retention, "old_cursor": stale,
                 "catalogs": catalogs, "report_identity_discovered_after_restart": True,
@@ -1709,7 +1802,19 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             self.assertIn("plan_scope_mismatch", revoked.stderr)
             catalog = self.report_catalog(retirement_context)
             self.assertNotIn(plan_id, [entry["plan_id"] for entry in catalog["reports"]])
-            self.record("retired-report-revokes-borrower", {"error": revoked.stderr, "catalog": catalog})
+            self.crash_coordinator()
+            self.start()
+            self.peer = None
+            host = self.retained_report_host(retirement_context)
+            native_catalog = self.native_report_catalog(host, retirement_context)
+            self.assertNotIn(plan_id, [entry["plan_id"] for entry in native_catalog["reports"]])
+            native_denied = self.native_report_result(
+                host, retirement_context, plan_id, 0,
+                hashlib.sha256(sealed.stdout.rstrip("\n").encode()).hexdigest(), "plan_scope_mismatch")
+            self.record("retired-report-revokes-borrower", {
+                "error": revoked.stderr, "catalog": catalog,
+                "native_catalog": native_catalog, "native_denied": native_denied,
+            })
         archived = self.plan_cli("--plan-report-read", plan_id)
         self.assertEqual(archived.returncode, 0, archived.stderr)
         self.assertEqual(json.loads(archived.stdout), report)

@@ -163,6 +163,7 @@ pub struct HostGate {
     project_notices_supported: bool,
     terminal_host_notices_supported: bool,
     plan_validation_notices_supported: bool,
+    retained_plan_reports_supported: bool,
     workspace_context_supported: bool,
     owner_diagnostics_supported: bool,
     #[cfg(target_os = "linux")]
@@ -219,6 +220,7 @@ impl HostGate {
             project_notices_supported: false,
             terminal_host_notices_supported: false,
             plan_validation_notices_supported: false,
+            retained_plan_reports_supported: false,
             workspace_context_supported: false,
             owner_diagnostics_supported: false,
             #[cfg(target_os = "linux")]
@@ -268,6 +270,9 @@ impl HostGate {
     /// Explicit repair preparation is available only on this negotiated connection.
     pub fn plan_repair_supported(&self) -> bool {
         self.plan_repair_supported
+    }
+    pub fn retained_plan_reports_supported(&self) -> bool {
+        self.retained_plan_reports_supported
     }
     pub fn agent_task_progress_supported(&self) -> bool {
         self.agent_task_progress_supported
@@ -486,6 +491,7 @@ impl HostGate {
         self.project_notices_supported = false;
         self.terminal_host_notices_supported = false;
         self.plan_validation_notices_supported = false;
+        self.retained_plan_reports_supported = false;
         self.workspace_context_supported = false;
         self.owner_diagnostics_supported = false;
         #[cfg(target_os = "linux")]
@@ -547,6 +553,8 @@ impl HostGate {
                     features.contains(&HostFeature::MemoryConfidenceV1);
                 self.memory_typed_supported = features.contains(&HostFeature::MemoryTypedV1);
                 self.plan_repair_supported = features.contains(&HostFeature::PlanRepairV1);
+                self.retained_plan_reports_supported =
+                    features.contains(&HostFeature::RetainedPlanReportsV1);
                 self.agent_task_progress_supported =
                     features.contains(&HostFeature::AgentTaskProgressV1);
                 self.project_notices_supported = features.contains(&HostFeature::ProjectNoticesV1);
@@ -1101,6 +1109,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(std::iter::once(HostFeature::ProjectNoticesV1))
         .chain(std::iter::once(HostFeature::TerminalHostNoticesV1))
         .chain(delegates.then_some(HostFeature::PlanValidationNoticesV1))
+        .chain(delegates.then_some(HostFeature::RetainedPlanReportsV1))
         .take(level.max(1))
         .collect()
 }
@@ -1579,7 +1588,13 @@ impl SharedHost {
                     if plan_messages::PlanMessages::is_reply(&r) {
                         let enabled = self.gate.admits_work_card()
                             && self.gate.proposals_supported
-                            && self.gate.delegation_supported;
+                            && self.gate.delegation_supported
+                            && (!matches!(
+                                &r,
+                                Reply::PlanReportPage { .. }
+                                    | Reply::PlanReportCatalogPage { .. }
+                                    | Reply::PlanReportResult { .. }
+                            ) || self.gate.retained_plan_reports_supported());
                         let selection_reply = matches!(
                             &r,
                             Reply::PlanSelectionResult { .. } | Reply::PlanApprovalResult { .. }
@@ -1911,6 +1926,10 @@ impl SharedHost {
     }
     pub fn send(&mut self, request: Request) {
         if self.failed
+            || (matches!(
+                request,
+                Request::PlanReportCatalog { .. } | Request::PlanReportRead { .. }
+            ) && !self.gate.retained_plan_reports_supported())
             || (matches!(request, Request::MemoryProposeTyped { .. })
                 && !self.gate.memory_typed_supported())
             || (matches!(request, Request::PlanRepairPropose { .. })
@@ -2890,8 +2909,35 @@ mod modern_admission_tests {
         }
     }
     #[test]
-    fn plan_validation_capability_falls_back_without_losing_existing_features() {
+    fn retained_report_capability_falls_back_and_resets_with_the_connection() {
         let latest = worker_features(usize::MAX, true, false);
+        assert_eq!(latest.last(), Some(&HostFeature::RetainedPlanReportsV1));
+        let fallback = worker_features(latest.len() - 1, true, false);
+        assert_eq!(fallback.last(), Some(&HostFeature::PlanValidationNoticesV1));
+        assert!(!worker_features(usize::MAX, false, false)
+            .contains(&HostFeature::RetainedPlanReportsV1));
+        let mut gate = HostGate::new_modern(host());
+        let mut reply = accepted("reports", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = latest;
+        }
+        gate.receive(reply);
+        assert!(gate.retained_plan_reports_supported());
+        gate.disconnect();
+        assert!(!gate.retained_plan_reports_supported());
+        let mut reply = accepted("previous", "boot");
+        if let Reply::HostAccepted { features, .. } = &mut reply {
+            *features = fallback;
+        }
+        gate.receive(reply);
+        assert!(!gate.retained_plan_reports_supported());
+        assert!(gate.plan_validation_notices_supported);
+    }
+
+    #[test]
+    fn plan_validation_capability_falls_back_without_losing_existing_features() {
+        let all = worker_features(usize::MAX, true, false);
+        let latest = worker_features(all.len() - 1, true, false);
         assert_eq!(latest.last(), Some(&HostFeature::PlanValidationNoticesV1));
         let fallback = worker_features(latest.len() - 1, true, false);
         assert!(fallback.contains(&HostFeature::TerminalHostNoticesV1));
@@ -2935,7 +2981,7 @@ mod modern_admission_tests {
     #[test]
     fn plan_repair_old_coordinator_fallback_preserves_all_previous_features() {
         let latest = worker_features(usize::MAX, true, true);
-        let all = worker_features(latest.len() - 5, true, true);
+        let all = worker_features(latest.len() - 6, true, true);
         assert_eq!(all.last(), Some(&HostFeature::PlanRepairV1));
         for reason in ["invalid_schema", "invalid_host_features"] {
             assert!(predates_features(
@@ -3028,10 +3074,11 @@ mod modern_admission_tests {
             for native_x11 in [true, false] {
                 let all = worker_features(usize::MAX, delegates, native_x11);
                 assert_eq!(all.contains(&HostFeature::CognitionDelegationV1), delegates);
-                let old = &all[..all.len() - 3 - 3 * usize::from(delegates)];
+                let old = &all[..all.len() - 3 - 4 * usize::from(delegates)];
                 assert!(old.ends_with(COMMON_EXTENSIONS));
                 assert_eq!(all.contains(&HostFeature::PlanRepairV1), delegates);
                 assert_eq!(all.contains(&HostFeature::AgentTaskProgressV1), delegates);
+                assert_eq!(all.contains(&HostFeature::RetainedPlanReportsV1), delegates);
                 assert_eq!(
                     all.contains(&HostFeature::PlanValidationNoticesV1),
                     delegates
@@ -3039,7 +3086,7 @@ mod modern_admission_tests {
                 assert_eq!(
                     all.last(),
                     Some(if delegates {
-                        &HostFeature::PlanValidationNoticesV1
+                        &HostFeature::RetainedPlanReportsV1
                     } else {
                         &HostFeature::TerminalHostNoticesV1
                     })

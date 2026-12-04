@@ -90,6 +90,7 @@ struct Peer {
     memory_confidence: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
+    retained_plan_reports_supported: bool,
     workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
@@ -154,6 +155,22 @@ fn isolate_delivery(failed: &mut bool, result: io::Result<()>) {
         *failed = true;
     }
 }
+
+fn retained_report_context(
+    peer: &Peer,
+    host: &Host,
+    context: &ContextRef,
+) -> Result<(), &'static str> {
+    if !peer.admission.admitted
+        || peer.withdrawing
+        || peer.context.as_ref() != Some(context)
+        || context.host_id != host.id
+    {
+        return Err("stale_context");
+    }
+    Ok(())
+}
+
 impl Peer {
     fn memory_sources(&self, now: Instant) -> &[MemoryScope] {
         if self.memory_grant_until.is_none_or(|until| until <= now) {
@@ -667,6 +684,7 @@ fn run() -> io::Result<()> {
                             memory_confidence: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
+                            retained_plan_reports_supported: false,
                             workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
@@ -960,6 +978,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
                                     features.contains(&HostFeature::PlanRepairV1);
+                                p.retained_plan_reports_supported =
+                                    features.contains(&HostFeature::RetainedPlanReportsV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -2129,6 +2149,7 @@ fn run() -> io::Result<()> {
                                         }
                                     }
 
+                                    p.scoped_report_cursor = None;
                                     p.selection = None;
                                     p.workspace_context = None;
                                     let memory_turn = if p.clear_memory_grant() {
@@ -2989,6 +3010,7 @@ fn run() -> io::Result<()> {
                                         plan_selections.context_changed(id, None);
                                         plan_transfers.context_changed(id, None);
                                         p.context = None;
+                                        p.scoped_report_cursor = None;
                                         p.selection = None;
                                         p.workspace_context = None;
                                         if p.clear_memory_grant() {
@@ -3051,6 +3073,7 @@ fn run() -> io::Result<()> {
                                             plan_selections.context_changed(id, None);
                                             plan_transfers.context_changed(id, None);
                                             p.context = None;
+                                            p.scoped_report_cursor = None;
                                             p.selection = None;
                                             p.workspace_context = None;
                                             p.clear_memory_grant();
@@ -3887,19 +3910,74 @@ fn run() -> io::Result<()> {
                             }
                             Request::PlanReportSeal { plan_id, .. }
                             | Request::PlanReportRetentionPreview { plan_id, .. }
-                            | Request::PlanRetireRetainingReport { plan_id, .. }
-                            | Request::PlanReportRead { plan_id, .. } => {
+                            | Request::PlanRetireRetainingReport { plan_id, .. } => {
                                 p.queue(&Reply::PlanResult {
                                     plan_id: Some(plan_id),
                                     status: "operator_plan_report_only".into(),
                                 })?;
                                 None
                             }
-                            Request::PlanReportCatalog { .. } => {
-                                p.queue(&Reply::PlanResult {
-                                    plan_id: None,
-                                    status: "operator_plan_report_only".into(),
-                                })?;
+                            Request::PlanReportCatalog {
+                                context,
+                                offset,
+                                catalog_digest,
+                            } => {
+                                let reply = if !p.retained_plan_reports_supported {
+                                    Reply::PlanResult {
+                                        plan_id: None,
+                                        status: "operator_plan_report_only".into(),
+                                    }
+                                } else {
+                                    let result =
+                                        retained_report_context(p, &h, &context).and_then(|()| {
+                                            plan_reports.retained_catalog_page(
+                                                &plans,
+                                                context.clone(),
+                                                offset,
+                                                catalog_digest.as_deref(),
+                                            )
+                                        });
+                                    result.unwrap_or_else(|status| Reply::PlanReportResult {
+                                        context,
+                                        plan_id: None,
+                                        offset,
+                                        status: status.into(),
+                                    })
+                                };
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanReportRead {
+                                context,
+                                plan_id,
+                                offset,
+                                report_digest,
+                            } => {
+                                let reply = if !p.retained_plan_reports_supported {
+                                    Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: "operator_plan_report_only".into(),
+                                    }
+                                } else {
+                                    let result =
+                                        retained_report_context(p, &h, &context).and_then(|()| {
+                                            plan_reports.read_retained_page(
+                                                plan_id.clone(),
+                                                context.clone(),
+                                                offset,
+                                                report_digest.as_deref(),
+                                                &plans,
+                                                &mut p.scoped_report_cursor,
+                                            )
+                                        });
+                                    result.unwrap_or_else(|status| Reply::PlanReportResult {
+                                        context,
+                                        plan_id: Some(plan_id),
+                                        offset,
+                                        status: status.into(),
+                                    })
+                                };
+                                p.queue(&reply)?;
                                 None
                             }
                             Request::PlanRepairPropose {

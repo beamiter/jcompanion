@@ -100,6 +100,8 @@ pub enum HostFeature {
     /// Validation observations bound to the exact current plan controller context.
     /// Requires delegation and proactivity controls.
     PlanValidationNoticesV1,
+    /// Explicit scoped reads of retained plan reports. Requires delegation.
+    RetainedPlanReportsV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -117,7 +119,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if !features.starts_with(&required) {
         return false;
     }
-    if features.contains(&PlanRepairV1) && !features.contains(&CognitionDelegationV1) {
+    if (features.contains(&PlanRepairV1) || features.contains(&RetainedPlanReportsV1))
+        && !features.contains(&CognitionDelegationV1)
+    {
         return false;
     }
     if (features.contains(&ConversationTransferV1) || features.contains(&ConversationSourcesV1))
@@ -174,6 +178,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         ProjectNoticesV1,
         TerminalHostNoticesV1,
         PlanValidationNoticesV1,
+        RetainedPlanReportsV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1277,6 +1282,13 @@ pub enum Reply {
         context: ContextRef,
         selection_id: String,
         proposal_id: Option<String>,
+        status: String,
+    },
+    /// Scoped failure for a negotiated desktop report request.
+    PlanReportResult {
+        context: ContextRef,
+        plan_id: Option<String>,
+        offset: u32,
         status: String,
     },
     PlanReportCatalogPage {
@@ -2695,6 +2707,31 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn retained_plan_report_reads_require_delegation_and_ordered_tail_negotiation() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+        ];
+        assert!(valid_host_features(&features));
+        let old = &features[..features.len() - 1];
+        assert!(valid_host_features(old));
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.push(RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        features.swap(5, 6);
+        assert!(!valid_host_features(&features));
+    }
 
     #[test]
     fn plan_validation_notices_require_delegation_and_proactivity() {
