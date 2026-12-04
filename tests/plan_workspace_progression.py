@@ -1390,9 +1390,10 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 "evidence_digest",
                 "control_revision",
                 "nodes",
+                "repairs",
             },
         )
-        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["schema_version"], 2)
         self.assertEqual(report["plan_id"], plan_id)
         self.assertEqual(report["context"], self.context)
         self.assertEqual(json.loads(report["plan_json"]), review["plan"])
@@ -1410,6 +1411,24 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 entry["shell_validation"], op["binding"]["shell_validation"]
             )
             self.assertEqual(entry["shell_validation"]["exit_code"], 0)
+        repair, = report["repairs"]
+        self.assertEqual(repair["operation_id"], self.approved_repair_operation)
+        self.assertEqual(repair["approved_context"], self.context)
+        self.assertGreater(repair["approved_at_ms"], 0)
+        origin = repair["origin"]
+        self.assertEqual(origin["plan_id"], plan_id)
+        self.assertEqual(origin["node_id"], "verify")
+        self.assertEqual(origin["source_operation_id"], self.approved_repair_source_operation)
+        self.assertEqual(origin["source_task_id"], self.approved_repair_source_task)
+        self.assertEqual(origin["shell_validation"], self.approved_repair_source)
+        self.assertNotEqual(origin["shell_validation"]["exit_code"], 0)
+        self.assertEqual(repair["outcome"], {
+            "state": "succeeded", "task_id": self.approved_repair_task, "verified": True,
+        })
+        source_pass = entries["verify"]["shell_validation"]
+        self.assertGreater(source_pass["validation_attempt"], origin["shell_validation"]["validation_attempt"])
+        self.assertNotEqual(source_pass["run_id"], origin["shell_validation"]["run_id"])
+        self.assertEqual(source_pass["exit_code"], 0)
         repeated = self.plan_cli(
             "--plan-report", plan_id, digest=review["evidence_digest"]
         )
@@ -1600,6 +1619,10 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(self.approve(self.peer, self.context, fresh), "handoff_sent")
         repair_handoff = self.peer.until("agent_handoff")["handoff"]
         self.failed_summary(repair_handoff["goal"], verify, failed_again_op)
+        self.approved_repair_operation = repair_handoff["operation_id"]
+        self.approved_repair_source = failed_again_op["binding"]["shell_validation"]
+        self.approved_repair_source_operation = verify["operation"]
+        self.approved_repair_source_task = failed_again_op["binding"]["created"]
         self.assertEqual(len(self.ops()), counts["operations"] + 1)
         self.assertEqual(len(self.requests()), counts["model_requests"])
         for node, count in counts["provider_starts"].items():
@@ -1650,7 +1673,9 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 }
             },
         )
-        self.wait_op(repair["operation"], "succeeded")
+        accepted_repair = self.wait_op(repair["operation"], "succeeded")
+        self.assertTrue(accepted_repair["op"]["receipt"]["verified"])
+        self.approved_repair_task = accepted_repair["binding"]["created"]
         self.assertEqual(self.git(verify["worktree"], "rev-parse", "HEAD"), failed_head)
         self.assertEqual(
             (verify["worktree"] / "expected.txt").read_bytes(), original_expectation
