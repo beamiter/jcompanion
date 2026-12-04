@@ -243,6 +243,39 @@ impl Conversations {
         });
     }
 
+    /// Read-only working history granted by the consumed import. Match the
+    /// destination's full context (including revision), and resolve text from
+    /// the original live ledger rather than copying or rewriting audit rows.
+    pub fn history(
+        &self,
+        ledger: &Ledger,
+        context: &ContextRef,
+        scope: companion_protocol::history::Scope,
+        before: Option<&str>,
+        now: Instant,
+    ) -> Result<(Vec<companion_protocol::history::Entry>, Option<String>), &'static str> {
+        if scope != companion_protocol::history::Scope::Context {
+            return ledger.history(context, scope, before);
+        }
+        let transferred = self
+            .conversations
+            .iter()
+            .find(|conversation| conversation.scope == *context)
+            .map(|conversation| {
+                conversation
+                    .turns
+                    .iter()
+                    .filter(|turn| {
+                        turn.selection_grant.is_none()
+                            && now.saturating_duration_since(turn.started) < HISTORY_LIFETIME
+                    })
+                    .map(|turn| (turn.id.clone(), turn.context.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        ledger.history_with_transferred(context, scope, before, &transferred)
+    }
+
     fn ensure(&mut self, context: &ContextRef) -> io::Result<&mut Conversation> {
         let conversation = if let Some(index) = self
             .conversations
@@ -543,6 +576,117 @@ mod tests {
         conversations.started(prepared);
         ledger.finish_output(id, reply).unwrap();
         conversations.finished(id);
+    }
+
+    #[test]
+    fn consumed_transfer_history_pages_exact_live_pairs_without_rewriting_origins() {
+        use companion_protocol::history::Scope;
+        let dir = std::env::temp_dir().join(format!(
+            "eva-transfer-history-{}",
+            crate::storage::random_id().unwrap()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut ledger = Ledger::open(&dir, "eva", "boot").unwrap();
+        let now = Instant::now();
+        let source = context();
+        let destination = ContextRef {
+            host_id: "browser".into(),
+            pane_id: "mission".into(),
+            ..source.clone()
+        };
+        let mut original = Conversations::default();
+        for index in 0..10 {
+            record(
+                &mut original,
+                &mut ledger,
+                &format!("turn-{index}"),
+                &source,
+                "Original reply",
+                now,
+            );
+        }
+        // A ledger turn outside the consumed working view is never imported.
+        let other = user_turn("unrelated", &source);
+        ledger
+            .begin_input(&other, Route::TextResponses, None)
+            .unwrap();
+        ledger
+            .finish_output("unrelated", "Not transferred")
+            .unwrap();
+        let exported = original.export(&source, &ledger, now).unwrap();
+        original.move_out(&exported);
+        let mut receiver = Conversations::default();
+        receiver.import(destination.clone(), exported);
+        assert!(ledger
+            .history(&destination, Scope::Context, None)
+            .unwrap()
+            .0
+            .is_empty());
+        let (first, next) = receiver
+            .history(&ledger, &destination, Scope::Context, None, now)
+            .unwrap();
+        assert_eq!(first.len(), 8);
+        assert!(first
+            .iter()
+            .all(|entry| entry.source.as_ref() == Some(&source)
+                && entry.reply.as_deref() == Some("Original reply")
+                && entry.turn_id != "unrelated"));
+        let (second, end) = receiver
+            .history(&ledger, &destination, Scope::Context, next.as_deref(), now)
+            .unwrap();
+        assert_eq!(second.len(), 2);
+        assert!(end.is_none());
+        assert!(second
+            .iter()
+            .all(|entry| !first.iter().any(|earlier| earlier.cursor == entry.cursor)));
+        let changed = ContextRef {
+            revision: destination.revision + 1,
+            ..destination.clone()
+        };
+        assert!(receiver
+            .history(&ledger, &changed, Scope::Context, None, now)
+            .unwrap()
+            .0
+            .is_empty());
+        let stranger = ContextRef {
+            pane_id: "other".into(),
+            ..destination.clone()
+        };
+        assert!(receiver
+            .history(&ledger, &stranger, Scope::Context, None, now)
+            .unwrap()
+            .0
+            .is_empty());
+        assert!(receiver
+            .history(
+                &ledger,
+                &destination,
+                Scope::Context,
+                next.as_deref(),
+                now + HISTORY_LIFETIME
+            )
+            .is_err());
+        assert_eq!(
+            receiver
+                .history(&ledger, &destination, Scope::Project, None, now)
+                .unwrap(),
+            ledger.history(&destination, Scope::Project, None).unwrap()
+        );
+        // The original ledger remains intact; neither persistence nor grants
+        // were rewritten to make the destination impersonate the source.
+        assert_eq!(
+            ledger.history(&source, Scope::Context, None).unwrap().0[0].turn_id,
+            "unrelated"
+        );
+        let reopened = Ledger::open(&dir, "eva", "next-boot").unwrap();
+        assert!(receiver
+            .history(&reopened, &destination, Scope::Context, None, now)
+            .unwrap()
+            .0
+            .is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

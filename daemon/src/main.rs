@@ -111,6 +111,7 @@ struct Peer {
     terminal_host_notices: bool,
     plan_validation_notices: bool,
     conversation_transfer: bool,
+    transferred_dialogue_history: bool,
     compositor: bool,
     focused: bool,
     geometry_revision: u64,
@@ -841,6 +842,7 @@ fn run() -> io::Result<()> {
                             terminal_host_notices: false,
                             plan_validation_notices: false,
                             conversation_transfer: false,
+                            transferred_dialogue_history: false,
                             compositor: false,
                             focused: false,
                             geometry_revision: 0,
@@ -1147,6 +1149,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProviderControlsV1);
                                 p.conversation_transfer =
                                     features.contains(&HostFeature::ConversationTransferV1);
+                                p.transferred_dialogue_history =
+                                    features.contains(&HostFeature::TransferredDialogueHistoryV1);
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
                                 p.notices = features.contains(&HostFeature::CognitionNoticeV1);
                                 p.proposals = features.contains(&HostFeature::CognitionProposalV1);
@@ -2778,8 +2782,16 @@ fn run() -> io::Result<()> {
                                         .is_err()
                                 }) {
                                     Err("scope_unavailable")
-                                } else {
+                                } else if !p.transferred_dialogue_history {
                                     provider.ledger.history(&context, scope, before.as_deref())
+                                } else {
+                                    p.conversations.history(
+                                        &provider.ledger,
+                                        &context,
+                                        scope,
+                                        before.as_deref(),
+                                        Instant::now(),
+                                    )
                                 };
                                 let (status, entries, next_before) = match page {
                                     Ok((entries, next)) => ("ok", entries, next),

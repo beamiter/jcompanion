@@ -174,6 +174,18 @@ impl Ledger {
         scope: companion_protocol::history::Scope,
         before: Option<&str>,
     ) -> Result<(Vec<companion_protocol::history::Entry>, Option<String>), &'static str> {
+        self.history_with_transferred(context, scope, before, &[])
+    }
+
+    /// Session-local, exact consumed-transfer grants. Original journal origins
+    /// and cursors remain unchanged; these grants never widen other scopes.
+    pub(crate) fn history_with_transferred(
+        &self,
+        context: &ContextRef,
+        scope: companion_protocol::history::Scope,
+        before: Option<&str>,
+        transferred: &[(String, ContextRef)],
+    ) -> Result<(Vec<companion_protocol::history::Entry>, Option<String>), &'static str> {
         use companion_protocol::history::{self as view, Text};
         if !scope.available(context) {
             return Err("scope_unavailable");
@@ -187,7 +199,22 @@ impl Ledger {
             .turns()
             .iter()
             .rev()
-            .filter(|row| in_scope(&row.entry.origin, context, scope))
+            .filter(|row| {
+                in_scope(&row.entry.origin, context, scope)
+                    || (scope == view::Scope::Context
+                        && row.boot_id == journal.boot_id()
+                        && transferred.iter().any(|(id, origin)| {
+                            id == &row.turn_id
+                                && row.entry.origin == Origin::Text(origin.clone())
+                                && self
+                                    .entries
+                                    .get(&Key::Text(id.clone()))
+                                    .is_some_and(|entry| {
+                                        !entry.reviewed_selection
+                                            && self.history_pair(id, origin).is_some()
+                                    })
+                        }))
+            })
             .collect();
         let start = match before {
             Some(before) => {
