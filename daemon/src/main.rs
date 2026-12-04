@@ -45,7 +45,10 @@ use companion_cognition::{
     tools::{self as tool, ToolCall, ToolResult},
     trigger::{Conditions, Limiter, Proactivity, Trigger, Wake},
     validate::{self, RuntimeView},
-    world::{task_evidence_id, task_ref, Evidence, Observed, Scope, TaskEvent, World},
+    world::{
+        task_evidence_id, task_ref, Evidence, Observed, Scope, TaskEvent, ValidationHistoryOutcome,
+        World,
+    },
 };
 use companion_core::{
     behavior::{Facts, FocusPolicy, Motion, Scheduler, Work},
@@ -6131,14 +6134,41 @@ fn scoped_evidence_current(
                     .conversation_progress(&env.context, log, plan_id.as_deref())
                     .is_ok_and(|(_, current)| current == *digest)
         }
-        Evidence::ProjectValidationHistory { outcome, digest } => {
+        Evidence::ProjectValidationHistory {
+            outcome,
+            plan_id,
+            digest,
+        } => {
             same_context
-                && log
-                    .project_validation_history(&env.context, *outcome)
-                    .is_ok_and(|(_, current)| current == *digest)
+                && project_validation_history(
+                    &env.context,
+                    *outcome,
+                    plan_id.as_deref(),
+                    plans,
+                    log,
+                )
+                .is_ok_and(|(_, current)| current == *digest)
         }
         _ => true,
     })
+}
+
+fn project_validation_history(
+    context: &ContextRef,
+    outcome: ValidationHistoryOutcome,
+    plan_id: Option<&str>,
+    plans: &plan_runtime::Store,
+    log: &operation_log::Log,
+) -> Result<(serde_json::Value, String), &'static str> {
+    let plan_access = plans.validation_history_access(context, log, plan_id)?;
+    let selected_plan = plan_id
+        .map(|id| {
+            plans
+                .control_revision(id, context)
+                .map(|revision| (id, revision))
+        })
+        .transpose()?;
+    log.project_validation_history(context, outcome, selected_plan, &plan_access)
 }
 
 fn scoped_tool_result(
@@ -6216,14 +6246,19 @@ fn run_tool(
                 digest,
             },
         ),
-        ToolCall::GetProjectValidationHistory { outcome } => scoped_tool_result(
-            state
-                .operations
-                .project_validation_history(&context, *outcome),
+        ToolCall::GetProjectValidationHistory { outcome, plan_id } => scoped_tool_result(
+            project_validation_history(
+                &context,
+                *outcome,
+                plan_id.as_deref(),
+                state.plans,
+                state.operations,
+            ),
             "validation-history",
             "untrusted_project_validation_history",
             |digest| Evidence::ProjectValidationHistory {
                 outcome: *outcome,
+                plan_id: plan_id.clone(),
                 digest,
             },
         ),

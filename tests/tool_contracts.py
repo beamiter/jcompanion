@@ -249,6 +249,10 @@ class ToolContracts(cog.CognitionContracts):
             answer,
             call("get_project_validation_history", {"outcome": "failed"}, "active-project"),
             answer,
+            call("get_project_validation_history", {
+                "outcome": "failed", "plan_id": "plan-" + "0" * 32,
+            }, "unknown-plan"),
+            answer,
         ])
         host = self.host("validation-history", cog.CONTINUOUS)
         personal = host.context()
@@ -263,9 +267,13 @@ class ToolContracts(cog.CognitionContracts):
         self.assertEqual(empty["untrusted_project_validation_history"], {
             "coverage": "eva_handoff_validations", "matching_count": 0, "entries": [],
         })
+        self.assertEqual(self.ask(host, project, "selected-plan-history")["status"], "generated")
+        missing = json.loads(self.outputs(self.requests()[5])[0]["output"])
+        self.assertEqual(missing, {"error": "plan_not_visible"})
         self.assertEqual([(op["tool"], op["state"]) for op in self.operations()], [
             ("get_project_validation_history", "failed"),
             ("get_project_validation_history", "succeeded"),
+            ("get_project_validation_history", "failed"),
         ])
 
     def test_one_shot_selection_and_its_reasoning_never_leave_the_tool_turn(self):

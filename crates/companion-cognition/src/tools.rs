@@ -58,7 +58,7 @@ impl Tool {
             Tool::SearchMemory => "Literal search in reviewed memory of one scope the user has allowed for this turn.",
             Tool::ListGoals => "The user's active watch-task goals visible in this context.",
             Tool::GetPlanProgress => "Read current-project saved plan progress as metadata. A null plan_id inspects the sole visible plan or returns summaries when zero or multiple plans are visible. A non-null ID is plan- followed by 32 lowercase hexadecimal characters.",
-            Tool::GetProjectValidationHistory => "Read recent authenticated shell-validation summaries for Eva handoffs in the current host and project. Passed selects exit code zero, failed selects nonzero exits, and all selects both. Returns validation metadata only.",
+            Tool::GetProjectValidationHistory => "Read authenticated validation metadata for the current host's project and verified plans explicitly transferred to this pane. Select an exact visible plan with plan_id, or use null for local and transferred-plan scopes. A non-null ID is plan- followed by 32 lowercase hexadecimal characters. Outcome passed selects exit code zero, failed selects nonzero exits, and all selects both.",
         }
     }
     fn parameters(self) -> Value {
@@ -82,8 +82,11 @@ impl Tool {
                 "properties": {"plan_id": {"type": ["string", "null"]}}
             }),
             Tool::GetProjectValidationHistory => json!({
-                "type": "object", "additionalProperties": false, "required": ["outcome"],
-                "properties": {"outcome": {"type": "string", "enum": ["all", "passed", "failed"]}}
+                "type": "object", "additionalProperties": false, "required": ["outcome", "plan_id"],
+                "properties": {
+                    "outcome": {"type": "string", "enum": ["all", "passed", "failed"]},
+                    "plan_id": {"type": ["string", "null"]}
+                }
             }),
         }
     }
@@ -120,6 +123,7 @@ pub enum ToolCall {
     },
     GetProjectValidationHistory {
         outcome: ValidationHistoryOutcome,
+        plan_id: Option<String>,
     },
 }
 impl ToolCall {
@@ -162,6 +166,23 @@ pub enum CallError {
 fn exact_keys(v: &Value, keys: &[&str]) -> bool {
     v.as_object()
         .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
+}
+
+fn nullable_plan_id(value: &Value) -> Result<Option<String>, CallError> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(id)
+            if id.strip_prefix("plan-").is_some_and(|suffix| {
+                suffix.len() == 32
+                    && suffix
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }) =>
+        {
+            Ok(Some(id.clone()))
+        }
+        _ => Err(CallError::Malformed),
+    }
 }
 
 /// Parse one function call. Unknown names, duplicate or extra members, wrong
@@ -209,24 +230,11 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
             if !exact_keys(&v, &["plan_id"]) {
                 return Err(CallError::Malformed);
             }
-            let plan_id = match &v["plan_id"] {
-                Value::Null => None,
-                Value::String(id)
-                    if id.strip_prefix("plan-").is_some_and(|suffix| {
-                        suffix.len() == 32
-                            && suffix
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                    }) =>
-                {
-                    Some(id.clone())
-                }
-                _ => return Err(CallError::Malformed),
-            };
+            let plan_id = nullable_plan_id(&v["plan_id"])?;
             Ok(ToolCall::GetPlanProgress { plan_id })
         }
         Tool::GetProjectValidationHistory => {
-            if !exact_keys(&v, &["outcome"]) {
+            if !exact_keys(&v, &["outcome"]) && !exact_keys(&v, &["outcome", "plan_id"]) {
                 return Err(CallError::Malformed);
             }
             let outcome = match v["outcome"].as_str() {
@@ -235,7 +243,8 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
                 Some("failed") => ValidationHistoryOutcome::Failed,
                 _ => return Err(CallError::Malformed),
             };
-            Ok(ToolCall::GetProjectValidationHistory { outcome })
+            let plan_id = nullable_plan_id(&v["plan_id"])?;
+            Ok(ToolCall::GetProjectValidationHistory { outcome, plan_id })
         }
     }
 }
@@ -518,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn project_validation_history_has_only_an_explicit_outcome_filter() {
+    fn project_validation_history_accepts_legacy_filters_and_exact_plan_selectors() {
         for (text, outcome) in [
             ("all", ValidationHistoryOutcome::All),
             ("passed", ValidationHistoryOutcome::Passed),
@@ -529,7 +538,35 @@ mod tests {
                 &format!(r#"{{"outcome":"{text}"}}"#),
             )
             .unwrap();
-            assert_eq!(call, ToolCall::GetProjectValidationHistory { outcome });
+            assert_eq!(
+                call,
+                ToolCall::GetProjectValidationHistory {
+                    outcome,
+                    plan_id: None
+                }
+            );
+            assert_eq!(
+                parse_call(
+                    "get_project_validation_history",
+                    &format!(r#"{{"outcome":"{text}","plan_id":null}}"#),
+                ),
+                Ok(call.clone())
+            );
+            let selected = parse_call(
+                "get_project_validation_history",
+                &format!(
+                    r#"{{"outcome":"{text}","plan_id":"plan-0123456789abcdef0123456789abcdef"}}"#
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                selected,
+                ToolCall::GetProjectValidationHistory {
+                    outcome,
+                    plan_id: Some("plan-0123456789abcdef0123456789abcdef".into())
+                }
+            );
+            assert_eq!(selected.label(), "get_project_validation_history()");
             assert_eq!(call.tool(), Tool::GetProjectValidationHistory);
             assert_eq!(call.label(), "get_project_validation_history()");
             assert_eq!(serde_json::to_value(outcome).unwrap(), text);
@@ -549,6 +586,18 @@ mod tests {
             r#"{"outcome":"all","host_id":"foreign"}"#,
             r#"{"outcome":"all","query":"private"}"#,
             r#"{"outcome":"all","outcome":"failed"}"#,
+            r#"{"plan_id":null}"#,
+            r#"{"outcome":"all","plan_id":true}"#,
+            r#"{"outcome":"all","plan_id":1}"#,
+            r#"{"outcome":"all","plan_id":[]}"#,
+            r#"{"outcome":"all","plan_id":{}}"#,
+            r#"{"outcome":"all","plan_id":""}"#,
+            r#"{"outcome":"all","plan_id":"plan-0123456789ABCDEF0123456789abcdef"}"#,
+            r#"{"outcome":"all","plan_id":"plan-0123456789abcdef0123456789abcde"}"#,
+            r#"{"outcome":"all","plan_id":"plan-0123456789abcdef0123456789abcdef0"}"#,
+            r#"{"outcome":"all","plan_id":"task-0123456789abcdef0123456789abcdef"}"#,
+            r#"{"outcome":"all","plan_id":null,"project_id":"foreign"}"#,
+            r#"{"outcome":"all","plan_id":null,"plan_id":null}"#,
         ] {
             assert_eq!(
                 parse_call("get_project_validation_history", arguments),
@@ -574,8 +623,11 @@ mod tests {
         assert_eq!(
             entry["parameters"],
             json!({
-                "type":"object", "additionalProperties":false, "required":["outcome"],
-                "properties":{"outcome":{"type":"string","enum":["all","passed","failed"]}}
+                "type":"object", "additionalProperties":false, "required":["outcome","plan_id"],
+                "properties":{
+                    "outcome":{"type":"string","enum":["all","passed","failed"]},
+                    "plan_id":{"type":["string","null"]}
+                }
             })
         );
         assert!(!Tool::GetProjectValidationHistory.side_effects());

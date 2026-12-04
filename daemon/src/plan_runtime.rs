@@ -32,6 +32,16 @@ pub struct Selection {
     pub digest: String,
 }
 
+/// Read authority for one proven node of a currently controlled plan.
+/// This metadata never authorizes executing, cancelling or repairing the task.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct PlanValidationGrant {
+    pub(crate) plan_id: String,
+    pub(crate) control_revision: u64,
+    pub(crate) origin: ContextRef,
+    pub(crate) task_id: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeBinding {
@@ -856,6 +866,100 @@ impl Store {
         Ok(self.saved(id, context)?.control_revision)
     }
 
+    /// Default reads add only foreign operations explicitly transferred into
+    /// this controller scope. An exact selected plan can also narrow local
+    /// history to its own proven nodes.
+    pub(crate) fn validation_history_access(
+        &self,
+        context: &ContextRef,
+        log: &Log,
+        plan_id: Option<&str>,
+    ) -> Result<BTreeMap<String, PlanValidationGrant>, &'static str> {
+        use companion_cognition::operation::State;
+
+        if context.project_id.is_none() {
+            return Err("project_scope_required");
+        }
+        let Some(book) = &self.book else {
+            return if plan_id.is_some() {
+                Err("plan_store_unavailable")
+            } else {
+                Ok(BTreeMap::new())
+            };
+        };
+        if log.failed() {
+            return if plan_id.is_some() {
+                Err("operation_log_unavailable")
+            } else {
+                Ok(BTreeMap::new())
+            };
+        }
+        if let Some(id) = plan_id {
+            if !book
+                .plans
+                .get(id)
+                .is_some_and(|saved| same_scope(controller(saved), context))
+            {
+                return Err("plan_not_visible");
+            }
+        }
+        let mut grants = BTreeMap::new();
+        for (id, saved) in book.plans.iter().filter(|(id, saved)| {
+            same_scope(controller(saved), context)
+                && plan_id.is_none_or(|requested| id.as_str() == requested)
+        }) {
+            let transferred = saved.control_revision > 0
+                && saved
+                    .control
+                    .as_ref()
+                    .is_some_and(|control| same_scope(control, context));
+            for node in saved.bindings.values() {
+                let foreign = node.context.host_id != context.host_id;
+                if !same_project(&node.context, context)
+                    || (foreign && !transferred)
+                    || (plan_id.is_none() && !foreign)
+                {
+                    continue;
+                }
+                let Some((operation, binding)) = log
+                    .get(&node.operation_id)
+                    .zip(log.binding(&node.operation_id))
+                else {
+                    continue;
+                };
+                let Some(task_id) = binding.created.as_ref() else {
+                    continue;
+                };
+                if operation.tool != "agent.handoff"
+                    || matches!(operation.state, State::Proposed | State::Authorized)
+                    || binding.host_id != node.context.host_id
+                    || binding.project_id != node.context.project_id
+                    || binding.origin_revision != Some(node.context.revision)
+                    || !companion_protocol::identifier(task_id)
+                    || binding
+                        .shell_validation
+                        .as_ref()
+                        .is_none_or(|receipt| !receipt.valid_for(&node.operation_id))
+                    || operation.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.executor != binding.host_id || &receipt.reference != task_id
+                    })
+                {
+                    continue;
+                }
+                let grant = PlanValidationGrant {
+                    plan_id: id.clone(),
+                    control_revision: saved.control_revision,
+                    origin: node.context.clone(),
+                    task_id: task_id.clone(),
+                };
+                if grants.insert(node.operation_id.clone(), grant).is_some() {
+                    return Ok(BTreeMap::new());
+                }
+            }
+        }
+        Ok(grants)
+    }
+
     pub(crate) fn repair_preview(
         &self,
         id: &str,
@@ -1245,6 +1349,310 @@ mod tests {
             .find(|view| view.node_id == node)
             .unwrap()
             .state
+    }
+
+    fn transfer_history_plan(
+        store: &mut Store,
+        id: &str,
+        source: &ContextRef,
+        receiver: &ContextRef,
+        log: &Log,
+    ) {
+        let revision = store.control_revision(id, source).unwrap();
+        let (graph, nodes) = store.view(id, source, log).unwrap();
+        let digest = evidence_digest(id, source, &graph, &nodes, revision);
+        store
+            .transfer_control(id, source, receiver, revision, &digest, log)
+            .unwrap();
+    }
+
+    fn history_plan(store: &mut Store, log: &mut Log) -> (String, String) {
+        let id = store.create(&context(), plan()).unwrap();
+        let (operation, _) = store
+            .dispatch_handoff(
+                Some(selection(&id, "build")),
+                &context(),
+                ("proposal-a", "digest-a"),
+                "Build",
+                binding(),
+                log,
+            )
+            .unwrap();
+        log.report(
+            &operation,
+            "host-a",
+            State::Running,
+            None,
+            Some("task-a"),
+            None,
+        )
+        .unwrap();
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .find(|candidate| candidate.operation_id == operation)
+            .unwrap();
+        let mut receipt = crate::shell_validation::tests::receipt(&operation);
+        receipt.exit_code = 7;
+        log.record_shell_validation(&candidate, receipt, None)
+            .unwrap();
+        (id, operation)
+    }
+
+    #[test]
+    fn selected_and_transferred_history_grants_are_exact_and_control_revision_bound() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let (id, operation) = history_plan(&mut store, &mut log);
+        assert!(store
+            .validation_history_access(&context(), &log, None)
+            .unwrap()
+            .is_empty());
+        let local = store
+            .validation_history_access(&context(), &log, Some(&id))
+            .unwrap();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[&operation].task_id, "task-a");
+        assert_eq!(local[&operation].control_revision, 0);
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            pane_id: "receiver-pane".into(),
+            ..context()
+        };
+        assert_eq!(
+            store.validation_history_access(&receiver, &log, Some(&id)),
+            Err("plan_not_visible")
+        );
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        let first = store
+            .validation_history_access(&receiver, &log, None)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[&operation].plan_id, id);
+        assert_eq!(first[&operation].origin, context());
+        assert_eq!(first[&operation].control_revision, 1);
+        assert_eq!(
+            store
+                .validation_history_access(&receiver, &log, Some(&id))
+                .unwrap(),
+            first
+        );
+        let wrong_pane = ContextRef {
+            pane_id: "other-pane".into(),
+            ..receiver.clone()
+        };
+        assert!(store
+            .validation_history_access(&wrong_pane, &log, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.validation_history_access(&wrong_pane, &log, Some(&id)),
+            Err("plan_not_visible")
+        );
+        let foreign = ContextRef {
+            project_id: Some("other-project".into()),
+            ..receiver.clone()
+        };
+        assert!(store
+            .validation_history_access(&foreign, &log, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.validation_history_access(&receiver, &log, Some("plan-unknown")),
+            Err("plan_not_visible")
+        );
+        let other = store.create(&context(), plan()).unwrap();
+        assert_eq!(
+            store.validation_history_access(&receiver, &log, Some(&other)),
+            Err("plan_not_visible")
+        );
+        let unrelated = log
+            .dispatch_bound("agent.handoff", "unrelated task", binding())
+            .unwrap();
+        log.report(
+            &unrelated,
+            "host-a",
+            State::Running,
+            None,
+            Some("unrelated-task"),
+            None,
+        )
+        .unwrap();
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .find(|candidate| candidate.operation_id == unrelated)
+            .unwrap();
+        let receipt = crate::shell_validation::tests::receipt(&unrelated);
+        log.record_shell_validation(&candidate, receipt, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .validation_history_access(&receiver, &log, None)
+                .unwrap(),
+            first
+        );
+
+        transfer_history_plan(&mut store, &id, &receiver, &context(), &log);
+        assert!(store
+            .validation_history_access(&receiver, &log, None)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .validation_history_access(&context(), &log, None)
+            .unwrap()
+            .is_empty());
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        let returned = store
+            .validation_history_access(&receiver, &log, None)
+            .unwrap();
+        assert_ne!(returned, first);
+        assert_eq!(returned[&operation].control_revision, 3);
+        let plans_before = fs::read(path.join("plans.json")).unwrap();
+        let ledger_before = fs::read(path.join("operations.json")).unwrap();
+        assert_eq!(
+            store
+                .validation_history_access(&receiver, &log, None)
+                .unwrap(),
+            returned
+        );
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), plans_before);
+        assert_eq!(
+            fs::read(path.join("operations.json")).unwrap(),
+            ledger_before
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retained_terminal_history_grants_survive_restart_and_end_at_plan_retirement() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let (id, operation) = history_plan(&mut store, &mut log);
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            ..context()
+        };
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        log.report(
+            &operation,
+            "host-a",
+            State::Failed,
+            Some(Receipt {
+                executor: "host-a".into(),
+                reference: "task-a".into(),
+                verified: false,
+            }),
+            Some("task-a"),
+            Some((AgentTaskState::Failed, AgentValidation::Failed)),
+        )
+        .unwrap();
+        for _ in 0..crate::operation_log::MAX_OPERATIONS {
+            let audit = log.dispatch("list_goals", "{}").unwrap();
+            log.settle(&audit, true, "fixture");
+        }
+        assert!(log
+            .inspection_candidates(|_| true)
+            .1
+            .iter()
+            .any(|candidate| candidate.operation_id == operation));
+        let grants = store
+            .validation_history_access(&receiver, &log, Some(&id))
+            .unwrap();
+        assert_eq!(grants.len(), 1);
+        drop(store);
+        drop(log);
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        assert_eq!(
+            store
+                .validation_history_access(&receiver, &log, Some(&id))
+                .unwrap(),
+            grants
+        );
+        let retirement = store.retirement_digest(&id, &receiver, &log).unwrap();
+        store.retire(&id, &receiver, &retirement, &mut log).unwrap();
+        assert!(store
+            .validation_history_access(&receiver, &log, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.validation_history_access(&receiver, &log, Some(&id)),
+            Err("plan_not_visible")
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn history_grants_reject_mismatched_node_provenance_and_operation_receipts() {
+        for (executor, task) in [("other-host", "task-a"), ("host-a", "other-task")] {
+            let path = directory();
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            let (id, operation) = history_plan(&mut store, &mut log);
+            let receiver = ContextRef {
+                host_id: "receiver".into(),
+                ..context()
+            };
+            transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+            assert_eq!(
+                store
+                    .validation_history_access(&receiver, &log, None)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            store
+                .book
+                .as_mut()
+                .unwrap()
+                .plans
+                .get_mut(&id)
+                .unwrap()
+                .bindings
+                .get_mut("build")
+                .unwrap()
+                .context
+                .revision += 1;
+            assert!(store
+                .validation_history_access(&receiver, &log, None)
+                .unwrap()
+                .is_empty());
+            store
+                .book
+                .as_mut()
+                .unwrap()
+                .plans
+                .get_mut(&id)
+                .unwrap()
+                .bindings
+                .get_mut("build")
+                .unwrap()
+                .context
+                .revision -= 1;
+            log.report(
+                &operation,
+                "host-a",
+                State::Failed,
+                Some(Receipt {
+                    executor: executor.into(),
+                    reference: task.into(),
+                    verified: false,
+                }),
+                Some("task-a"),
+                None,
+            )
+            .unwrap();
+            assert!(store
+                .validation_history_access(&receiver, &log, None)
+                .unwrap()
+                .is_empty());
+            fs::remove_dir_all(path).unwrap();
+        }
     }
 
     #[test]

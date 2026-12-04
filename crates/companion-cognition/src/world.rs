@@ -103,6 +103,7 @@ pub enum Evidence {
     /// The exact retained validation summary for the current host and project.
     ProjectValidationHistory {
         outcome: ValidationHistoryOutcome,
+        plan_id: Option<String>,
         digest: String,
     },
 }

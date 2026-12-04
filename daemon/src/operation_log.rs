@@ -804,6 +804,8 @@ impl Log {
         &self,
         context: &ContextRef,
         outcome: companion_cognition::world::ValidationHistoryOutcome,
+        selected_plan: Option<(&str, u64)>,
+        plan_access: &BTreeMap<String, crate::plan_runtime::PlanValidationGrant>,
     ) -> Result<(serde_json::Value, String), &'static str> {
         if self.failed {
             return Err("operation_log_unavailable");
@@ -820,7 +822,14 @@ impl Log {
                         validation_history::Entry::from_binding(&operation.operation_id, binding)
                     })
             });
-        validation_history::project(context, outcome, &self.validation_history, fallback)
+        validation_history::project(
+            context,
+            outcome,
+            &self.validation_history,
+            fallback,
+            selected_plan,
+            plan_access,
+        )
     }
 
     pub fn recovery_unverified(&mut self, candidate: &RecoveryCandidate) -> Option<Binding> {
@@ -1143,7 +1152,7 @@ mod tests {
         log.record_shell_validation(&candidate, receipt.clone(), Some(typed))
             .unwrap();
         let (failed, before) = log
-            .project_validation_history(&history_context(), Outcome::Failed)
+            .project_validation_history(&history_context(), Outcome::Failed, None, &BTreeMap::new())
             .unwrap();
         assert_eq!(failed["entries"][0]["attempt"], 2);
         assert_eq!(failed["entries"][0]["latest_recorded"], true);
@@ -1153,7 +1162,7 @@ mod tests {
         log.record_shell_validation(&candidate, receipt, None)
             .unwrap();
         let (failed, after) = log
-            .project_validation_history(&history_context(), Outcome::Failed)
+            .project_validation_history(&history_context(), Outcome::Failed, None, &BTreeMap::new())
             .unwrap();
         assert_ne!(before, after);
         assert_eq!(failed["matching_count"], 1);
@@ -1182,7 +1191,12 @@ mod tests {
         let bytes = fs::read(&file).unwrap();
         assert_eq!(
             reopened
-                .project_validation_history(&history_context(), Outcome::Failed)
+                .project_validation_history(
+                    &history_context(),
+                    Outcome::Failed,
+                    None,
+                    &BTreeMap::new()
+                )
                 .unwrap(),
             (failed, after)
         );
@@ -1199,7 +1213,7 @@ mod tests {
         ] {
             assert_eq!(
                 reopened
-                    .project_validation_history(&foreign, Outcome::All)
+                    .project_validation_history(&foreign, Outcome::All, None, &BTreeMap::new())
                     .unwrap()
                     .0["matching_count"],
                 0
@@ -1243,7 +1257,7 @@ mod tests {
         assert!(!reopened.failed());
         assert!(reopened.validation_history.is_empty());
         let (fallback, _) = reopened
-            .project_validation_history(&history_context(), Outcome::Failed)
+            .project_validation_history(&history_context(), Outcome::Failed, None, &BTreeMap::new())
             .unwrap();
         assert_eq!(fallback["matching_count"], 1);
         assert_eq!(fs::read(&file).unwrap(), old_bytes);
@@ -1255,7 +1269,12 @@ mod tests {
         assert_eq!(reopened.validation_history.len(), 1);
         assert_eq!(
             reopened
-                .project_validation_history(&history_context(), Outcome::Failed)
+                .project_validation_history(
+                    &history_context(),
+                    Outcome::Failed,
+                    None,
+                    &BTreeMap::new()
+                )
                 .unwrap()
                 .0,
             fallback
@@ -1269,7 +1288,12 @@ mod tests {
         assert!(!reopened.failed());
         assert_eq!(
             reopened
-                .project_validation_history(&history_context(), Outcome::Failed)
+                .project_validation_history(
+                    &history_context(),
+                    Outcome::Failed,
+                    None,
+                    &BTreeMap::new()
+                )
                 .unwrap()
                 .0,
             fallback

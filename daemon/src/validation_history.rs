@@ -2,6 +2,7 @@
 //! Historical rows grant no operation, task or repair authority.
 use crate::{
     operation_log::Binding,
+    plan_runtime::PlanValidationGrant,
     shell_validation::{FindingKind, Receipt},
 };
 use companion_cognition::world::ValidationHistoryOutcome;
@@ -191,6 +192,8 @@ pub(crate) fn project(
     outcome: ValidationHistoryOutcome,
     history: &VecDeque<Entry>,
     fallback: impl IntoIterator<Item = Entry>,
+    selected_plan: Option<(&str, u64)>,
+    plan_access: &BTreeMap<String, PlanValidationGrant>,
 ) -> Result<(Value, String), &'static str> {
     let project_id = context
         .project_id
@@ -199,9 +202,19 @@ pub(crate) fn project(
     if history.len() > MAX_ENTRIES {
         return Err("validation_history_unavailable");
     }
+    let plan_id = selected_plan.map(|(id, _)| id);
     let mut records = BTreeMap::new();
     for entry in history.iter().cloned().chain(fallback) {
-        if entry.host_id != context.host_id || entry.project_id != project_id {
+        if entry.project_id != project_id {
+            continue;
+        }
+        if (plan_id.is_some() || entry.host_id != context.host_id)
+            && !plan_access.get(&entry.operation_id).is_some_and(|grant| {
+                grant.origin.host_id == entry.host_id
+                    && grant.origin.project_id.as_deref() == Some(project_id)
+                    && plan_id.is_none_or(|id| grant.plan_id == id)
+            })
+        {
             continue;
         }
         if !entry.valid() {
@@ -260,7 +273,18 @@ pub(crate) fn project(
         "matching_count":matching.len(),
         "entries":entries,
     });
-    let bytes = serde_json::to_vec(&(context, outcome, &output))
+    // A transfer back can restore the same rows with a new control revision.
+    // Bind that revision for plan-scoped rows contributing to the response.
+    let plan_stamps: BTreeMap<_, _> = matching
+        .iter()
+        .filter(|entry| plan_id.is_some() || entry.host_id != context.host_id)
+        .filter_map(|entry| {
+            plan_access
+                .get(&entry.operation_id)
+                .map(|grant| (entry.operation_id.as_str(), grant))
+        })
+        .collect();
+    let bytes = serde_json::to_vec(&(context, outcome, selected_plan, &output, plan_stamps))
         .map_err(|_| "validation_history_unavailable")?;
     Ok((output, format!("{:x}", Sha256::digest(bytes))))
 }
@@ -291,24 +315,33 @@ mod tests {
         }
     }
 
+    fn local_project(
+        context: &ContextRef,
+        outcome: ValidationHistoryOutcome,
+        history: &VecDeque<Entry>,
+        fallback: impl IntoIterator<Item = Entry>,
+    ) -> Result<(Value, String), &'static str> {
+        project(context, outcome, history, fallback, None, &BTreeMap::new())
+    }
+
     #[test]
     fn filtered_prior_failures_change_when_a_later_passing_attempt_is_recorded() {
         let mut history = VecDeque::new();
         record(&mut history, entry(1, 0)).unwrap();
         record(&mut history, entry(2, 7)).unwrap();
         let (failed, before) =
-            project(&context(), ValidationHistoryOutcome::Failed, &history, []).unwrap();
+            local_project(&context(), ValidationHistoryOutcome::Failed, &history, []).unwrap();
         assert_eq!(failed["entries"][0]["attempt"], 2);
         assert_eq!(failed["entries"][0]["latest_recorded"], true);
         record(&mut history, entry(3, 0)).unwrap();
         let (failed, after) =
-            project(&context(), ValidationHistoryOutcome::Failed, &history, []).unwrap();
+            local_project(&context(), ValidationHistoryOutcome::Failed, &history, []).unwrap();
         assert_eq!(failed["matching_count"], 1);
         assert_eq!(failed["entries"][0]["attempt"], 2);
         assert_eq!(failed["entries"][0]["latest_recorded"], false);
         assert_ne!(before, after);
         assert_eq!(
-            project(&context(), ValidationHistoryOutcome::All, &history, [])
+            local_project(&context(), ValidationHistoryOutcome::All, &history, [])
                 .unwrap()
                 .0["entries"][0]["attempt"],
             3
@@ -320,7 +353,7 @@ mod tests {
         let history = VecDeque::from([entry(1, 7)]);
         let mut foreign = entry(2, 7);
         foreign.host_id = "foreign".into();
-        let (output, _) = project(
+        let (output, _) = local_project(
             &context(),
             ValidationHistoryOutcome::All,
             &history,
@@ -331,12 +364,12 @@ mod tests {
         let mut changed = context();
         changed.project_id = None;
         assert_eq!(
-            project(&changed, ValidationHistoryOutcome::All, &history, []),
+            local_project(&changed, ValidationHistoryOutcome::All, &history, []),
             Err("project_scope_required")
         );
         let mut history = history;
         let before = history.clone();
-        project(
+        local_project(
             &context(),
             ValidationHistoryOutcome::All,
             &history,
@@ -347,10 +380,116 @@ mod tests {
         for index in 2..=12 {
             record(&mut history, entry(index, 7)).unwrap();
         }
-        let (output, _) = project(&context(), ValidationHistoryOutcome::All, &history, []).unwrap();
+        let (output, _) =
+            local_project(&context(), ValidationHistoryOutcome::All, &history, []).unwrap();
         assert_eq!(output["matching_count"], 12);
         assert_eq!(output["entries"].as_array().unwrap().len(), 8);
         assert!(serde_json::to_vec(&output).unwrap().len() < 3900);
+    }
+
+    #[test]
+    fn transferred_rows_are_exact_and_the_control_revision_stales_the_same_view() {
+        let viewer = ContextRef {
+            host_id: "recipient".into(),
+            pane_id: "receiving-pane".into(),
+            ..context()
+        };
+        let failed = entry(1, 7);
+        let passed = entry(2, 0);
+        let id = failed.operation_id.clone();
+        let mut unrelated = entry(3, 7);
+        unrelated.operation_id = format!("op-{}", "b".repeat(32));
+        let mut local = entry(4, 7);
+        local.operation_id = format!("op-{}", "c".repeat(32));
+        local.host_id = viewer.host_id.clone();
+        let history = VecDeque::from([failed, passed.clone(), unrelated, local]);
+        let (local_rows, _) =
+            local_project(&viewer, ValidationHistoryOutcome::Failed, &history, []).unwrap();
+        assert_eq!(local_rows["matching_count"], 1);
+
+        let mut grants = BTreeMap::from([(
+            id.clone(),
+            PlanValidationGrant {
+                plan_id: "plan-one".into(),
+                control_revision: 1,
+                origin: context(),
+                task_id: "private-native-task".into(),
+            },
+        )]);
+        let (rows, first) = project(
+            &viewer,
+            ValidationHistoryOutcome::Failed,
+            &history,
+            [passed],
+            None,
+            &grants,
+        )
+        .unwrap();
+        assert_eq!(rows["matching_count"], 2);
+        assert_eq!(rows["entries"][1]["task_ref"], format!("task:{id}"));
+        assert_eq!(rows["entries"][1]["latest_recorded"], false);
+        assert!(!rows.to_string().contains("private-native-task"));
+        assert!(!rows.to_string().contains("plan-one"));
+
+        let (selected, _) = project(
+            &viewer,
+            ValidationHistoryOutcome::Failed,
+            &history,
+            [],
+            Some(("plan-one", 1)),
+            &grants,
+        )
+        .unwrap();
+        assert_eq!(selected["matching_count"], 1);
+        assert_eq!(selected["entries"][0], rows["entries"][1]);
+
+        grants.get_mut(&id).unwrap().control_revision = 3;
+        let (returned, current) = project(
+            &viewer,
+            ValidationHistoryOutcome::Failed,
+            &history,
+            [],
+            None,
+            &grants,
+        )
+        .unwrap();
+        assert_eq!(returned, rows);
+        assert_ne!(current, first);
+
+        let (_, empty_before) = project(
+            &viewer,
+            ValidationHistoryOutcome::Failed,
+            &VecDeque::new(),
+            [],
+            Some(("plan-one", 1)),
+            &grants,
+        )
+        .unwrap();
+        let (_, empty_after) = project(
+            &viewer,
+            ValidationHistoryOutcome::Failed,
+            &VecDeque::new(),
+            [],
+            Some(("plan-one", 3)),
+            &grants,
+        )
+        .unwrap();
+        assert_ne!(empty_before, empty_after);
+
+        grants.get_mut(&id).unwrap().origin.host_id = "wrong-origin".into();
+        assert_eq!(
+            project(
+                &viewer,
+                ValidationHistoryOutcome::Failed,
+                &history,
+                [],
+                None,
+                &grants
+            )
+            .unwrap()
+            .0,
+            local_rows
+        );
     }
 
     #[test]

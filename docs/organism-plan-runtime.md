@@ -149,12 +149,22 @@ selection and execution continue through the existing approval flow.
 
 An explicit decision v2 dialogue with local tools enabled can call
 `get_project_validation_history` with `all`, `passed` or `failed` as its
-`outcome`. The tool reads recorded Eva handoff validations for the current
-authenticated host and logical project. It returns up to eight matching
-attempts in recorded completion-time order, with their exit codes and any
-verified failure classification. `passed` selects exit code zero and `failed`
-selects nonzero exits. `latest_recorded` identifies the most recent recorded
-attempt for the same handoff across all outcomes.
+`outcome`. It reads recorded Eva handoff validations for the current
+authenticated host and logical project. Once a plan-control transfer is
+accepted, the receiving pane can also read the recorded validations of that
+plan's proven handoffs. The coordinator checks the original executor and task
+binding for each shared history. The originating host reports execution and
+validation results.
+
+Select a visible `plan_id` to focus the query on that plan's handoffs. A null
+selector includes the host's project history and the proven handoffs of plans
+currently transferred to this pane.
+
+The tool returns up to eight matching attempts in recorded completion-time
+order, with their exit codes and any verified failure classification. `passed`
+selects exit code zero and `failed` selects nonzero exits. `latest_recorded`
+identifies the most recent recorded attempt for the same handoff across all
+outcomes.
 
 The operation ledger keeps a bounded journal of the 128 most recently recorded
 authenticated results. Advancing a validation preserves earlier attempts in
@@ -162,11 +172,12 @@ that journal. The current receipt still governs repair approvals. Receipts
 already present in an older ledger are also available while their handoff
 binding is retained.
 
-Eva rechecks the result and the dialogue context before continuing the model
-turn or delivering an answer. New receipts or a change in the retained results
-can invalidate the snapshot. History-derived replies are withheld from
-conversation reuse. The model receives handoff references and validation
-metadata within this project's recorded coverage.
+Eva rechecks the result, plan control and dialogue context before continuing
+the model turn or delivering an answer. Transfers and retirement revoke the
+previous controlling pane's shared access. A transfer away and back requires a
+fresh read even when the same history rows become visible again. New receipts
+or changes in retained results can also invalidate the snapshot.
+History-derived replies are withheld from conversation reuse.
 
 ## Reviewed node delegation
 

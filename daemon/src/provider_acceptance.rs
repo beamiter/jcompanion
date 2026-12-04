@@ -292,8 +292,8 @@ fn plan(prepared: &Prepared) -> io::Result<Value> {
                     }
                     ToolCall::ListGoals => json!({}),
                     ToolCall::GetPlanProgress { plan_id } => json!({"plan_id":plan_id}),
-                    ToolCall::GetProjectValidationHistory { outcome } => {
-                        json!({"outcome":outcome})
+                    ToolCall::GetProjectValidationHistory { outcome, plan_id } => {
+                        json!({"outcome":outcome,"plan_id":plan_id})
                     }
                 };
                 Ok(json!({"name":TOOL_NAMES[step], "arguments":arguments,
