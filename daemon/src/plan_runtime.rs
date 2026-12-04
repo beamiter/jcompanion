@@ -1020,6 +1020,7 @@ impl Store {
                     }) && binding.origin_revision
                         == node_binding.map(|node| node.context.revision);
                     if scoped && op.tool == "agent.handoff" {
+                        let goal_satisfied = log.prepared_goal_satisfied(op_id);
                         proof = Some(PlanOperationProof {
                             origin: node_binding.expect("bound operation").context.clone(),
                             task_id: binding.created.clone(),
@@ -1028,12 +1029,13 @@ impl Store {
                             receipt: op.receipt.as_ref().map(|receipt| PlanReceiptView {
                                 executor: receipt.executor.clone(),
                                 reference: receipt.reference.clone(),
-                                verified: receipt.verified,
+                                verified: receipt.verified && goal_satisfied,
                             }),
                         });
                         state = match op.state {
                             companion_cognition::operation::State::Succeeded
                                 if op.verified_success()
+                                    && goal_satisfied
                                     && binding.created.as_ref().is_some_and(|created| {
                                         op.receipt.as_ref().is_some_and(|receipt| {
                                             receipt.executor == binding.host_id
@@ -1047,7 +1049,11 @@ impl Store {
                             companion_cognition::operation::State::Failed => "failed",
                             companion_cognition::operation::State::Cancelled => "cancelled",
                             companion_cognition::operation::State::Dispatched
-                            | companion_cognition::operation::State::Running => "in_flight",
+                            | companion_cognition::operation::State::Running
+                                if goal_satisfied || binding.saved_goal_digest.is_none() =>
+                            {
+                                "in_flight"
+                            }
                             _ => "unknown",
                         };
                     }
@@ -1143,6 +1149,7 @@ impl Store {
                     continue;
                 };
                 if operation.tool != "agent.handoff"
+                    || !log.prepared_goal_satisfied(&node.operation_id)
                     || matches!(operation.state, State::Proposed | State::Authorized)
                     || binding.host_id != node.context.host_id
                     || binding.project_id != node.context.project_id
@@ -1189,6 +1196,9 @@ impl Store {
             .operation_id
             .as_deref()
             .ok_or("plan_repair_unavailable")?;
+        if !log.prepared_goal_satisfied(operation_id) {
+            return Err("plan_repair_unavailable");
+        }
         let proof = node.proof.as_ref().ok_or("plan_repair_unavailable")?;
         let task_id = proof.task_id.as_deref().ok_or("plan_repair_unavailable")?;
         let binding = log
@@ -1857,6 +1867,9 @@ fn node_handoff_draft(
     if let Some(proposal) = proposal {
         goal.push_str("\n\nReviewed proposal:\n");
         goal.push_str(proposal);
+    } else {
+        // Match the saved native task brief's outer whitespace normalization.
+        goal.truncate(goal.trim_end().len());
     }
     if goal.len() > MAX_HANDOFF_GOAL
         || goal

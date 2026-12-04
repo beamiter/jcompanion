@@ -3723,6 +3723,7 @@ fn run() -> io::Result<()> {
                                 digest,
                             } => {
                                 let mut approved_repair_origin = None;
+                                let prepared_goal_required = prepared_plan_proposal.is_some();
                                 let pending = prepared_plan_proposal
                                     .take()
                                     .or_else(|| proposals.get(&proposal_id).cloned());
@@ -3831,6 +3832,7 @@ fn run() -> io::Result<()> {
                                                     host_id: h.id.clone(),
                                                     project_id: context.project_id.clone(),
                                                     origin_revision: Some(context.revision),
+                                                    prepared_goal_required,
                                                     ..Default::default()
                                                 };
                                                 let dispatched = match approved_repair_origin {
@@ -5035,8 +5037,26 @@ fn run() -> io::Result<()> {
                                         reference: agent_task_id.clone(),
                                         verified: validation == AgentValidation::Passed,
                                     });
+                                let prepared_success =
+                                    operations.binding(&operation_id).filter(|binding| {
+                                        op == Op::Succeeded && binding.prepared_goal_required
+                                    });
                                 let result = if !p.delegation {
                                     Err("delegation_not_negotiated")
+                                } else if let Some(binding) = prepared_success {
+                                    // Workspace supplies the approved goal and terminal state
+                                    // in the same authoritative snapshot for a prepared node.
+                                    if binding.host_id != h.id {
+                                        Err("handoff_unknown_operation")
+                                    } else if binding.created.is_none() {
+                                        Err("handoff_task_not_created")
+                                    } else if binding.created.as_deref()
+                                        != Some(agent_task_id.as_str())
+                                    {
+                                        Err("handoff_task_mismatch")
+                                    } else {
+                                        Ok(None)
+                                    }
                                 } else if task_state == AgentTaskState::Archived {
                                     if operations.binding(&operation_id).is_some_and(|binding| {
                                         binding.host_id == h.id
@@ -5528,7 +5548,8 @@ fn run() -> io::Result<()> {
                         &mut proactive_revoked,
                     );
                 }
-                if !active(&candidate.binding.host_id) {
+                let executor_active = active(&candidate.binding.host_id);
+                if !executor_active || candidate.binding.prepared_goal_required {
                     let verification = evidence
                         .as_ref()
                         .filter(|proof| {
@@ -5537,11 +5558,18 @@ fn run() -> io::Result<()> {
                             })
                         })
                         .and_then(|proof| proof.validation);
-                    if let Some((binding, status, operation_state)) =
-                        handoff_recovery::apply(&mut operations, &candidate, evidence)
-                    {
+                    if let Some((binding, status, operation_state)) = handoff_recovery::apply(
+                        &mut operations,
+                        &candidate,
+                        evidence,
+                        executor_active,
+                    ) {
                         if let Some(validation) = verification.filter(|validation| {
-                            *validation != AgentValidation::Running || !operation_state.terminal()
+                            (!candidate.binding.prepared_goal_required
+                                || operation_state
+                                    != companion_cognition::operation::State::Unknown)
+                                && (*validation != AgentValidation::Running
+                                    || !operation_state.terminal())
                         }) {
                             feedback.validation(
                                 &candidate.operation_id,

@@ -37,6 +37,8 @@ pub struct Evidence {
     // otherwise authenticated generic shell failure.
     #[serde(default)]
     validation_finding: Option<serde_json::Value>,
+    #[serde(default)]
+    saved_goal_digest: Option<String>,
 }
 
 impl Evidence {
@@ -142,7 +144,11 @@ pub fn reconcile_terminal_goals(
             continue;
         }
         let status = match op.state {
-            State::Succeeded if receipt.verified => TaskStatus::Succeeded,
+            State::Succeeded
+                if receipt.verified && operations.prepared_goal_satisfied(&op.operation_id) =>
+            {
+                TaskStatus::Succeeded
+            }
             State::Failed => TaskStatus::Failed,
             _ => continue,
         };
@@ -167,35 +173,73 @@ pub fn apply(
     operations: &mut crate::operation_log::Log,
     candidate: &RecoveryCandidate,
     evidence: Option<Evidence>,
+    executor_active: bool,
 ) -> Option<(crate::operation_log::Binding, TaskStatus, State)> {
-    if !operations.recovery_current(candidate) {
+    let prepared = candidate.binding.prepared_goal_required;
+    let associate_prepared = prepared && candidate.binding.created.is_none();
+    let awaiting_association = associate_prepared
+        && operations.inspection_current(candidate)
+        && operations
+            .get(&candidate.operation_id)
+            .is_some_and(|operation| operation.state == State::Dispatched);
+    if (!operations.recovery_current(candidate) && !awaiting_association)
+        || (executor_active && !prepared)
+    {
         return None;
     }
     let Some(proof) = evidence else {
+        if executor_active {
+            return None;
+        }
         return operations
             .recovery_unverified(candidate)
             .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
     };
+    if candidate
+        .binding
+        .created
+        .as_deref()
+        .is_some_and(|id| id != proof.task_id)
+    {
+        return None;
+    }
     // A crash after SQLite committed but before the GUI sent TaskCreated
     // still leaves an exact single association. The same Created evidence
     // also restores a known draft after the coordinator lost its live host;
     // its previous TaskCreated receipt must not leave it Unknown forever.
     // report() suppresses an identical already-running association.
-    let attached =
-        if candidate.binding.created.is_none() || proof.status == Some(AgentTaskState::Created) {
-            operations
-                .report(
-                    &candidate.operation_id,
-                    &candidate.binding.host_id,
-                    State::Running,
-                    None,
-                    Some(&proof.task_id),
-                    None,
-                )
-                .ok()?
-        } else {
-            None
-        };
+    let attached = if associate_prepared
+        || (!executor_active
+            && (candidate.binding.created.is_none()
+                || proof.status == Some(AgentTaskState::Created)))
+    {
+        operations
+            .report(
+                &candidate.operation_id,
+                &candidate.binding.host_id,
+                State::Running,
+                None,
+                Some(&proof.task_id),
+                None,
+            )
+            .ok()?
+    } else {
+        None
+    };
+    let mut current = RecoveryCandidate {
+        operation_id: candidate.operation_id.clone(),
+        binding: attached.as_ref().unwrap_or(&candidate.binding).clone(),
+    };
+    let goal_matches = if let Some(digest) = proof.saved_goal_digest.as_deref().filter(|_| prepared)
+    {
+        let (updated, matches) = operations
+            .observe_prepared_goal(&current, &proof.task_id, digest)
+            .ok()?;
+        current = updated;
+        matches
+    } else {
+        false
+    };
     let Some((task_state, validation)) = proof
         .status
         .zip(proof.validation)
@@ -204,14 +248,27 @@ pub fn apply(
         if let Some(binding) = attached {
             return Some((binding, TaskStatus::Unknown, State::Running));
         }
-        if proof.status == Some(AgentTaskState::Created) {
+        if executor_active || proof.status == Some(AgentTaskState::Created) {
             return None;
         }
         return operations
-            .recovery_unverified(candidate)
+            .recovery_unverified(&current)
             .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
     };
     let (fact, state) = classify(task_state, validation);
+    // The live executor owns ordinary lifecycle updates. For a prepared node,
+    // the persisted Workspace completion can also settle a deferred report.
+    if executor_active && (state != State::Succeeded || validation != AgentValidation::Passed) {
+        return None;
+    }
+    if prepared
+        && state == State::Succeeded
+        && (validation != AgentValidation::Passed || !goal_matches)
+    {
+        return operations
+            .recovery_unverified(&current)
+            .map(|binding| (binding, TaskStatus::Unknown, State::Unknown));
+    }
     let receipt = matches!(state, State::Succeeded | State::Failed).then(|| Receipt {
         executor: candidate.binding.host_id.clone(),
         reference: proof.task_id.clone(),
@@ -430,10 +487,25 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
         "operation_id": candidate.operation_id, "origin_host_id": candidate.binding.host_id,
         "project_id": candidate.binding.project_id, "origin_revision": candidate.binding.origin_revision?,
     });
-    let typed = query(
-        socket,
-        json!({"InspectEvaHandoffWithValidationFindings": {"binding": binding}}),
-    );
+    let prepared = candidate
+        .binding
+        .prepared_goal_required
+        .then(|| {
+            query(
+                socket,
+                json!({"InspectEvaHandoffWithPreparedGoal": {"binding": binding}}),
+            )
+        })
+        .flatten();
+    let goal_supported = matches!(&prepared, Some(Ok(_)));
+    let typed = if goal_supported {
+        prepared
+    } else {
+        query(
+            socket,
+            json!({"InspectEvaHandoffWithValidationFindings": {"binding": binding}}),
+        )
+    };
     let typed_supported = matches!(&typed, Some(Ok(_)));
     let result = if typed_supported {
         typed
@@ -470,6 +542,9 @@ fn inspect(socket: &std::path::Path, candidate: &RecoveryCandidate) -> Option<Ev
     }
     if !typed_supported {
         evidence.validation_finding = None;
+    }
+    if !goal_supported {
+        evidence.saved_goal_digest = None;
     }
     let exact_id = match candidate.binding.created.as_deref() {
         Some(id) => evidence.task_id == id,
@@ -588,6 +663,7 @@ mod tests {
             validation: Some(AgentValidation::NotRun),
             shell_validation: None,
             validation_finding: None,
+            saved_goal_digest: None,
         }
     }
 
@@ -667,6 +743,95 @@ mod tests {
         let evidence = workspace_probe_reply(serde_json::Value::Null, true).unwrap();
         assert!(evidence.shell_validation.is_none());
         assert_eq!(evidence.validation, Some(AgentValidation::Passed));
+    }
+
+    #[test]
+    fn saved_goal_digest_requires_the_opt_in_workspace_reply() {
+        let directory = std::env::temp_dir().join(format!(
+            "eva-goal-probe-{}",
+            crate::storage::random_id().unwrap()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.join("host.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, mut candidate) = lost_draft(true);
+        candidate.binding.prepared_goal_required = true;
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let proof = json!({"Reply":{"Ok":{"EvaHandoff":{"evidence":{
+            "workspace_id":"workspace", "task_id":TASK, "incarnation":"incarnation",
+            "sequence":3, "status":"completed", "validation":"passed",
+            "saved_goal_digest":digest,
+        }}}}});
+        let replies = [
+            ("InspectEvaHandoffWithPreparedGoal", proof.clone()),
+            (
+                "InspectEvaHandoffWithPreparedGoal",
+                json!({"Reply":{"Err":"unknown workspace command"}}),
+            ),
+            ("InspectEvaHandoffWithValidationFindings", proof),
+        ];
+        let operation = candidate.operation_id.clone();
+        let server = std::thread::spawn(move || {
+            for (command, reply) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&mut stream).read_line(&mut request).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(
+                    request["Command"]["command"][command]["binding"]["operation_id"],
+                    operation
+                );
+                writeln!(stream, "{reply}").unwrap();
+            }
+        });
+        assert_eq!(
+            inspect(&socket, &candidate)
+                .unwrap()
+                .saved_goal_digest
+                .as_deref(),
+            Some(digest.as_str())
+        );
+        let legacy = inspect(&socket, &candidate).unwrap();
+        assert_eq!(legacy.validation, Some(AgentValidation::Passed));
+        assert!(legacy.saved_goal_digest.is_none());
+        server.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn live_prepared_handoff_recovers_the_exact_task_if_the_created_receipt_is_missing() {
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "synthetic draft",
+                Binding {
+                    host_id: "fixture-origin".into(),
+                    project_id: Some("project:alpha".into()),
+                    origin_revision: Some(7),
+                    prepared_goal_required: true,
+                    ..Binding::default()
+                },
+            )
+            .unwrap();
+        let (mut candidates, _) = log.inspection_candidates(|_| true);
+        let candidate = candidates
+            .pop()
+            .expect("live prepared handoff must be inspected");
+        assert_eq!(candidate.operation_id, id);
+        assert!(candidate.binding.created.is_none());
+        let mut proof = created_proof();
+        proof.status = Some(AgentTaskState::Completed);
+        proof.validation = Some(AgentValidation::Passed);
+        proof.saved_goal_digest = Some(log.get(&id).unwrap().args_digest.clone());
+        let (binding, fact, state) =
+            apply(&mut log, &candidate, Some(proof), true).expect("verified Workspace completion");
+        assert_eq!(binding.created.as_deref(), Some(TASK));
+        assert_eq!(fact, TaskStatus::Succeeded);
+        assert_eq!(state, State::Succeeded);
+        assert!(log.get(&id).unwrap().verified_success());
     }
 
     #[test]
@@ -750,7 +915,7 @@ mod tests {
         for created_before_loss in [false, true] {
             let (mut log, candidate) = lost_draft(created_before_loss);
             let (binding, fact, state) =
-                apply(&mut log, &candidate, Some(created_proof())).unwrap();
+                apply(&mut log, &candidate, Some(created_proof()), false).unwrap();
             assert_eq!(binding.created.as_deref(), Some(TASK));
             assert_eq!(binding.reports, candidate.binding.reports + 1);
             assert_eq!(fact, TaskStatus::Unknown);
@@ -760,7 +925,7 @@ mod tests {
             assert!(operation.receipt.is_none(), "a draft is not a success");
 
             let replay = log.recovery_candidates(|_| false).remove(0);
-            assert!(apply(&mut log, &replay, Some(created_proof())).is_none());
+            assert!(apply(&mut log, &replay, Some(created_proof()), false).is_none());
             assert_eq!(log.binding(&candidate.operation_id), Some(&binding));
         }
     }
@@ -779,7 +944,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert!(apply(&mut log, &candidate, Some(created_proof())).is_none());
+        assert!(apply(&mut log, &candidate, Some(created_proof()), false).is_none());
         assert_eq!(log.binding(&candidate.operation_id), Some(&binding));
         assert!(log.get(&candidate.operation_id).unwrap().receipt.is_none());
     }
@@ -787,10 +952,10 @@ mod tests {
     #[test]
     fn unavailable_workspace_or_replaced_task_does_not_restore_a_draft() {
         let (mut log, candidate) = lost_draft(true);
-        assert!(apply(&mut log, &candidate, None).is_none());
+        assert!(apply(&mut log, &candidate, None, false).is_none());
         let mut other = created_proof();
         other.task_id = "22222222-2222-2222-2222-222222222222".into();
-        assert!(apply(&mut log, &candidate, Some(other)).is_none());
+        assert!(apply(&mut log, &candidate, Some(other), false).is_none());
         assert_eq!(
             log.get(&candidate.operation_id).unwrap().state,
             State::Unknown

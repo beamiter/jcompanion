@@ -29,6 +29,13 @@ pub struct Binding {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_revision: Option<u64>,
+    /// Only explicitly prepared plan-node handoffs require the saved brief proof.
+    #[serde(default, skip_serializing_if = "flag_off")]
+    pub prepared_goal_required: bool,
+    /// Authenticated Workspace digest for this exact associated task/origin.
+    /// A mismatch is retained as provenance but never grants completion credit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) saved_goal_digest: Option<String>,
     /// The executor's own id for what it created (e.g. the agent task id).
     pub created: Option<String>,
     /// Monotonic counter of reported states, used as the world-fact revision.
@@ -45,6 +52,19 @@ pub struct Binding {
     pub(crate) validation_finding: Option<crate::shell_validation::Finding>,
 }
 
+fn flag_off(flag: &bool) -> bool {
+    !flag
+}
+
+fn goal_digest_valid(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|value| {
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 impl Binding {
     fn same_runtime_report(&self, other: &Self) -> bool {
         self.host_id == other.host_id
@@ -53,6 +73,8 @@ impl Binding {
             && self.created == other.created
             && self.reports == other.reports
             && self.terminal_detail == other.terminal_detail
+            && self.prepared_goal_required == other.prepared_goal_required
+            && self.saved_goal_digest == other.saved_goal_digest
     }
 }
 
@@ -179,9 +201,24 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3..=8) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=9) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
+                    let has_prepared_goal =
+                        file.records
+                            .iter()
+                            .chain(file.retained.values())
+                            .any(|record| {
+                                record.binding.as_ref().is_some_and(|binding| {
+                                    binding.prepared_goal_required
+                                        || binding.saved_goal_digest.is_some()
+                                })
+                            });
+                    if (file.schema < 9 && has_prepared_goal)
+                        || (file.schema == 9 && !has_prepared_goal)
+                    {
+                        return Err(());
+                    }
                     if file.records.len() > MAX_OPERATIONS
                         || file.retained.len() > MAX_PLAN_PROOFS
                         || file.plan_pins.len() > MAX_PLAN_PROOFS
@@ -193,6 +230,21 @@ impl Log {
                         || (file.schema == 7 && file.validation_history.is_empty())
                     {
                         return Err(());
+                    }
+                    for record in file.records.iter().chain(file.retained.values()) {
+                        if record.binding.as_ref().is_some_and(|binding| {
+                            (binding.prepared_goal_required
+                                && (record.op.tool != "agent.handoff"
+                                    || binding.origin_revision.is_none()
+                                    || !goal_digest_valid(&record.op.args_digest)))
+                                || binding.saved_goal_digest.as_ref().is_some_and(|digest| {
+                                    !binding.prepared_goal_required
+                                        || binding.created.is_none()
+                                        || !goal_digest_valid(digest)
+                                })
+                        }) {
+                            return Err(());
+                        }
                     }
                     for repair in &file.repair_history {
                         if let Some(target) = file
@@ -420,7 +472,21 @@ impl Log {
             if !validation_history::valid(&self.validation_history) {
                 return Err(std::io::Error::other("validation_history_invalid"));
             }
-            let schema = if !self.repair_history.is_empty() {
+            let has_prepared_goal = self
+                .ops
+                .iter()
+                .filter_map(|operation| self.bindings.get(&operation.operation_id))
+                .chain(
+                    self.retained
+                        .values()
+                        .filter_map(|record| record.binding.as_ref()),
+                )
+                .any(|binding| {
+                    binding.prepared_goal_required || binding.saved_goal_digest.is_some()
+                });
+            let schema = if has_prepared_goal {
+                9
+            } else if !self.repair_history.is_empty() {
                 8
             } else if self.validation_history.is_empty() {
                 self.ops
@@ -523,6 +589,13 @@ impl Log {
             } else {
                 None
             };
+        if binding.as_ref().is_some_and(|binding| {
+            binding.saved_goal_digest.is_some()
+                || (binding.prepared_goal_required
+                    && (tool != "agent.handoff" || binding.origin_revision.is_none()))
+        }) {
+            return Err("prepared_goal_binding_invalid");
+        }
         let prepare_only = prepared_plan_id.is_some();
         let id = prepared_plan_id.map_or_else(Self::allocate_operation_id, Ok)?;
         if self.get(&id).is_some() || self.repair_history.iter().any(|r| r.operation_id == id) {
@@ -733,6 +806,15 @@ impl Log {
 
     /// Settle with the local executor's receipt.
     pub fn settle(&mut self, id: &str, ok: bool, reference: &str) {
+        if ok
+            && self
+                .bindings
+                .get(id)
+                .is_some_and(|binding| binding.prepared_goal_required)
+            && !self.prepared_goal_satisfied(id)
+        {
+            return;
+        }
         if let Some(op) = self.ops.iter_mut().find(|o| o.operation_id == id) {
             let receipt = Receipt {
                 executor: format!("local:{}", op.tool),
@@ -821,7 +903,8 @@ impl Log {
             return Err("plan_retirement_unresolved");
         }
         if op.state == State::Succeeded
-            && (!op.verified_success()
+            && (!self.prepared_goal_satisfied(id)
+                || !op.verified_success()
                 || binding.created.as_ref().is_none_or(|created| {
                     op.receipt.as_ref().is_none_or(|receipt| {
                         receipt.executor != binding.host_id || receipt.reference != *created
@@ -910,16 +993,23 @@ impl Log {
             let binding = self.bindings.get(&operation.operation_id)?;
             let recovery = matches!(operation.state, State::Unknown | State::Running)
                 && !active(&binding.host_id);
+            let prepared_without_task = binding.prepared_goal_required
+                && binding.created.is_none()
+                && matches!(
+                    operation.state,
+                    State::Dispatched | State::Unknown | State::Running
+                );
             // A completed task cannot start another validation attempt. Its
             // retained provenance is stable once the matching receipt arrived.
             let completed_with_proof = operation.state == State::Succeeded
+                && self.prepared_goal_satisfied(&operation.operation_id)
                 && binding
                     .terminal_detail
                     .is_some_and(|(state, _)| state == AgentTaskState::Completed)
                 && binding.shell_validation.is_some();
             if operation.tool != "agent.handoff"
                 || binding.origin_revision.is_none()
-                || (!recovery && binding.created.is_none())
+                || (!recovery && !prepared_without_task && binding.created.is_none())
                 || operation.state == State::Authorized
                 || completed_with_proof
             {
@@ -1162,6 +1252,75 @@ impl Log {
         Ok(())
     }
 
+    pub fn prepared_goal_satisfied(&self, id: &str) -> bool {
+        if self.failed {
+            return false;
+        }
+        let (Some(operation), Some(binding)) = (self.get(id), self.bindings.get(id)) else {
+            return false;
+        };
+        !binding.prepared_goal_required
+            || (operation.tool == "agent.handoff"
+                && binding.created.is_some()
+                && goal_digest_valid(&operation.args_digest)
+                && binding.saved_goal_digest.as_deref() == Some(operation.args_digest.as_str()))
+    }
+
+    /// Called only with an authenticated Workspace lookup for the exact binding.
+    /// TaskCreated must already be associated through the normal state transition.
+    /// Return a refreshed candidate because changing provenance fences older probes.
+    pub fn observe_prepared_goal(
+        &mut self,
+        candidate: &RecoveryCandidate,
+        task_id: &str,
+        digest: &str,
+    ) -> Result<(RecoveryCandidate, bool), &'static str> {
+        if !self.inspection_current(candidate) {
+            return Err("prepared_goal_binding_changed");
+        }
+        if !candidate.binding.prepared_goal_required {
+            return Err("prepared_goal_not_required");
+        }
+        if candidate.binding.created.as_deref() != Some(task_id) {
+            return Err("handoff_task_mismatch");
+        }
+        if !companion_protocol::identifier(task_id) || !goal_digest_valid(digest) {
+            return Err("prepared_goal_proof_invalid");
+        }
+        let operation = self
+            .get(&candidate.operation_id)
+            .ok_or("handoff_unknown_operation")?;
+        if operation.tool != "agent.handoff" || operation.state == State::Authorized {
+            return Err("prepared_goal_binding_changed");
+        }
+        let matches = operation.args_digest == digest;
+        if candidate.binding.saved_goal_digest.as_deref() == Some(digest) {
+            return Ok((candidate.clone(), matches));
+        }
+        let binding = self
+            .bindings
+            .get_mut(&candidate.operation_id)
+            .expect("current candidate");
+        binding.saved_goal_digest = Some(digest.into());
+        binding.reports = binding.reports.saturating_add(1);
+        let binding = binding.clone();
+        if let Some(record) = self.retained.get_mut(&candidate.operation_id) {
+            record.binding = Some(binding.clone());
+        }
+        self.last_reports.remove(&candidate.operation_id);
+        self.persist();
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok((
+            RecoveryCandidate {
+                operation_id: candidate.operation_id.clone(),
+                binding,
+            },
+            matches,
+        ))
+    }
+
     /// Apply a report from the bound executor. Replayed receipts do not
     /// advance the task's world-fact revision or re-notify its watchers.
     pub fn report(
@@ -1184,6 +1343,16 @@ impl Log {
             if have != new {
                 return Err("handoff_task_mismatch");
             }
+        }
+        if to == State::Succeeded
+            && binding.prepared_goal_required
+            && !self.prepared_goal_satisfied(id)
+        {
+            return Err(if binding.saved_goal_digest.is_some() {
+                "handoff_prepared_goal_mismatch"
+            } else {
+                "handoff_prepared_goal_unverified"
+            });
         }
         if let Some(record) = self.retained.get(id) {
             let op = &record.op;
@@ -2674,5 +2843,313 @@ mod tests {
         );
         assert!(log.get(&id).is_some());
         assert_eq!(log.ops.len(), MAX_OPERATIONS);
+    }
+    fn prepared_goal_fixture(log: &mut Log) -> (String, RecoveryCandidate, Receipt) {
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved exact task goal",
+                Binding {
+                    host_id: "prepared-host".into(),
+                    project_id: Some("project".into()),
+                    origin_revision: Some(7),
+                    prepared_goal_required: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.report(
+            &id,
+            "prepared-host",
+            State::Running,
+            None,
+            Some("native-task"),
+            None,
+        )
+        .unwrap();
+        let candidate = RecoveryCandidate {
+            operation_id: id.clone(),
+            binding: log.binding(&id).unwrap().clone(),
+        };
+        let receipt = Receipt {
+            executor: "prepared-host".into(),
+            reference: "native-task".into(),
+            verified: true,
+        };
+        (id, candidate, receipt)
+    }
+
+    #[test]
+    fn prepared_goal_defers_terminal_success_until_authentic_exact_task_digest_and_survives_restart(
+    ) {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate, receipt) = prepared_goal_fixture(&mut log);
+        let detail = Some((AgentTaskState::Completed, AgentValidation::Passed));
+        let attempts = log.persistence_attempts;
+        assert_eq!(
+            log.report(
+                &id,
+                "prepared-host",
+                State::Succeeded,
+                Some(receipt.clone()),
+                Some("native-task"),
+                detail
+            )
+            .unwrap_err(),
+            "handoff_prepared_goal_unverified"
+        );
+        assert_eq!(log.get(&id).unwrap().state, State::Running);
+        assert_eq!(log.persistence_attempts, attempts);
+        assert!(!log.prepared_goal_satisfied(&id));
+        let mismatch = format!("sha256:{}", "0".repeat(64));
+        let (candidate, matches) = log
+            .observe_prepared_goal(&candidate, "native-task", &mismatch)
+            .unwrap();
+        assert!(!matches);
+        assert_eq!(
+            log.report(
+                &id,
+                "prepared-host",
+                State::Succeeded,
+                Some(receipt.clone()),
+                Some("native-task"),
+                detail
+            )
+            .unwrap_err(),
+            "handoff_prepared_goal_mismatch"
+        );
+        let attempts = log.persistence_attempts;
+        let (_, matches) = log
+            .observe_prepared_goal(&candidate, "native-task", &mismatch)
+            .unwrap();
+        assert!(!matches);
+        assert_eq!(
+            log.persistence_attempts, attempts,
+            "exact proof replay is idempotent"
+        );
+        let expected = log.get(&id).unwrap().args_digest.clone();
+        let (refreshed, matches) = log
+            .observe_prepared_goal(&candidate, "native-task", &expected)
+            .unwrap();
+        assert!(matches && log.inspection_current(&refreshed));
+        assert!(
+            !log.inspection_current(&candidate),
+            "proof changes fence older probes"
+        );
+        assert!(log.prepared_goal_satisfied(&id));
+        assert!(log
+            .report(
+                &id,
+                "prepared-host",
+                State::Succeeded,
+                Some(receipt.clone()),
+                Some("native-task"),
+                detail
+            )
+            .unwrap()
+            .is_some());
+        let attempts = log.persistence_attempts;
+        assert!(log
+            .report(
+                &id,
+                "prepared-host",
+                State::Succeeded,
+                Some(receipt),
+                Some("native-task"),
+                detail
+            )
+            .unwrap()
+            .is_none());
+        assert_eq!(log.persistence_attempts, attempts);
+        let encoded = fs::read_to_string(path.join("operations.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&encoded).unwrap()["schema"],
+            9
+        );
+        assert!(!encoded.contains("approved exact task goal"));
+        drop(log);
+        let reopened = Log::open(&path);
+        assert!(!reopened.failed() && reopened.prepared_goal_satisfied(&id));
+        assert!(reopened.get(&id).unwrap().verified_success());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn prepared_goal_proof_cannot_associate_task_cross_origin_or_accept_malformed_digest() {
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved exact task goal",
+                Binding {
+                    host_id: "prepared-host".into(),
+                    origin_revision: Some(7),
+                    prepared_goal_required: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let unassociated = RecoveryCandidate {
+            operation_id: id.clone(),
+            binding: log.binding(&id).unwrap().clone(),
+        };
+        let expected = log.get(&id).unwrap().args_digest.clone();
+        assert!(log
+            .observe_prepared_goal(&unassociated, "native-task", &expected)
+            .is_err());
+        assert!(log.binding(&id).unwrap().created.is_none());
+        log.report(
+            &id,
+            "prepared-host",
+            State::Running,
+            None,
+            Some("native-task"),
+            None,
+        )
+        .unwrap();
+        let current = RecoveryCandidate {
+            operation_id: id.clone(),
+            binding: log.binding(&id).unwrap().clone(),
+        };
+        let mut foreign = current.clone();
+        foreign.binding.origin_revision = Some(8);
+        assert!(log
+            .observe_prepared_goal(&foreign, "native-task", &expected)
+            .is_err());
+        assert!(log
+            .observe_prepared_goal(&current, "other-task", &expected)
+            .is_err());
+        for digest in [
+            String::new(),
+            "a".repeat(64),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+        ] {
+            assert!(log
+                .observe_prepared_goal(&current, "native-task", &digest)
+                .is_err());
+        }
+        assert!(log.binding(&id).unwrap().saved_goal_digest.is_none());
+    }
+
+    #[test]
+    fn retained_prepared_success_cannot_bypass_disputed_goal_on_duplicate_or_retirement() {
+        let mut log = Log::memory();
+        let (id, candidate, receipt) = prepared_goal_fixture(&mut log);
+        let expected = log.get(&id).unwrap().args_digest.clone();
+        log.observe_prepared_goal(&candidate, "native-task", &expected)
+            .unwrap();
+        let detail = Some((AgentTaskState::Completed, AgentValidation::Passed));
+        log.report(
+            &id,
+            "prepared-host",
+            State::Succeeded,
+            Some(receipt.clone()),
+            Some("native-task"),
+            detail,
+        )
+        .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        for _ in 0..MAX_OPERATIONS {
+            let next = log.dispatch("fixture", "{}").unwrap();
+            log.settle(&next, true, "local");
+        }
+        assert!(log.retained.contains_key(&id));
+        let candidate = RecoveryCandidate {
+            operation_id: id.clone(),
+            binding: log.binding(&id).unwrap().clone(),
+        };
+        let (_, matches) = log
+            .observe_prepared_goal(
+                &candidate,
+                "native-task",
+                &format!("sha256:{}", "f".repeat(64)),
+            )
+            .unwrap();
+        assert!(!matches && !log.prepared_goal_satisfied(&id));
+        assert_eq!(
+            log.report(
+                &id,
+                "prepared-host",
+                State::Succeeded,
+                Some(receipt),
+                Some("native-task"),
+                detail
+            )
+            .unwrap_err(),
+            "handoff_prepared_goal_mismatch"
+        );
+        assert!(log
+            .plan_retirement_proof(
+                &id,
+                &ContextRef {
+                    host_id: "prepared-host".into(),
+                    pane_id: "pane".into(),
+                    task_id: None,
+                    project_id: Some("project".into()),
+                    revision: 7
+                }
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn prepared_goal_schema_is_fail_closed_and_ordinary_reports_keep_legacy_shape() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate, _) = prepared_goal_fixture(&mut log);
+        let digest = log.get(&id).unwrap().args_digest.clone();
+        log.observe_prepared_goal(&candidate, "native-task", &digest)
+            .unwrap();
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
+        for change in 0..3 {
+            let mut bad = encoded.clone();
+            if change == 0 {
+                bad["schema"] = serde_json::json!(8);
+            }
+            if change == 1 {
+                bad["records"][0]["binding"]["prepared_goal_required"] = serde_json::json!(false);
+            }
+            if change == 2 {
+                bad["records"][0]["binding"]["saved_goal_digest"] = serde_json::json!("sha256:bad");
+            }
+            fs::write(
+                path.join("operations.json"),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(Log::open(&path).failed());
+        }
+        fs::remove_dir_all(&path).unwrap();
+        let path = dir();
+        let mut ordinary = Log::open(&path);
+        let (id, _) = scoped_validation(&mut ordinary);
+        ordinary
+            .report(
+                &id,
+                "history-host",
+                State::Succeeded,
+                Some(Receipt {
+                    executor: "history-host".into(),
+                    reference: "native-task".into(),
+                    verified: true,
+                }),
+                Some("native-task"),
+                Some((AgentTaskState::Completed, AgentValidation::Passed)),
+            )
+            .unwrap();
+        assert!(ordinary.prepared_goal_satisfied(&id));
+        let bytes = fs::read_to_string(path.join("operations.json")).unwrap();
+        assert!(!bytes.contains("prepared_goal_required") && !bytes.contains("saved_goal_digest"));
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&bytes).unwrap()["schema"]
+                .as_u64()
+                .unwrap()
+                <= 8
+        );
+        assert!(!Log::open(&path).failed());
+        fs::remove_dir_all(path).unwrap();
     }
 }

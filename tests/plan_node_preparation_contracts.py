@@ -8,6 +8,8 @@ import argparse
 import hashlib
 import json
 import os
+import socket
+import threading
 from pathlib import Path
 import unittest
 import uuid
@@ -22,6 +24,39 @@ OBSERVATIONS = []
 
 def read_optional(path):
     return path.read_bytes() if path.exists() else None
+
+class ScopedPreparedWorkspace:
+    """Same-UID metadata-only Workspace fixture; never runs a task/provider."""
+    def __init__(self, state):
+        self.state=state; self.rows={}; self.requests=[]; self.stopped=threading.Event()
+        runtime=state/'run'; runtime.mkdir(mode=0o700,parents=True)
+        self.socket=socket.socket(socket.AF_UNIX); self.socket.bind(str(runtime/'host.sock'))
+        (runtime/'host.sock').chmod(0o600); self.socket.listen(); self.socket.settimeout(.05)
+        self.thread=threading.Thread(target=self.serve,daemon=True); self.thread.start()
+    def publish(self, binding, task_id, goal):
+        self.rows[binding['operation_id']] = (dict(binding),dict(
+            workspace_id='jterm:task:v1:'+json.dumps(['0'*32,'fixture/prepared',task_id],separators=(',',':')),
+            task_id=task_id,incarnation=str(uuid.uuid4()),sequence=7,status='completed',validation='passed',
+            saved_goal_digest='sha256:'+hashlib.sha256(goal.encode()).hexdigest()))
+    def serve(self):
+        while not self.stopped.is_set():
+            try: connection,_=self.socket.accept()
+            except socket.timeout: continue
+            except OSError: break
+            with connection:
+                connection.settimeout(.2)
+                try:
+                    line=connection.makefile('rb').readline(16385)
+                    request=json.loads(line)
+                    command=request['Command']; assert command['version']==2
+                    [kind]=command['command']; binding=command['command'][kind]['binding']
+                    self.requests.append((kind,dict(binding)))
+                    row=self.rows.get(binding['operation_id'])
+                    proof=row[1] if kind=='InspectEvaHandoffWithPreparedGoal' and row and row[0]==binding else None
+                    connection.sendall((json.dumps({'Reply':{'Ok':{'EvaHandoff':{'evidence':proof}}}})+'\n').encode())
+                except (OSError,ValueError,KeyError,AssertionError): continue
+    def close(self):
+        self.stopped.set(); self.socket.close(); self.thread.join(1)
 
 class PreparationContracts(selection.SelectionContracts):
     def start(self):
@@ -180,23 +215,38 @@ class PreparationContracts(selection.SelectionContracts):
         self.no_provider()
 
     def test_next_node_preview_carries_only_accepted_prerequisite_receipts(self):
+        self.stop()
+        state=self.root/'w'; state.mkdir(mode=0o700)
+        workspace=ScopedPreparedWorkspace(state); self.addCleanup(workspace.close)
+        self.env['JTERM_WORKSPACE_STATE_DIR']=str(state)
+        self.start()
         host,context,plan_id,tasks = self.fresh()
         _,_,first = self.prepared(host,context,plan_id)
         self.assertEqual(self.approve_selection(host,context,first['selection_id'])['status'],'handoff_sent')
         original = host.until('agent_handoff')['handoff']
         operation = original['operation_id']
-        # This separate path submits typed, authenticated fixture executor
-        # receipts. It is not evidence of a real build, provider call or task.
-        self.receipt(host,operation,dict(outcome='task_created',agent_task_id='fixture-inspect-result'))
-        self.status(host,operation,'fixture-inspect-result','completed','passed')
+        # This scoped same-UID fixture supplies the new authoritative digest
+        # projection; bare direct Completed/Passed cannot credit prepared work.
+        # It remains synthetic metadata, not evidence of a real build/task.
+        task_id=str(uuid.uuid4())
+        binding=dict(operation_id=operation,origin_host_id=context['host_id'],
+                     project_id=context['project_id'],origin_revision=context['revision'])
+        self.receipt(host,operation,dict(outcome='task_created',agent_task_id=task_id))
+        self.wait_op(operation,'running')
+        self.status(host,operation,task_id,'completed','passed')
+        unverified=self.wait_op(operation,'running')
+        self.assertFalse((unverified['op'].get('receipt') or {}).get('verified',False))
+        workspace.publish(binding,task_id,original['goal'])
         accepted = self.wait_op(operation,'succeeded')
         self.assertTrue(accepted['op']['receipt']['verified'])
+        self.assertEqual(accepted['binding']['saved_goal_digest'],'sha256:'+hashlib.sha256(original['goal'].encode()).hexdigest())
+        self.assertTrue(any(kind=='InspectEvaHandoffWithPreparedGoal' and seen==binding for kind,seen in workspace.requests))
         _,_,next_node = self.prepared(host,context,plan_id,node='verify')
         heading,evidence,authored = next_node['goal'].split('\n',2)
         self.assertEqual(heading,'Verified plan prerequisites')
         prerequisites = json.loads(evidence)
         self.assertEqual(prerequisites,[dict(node_id='inspect',operation_id=operation,
-            task_id='fixture-inspect-result',executor=host.name,report_revision=2)])
+            task_id=task_id,executor=host.name,report_revision=accepted['binding']['reports'])])
         self.assertIn('Plan role: testing',authored)
         self.assertIn(tasks[1]['description'],authored)
         self.assertEqual(len(self.ops()),1,'preparing a successor creates no second operation')
