@@ -2,7 +2,7 @@
 //! plan runtime. Receipt identities never authorize work after replacement,
 //! context changes, decline or consumption.
 use crate::{operation_log::Log, plan_runtime, PendingProposal, ProposalAction};
-use companion_protocol::{ContextRef, Reply, Request};
+use companion_protocol::{ContextRef, PreparedPlanNode, Reply, Request};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
@@ -11,6 +11,7 @@ struct Choice {
     selection: plan_runtime::Selection,
     selection_id: Option<String>,
     evidence_digest: Option<String>,
+    prepared: Option<PreparedPlanNode>,
 }
 struct Seen {
     fingerprint: Vec<u8>,
@@ -80,8 +81,9 @@ impl Registry {
                 .get(id)
                 .is_some_and(|proposal| proposal.peer == *peer)
         });
-        self.current
-            .retain(|peer, choice| pending_matches(*peer, &choice.selection, proposals));
+        self.current.retain(|peer, choice| {
+            choice.prepared.is_some() || pending_matches(*peer, &choice.selection, proposals)
+        });
     }
     pub fn retire_plan(&mut self, plan_id: &str) -> Vec<String> {
         let mut removed = HashSet::new();
@@ -149,6 +151,7 @@ impl Registry {
                 selection,
                 selection_id: None,
                 evidence_digest: None,
+                prepared: None,
             },
         );
         Ok(())
@@ -192,7 +195,7 @@ impl Registry {
         proposals: &HashMap<String, PendingProposal>,
         plans: &plan_runtime::Store,
         log: &Log,
-    ) -> Result<plan_runtime::Selection, &'static str> {
+    ) -> Result<(plan_runtime::Selection, Option<PendingProposal>), &'static str> {
         let choice = self
             .current
             .get(&peer)
@@ -201,7 +204,7 @@ impl Registry {
         if choice.selection.context != *context {
             return Err("stale_context");
         }
-        if !pending_matches(peer, &choice.selection, proposals) {
+        if choice.prepared.is_none() && !pending_matches(peer, &choice.selection, proposals) {
             return Err("proposal_stale");
         }
         reviewed_ready(
@@ -213,7 +216,131 @@ impl Registry {
             plans,
             log,
         )?;
-        Ok(choice.selection.clone())
+        // A prepared plan node is private to its receipt. Materialize the
+        // handoff action only in this authorized dispatch, never in the
+        // ordinary proposal registry.
+        let prepared = choice.prepared.as_ref().map(|preview| PendingProposal {
+            peer,
+            context: context.clone(),
+            digest: choice.selection.digest.clone(),
+            action: ProposalAction::Handoff {
+                title: preview.title.clone(),
+                goal: String::new(),
+                decision_id: preview.proposal_id.clone(),
+                repair: None,
+            },
+        });
+        Ok((choice.selection.clone(), prepared))
+    }
+
+    pub fn prepare_node(
+        &mut self,
+        peer: u64,
+        request: &Request,
+        authorized: Result<(), &'static str>,
+        plans: &plan_runtime::Store,
+        log: &Log,
+    ) -> Reply {
+        let Request::PlanPrepareNode {
+            request_id,
+            context,
+            plan_id,
+            node_id,
+            evidence_digest,
+        } = request
+        else {
+            unreachable!("typed node preparation");
+        };
+        let fingerprint =
+            Sha256::digest(serde_json::to_vec(request).expect("serializable preparation")).to_vec();
+        let key = (peer, request_id.clone());
+        let result = if let Some(seen) = self.requests.get(&key) {
+            if seen.fingerprint != fingerprint {
+                Err("plan_selection_request_conflict")
+            } else if seen.status != "plan_node_prepared" {
+                Err(seen.status)
+            } else {
+                authorized.and_then(|()| {
+                    let choice = self
+                        .current
+                        .get(&peer)
+                        .filter(|choice| choice.selection_id == seen.selection_id)
+                        .ok_or("plan_selection_stale")?;
+                    reviewed_ready(&choice.selection, evidence_digest, plans, log)?;
+                    choice.prepared.clone().ok_or("plan_selection_stale")
+                })
+            }
+        } else {
+            let result = authorized.and_then(|()| {
+                let (title, goal) =
+                    plans.prepare_node(plan_id, node_id, context, evidence_digest, log)?;
+                let selection_id = format!(
+                    "selection-{}",
+                    crate::storage::random_id().map_err(|_| "selection_id_unavailable")?
+                );
+                let proposal_id = format!(
+                    "plan-node-{}",
+                    crate::storage::random_id().map_err(|_| "selection_id_unavailable")?
+                );
+                let prepared = PreparedPlanNode {
+                    selection_id,
+                    proposal_id,
+                    title,
+                    goal,
+                };
+                let digest = format!(
+                    "{:x}",
+                    Sha256::digest(
+                        format!(
+                            "{}\0{evidence_digest}\0{}",
+                            prepared.proposal_id, prepared.goal
+                        )
+                        .as_bytes()
+                    )
+                );
+                self.current.insert(
+                    peer,
+                    Choice {
+                        selection: plan_runtime::Selection {
+                            plan_id: plan_id.clone(),
+                            node_id: node_id.clone(),
+                            context: context.clone(),
+                            proposal_id: prepared.proposal_id.clone(),
+                            digest,
+                        },
+                        selection_id: Some(prepared.selection_id.clone()),
+                        evidence_digest: Some(evidence_digest.clone()),
+                        prepared: Some(prepared.clone()),
+                    },
+                );
+                Ok(prepared)
+            });
+            self.requests.insert(
+                key,
+                Seen {
+                    fingerprint,
+                    selection_id: result.as_ref().ok().map(|draft| draft.selection_id.clone()),
+                    status: result
+                        .as_ref()
+                        .map(|_| "plan_node_prepared")
+                        .unwrap_or_else(|error| *error),
+                },
+            );
+            result
+        };
+        Reply::PlanNodePreparationResult {
+            request_id: request_id.clone(),
+            context: context.clone(),
+            plan_id: plan_id.clone(),
+            node_id: node_id.clone(),
+            evidence_digest: evidence_digest.clone(),
+            status: result
+                .as_ref()
+                .map(|_| "plan_node_prepared")
+                .unwrap_or_else(|error| *error)
+                .into(),
+            prepared: result.ok(),
+        }
     }
     pub fn select_reviewed(
         &mut self,
@@ -296,6 +423,7 @@ impl Registry {
                         selection: selection.clone(),
                         selection_id: Some(id.clone()),
                         evidence_digest: Some(evidence_digest.clone()),
+                        prepared: None,
                     },
                 );
                 Ok(id)

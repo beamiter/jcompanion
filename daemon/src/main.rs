@@ -92,6 +92,7 @@ struct Peer {
     memory_confidence: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
+    plan_node_preparation_supported: bool,
     retained_plan_reports_supported: bool,
     plan_report_retention_supported: bool,
     plan_report_release_supported: bool,
@@ -823,6 +824,7 @@ fn run() -> io::Result<()> {
                             memory_confidence: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
+                            plan_node_preparation_supported: false,
                             retained_plan_reports_supported: false,
                             plan_report_retention_supported: false,
                             plan_report_release_supported: false,
@@ -1133,6 +1135,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
                                     features.contains(&HostFeature::PlanRepairV1);
+                                p.plan_node_preparation_supported =
+                                    features.contains(&HostFeature::PlanNodePreparationV1);
                                 p.retained_plan_reports_supported =
                                     features.contains(&HostFeature::RetainedPlanReportsV1);
                                 p.plan_report_retention_supported =
@@ -2199,6 +2203,7 @@ fn run() -> io::Result<()> {
                         }
                         let now = start.elapsed().as_millis() as u64;
                         let mut typed_plan_approval = None;
+                        let mut prepared_plan_proposal = None;
                         if let Request::PlanApproveSelected {
                             context,
                             selection_id,
@@ -2224,7 +2229,8 @@ fn run() -> io::Result<()> {
                                 )
                             };
                             match result {
-                                Ok(selection) => {
+                                Ok((selection, prepared)) => {
+                                    prepared_plan_proposal = prepared;
                                     typed_plan_approval =
                                         Some((selection_id.clone(), selection.clone()));
                                     body = Request::CognitionProposalApprove {
@@ -3717,11 +3723,14 @@ fn run() -> io::Result<()> {
                                 digest,
                             } => {
                                 let mut approved_repair_origin = None;
+                                let pending = prepared_plan_proposal
+                                    .take()
+                                    .or_else(|| proposals.get(&proposal_id).cloned());
                                 let plan_binding = typed_plan_approval
                                     .as_ref()
                                     .map(|(_, selection)| Ok(Some(selection.clone())))
                                     .unwrap_or_else(|| {
-                                        if proposals.get(&proposal_id).is_some_and(|proposal| {
+                                        if pending.as_ref().is_some_and(|proposal| {
                                             matches!(
                                                 proposal.action,
                                                 ProposalAction::Handoff { repair: None, .. }
@@ -3745,14 +3754,14 @@ fn run() -> io::Result<()> {
                                     || (state.desktop_observed && !state.desktop_known)
                                 {
                                     "desktop_locked_or_unknown".to_owned()
-                                } else if !proposals.get(&proposal_id).is_some_and(|pp| {
+                                } else if !pending.as_ref().is_some_and(|pp| {
                                     pp.peer == id
                                         && pp.context == context
                                         && pp.digest == digest
                                         && p.context.as_ref() == Some(&context)
                                 }) {
                                     "proposal_stale".to_owned()
-                                } else if proposals.get(&proposal_id).is_some_and(|proposal| {
+                                } else if pending.as_ref().is_some_and(|proposal| {
                                     let ProposalAction::Handoff {
                                         repair: Some(stamp),
                                         ..
@@ -3772,7 +3781,7 @@ fn run() -> io::Result<()> {
                                 } else if let Err(error) = &plan_binding {
                                     (*error).to_owned()
                                 } else {
-                                    let pp = proposals.get(&proposal_id).cloned().expect("checked");
+                                    let pp = pending.expect("checked");
                                     if !matches!(&pp.action, ProposalAction::Handoff { .. }) {
                                         proposals.remove(&proposal_id);
                                     }
@@ -4852,6 +4861,32 @@ fn run() -> io::Result<()> {
                                     &body,
                                     authorized,
                                     &proposals,
+                                    &plans,
+                                    &operations,
+                                );
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanPrepareNode { ref context, .. } => {
+                                let authorized = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if !p.plan_node_preparation_supported {
+                                    Err("plan_node_preparation_not_negotiated")
+                                } else if p.context.as_ref() != Some(context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    Err("desktop_locked_or_unknown")
+                                } else {
+                                    Ok(())
+                                };
+                                let reply = plan_selections.prepare_node(
+                                    id,
+                                    &body,
+                                    authorized,
                                     &plans,
                                     &operations,
                                 );

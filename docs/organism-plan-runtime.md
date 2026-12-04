@@ -4,7 +4,7 @@ The coordinator uses `jagent::planning::TaskPlan` as the shared dependency valid
 
 ## IPC flow
 
-The existing framed protocol supports three explicit requests from a host that negotiated cognition proposals and delegation.
+The framed protocol supports these explicit requests from a host that negotiated cognition proposals and delegation.
 
 1. `plan_create` carries the exact current `context` and a version-1 `plan_json` string. The coordinator persists the plan and returns `plan_result` with a stable `plan_id`.
 2. `plan_read` carries `context` and `plan_id`. Its `plan_view` reply contains the graph and node status projected from current operation evidence.
@@ -18,6 +18,14 @@ A minimal graph uses this shape.
 ```
 
 The current IPC budget accepts up to 32 nodes and 16 KiB of graph JSON. The private profile can retain 16 plans. These are resource bounds for this transport integration. The shared planning library exposes its broader independent bounds.
+
+## Prepare a task draft from a ready node
+
+An admitted desktop that negotiates `PlanNodePreparationV1` can prepare the selected ready node directly from its detailed plan review. `PlanPrepareNode` carries the full current context, plan and node IDs, a request ID and the review's evidence digest. The coordinator builds the preview from the saved task and verified prerequisite receipts. This also works in a new project before it has any task observations.
+
+`PlanNodePreparationResult` returns the exact composer title and goal with a connection-owned selection receipt. Preparation reads local plan state and keeps its receipt private to the plan workflow. A separate `PlanApproveSelected` rechecks current scope, plan control, evidence and node readiness before sending one handoff. The desktop then opens the existing task composer, where task creation and start remain explicit.
+
+Replaying the same preparation request returns the same live receipt. A successful approval consumes it. Replacing the selection, changing scope, transferring plan control or losing the connection requires a fresh review and preparation.
 
 ## Execution evidence and recovery
 

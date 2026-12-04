@@ -5,7 +5,7 @@ use crate::operation_log::{Binding, Log};
 use crate::shell_validation::FindingKind;
 use companion_protocol::{
     strict_json, ContextRef, PlanCatalogEntry, PlanNodeCounts, PlanNodeView, PlanOperationProof,
-    PlanReceiptView, MAX_HANDOFF_GOAL, MAX_RETAINED_PLAN_REPORTS,
+    PlanReceiptView, MAX_HANDOFF_GOAL, MAX_HANDOFF_TITLE, MAX_RETAINED_PLAN_REPORTS,
 };
 use jagent::planning::{AgentRole, TaskPlan};
 use serde::{Deserialize, Serialize};
@@ -1735,6 +1735,23 @@ impl Store {
         require_ready(&nodes, &selection.node_id)
     }
 
+    pub fn prepare_node(
+        &self,
+        plan_id: &str,
+        node_id: &str,
+        context: &ContextRef,
+        expected_evidence: &str,
+        log: &Log,
+    ) -> Result<(String, String), &'static str> {
+        let (plan_json, nodes) = self.view(plan_id, context, log)?;
+        let revision = self.control_revision(plan_id, context)?;
+        if evidence_digest(plan_id, context, &plan_json, &nodes, revision) != expected_evidence {
+            return Err("plan_evidence_stale");
+        }
+        require_ready(&nodes, node_id)?;
+        node_handoff_draft(&plan_json, &nodes, node_id, None)
+    }
+
     /// Called only after the ordinary proposal identity/digest approval checks.
     /// Complete both durable records and remove the recovery marker before
     /// delivery. Recovery never sends a handoff.
@@ -1765,31 +1782,12 @@ impl Store {
         {
             return Err("plan_binding_context_mismatch");
         }
-        let plan = graph(&plan_json)?;
-        let task = plan
-            .tasks()
-            .iter()
-            .find(|task| task.id().as_str() == selection.node_id)
-            .ok_or("plan_node_not_ready")?;
-        let role = match task.role() {
-            AgentRole::Architect => "architect",
-            AgentRole::Research => "research",
-            AgentRole::Coding => "coding",
-            AgentRole::Testing => "testing",
-            AgentRole::Review => "review",
-            AgentRole::Optimization => "optimization",
-        };
-        let description = task.description();
-        let goal =
-            format!("Plan role: {role}\nPlan task: {description}\n\nReviewed proposal:\n{goal}");
-        if goal.len() > MAX_HANDOFF_GOAL
-            || goal
-                .chars()
-                .any(|character| character.is_control() && character != '\n')
-        {
-            return Err("plan_handoff_goal_invalid");
-        }
-        let goal = with_prerequisites(goal, task, &nodes)?;
+        let (_, goal) = node_handoff_draft(
+            &plan_json,
+            &nodes,
+            &selection.node_id,
+            (!goal.is_empty()).then_some(goal),
+        )?;
 
         let op = Log::allocate_operation_id()?;
         if log.get(&op).is_some() {
@@ -1832,6 +1830,54 @@ impl Store {
         log.dispatch_prepared_plan_handoff(&op)?;
         Ok((op, goal))
     }
+}
+
+fn node_handoff_draft(
+    plan_json: &str,
+    nodes: &[PlanNodeView],
+    node_id: &str,
+    proposal: Option<&str>,
+) -> Result<(String, String), &'static str> {
+    let plan = graph(plan_json)?;
+    let task = plan
+        .tasks()
+        .iter()
+        .find(|task| task.id().as_str() == node_id)
+        .ok_or("plan_node_not_ready")?;
+    let role = match task.role() {
+        AgentRole::Architect => "architect",
+        AgentRole::Research => "research",
+        AgentRole::Coding => "coding",
+        AgentRole::Testing => "testing",
+        AgentRole::Review => "review",
+        AgentRole::Optimization => "optimization",
+    };
+    let description = task.description();
+    let mut goal = format!("Plan role: {role}\nPlan task: {description}");
+    if let Some(proposal) = proposal {
+        goal.push_str("\n\nReviewed proposal:\n");
+        goal.push_str(proposal);
+    }
+    if goal.len() > MAX_HANDOFF_GOAL
+        || goal
+            .chars()
+            .any(|character| character.is_control() && character != '\n')
+    {
+        return Err("plan_handoff_goal_invalid");
+    }
+    let mut title: String = description
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("Plan task")
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    while title.len() > MAX_HANDOFF_TITLE {
+        title.pop();
+    }
+    Ok((title, with_prerequisites(goal, task, nodes)?))
 }
 
 #[cfg(test)]

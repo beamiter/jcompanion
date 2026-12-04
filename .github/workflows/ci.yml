@@ -69,3 +69,5 @@ jobs:
       - name: Agent handoff IPC contracts
         # Approval-only handoff, bound receipts, validation-gated verification, cancel, restart as unknown.
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/delegation_contracts.py --binary target/debug/jcompaniond --report target/delegation-contracts.json
+      - name: Ready plan node preparation IPC contracts
+        run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/plan_node_preparation_contracts.py --binary target/debug/jcompaniond --report target/plan-node-preparation-contracts.json
