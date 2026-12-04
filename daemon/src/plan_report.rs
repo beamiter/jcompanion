@@ -52,6 +52,11 @@ pub(crate) struct ScopedReportCursor {
     report_digest: String,
 }
 
+pub(crate) struct RetainedProcedure {
+    pub text: String,
+    pub grant: (u64, u64),
+}
+
 pub(crate) struct ReportRetentionPreview {
     pub retirement_digest: String,
     pub report_digest: String,
@@ -171,6 +176,73 @@ fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id && a.pane_id == b.pane_id && a.project_id == b.project_id
 }
 
+/// A reviewable authored workflow, never a transcript or execution permission.
+fn procedure_text(plan_json: &str) -> Result<String, &'static str> {
+    let graph = plan_runtime::graph(plan_json).map_err(|_| "plan_report_unreadable")?;
+    let mut completed = BTreeSet::new();
+    let mut lines = Vec::new();
+    while completed.len() < graph.tasks().len() {
+        let ready = graph
+            .ready_tasks(&completed, &BTreeSet::new())
+            .map_err(|_| "plan_report_unreadable")?;
+        let task = ready.first().ok_or("plan_report_unreadable")?;
+        let description: String = task
+            .description()
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let description = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let role = format!("{:?}", task.role()).to_ascii_lowercase();
+        lines.push(format!("{}. {role}: {description}", lines.len() + 1));
+        completed.insert(task.id().clone());
+    }
+    let limit = companion_protocol::MAX_PROPOSAL_VALUE;
+    let full = format!(
+        "Accepted workflow ({} steps). Review before reuse.\n{}",
+        lines.len(),
+        lines.join("\n")
+    );
+    if full.len() <= limit {
+        return Ok(full);
+    }
+    // A topological prefix cannot omit a prerequisite of an included step.
+    let mut excerpt = Vec::new();
+    let mut bytes = 0;
+    for line in &lines {
+        let mut end = line.len().min(128);
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        let line = if end < line.len() {
+            format!("{}…", &line[..end])
+        } else {
+            line.clone()
+        };
+        if bytes + line.len() + 1 > limit.saturating_sub(256) {
+            break;
+        }
+        bytes += line.len() + 1;
+        excerpt.push(line);
+    }
+    let omitted = lines.len() - excerpt.len();
+    let note = if omitted == 0 {
+        "Step details shortened. Review the source report before reuse.".into()
+    } else {
+        format!("{omitted} further steps omitted. Review the source report before reuse.")
+    };
+    let text = format!(
+        "Workflow excerpt ({} of {} accepted steps).\n{}\n{}",
+        excerpt.len(),
+        lines.len(),
+        excerpt.join("\n"),
+        note
+    );
+    if text.len() > limit {
+        return Err("plan_report_unreadable");
+    }
+    Ok(text)
+}
+
 impl Archive {
     pub fn new(profile: &Path) -> Self {
         Self {
@@ -211,6 +283,14 @@ impl Archive {
     }
 
     fn load_validated(&self, plan_id: &str) -> Result<Option<(Report, String)>, &'static str> {
+        self.load_validated_digest(plan_id, None)
+    }
+
+    fn load_validated_digest(
+        &self,
+        plan_id: &str,
+        expected: Option<&str>,
+    ) -> Result<Option<(Report, String)>, &'static str> {
         if !self.directory_present()? {
             return Ok(None);
         }
@@ -238,6 +318,9 @@ impl Archive {
             .map_err(|_| "plan_report_unreadable")?;
         if bytes.len() > MAX_REPORT_BYTES {
             return Err("plan_report_unreadable");
+        }
+        if expected.is_some_and(|expected| sha256(bytes.as_bytes()) != expected) {
+            return Err("plan_report_not_visible");
         }
         companion_protocol::strict_json::parse(bytes.as_bytes())
             .map_err(|_| "plan_report_unreadable")?;
@@ -502,6 +585,51 @@ impl Archive {
             (None, cursor, _) => Self::conversation_report_catalog(context, &catalog, cursor),
             (Some(_), Some(_), _) => Err("invalid_plan_report_catalog_cursor"),
         }
+    }
+
+    pub(crate) fn retained_procedure(
+        &self,
+        plans: &plan_runtime::Store,
+        context: &ContextRef,
+        plan_id: &str,
+        report_digest: &str,
+    ) -> Result<RetainedProcedure, &'static str> {
+        let grant = plans
+            .retained_report_scope(plan_id, context, report_digest)
+            .filter(|_| {
+                context
+                    .project_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty())
+            })
+            .ok_or("plan_report_not_visible")?;
+        let (report, _) = self
+            .load_validated_digest(plan_id, Some(report_digest))?
+            .filter(|(report, _)| report.context.project_id == context.project_id)
+            .ok_or("plan_report_not_visible")?;
+        Ok(RetainedProcedure {
+            text: procedure_text(&report.plan_json)?,
+            grant,
+        })
+    }
+
+    pub(crate) fn verify_procedure_source(
+        &self,
+        plans: &plan_runtime::Store,
+        context: &ContextRef,
+        plan_id: &str,
+        report_digest: &str,
+        grant: (u64, u64),
+    ) -> Result<(), &'static str> {
+        if context.project_id.as_deref().is_none_or(str::is_empty)
+            || plans.retained_report_scope(plan_id, context, report_digest) != Some(grant)
+        {
+            return Err("plan_report_not_visible");
+        }
+        self.load_validated_digest(plan_id, Some(report_digest))?
+            .filter(|(report, _)| report.context.project_id == context.project_id)
+            .map(|_| ())
+            .ok_or("plan_report_not_visible")
     }
 
     fn conversation_report_detail(
@@ -771,6 +899,111 @@ impl Archive {
 mod tests {
     use super::*;
     use companion_protocol::{PlanOperationProof, PlanReceiptView};
+
+    #[test]
+    fn retained_procedure_requires_exact_project_grant_and_unchanged_verified_bytes() {
+        let profile = Profile::new();
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let report = report_with_repair();
+        let bytes = report_bytes(&report);
+        let digest = sha256(bytes.as_bytes());
+        let path = archive.path(&report.plan_id);
+        plan_runtime::write_atomic(&path, bytes.as_bytes()).unwrap();
+        let mut receiver = context();
+        receiver.host_id = "receiver".into();
+        let book = serde_json::json!({"schema":4,"plans":{},"retained_reports":{
+            report.plan_id.clone(): {"scope":receiver,"report_digest":digest,"control_revision":1}
+        }});
+        plan_runtime::write_atomic(
+            &profile.0.join("plans.json"),
+            &serde_json::to_vec(&book).unwrap(),
+        )
+        .unwrap();
+        let plans = plan_runtime::Store::open(&profile.0);
+        let book_before = fs::read(profile.0.join("plans.json")).unwrap();
+        let procedure = archive
+            .retained_procedure(&plans, &receiver, &report.plan_id, &digest)
+            .unwrap();
+        assert!(procedure.text.starts_with("Accepted workflow"));
+        assert!(procedure.text.contains("testing: Review exact evidence."));
+        assert!(procedure.text.len() <= companion_protocol::MAX_PROPOSAL_VALUE);
+        for hidden in [
+            "original-task",
+            "separate-repair-task",
+            "source_args_digest",
+            "validation_operation_id",
+        ] {
+            assert!(!procedure.text.contains(hidden));
+        }
+        archive
+            .verify_procedure_source(&plans, &receiver, &report.plan_id, &digest, procedure.grant)
+            .unwrap();
+        assert!(archive
+            .verify_procedure_source(
+                &plans,
+                &receiver,
+                &report.plan_id,
+                &digest,
+                (procedure.grant.0 + 1, procedure.grant.1)
+            )
+            .is_err());
+        assert!(archive
+            .retained_procedure(&plans, &context(), &report.plan_id, &digest)
+            .is_err());
+        assert!(archive
+            .retained_procedure(&plans, &receiver, &report.plan_id, &"0".repeat(64))
+            .is_err());
+        let mut wrong = receiver.clone();
+        wrong.project_id = Some("other-project".into());
+        assert!(archive
+            .retained_procedure(&plans, &wrong, &report.plan_id, &digest)
+            .is_err());
+        wrong.project_id = None;
+        assert!(archive
+            .retained_procedure(&plans, &wrong, &report.plan_id, &digest)
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        assert_eq!(fs::read(profile.0.join("plans.json")).unwrap(), book_before);
+        plan_runtime::write_atomic(&path, b"{malformed").unwrap();
+        assert!(
+            matches!(
+                archive.load_validated_digest(&report.plan_id, Some(&digest)),
+                Err("plan_report_not_visible")
+            ),
+            "digest is checked before parsing changed bytes"
+        );
+        assert!(archive
+            .verify_procedure_source(&plans, &receiver, &report.plan_id, &digest, procedure.grant)
+            .is_err());
+    }
+
+    #[test]
+    fn procedure_drafts_keep_topological_order_and_bound_all_32_utf8_steps() {
+        let json = serde_json::json!({"schema_version":1,"tasks":[
+            {"id":"finish","role":"review","description":"Finish review","dependencies":["start"]},
+            {"id":"start","role":"coding","description":"Start implementation","dependencies":[]}
+        ]})
+        .to_string();
+        let text = procedure_text(&json).unwrap();
+        assert!(text.find("Start implementation").unwrap() < text.find("Finish review").unwrap());
+        let make = |description: &str| {
+            serde_json::json!({"schema_version":1,"tasks":(0..32).map(|n| serde_json::json!({
+            "id":format!("node-{n}"),"role":"testing","description":description,"dependencies":[]
+        })).collect::<Vec<_>>()})
+            .to_string()
+        };
+        let complete = procedure_text(&make("Check")).unwrap();
+        assert!(complete.contains("32 steps"));
+        assert!(complete.contains("32. testing: Check"));
+        assert!(!complete.contains("excerpt"));
+        let excerpt = procedure_text(&make(&"検証".repeat(40))).unwrap();
+        assert!(excerpt.starts_with("Workflow excerpt"));
+        assert!(excerpt.contains("further steps omitted"));
+        assert!(!excerpt.contains('�'));
+        assert!(excerpt.len() <= companion_protocol::MAX_PROPOSAL_VALUE);
+        assert_eq!(excerpt, procedure_text(&make(&"検証".repeat(40))).unwrap());
+    }
 
     #[test]
     fn retained_catalog_pages_exact_grants_and_checks_archived_bytes() {

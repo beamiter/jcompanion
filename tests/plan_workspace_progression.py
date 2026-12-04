@@ -71,6 +71,7 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 or args.include_legacy_route
                 or args.recover_plan_control
                 or args.retained_report_dialogue
+                or args.retained_report_procedure
             )
             else args.output
         )
@@ -2906,6 +2907,151 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
         self.exercise_reviewed_cycle(application=args.reviewed_repair_application)
 
+    def test_retained_report_procedure_is_model_free_scoped_and_separately_approved(self):
+        global args
+        requested = args
+        isolated = vars(requested).copy()
+        isolated.update(release_retained_report=False, desktop_release_retained_report=False,
+                        recover_retained_report=False, recover_plan_control=False)
+        args = argparse.Namespace(**isolated)
+        try:
+            self.exercise_reviewed_cycle(application=True)
+        finally:
+            args = requested
+        retained = json.loads((self.output / "retained-report-survives-retirement-and-restart.json").read_text())
+        context = retained["catalogs"]["after-restart"]["context"]
+        plan_id = self.proof["plan_id"]
+        grant = json.loads((self.profile / "plans.json").read_text())["retained_reports"][plan_id]
+        digest = grant["report_digest"]
+        archive = self.profile / "plan-reports" / (hashlib.sha256(plan_id.encode()).hexdigest() + ".json")
+        archived = archive.read_bytes()
+        immutable = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+        before = self.execution_counts()
+
+        def entries():
+            path = self.profile / "memory.sqlite"
+            if not path.exists():
+                return []
+            with sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True) as db:
+                return db.execute("SELECT scope,key,value,revision,origin,kind,source_refs FROM entries ORDER BY id").fetchall()
+
+        def review(host, scope, status="plan_report_procedure_reviewed", report_digest=digest):
+            host.send(dict(type="plan_report_procedure_review", context=scope,
+                           plan_id=plan_id, report_digest=report_digest))
+            result = host.until("plan_result")
+            self.assertEqual(result, dict(type="plan_result", plan_id=plan_id, status=status))
+            if status != "plan_report_procedure_reviewed":
+                self.none_within(host, "cognition_proposal", seconds=0.1)
+                return None
+            proposal = host.until("cognition_proposal")["proposal"]
+            self.assertEqual(proposal["context"], scope)
+            change = proposal["change"]
+            self.assertEqual(change["kind"], "remember")
+            self.assertEqual(change["scope"], dict(kind="project", id=context["project_id"]))
+            self.assertEqual(change["memory_kind"], "procedure")
+            self.assertEqual(change["source_refs"], ["retained-plan-report:" + digest])
+            self.assertLessEqual(len(change["value"].encode()), 1024)
+            self.assertIn("workflow", change["value"].lower())
+            self.assertNotIn("validation_operation_id", change["value"])
+            self.assertNotIn("provider", change["value"].lower())
+            self.assertEqual(self.execution_counts(), before)
+            return proposal
+
+        def approve(host, proposal, expected, supplied_digest=None):
+            host.send(dict(type="cognition_proposal_approve", context=proposal["context"],
+                           proposal_id=proposal["proposal_id"], digest=supplied_digest or proposal["digest"]))
+            reply = host.until("cognition_proposal_result", lambda row: row["proposal_id"] == proposal["proposal_id"])
+            self.assertEqual(reply["status"], expected, reply)
+            self.assertEqual(self.execution_counts(), before)
+
+        def unlock_desktop(host, scope):
+            desktop = cognition.history_contracts.DesktopPeer(self.path, "retained-procedure-desktop")
+            self.peers.append(desktop)
+            desktop.lock(False)
+            deadline = time.monotonic() + 3
+            while host.history(scope, "context")["status"] != "ok":
+                self.assertLess(time.monotonic(), deadline, "report procedure desktop never became unlocked")
+                time.sleep(0.01)
+
+        old_features = list(delegation.FULL) + ["memory_management_metadata_v1", "retained_plan_reports_v1"]
+        features = old_features + ["plan_report_release_v1", "plan_report_procedure_v1"]
+        self.crash_coordinator()
+        self.start()
+        self.peer = None
+        legacy = self.host(context["host_id"], old_features)
+        self.observe_report_context(legacy, context)
+        review(legacy, context, "plan_report_procedure_not_negotiated")
+        self.disconnect_host(legacy)
+        reader = self.host(context["host_id"], features)
+        self.observe_report_context(reader, context)
+        unlock_desktop(reader, context)
+        self.assertEqual(entries(), [])
+        review(reader, dict(context, pane_id="wrong-pane"), "stale_context")
+        review(reader, context, "plan_report_not_visible", "0" * 64)
+        foreign = self.host("procedure-other-project", features)
+        foreign_context = foreign.context(project="other-project")
+        review(foreign, foreign_context, "plan_report_not_visible")
+        stale = review(reader, context)
+        proposal = review(reader, context)
+        self.assertEqual(entries(), [], "review must not save or invoke a model")
+        self.assertEqual(immutable, {name: (self.profile / name).read_bytes() for name in immutable})
+        approve(reader, proposal, "proposal_stale", "0" * 64)
+        self.assertEqual(entries(), [])
+        approve(reader, proposal, "remembered")
+        saved = entries()
+        self.assertEqual(len(saved), 1)
+        scope, key, value, revision, origin, kind, refs = saved[0]
+        self.assertEqual((scope, key, value, revision, origin, kind),
+                         ("project:" + context["project_id"], "procedure-" + digest,
+                          proposal["change"]["value"], 1, "user", "procedure"))
+        self.assertEqual(json.loads(refs), ["retained-plan-report:" + digest])
+        approve(reader, proposal, "proposal_stale")
+        self.assertEqual(entries(), saved)
+        operator = OperatorPeer(self.path)
+        self.addCleanup(operator.close)
+        operator.send(dict(type="plan_report_release_preview", context=context, plan_id=plan_id))
+        release = operator.until("plan_report_release_review")
+        operator.send(dict(type="plan_report_release", context=context, plan_id=plan_id,
+                           release_digest=release["release_digest"]))
+        self.assertEqual(operator.until("plan_result")["status"], "plan_report_access_released")
+        approve(reader, stale, "plan_report_procedure_stale")
+        self.assertEqual(entries(), saved)
+        self.assertEqual(archive.read_bytes(), archived)
+        self.assertEqual((self.profile / "operations.json").read_bytes(), immutable["operations.json"])
+        operator.close()
+        self.crash_coordinator()
+        self.start()
+        self.peer = None
+        viewer = self.host("procedure-other-terminal", features)
+        viewer_context = viewer.context(project=context["project_id"])
+        unlock_desktop(viewer, viewer_context)
+        memory_scope = dict(kind="project", id=context["project_id"])
+        viewer.send(dict(type="memory_use", context=viewer_context, scopes=[memory_scope]))
+        self.assertEqual(viewer.until("memory_result")["status"], "retrieval_scopes_updated")
+        viewer.send(dict(type="memory_list", context=viewer_context, scope=memory_scope, query="", before_id=None))
+        listed = viewer.until("memory_list_with_metadata")
+        self.assertEqual(len(listed["entries"]), 1)
+        row = listed["entries"][0]
+        self.assertEqual(row["entry"]["value"], value)
+        self.assertEqual(row["metadata"]["kind"], "procedure")
+        self.assertEqual(row["metadata"]["source_refs"], ["retained-plan-report:" + digest])
+        denied = self.host("procedure-foreign-terminal", features)
+        denied_context = denied.context(project="other-project")
+        denied.send(dict(type="memory_list", context=denied_context, scope=memory_scope, query="", before_id=None))
+        self.assertEqual(denied.until("memory_result")["status"], "memory_scope_denied")
+        viewer.send(dict(type="memory_use", context=viewer_context, scopes=[]))
+        self.assertEqual(viewer.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.assertEqual(entries(), saved)
+        self.assertEqual(self.execution_counts(), before)
+        self.record("retained-report-procedure-model-free-reviewed-and-revocable", dict(
+            context=context, plan_id=plan_id, report_digest=digest, proposal=proposal,
+            saved_memory=dict(scope=scope, key=key, value=value, revision=revision, origin=origin,
+                              kind=kind, source_refs=json.loads(refs)),
+            listing_after_restart=listed, stale_after_source_release=True,
+            execution_counts=before, model_calls_for_review_and_approval=0))
+        self.proof.update(retained_report_procedure=True, procedure_memory_entries=1,
+                          procedure_model_calls=0, procedure_restart_other_host=True)
+
     def test_retained_report_dialogue_is_grounded_and_revocable(self):
         global args
         requested = args
@@ -3278,7 +3424,11 @@ def main():
                         help="Recover the retired report grant to a new host after the former host disconnects")
     parser.add_argument("--retained-report-dialogue", action="store_true",
                         help="Cite one real retired report through the read-only conversation tool and revoke it mid-answer")
+    parser.add_argument("--retained-report-procedure", action="store_true",
+                        help="Review and explicitly save a project Procedure from a genuine retained verified report without a model")
     args = parser.parse_args()
+    if args.retained_report_procedure and not (args.desktop_report_retention and args.transferred_plan_report):
+        parser.error("--retained-report-procedure requires --desktop-report-retention and --transferred-plan-report")
     if args.retained_report_dialogue and not (args.desktop_report_retention and args.transferred_plan_report):
         parser.error("--retained-report-dialogue requires --desktop-report-retention and --transferred-plan-report")
     if args.recover_retained_report and not args.retain_transferred_report:
@@ -3310,11 +3460,15 @@ def main():
     ipc.BINARY = args.daemon
     recovery.WORKSPACE_BINARY = args.workspace
     recovery.APPLICATION = "fixture"
+    procedure_only = args.retained_report_procedure and not args.retained_report_dialogue
     dialogue_only = args.retained_report_dialogue and not (args.release_retained_report or args.recover_retained_report)
     suite = unittest.TestSuite([ReviewedCycle(
-        "test_retained_report_dialogue_is_grounded_and_revocable" if dialogue_only
+        "test_retained_report_procedure_is_model_free_scoped_and_separately_approved" if procedure_only
+        else "test_retained_report_dialogue_is_grounded_and_revocable" if dialogue_only
         else "test_reviewed_failure_repair_is_separate_and_attempt_fenced"
     )])
+    if args.retained_report_procedure and not procedure_only:
+        suite.addTest(ReviewedCycle("test_retained_report_procedure_is_model_free_scoped_and_separately_approved"))
     if args.retained_report_dialogue and not dialogue_only:
         suite.addTest(ReviewedCycle("test_retained_report_dialogue_is_grounded_and_revocable"))
     if args.repair_git_refusal:
@@ -3353,6 +3507,7 @@ def main():
             "recover_plan_control": args.recover_plan_control,
             "recover_retained_report": args.recover_retained_report,
             "retained_report_dialogue": args.retained_report_dialogue,
+            "retained_report_procedure": args.retained_report_procedure,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": (

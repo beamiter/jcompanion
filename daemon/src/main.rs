@@ -96,6 +96,7 @@ struct Peer {
     plan_node_preparation_supported: bool,
     plan_prepared_goal_evidence_supported: bool,
     retained_plan_reports_supported: bool,
+    plan_report_procedure_supported: bool,
     plan_report_retention_supported: bool,
     plan_report_release_supported: bool,
     plan_recovery_supported: bool,
@@ -840,6 +841,7 @@ fn run() -> io::Result<()> {
                             plan_node_preparation_supported: false,
                             plan_prepared_goal_evidence_supported: false,
                             retained_plan_reports_supported: false,
+                            plan_report_procedure_supported: false,
                             plan_report_retention_supported: false,
                             plan_report_release_supported: false,
                             plan_recovery_supported: false,
@@ -1157,6 +1159,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::PlanPreparedGoalEvidenceV1);
                                 p.retained_plan_reports_supported =
                                     features.contains(&HostFeature::RetainedPlanReportsV1);
+                                p.plan_report_procedure_supported =
+                                    features.contains(&HostFeature::PlanReportProcedureV1);
                                 p.plan_report_retention_supported =
                                     features.contains(&HostFeature::PlanReportRetentionV1);
                                 p.plan_report_release_supported =
@@ -3929,16 +3933,36 @@ fn run() -> io::Result<()> {
                                         ProposalAction::Remember {
                                             review_id,
                                             store_digest,
-                                        } => match memories.approve_candidate(
-                                            id,
-                                            &context,
-                                            review_id,
-                                            &store_digest,
-                                            unix_millis(),
-                                        ) {
-                                            Ok(()) => "remembered".to_owned(),
-                                            Err(e) => e,
-                                        },
+                                            procedure_source,
+                                        } => {
+                                            if procedure_source.as_ref().is_some_and(|source| {
+                                                retained_report_context(p, &h, &context).is_err()
+                                                    || !p.plan_report_procedure_supported
+                                                    || plan_reports
+                                                        .verify_procedure_source(
+                                                            &plans,
+                                                            &context,
+                                                            &source.plan_id,
+                                                            &source.report_digest,
+                                                            source.grant,
+                                                        )
+                                                        .is_err()
+                                            }) {
+                                                memories.cancel_candidate(id, review_id);
+                                                "plan_report_procedure_stale".to_owned()
+                                            } else {
+                                                match memories.approve_candidate(
+                                                    id,
+                                                    &context,
+                                                    review_id,
+                                                    &store_digest,
+                                                    unix_millis(),
+                                                ) {
+                                                    Ok(()) => "remembered".to_owned(),
+                                                    Err(e) => e,
+                                                }
+                                            }
+                                        }
                                     }
                                 };
                                 if let Some((selection_id, _)) = typed_plan_approval.take() {
@@ -4308,6 +4332,59 @@ fn run() -> io::Result<()> {
                                     })
                                 };
                                 p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanReportProcedureReview {
+                                context,
+                                plan_id,
+                                report_digest,
+                            } => {
+                                let result = (|| {
+                                    if !p.plan_report_procedure_supported {
+                                        return Err("plan_report_procedure_not_negotiated".into());
+                                    }
+                                    retained_report_context(p, &h, &context)?;
+                                    if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        return Err("desktop_locked_or_unknown".into());
+                                    }
+                                    if proposals.len() >= 32 {
+                                        return Err("proposal_limit".into());
+                                    }
+                                    let draft = plan_reports.retained_procedure(
+                                        &plans,
+                                        &context,
+                                        &plan_id,
+                                        &report_digest,
+                                    )?;
+                                    let source = RetainedProcedureSource {
+                                        plan_id: plan_id.clone(),
+                                        report_digest,
+                                        grant: draft.grant,
+                                    };
+                                    report_procedure_proposal(
+                                        id,
+                                        &context,
+                                        draft.text,
+                                        source,
+                                        &mut memories,
+                                        &mut proposal_seq,
+                                    )
+                                })();
+                                let status = match result {
+                                    Ok((proposal, pending)) => {
+                                        let proposal_id = proposal.proposal_id.clone();
+                                        p.queue(&Reply::CognitionProposal { proposal })?;
+                                        proposals.insert(proposal_id, pending);
+                                        "plan_report_procedure_reviewed".into()
+                                    }
+                                    Err(status) => status,
+                                };
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: Some(plan_id),
+                                    status,
+                                })?;
                                 None
                             }
                             Request::PlanReportReleasePreview { context, plan_id } => {
@@ -6899,6 +6976,13 @@ struct PendingProposal {
     action: ProposalAction,
 }
 #[derive(Clone)]
+struct RetainedProcedureSource {
+    plan_id: String,
+    report_digest: String,
+    grant: (u64, u64),
+}
+
+#[derive(Clone)]
 enum ProposalAction {
     Watch {
         task_id: String,
@@ -6911,6 +6995,7 @@ enum ProposalAction {
     Remember {
         review_id: u64,
         store_digest: String,
+        procedure_source: Option<RetainedProcedureSource>,
     },
     /// Open the host's task composer prefilled; approval also watches the task.
     Handoff {
@@ -6959,6 +7044,71 @@ fn proposal_digest(id: &str, context: &ContextRef, change: &ProposalChange) -> S
         Sha256::digest(serde_json::to_vec(&(id, context, change)).unwrap_or_default())
     )
 }
+
+fn next_proposal_id(seq: &mut u64) -> String {
+    *seq += 1;
+    format!("prop-{seq}")
+}
+
+fn report_procedure_proposal(
+    peer: u64,
+    context: &ContextRef,
+    value: String,
+    source: RetainedProcedureSource,
+    memories: &mut memory_gateway::Gateway,
+    seq: &mut u64,
+) -> Result<(CognitionProposal, PendingProposal), String> {
+    let project_id = context.project_id.clone().ok_or("memory_scope_denied")?;
+    let scope = MemoryScope::Project(project_id);
+    let key = format!("procedure-{}", source.report_digest);
+    let source_event_id = format!("retained-plan-report:{}", source.report_digest);
+    let source_refs = vec![source_event_id.clone()];
+    let change = ProposalChange::Remember {
+        scope: scope.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        memory_kind: "procedure".into(),
+        supersedes: None,
+        source_refs: source_refs.clone(),
+    };
+    let proposal_id = next_proposal_id(seq);
+    let proposal = CognitionProposal {
+        digest: proposal_digest(&proposal_id, context, &change),
+        proposal_id,
+        context: context.clone(),
+        change,
+        explanation: "Review a Procedure draft from the verified project plan report.".into(),
+    };
+    if !valid_proposal(&proposal) {
+        return Err("memory_invalid_or_limit".into());
+    }
+    let (review_id, store_digest, _) = memories.propose_candidate(
+        peer,
+        context,
+        &scope,
+        &key,
+        &value,
+        &source_event_id,
+        None,
+        companion_memory::Provenance {
+            origin: companion_memory::Origin::User,
+            kind: companion_memory::Kind::Procedure,
+            source_refs,
+        },
+    )?;
+    let pending = PendingProposal {
+        peer,
+        context: context.clone(),
+        digest: proposal.digest.clone(),
+        action: ProposalAction::Remember {
+            review_id,
+            store_digest,
+            procedure_source: Some(source),
+        },
+    };
+    Ok((proposal, pending))
+}
+
 fn repair_proposal(
     peer: u64,
     context: &ContextRef,
@@ -7009,10 +7159,6 @@ fn decision_proposals(
     delegation: bool,
 ) -> Vec<(CognitionProposal, String, PendingProposal)> {
     let mut out = Vec::new();
-    let next_id = |seq: &mut u64| {
-        *seq += 1;
-        format!("prop-{seq}")
-    };
     // An agent-task offer becomes an approvable handoff only for a host that can
     // open its own task composer; elsewhere it stays the labelled text it was.
     if let Some(offer) = c
@@ -7025,7 +7171,7 @@ fn decision_proposals(
             title: title.clone(),
             goal: goal.clone(),
         };
-        let id = next_id(seq);
+        let id = next_proposal_id(seq);
         let proposal = CognitionProposal {
             digest: proposal_digest(&id, context, &change),
             proposal_id: id.clone(),
@@ -7071,7 +7217,7 @@ fn decision_proposals(
                 notify_on: notify_on.clone(),
                 expires_at_ms: unix_millis().saturating_add(goals::DEFAULT_TTL_MS),
             };
-            let id = next_id(seq);
+            let id = next_proposal_id(seq);
             let proposal = CognitionProposal {
                 digest: proposal_digest(&id, context, &change),
                 proposal_id: id.clone(),
@@ -7152,7 +7298,7 @@ fn decision_proposals(
             supersedes: m.supersedes.as_ref().map(|t| t.entry_id),
             source_refs: m.candidate.evidence_refs.clone(),
         };
-        let id = next_id(seq);
+        let id = next_proposal_id(seq);
         let proposal = CognitionProposal {
             digest: proposal_digest(&id, context, &change),
             proposal_id: id.clone(),
@@ -7174,6 +7320,7 @@ fn decision_proposals(
                 action: ProposalAction::Remember {
                     review_id,
                     store_digest,
+                    procedure_source: None,
                 },
             },
         ));
