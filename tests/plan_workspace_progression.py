@@ -72,6 +72,7 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 or args.recover_plan_control
                 or args.retained_report_dialogue
                 or args.retained_report_procedure
+                or args.parallel_plan_nodes
             )
             else args.output
         )
@@ -2904,6 +2905,151 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 self.assertEqual(self.requests(), [])
         PROOFS.append(self.proof)
 
+    def test_parallel_approved_nodes_join_only_after_distinct_verified_results(self):
+        self.prepared_handoffs = True
+        self.start_workspace()
+        repo, base = self.prepare_repo()
+        (repo / "expected.txt").write_text("reviewed-build-fixture\n")
+        self.git(repo, "add", "expected.txt")
+        self.git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Independent branch validation baseline")
+        base = self.git(repo, "rev-parse", "HEAD")
+        tasks = [
+            dict(id="build", role="coding", description="Build the first independent artifact", dependencies=[]),
+            dict(id="parallel", role="testing", description="Build and verify the independent sibling artifact", dependencies=[]),
+            dict(id="join", role="review", description="Review both distinct accepted branch receipts before joining", dependencies=["build", "parallel"]),
+        ]
+        self.connect_origin()
+        self.peer.send(dict(type="plan_create", context=self.context,
+                            plan_json=json.dumps(dict(schema_version=1, tasks=tasks))))
+        created = self.peer.until("plan_result")
+        self.assertEqual(created["status"], "plan_saved")
+        plan_id = created["plan_id"]
+        initial = self.view(self.peer, self.context, plan_id)
+        self.assertEqual({node: initial[node]["state"] for node in initial},
+                         dict(build="ready", parallel="ready", join="blocked"))
+        first_handoff = self.select_and_approve("build", None, plan_id)
+        first = self.launch_node("build", first_handoff, repo, base)
+        self.connect_origin()
+        second_handoff = self.select_and_approve("parallel", None, plan_id)
+        second = self.launch_node("parallel", second_handoff, repo, base)
+        for field in ("task", "session", "operation", "worktree"):
+            self.assertNotEqual(first[field], second[field], field)
+        sessions = {}
+        for name, row in (("build", first), ("parallel", second)):
+            snapshot = self.workspace_command({"InspectNative": {"id": row["session"]}})["Native"]["snapshot"]
+            self.assertTrue(snapshot["live"], "both independently approved providers must overlap")
+            sessions[name] = (snapshot["incarnation"], snapshot["runtime_epoch"])
+        self.assertEqual(len(self.ops()), 2)
+        self.assertEqual(self.requests(), [])
+
+        def checkpoint(label, expected):
+            starts = {name: (row["profile"] / "invocations").read_bytes() for name, row in self.nodes_started.items()}
+            self.close_origin()
+            self.crash_coordinator()
+            self.start()
+            self.peer = None
+            for name, state in expected.items():
+                self.wait_op(self.nodes_started[name]["operation"], state)
+            self.connect_origin()
+            view = self.view(self.peer, self.context, plan_id)
+            for name, identity in sessions.items():
+                snapshot = self.workspace_command({"InspectNative": {"id": self.nodes_started[name]["session"]}})["Native"]["snapshot"]
+                row = self.nodes_started[name]
+                self.assertEqual(snapshot["id"], row["session"])
+                self.assertEqual(snapshot["incarnation"], identity[0])
+                self.assertEqual(snapshot["task"]["id"], row["task"])
+                if expected[name] == "running":
+                    self.assertTrue(snapshot["live"])
+                    self.assertEqual(snapshot["runtime_epoch"], identity[1])
+                else:
+                    self.assertEqual(expected[name], "succeeded")
+                    self.assertFalse(snapshot["live"])
+                    self.assertIsNone(snapshot.get("runtime_epoch"))
+                    self.assertEqual(snapshot["task"]["status"], "completed")
+                    self.assertEqual(snapshot["task"]["validation"]["status"], "passed")
+                    settled = self.wait_op(row["operation"], "succeeded")
+                    self.assertEqual(settled["binding"]["created"], row["task"])
+                    self.assertEqual(settled["op"]["receipt"]["reference"], row["task"])
+                    self.assertTrue(settled["op"]["receipt"]["verified"])
+            self.assertEqual(starts, {name: (row["profile"] / "invocations").read_bytes() for name, row in self.nodes_started.items()})
+            self.assertEqual(self.requests(), [])
+            self.record(label, dict(nodes=view, provider_starts_unchanged=True))
+            return view
+
+        recovered = checkpoint("fanout-restart-with-both-live", dict(build="running", parallel="running"))
+        self.assertEqual(recovered["join"]["state"], "blocked")
+        self.finish_provider(first)
+        passed, _ = self.validate("build", first, 1, "passed")
+        self.assertEqual(self.view(self.peer, self.context, plan_id)["join"]["state"], "blocked")
+        self.act(first["control"], {"MutateTask": {"expected_sequence": passed["sequence"], "mutation": "Complete"}})
+        accepted_first = self.wait_op(first["operation"], "succeeded")
+        self.assertTrue(accepted_first["op"]["receipt"]["verified"])
+        self.assertEqual(accepted_first["op"]["receipt"]["reference"], first["task"])
+        self.assertEqual(self.view(self.peer, self.context, plan_id)["join"]["state"], "blocked")
+        self.status(self.peer, second["operation"], first["task"], "completed", "passed")
+        refused = self.peer.until("operation_error")
+        self.assertEqual(refused["reason"], "handoff_task_mismatch")
+        self.assertEqual(len(self.ops()), 2)
+        self.assertEqual(self.wait_op(second["operation"], "running")["binding"]["created"], second["task"])
+        self.record("fanout-sibling-proof-cannot-complete-other-branch", dict(
+            refused=refused, operation_id=second["operation"], wrong_task=first["task"], actual_task=second["task"]))
+        self.assertEqual(self.view(self.peer, self.context, plan_id)["join"]["state"], "blocked")
+        review = self.reviewed(self.peer, self.context, plan_id)
+        self.peer.send(dict(type="plan_prepare_node", request_id="blocked-join", context=self.context,
+                            plan_id=plan_id, node_id="join", evidence_digest=review["evidence_digest"]))
+        blocked = self.peer.until("plan_node_preparation_result", lambda row: row["request_id"] == "blocked-join")
+        self.assertEqual(blocked["status"], "plan_node_not_ready")
+        self.assertIsNone(blocked.get("prepared"))
+        self.none_within(self.peer, "agent_handoff", seconds=0.1)
+        recovered = checkpoint("fanout-restart-after-only-first-accepted", dict(build="succeeded", parallel="running"))
+        self.assertEqual(recovered["build"]["state"], "completed")
+        self.assertEqual(recovered["join"]["state"], "blocked")
+        self.finish_provider(second)
+        passed, _ = self.validate("parallel", second, 1, "passed")
+        self.assertEqual(self.view(self.peer, self.context, plan_id)["join"]["state"], "blocked", "validation alone is not acceptance")
+        self.act(second["control"], {"MutateTask": {"expected_sequence": passed["sequence"], "mutation": "Complete"}})
+        accepted_second = self.wait_op(second["operation"], "succeeded")
+        self.assertTrue(accepted_second["op"]["receipt"]["verified"])
+        self.assertEqual(accepted_second["op"]["receipt"]["reference"], second["task"])
+        self.assertNotEqual(accepted_first["op"]["receipt"]["reference"], accepted_second["op"]["receipt"]["reference"])
+        review = self.reviewed(self.peer, self.context, plan_id)
+        nodes = {node["node_id"]: node for node in review["nodes"]}
+        self.assertEqual(nodes["join"]["state"], "ready")
+        handoff = self.select_and_approve("join", None, plan_id)
+        prefix = "Verified plan prerequisites\n"
+        self.assertTrue(handoff["goal"].startswith(prefix))
+        prerequisites, _ = json.JSONDecoder().raw_decode(handoff["goal"][len(prefix):])
+        expected = [dict(node_id=name, operation_id=row["operation"], task_id=row["task"],
+                         executor=accepted["op"]["receipt"]["executor"],
+                         report_revision=accepted["binding"]["reports"])
+                    for name, row, accepted in (("build", first, accepted_first),
+                                                ("parallel", second, accepted_second))]
+        self.assertEqual(prerequisites, expected)
+        join = self.launch_node("join", handoff, repo, base)
+        snapshot = self.workspace_command({"InspectNative": {"id": join["session"]}})["Native"]["snapshot"]
+        sessions["join"] = (snapshot["incarnation"], snapshot["runtime_epoch"])
+        self.wait_op(join["operation"], "running")
+        self.connect_origin()
+        self.finish_provider(join)
+        passed, _ = self.validate("join", join, 1, "passed")
+        self.act(join["control"], {"MutateTask": {"expected_sequence": passed["sequence"], "mutation": "Complete"}})
+        self.wait_op(join["operation"], "succeeded")
+        stable = self.execution_counts()
+        completed = checkpoint("fanout-restart-after-all-accepted", dict(build="succeeded", parallel="succeeded", join="succeeded"))
+        self.assertTrue(all(node["state"] == "completed" for node in completed.values()))
+        self.assertEqual(len(self.ops()), 3)
+        self.assertEqual(self.execution_counts(), stable)
+        for row in self.nodes_started.values():
+            self.assertEqual(len((row["profile"] / "invocations").read_text().splitlines()), 1)
+            self.assertEqual(len(row["marker"].read_text().splitlines()), 1)
+        self.proof.update(passed=True, plan_id=plan_id, parallel_plan_nodes=True, prepared_handoffs=True,
+                          provider_requests=0, native_provider_starts=3, concurrent_root_nodes=2,
+                          distinct_verified_prerequisites=prerequisites, native_validation_runs=3,
+                          sibling_stale_receipt_rejected=True,
+                          coordinator_restart_points=3, execution_counts=stable)
+        PROOFS.append(self.proof)
+
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
         self.exercise_reviewed_cycle(application=args.reviewed_repair_application)
 
@@ -3426,7 +3572,11 @@ def main():
                         help="Cite one real retired report through the read-only conversation tool and revoke it mid-answer")
     parser.add_argument("--retained-report-procedure", action="store_true",
                         help="Review and explicitly save a project Procedure from a genuine retained verified report without a model")
+    parser.add_argument("--parallel-plan-nodes", action="store_true",
+                        help="Run two genuinely concurrent approved Workspace roots and a join fenced by both verified results")
     args = parser.parse_args()
+    if args.parallel_plan_nodes and not args.prepared_handoffs:
+        parser.error("--parallel-plan-nodes requires --prepared-handoffs")
     if args.retained_report_procedure and not (args.desktop_report_retention and args.transferred_plan_report):
         parser.error("--retained-report-procedure requires --desktop-report-retention and --transferred-plan-report")
     if args.retained_report_dialogue and not (args.desktop_report_retention and args.transferred_plan_report):
@@ -3463,7 +3613,8 @@ def main():
     procedure_only = args.retained_report_procedure and not args.retained_report_dialogue
     dialogue_only = args.retained_report_dialogue and not (args.release_retained_report or args.recover_retained_report)
     suite = unittest.TestSuite([ReviewedCycle(
-        "test_retained_report_procedure_is_model_free_scoped_and_separately_approved" if procedure_only
+        "test_parallel_approved_nodes_join_only_after_distinct_verified_results" if args.parallel_plan_nodes
+        else "test_retained_report_procedure_is_model_free_scoped_and_separately_approved" if procedure_only
         else "test_retained_report_dialogue_is_grounded_and_revocable" if dialogue_only
         else "test_reviewed_failure_repair_is_separate_and_attempt_fenced"
     )])
@@ -3508,6 +3659,7 @@ def main():
             "recover_retained_report": args.recover_retained_report,
             "retained_report_dialogue": args.retained_report_dialogue,
             "retained_report_procedure": args.retained_report_procedure,
+            "parallel_plan_nodes": args.parallel_plan_nodes,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": (

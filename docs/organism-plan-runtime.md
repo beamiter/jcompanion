@@ -159,6 +159,12 @@ In the desktop plan card, open **Retained reports**, choose **Load retained repo
 
 The admitted desktop connection negotiates `RetainedPlanReportsV1` and requests the report with the digest returned by its catalog. The coordinator checks the current host, pane, project and context revision on every request. The saved grant controls which retired plans appear. Changing context, withdrawing the desktop connection or reconnecting clears displayed report content.
 
+### Review a procedure and reopen its source
+
+After opening a verified report, choose the report procedure review action. Eva prepares an excerpt of the accepted workflow for the current project. Review the text and choose **Remember** to save it with the report's SHA-256 as its source.
+
+In project memory, choose **Open report source** on the saved Procedure. The current pane must hold an available retained grant for the exact digest. Eva verifies the complete report and displays it beside the memory. The source viewer requires report release notifications so it can clear the preview when the grant is released. A new pane can reopen the source after explicitly recovering report access.
+
 ### Seal and retain a report from the desktop
 
 A desktop that negotiates `PlanReportRetentionV1` can complete the same reviewed flow in the project plan card.
@@ -322,6 +328,8 @@ the accepted repair into the original Verify worktree. Use
 `--repair-git-refusal` to test a pending receipt after Git refuses the change
 and the Workspace host restarts. The cases retain the real jsh validation
 receipts and use isolated Provider fixtures.
+
+Use `--prepared-handoffs --parallel-plan-nodes` in the same progression fixture to run two independently approved nodes concurrently. The join becomes ready after both task receipts are separately verified and accepted. The fixture checks the exact prerequisite records in the saved join goal and confirms that coordinator restarts preserve the work without redispatching it.
 
 ## Explicit plan-control transfer
 
