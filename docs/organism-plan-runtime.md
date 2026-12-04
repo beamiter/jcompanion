@@ -309,13 +309,16 @@ XDG_SESSION_ID=eva-fault-test python3 tests/plan_selection_contracts.py \
 
 After reviewing a plan, a delegated host that negotiated `PlanRepairV1` can send `PlanRepairPropose` with the current context, plan ID, bound node ID and detailed review evidence digest. The coordinator uses the latest authenticated nonzero jsh receipt for that bound operation. The proposal displays the failed task, operation, validation run, attempt and exit code. Preparing it leaves the operation ledger and Provider calls untouched.
 
+Hosts with `PlanRepairEvidenceV1` use `PlanRepairProofRead` to show the latest eligible authenticated failure for each node. They keep the same repair snapshot across the review's pages. `PlanRepairProposeReviewed` submits the selected failure stamp from that review. If another authenticated receipt replaces it, Eva asks for a fresh review before preparing a proposal.
+
 The repair preview’s optional `validation_finding` records the authenticated failure kind, bounded count and prior passing attempt for a regression. It belongs to the exact current failed shell receipt. The review stamp covers this finding along with the receipt and plan evidence. Typed enrichment arriving after a preview requires a fresh proposal and approval. A newer generic failure uses the ordinary failure context for that attempt.
 
 The operator approves the repair through the ordinary proposal review. Approval rechecks the exact failure receipt and the current plan projection. A newly observed validation receipt, changed plan control or disconnected review requires a new proposal. A coordinator restart also expires the pending proposal. A successful approval creates a separate Agent task draft with a fresh operation ID. The original failed task and its plan binding retain their authority. Explicit validation and acceptance of the original task determine when its dependents are ready.
 
 With a current Workspace host, run the progression fixture with
 `--reviewed-repair-application` to exercise preview and explicit transfer of
-the accepted repair into the original Verify worktree. Add
+the accepted repair into the original Verify worktree. Use
+`--reviewed-repair-evidence` to exercise attempt-bound preparation. Add
 `--repair-git-refusal` to test a pending receipt after Git refuses the change
 and the Workspace host restarts. The cases retain the real jsh validation
 receipts and use isolated Provider fixtures.

@@ -148,6 +148,19 @@ pub(crate) struct RepairStamp {
     digest: String,
 }
 
+impl RepairStamp {
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
+pub(crate) struct RepairProofPage {
+    pub nodes: Vec<PlanNodeView>,
+    pub next_offset: Option<u32>,
+    pub repair_snapshot: String,
+    pub repair_failures: Vec<companion_protocol::PlanRepairFailure>,
+}
+
 pub(crate) struct RepairPreview {
     pub plan_digest: String,
     pub stamp: RepairStamp,
@@ -1293,15 +1306,15 @@ impl Store {
         Ok(grants)
     }
 
-    pub(crate) fn repair_preview(
+    fn repair_source(
         &self,
         id: &str,
         node_id: &str,
         context: &ContextRef,
         log: &Log,
-    ) -> Result<RepairPreview, &'static str> {
-        let (plan, nodes) = self.view(id, context, log)?;
-        let authored = graph(&plan)?;
+        projection: (&str, &[PlanNodeView], &TaskPlan),
+    ) -> Result<crate::repair_history::Origin, &'static str> {
+        let (plan, nodes, authored) = projection;
         let task = authored
             .tasks()
             .iter()
@@ -1342,7 +1355,7 @@ impl Store {
             .as_ref()
             .filter(|finding| finding.valid_for(shell));
         let control_revision = self.control_revision(id, context)?;
-        let plan_digest = evidence_digest(id, context, &plan, &nodes, control_revision);
+        let plan_digest = evidence_digest(id, context, plan, nodes, control_revision);
         // A new authenticated shell attempt does not necessarily change the
         // reviewed plan projection or the operation's report revision.
         let identity = serde_json::to_vec(&(
@@ -1355,44 +1368,57 @@ impl Store {
         ))
         .expect("serializable repair evidence");
         let review_digest = sha256(&identity);
+        Ok(crate::repair_history::Origin {
+            plan_id: id.into(),
+            node_id: node_id.into(),
+            source_operation_id: operation_id.into(),
+            source_task_id: task_id.into(),
+            source_context: proof.origin.clone(),
+            plan_digest,
+            control_revision,
+            source_args_digest: operation.args_digest.clone(),
+            review_digest,
+            shell_validation: shell.clone(),
+            validation_finding: finding.cloned(),
+        })
+    }
+
+    pub(crate) fn repair_preview(
+        &self,
+        id: &str,
+        node_id: &str,
+        context: &ContextRef,
+        log: &Log,
+    ) -> Result<RepairPreview, &'static str> {
+        let (plan, nodes) = self.view(id, context, log)?;
+        let authored = graph(&plan)?;
+        let origin = self.repair_source(id, node_id, context, log, (&plan, &nodes, &authored))?;
+        let shell = &origin.shell_validation;
         let evidence = FailedVerification {
             node_id,
-            operation_id,
-            task_id,
+            operation_id: &origin.source_operation_id,
+            task_id: &origin.source_task_id,
             validation_operation_id: &shell.validation_operation_id,
             run_id: &shell.run_id,
             validation_attempt: shell.validation_attempt,
             exit_code: shell.exit_code,
-            validation_finding: finding.map(|finding| RepairFinding {
-                kind: finding.kind,
-                count: finding.count,
-                baseline_attempt: finding.baseline_attempt,
-            }),
+            validation_finding: origin
+                .validation_finding
+                .as_ref()
+                .map(|finding| RepairFinding {
+                    kind: finding.kind,
+                    count: finding.count,
+                    baseline_attempt: finding.baseline_attempt,
+                }),
         };
         let text = serde_json::to_string(&evidence).expect("serializable failed verification");
         Ok(RepairPreview {
-            plan_digest: plan_digest.clone(),
-            stamp: RepairStamp {
-                plan_id: id.into(),
-                node_id: node_id.into(),
-                digest: review_digest.clone(),
-            },
+            plan_digest: origin.plan_digest.clone(),
+            stamp: RepairStamp { plan_id: id.into(), node_id: node_id.into(), digest: origin.review_digest.clone() },
             goal: format!(
                 "Failed plan verification\n{text}\n\nReview the failed task and prepare a separate repair. Keep the verification criteria and verify the proposed fix in the repair worktree."
             ),
-            origin: crate::repair_history::Origin {
-                plan_id: id.into(),
-                node_id: node_id.into(),
-                source_operation_id: operation_id.into(),
-                source_task_id: task_id.into(),
-                source_context: proof.origin.clone(),
-                plan_digest,
-                control_revision,
-                source_args_digest: operation.args_digest.clone(),
-                review_digest,
-                shell_validation: shell.clone(),
-                validation_finding: finding.cloned(),
-            },
+            origin,
         })
     }
 
@@ -1603,6 +1629,76 @@ impl Store {
         let end = (start + 8).min(nodes.len());
         let next = (end < nodes.len()).then_some(end as u32);
         Ok((nodes.into_iter().skip(start).take(8).collect(), next))
+    }
+
+    pub(crate) fn repair_proof_page(
+        &self,
+        id: &str,
+        context: &ContextRef,
+        digest: &str,
+        offset: u32,
+        repair_snapshot: Option<&str>,
+        log: &Log,
+    ) -> Result<RepairProofPage, &'static str> {
+        let (plan, nodes) = self.view(id, context, log)?;
+        let control = self.control_revision(id, context)?;
+        if evidence_digest(id, context, &plan, &nodes, control) != digest {
+            return Err("plan_evidence_stale");
+        }
+        let start = offset as usize;
+        if start >= nodes.len()
+            || !start.is_multiple_of(8)
+            || (start == 0 && repair_snapshot.is_some())
+            || (start != 0 && repair_snapshot.is_none())
+            || repair_snapshot.is_some_and(|snapshot| !report_digest_valid(snapshot))
+        {
+            return Err("invalid_plan_proof_cursor");
+        }
+        let authored = graph(&plan)?;
+        let mut failures = Vec::new();
+        for node in &nodes {
+            match self.repair_source(id, &node.node_id, context, log, (&plan, &nodes, &authored)) {
+                Ok(origin) => failures.push(companion_protocol::PlanRepairFailure {
+                    node_id: node.node_id.clone(),
+                    operation_id: origin.source_operation_id,
+                    repair_digest: origin.review_digest,
+                    validation_attempt: origin.shell_validation.validation_attempt,
+                    exit_code: origin.shell_validation.exit_code,
+                }),
+                Err("plan_repair_unavailable") => {}
+                Err(error) => return Err(error),
+            }
+        }
+        failures.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        // Includes absent eligible evidence, not merely the requested page.
+        let snapshot = sha256(
+            &serde_json::to_vec(&(
+                "plan-repair-proof-v1",
+                id,
+                context,
+                control,
+                digest,
+                &failures,
+            ))
+            .map_err(|_| "plan_progress_unavailable")?,
+        );
+        if repair_snapshot.is_some_and(|expected| expected != snapshot) {
+            return Err("plan_repair_evidence_stale");
+        }
+        let end = (start + 8).min(nodes.len());
+        let page_nodes: Vec<_> = nodes.into_iter().skip(start).take(8).collect();
+        failures.retain(|failure| {
+            page_nodes.iter().any(|node| {
+                node.node_id == failure.node_id
+                    && node.operation_id.as_deref() == Some(failure.operation_id.as_str())
+            })
+        });
+        Ok(RepairProofPage {
+            nodes: page_nodes,
+            next_offset: (end < authored.tasks().len()).then_some(end as u32),
+            repair_snapshot: snapshot,
+            repair_failures: failures,
+        })
     }
 
     fn retirement_proofs(
@@ -3686,6 +3782,197 @@ mod tests {
             with_prerequisites(at_limit.clone(), dependent, &nodes),
             Ok(at_limit)
         );
+    }
+
+    #[test]
+    fn repair_proof_pages_pin_all_attempts_and_absence_across_page_boundaries() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let context = context();
+        let tasks: Vec<_> = (0..9).map(|n| serde_json::json!({
+            "id": format!("verify{n}"), "role": "testing", "description": "Verify the build", "dependencies": []
+        })).collect();
+        let plan = store
+            .create(
+                &context,
+                &serde_json::json!({"schema_version":1,"tasks":tasks}).to_string(),
+            )
+            .unwrap();
+        let (operation, _) = store
+            .dispatch_handoff(
+                Some(selection(&plan, "verify8")),
+                &context,
+                ("proposal-a", "digest-a"),
+                "Verify",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        log.report(
+            &operation,
+            "host-a",
+            State::Running,
+            None,
+            Some("verify-task"),
+            None,
+        )
+        .unwrap();
+        let (graph, nodes) = store.view(&plan, &context, &log).unwrap();
+        let digest = evidence_digest(
+            &plan,
+            &context,
+            &graph,
+            &nodes,
+            store.control_revision(&plan, &context).unwrap(),
+        );
+        let book = fs::read(path.join("plans.json")).unwrap();
+        let empty = store
+            .repair_proof_page(&plan, &context, &digest, 0, None, &log)
+            .unwrap();
+        assert_eq!(empty.nodes.len(), 8);
+        assert_eq!(empty.next_offset, Some(8));
+        assert!(empty.repair_failures.is_empty());
+        let mut receipt = crate::shell_validation::Receipt {
+            schema_version: 1,
+            origin_operation_id: operation.clone(),
+            validation_operation_id: "11111111-1111-4111-8111-111111111111".into(),
+            run_id: "validation-22222222-2222-4222-8222-222222222222".into(),
+            validation_attempt: 1,
+            started_at_ms: 100,
+            completed_at_ms: 110,
+            duration_ms: 10,
+            exit_code: 7,
+        };
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .next()
+            .unwrap();
+        log.record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            store.repair_proof_page(
+                &plan,
+                &context,
+                &digest,
+                8,
+                Some(&empty.repair_snapshot),
+                &log
+            ),
+            Err("plan_repair_evidence_stale")
+        ));
+        let first = store
+            .repair_proof_page(&plan, &context, &digest, 0, None, &log)
+            .unwrap();
+        assert!(
+            first.repair_failures.is_empty(),
+            "failure is only on the second page"
+        );
+        let second = store
+            .repair_proof_page(
+                &plan,
+                &context,
+                &digest,
+                8,
+                Some(&first.repair_snapshot),
+                &log,
+            )
+            .unwrap();
+        assert_eq!(second.nodes.len(), 1);
+        assert_eq!(second.next_offset, None);
+        assert_eq!(second.repair_snapshot, first.repair_snapshot);
+        assert_eq!(second.repair_failures.len(), 1);
+        let failure = &second.repair_failures[0];
+        assert_eq!(failure.node_id, "verify8");
+        assert_eq!(failure.operation_id, operation);
+        assert_eq!(failure.validation_attempt, 1);
+        assert_eq!(failure.exit_code, 7);
+        assert_eq!(
+            failure.repair_digest,
+            store
+                .repair_preview(&plan, "verify8", &context, &log)
+                .unwrap()
+                .stamp
+                .digest
+        );
+        let original_log = fs::read(path.join("operations.json")).unwrap();
+        for (offset, snapshot) in [
+            (0, Some(first.repair_snapshot.as_str())),
+            (8, None),
+            (1, None),
+            (8, Some("bad")),
+            (32, Some(first.repair_snapshot.as_str())),
+        ] {
+            assert!(matches!(
+                store.repair_proof_page(&plan, &context, &digest, offset, snapshot, &log),
+                Err("invalid_plan_proof_cursor")
+            ));
+        }
+        assert_eq!(
+            original_log,
+            fs::read(path.join("operations.json")).unwrap()
+        );
+        receipt.validation_attempt = 2;
+        receipt.validation_operation_id = "33333333-3333-4333-8333-333333333333".into();
+        receipt.run_id = "validation-44444444-4444-4444-8444-444444444444".into();
+        log.record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap();
+        assert!(matches!(
+            store.repair_proof_page(
+                &plan,
+                &context,
+                &digest,
+                8,
+                Some(&first.repair_snapshot),
+                &log
+            ),
+            Err("plan_repair_evidence_stale")
+        ));
+        let changed = store
+            .repair_proof_page(&plan, &context, &digest, 0, None, &log)
+            .unwrap();
+        assert_ne!(changed.repair_snapshot, first.repair_snapshot);
+        receipt.validation_attempt = 3;
+        receipt.validation_operation_id = "55555555-5555-4555-8555-555555555555".into();
+        receipt.run_id = "validation-66666666-6666-4666-8666-666666666666".into();
+        receipt.exit_code = 0;
+        log.record_shell_validation(&candidate, receipt, None)
+            .unwrap();
+        assert!(matches!(
+            store.repair_proof_page(
+                &plan,
+                &context,
+                &digest,
+                8,
+                Some(&changed.repair_snapshot),
+                &log
+            ),
+            Err("plan_repair_evidence_stale")
+        ));
+        let passed = store
+            .repair_proof_page(&plan, &context, &digest, 0, None, &log)
+            .unwrap();
+        let tail = store
+            .repair_proof_page(
+                &plan,
+                &context,
+                &digest,
+                8,
+                Some(&passed.repair_snapshot),
+                &log,
+            )
+            .unwrap();
+        assert!(tail.repair_failures.is_empty());
+        assert_eq!(
+            passed.repair_snapshot, empty.repair_snapshot,
+            "same current absence is canonical"
+        );
+        assert_eq!(book, fs::read(path.join("plans.json")).unwrap());
+        assert_eq!(log.get(&operation).unwrap().state, State::Running);
+        assert!(log.get(&operation).unwrap().receipt.is_none());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

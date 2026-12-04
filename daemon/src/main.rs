@@ -92,6 +92,7 @@ struct Peer {
     memory_confidence: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
+    plan_repair_evidence_supported: bool,
     plan_node_preparation_supported: bool,
     plan_prepared_goal_evidence_supported: bool,
     retained_plan_reports_supported: bool,
@@ -835,6 +836,7 @@ fn run() -> io::Result<()> {
                             memory_confidence: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
+                            plan_repair_evidence_supported: false,
                             plan_node_preparation_supported: false,
                             plan_prepared_goal_evidence_supported: false,
                             retained_plan_reports_supported: false,
@@ -1147,6 +1149,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
                                     features.contains(&HostFeature::PlanRepairV1);
+                                p.plan_repair_evidence_supported =
+                                    features.contains(&HostFeature::PlanRepairEvidenceV1);
                                 p.plan_node_preparation_supported =
                                     features.contains(&HostFeature::PlanNodePreparationV1);
                                 p.plan_prepared_goal_evidence_supported =
@@ -2266,6 +2270,12 @@ fn run() -> io::Result<()> {
                             }
                         }
                         let detailed_plan_review = matches!(body, Request::PlanReview { .. });
+                        let reviewed_repair_digest = match &body {
+                            Request::PlanRepairProposeReviewed { repair_digest, .. } => {
+                                Some(repair_digest.clone())
+                            }
+                            _ => None,
+                        };
                         let change = match body {
                             Request::ProactivityControl { context, action } => {
                                 if !p.proactivity_controls {
@@ -4415,6 +4425,13 @@ fn run() -> io::Result<()> {
                                 plan_id,
                                 node_id,
                                 evidence_digest,
+                            }
+                            | Request::PlanRepairProposeReviewed {
+                                context,
+                                plan_id,
+                                node_id,
+                                evidence_digest,
+                                ..
                             } => {
                                 let result = (|| {
                                     if !p.proposals || !p.delegation {
@@ -4422,6 +4439,18 @@ fn run() -> io::Result<()> {
                                     }
                                     if !p.plan_repair_supported {
                                         return Err("plan_repair_not_negotiated");
+                                    }
+                                    match (
+                                        p.plan_repair_evidence_supported,
+                                        &reviewed_repair_digest,
+                                    ) {
+                                        (true, None) => {
+                                            return Err("plan_repair_evidence_required");
+                                        }
+                                        (false, Some(_)) => {
+                                            return Err("plan_repair_evidence_not_negotiated");
+                                        }
+                                        _ => {}
                                     }
                                     if p.context.as_ref() != Some(&context)
                                         || context.host_id != h.id
@@ -4436,14 +4465,25 @@ fn run() -> io::Result<()> {
                                     if proposals.len() >= 32 {
                                         return Err("proposal_limit");
                                     }
-                                    let preview = plans.repair_preview(
-                                        &plan_id,
-                                        &node_id,
-                                        &context,
-                                        &operations,
-                                    )?;
+                                    let preview = plans
+                                        .repair_preview(&plan_id, &node_id, &context, &operations)
+                                        .map_err(|error| {
+                                            if reviewed_repair_digest.is_some()
+                                                && error == "plan_repair_unavailable"
+                                            {
+                                                "plan_repair_stale"
+                                            } else {
+                                                error
+                                            }
+                                        })?;
                                     if preview.plan_digest != evidence_digest {
                                         return Err("plan_evidence_stale");
+                                    }
+                                    if reviewed_repair_digest
+                                        .as_deref()
+                                        .is_some_and(|digest| digest != preview.stamp.digest())
+                                    {
+                                        return Err("plan_repair_stale");
                                     }
                                     repair_proposal(id, &context, preview)
                                 })();
@@ -4501,6 +4541,63 @@ fn run() -> io::Result<()> {
                                             prepared_goal_checks,
                                             next_offset,
                                         })?
+                                    }
+                                    Err(error) => p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: error.into(),
+                                    })?,
+                                }
+                                None
+                            }
+                            Request::PlanRepairProofRead {
+                                context,
+                                plan_id,
+                                digest,
+                                offset,
+                                repair_snapshot,
+                            } => {
+                                let result = if !p.proposals || !p.delegation {
+                                    Err("delegation_not_negotiated")
+                                } else if !p.plan_repair_evidence_supported {
+                                    Err("plan_repair_evidence_not_negotiated")
+                                } else if p.context.as_ref() != Some(&context)
+                                    || context.host_id != h.id
+                                {
+                                    Err("stale_context")
+                                } else if state.locked
+                                    || (state.desktop_observed && !state.desktop_known)
+                                {
+                                    Err("desktop_locked_or_unknown")
+                                } else {
+                                    plans.repair_proof_page(
+                                        &plan_id,
+                                        &context,
+                                        &digest,
+                                        offset,
+                                        repair_snapshot.as_deref(),
+                                        &operations,
+                                    )
+                                };
+                                match result {
+                                    Ok(page) => {
+                                        let prepared_goal_checks =
+                                            p.plan_prepared_goal_evidence_supported.then(|| {
+                                                plan_runtime::Store::prepared_goal_checks(
+                                                    &page.nodes,
+                                                    &operations,
+                                                )
+                                            });
+                                        p.queue(&Reply::PlanRepairProofPage {
+                                            plan_id,
+                                            context,
+                                            digest,
+                                            offset,
+                                            nodes: page.nodes,
+                                            next_offset: page.next_offset,
+                                            repair_snapshot: page.repair_snapshot,
+                                            repair_failures: page.repair_failures,
+                                            prepared_goal_checks,
+                                        })?;
                                     }
                                     Err(error) => p.queue(&Reply::PlanResult {
                                         plan_id: Some(plan_id),

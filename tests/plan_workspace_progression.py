@@ -38,6 +38,8 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
             requested.append("plan_repair_v1")
         if features is None and name == "plan-host" and self.prepared_handoffs:
             requested.append("plan_node_preparation_v1")
+        if features is None and name == "plan-host" and getattr(args, "reviewed_repair_evidence", False):
+            requested.append("plan_repair_evidence_v1")
         deadline = time.monotonic() + 3
         while True:
             try:
@@ -2359,22 +2361,51 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             },
         }
 
-    def repair_prepare(
-        self, plan_id, expected_status="plan_repair_proposed", digest=None
-    ):
+    def reviewed(self, host, context, plan_id):
+        if "plan_repair_evidence_v1" not in host.features:
+            return super().reviewed(host, context, plan_id)
+        host.send(dict(type="plan_review", context=context, plan_id=plan_id))
+        review = host.until("plan_view")
+        self.assertEqual(review["context"], context)
+        self.assertEqual(review["plan_id"], plan_id)
+        offset = 0
+        snapshot = None
+        failures = []
+        while offset is not None:
+            request = dict(type="plan_repair_proof_read", context=context, plan_id=plan_id,
+                           digest=review["evidence_digest"], offset=offset)
+            if snapshot is not None:
+                request["repair_snapshot"] = snapshot
+            host.send(request)
+            page = host.until("plan_repair_proof_page")
+            self.assertEqual(page["context"], context)
+            self.assertEqual(page["plan_id"], plan_id)
+            self.assertEqual(page["digest"], review["evidence_digest"])
+            self.assertEqual(page["offset"], offset)
+            self.assertRegex(page["repair_snapshot"], r"^[0-9a-f]{64}$")
+            if snapshot is None:
+                snapshot = page["repair_snapshot"]
+            self.assertEqual(page["repair_snapshot"], snapshot)
+            failures.extend(page["repair_failures"])
+            offset = page["next_offset"]
+        review["repair_snapshot"] = snapshot
+        review["repair_failures"] = failures
+        return review
+
+    def repair_prepare(self, plan_id, expected_status="plan_repair_proposed", digest=None,
+                       repair_digest=None, legacy=False):
         review = self.reviewed(self.peer, self.context, plan_id)
         before = self.execution_counts()
-        self.peer.send(
-            {
-                "type": "plan_repair_propose",
-                "context": self.context,
-                "plan_id": plan_id,
-                "node_id": "verify",
-                "evidence_digest": review["evidence_digest"]
-                if digest is None
-                else digest,
-            }
-        )
+        request = dict(type="plan_repair_propose", context=self.context, plan_id=plan_id,
+                       node_id="verify", evidence_digest=review["evidence_digest"]
+                       if digest is None else digest)
+        if "repair_failures" in review and not legacy:
+            request["type"] = "plan_repair_propose_reviewed"
+            if repair_digest is None:
+                [failure] = [failure for failure in review["repair_failures"] if failure["node_id"] == "verify"]
+                repair_digest = failure["repair_digest"]
+            request["repair_digest"] = repair_digest
+        self.peer.send(request)
         response = self.peer.until("plan_result")
         self.assertEqual(response["status"], expected_status, response)
         self.assertEqual(self.execution_counts(), before)
@@ -2435,6 +2466,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.close_origin()
         self.connect_origin()
         self.assertIn("plan_repair_v1", self.peer.features)
+        if "plan_repair_evidence_v1" in self.peer.features:
+            self.repair_prepare(plan_id, "plan_repair_evidence_required", legacy=True)
         first, _ = self.repair_prepare(plan_id)
         self.failed_summary(first["change"]["goal"], verify, failed_op)
         self.record("repair-proposal-before-restart", first)
@@ -2457,6 +2490,23 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             failed_op["binding"]["shell_validation"]["run_id"],
         )
         review_after = self.reviewed(self.peer, self.context, plan_id)
+        if "repair_failures" in review_before:
+            [before_failure] = review_before["repair_failures"]
+            [after_failure] = review_after["repair_failures"]
+            self.assertEqual(before_failure["validation_attempt"], 1)
+            self.assertEqual(after_failure["validation_attempt"], 2)
+            self.assertEqual(before_failure["operation_id"], verify["operation"])
+            self.assertEqual(after_failure["operation_id"], verify["operation"])
+            self.assertEqual(review_before["evidence_digest"], review_after["evidence_digest"])
+            self.assertNotEqual(review_before["repair_snapshot"], review_after["repair_snapshot"])
+            self.assertNotEqual(before_failure["repair_digest"], after_failure["repair_digest"])
+            self.repair_prepare(plan_id, "plan_repair_stale", repair_digest=before_failure["repair_digest"])
+            self.record("same-state-attempt-fences-preparation", {
+                "reviewed_attempt": before_failure,
+                "latest_attempt": after_failure,
+                "same_plan_digest": True,
+                "zero_proposal_or_dispatch": True,
+            })
         self.approval_without_execution(second, "plan_repair_stale")
         self.record(
             "same-state-attempt-fences-proposal",
@@ -2472,7 +2522,10 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             },
         )
         self.repair_prepare(plan_id, "plan_evidence_stale", digest="0" * 64)
-        fresh, _ = self.repair_prepare(plan_id)
+        fresh, fresh_review = self.repair_prepare(plan_id)
+        if "repair_failures" in fresh_review:
+            [approved_failure] = fresh_review["repair_failures"]
+            self.approved_repair_digest = approved_failure["repair_digest"]
         self.assertNotIn(
             fresh["proposal_id"], [first["proposal_id"], second["proposal_id"]]
         )
@@ -2802,7 +2855,12 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         )
         self.assertEqual(self.plan_nodes(plan_id)["close"]["state"], "blocked")
         self.connect_origin()
-        self.repair_prepare(plan_id, "plan_repair_unavailable")
+        if "plan_repair_evidence_v1" in self.peer.features:
+            _, review = self.repair_prepare(plan_id, "plan_repair_stale",
+                                            repair_digest=self.approved_repair_digest)
+            self.assertEqual(review["repair_failures"], [])
+        else:
+            self.repair_prepare(plan_id, "plan_repair_unavailable")
         self.close_origin()
         self.act(
             verify["control"],
@@ -3172,6 +3230,11 @@ def main():
         help="Replace explicit operator cherry-pick with the reviewed Workspace operation",
     )
     parser.add_argument(
+        "--reviewed-repair-evidence",
+        action="store_true",
+        help="Prepare only the authenticated failure reviewed by the exact host",
+    )
+    parser.add_argument(
         "--repair-git-refusal",
         action="store_true",
         help="Also test pending repair receipt after owned Git-index refusal and host restart",
@@ -3278,6 +3341,7 @@ def main():
         "modes": {
             "prepared_handoffs": args.prepared_handoffs,
             "reviewed_repair_application": args.reviewed_repair_application,
+            "reviewed_repair_evidence": args.reviewed_repair_evidence,
             "repair_git_refusal": args.repair_git_refusal,
             "repair_resolution": args.repair_resolution,
             "repair_resolution_applied": args.repair_resolution_applied,
