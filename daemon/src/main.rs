@@ -19,6 +19,7 @@ mod plan_runtime;
 mod plan_selection;
 mod plan_transfer;
 mod proactivity_policy;
+mod project_dependencies;
 mod provider_check;
 mod provider_controls;
 mod providers;
@@ -88,6 +89,7 @@ struct Peer {
     dialogue_progress: bool,
     provider_controls: bool,
     proactivity_controls: bool,
+    project_notices: bool,
     conversation_transfer: bool,
     compositor: bool,
     focused: bool,
@@ -513,6 +515,8 @@ fn run() -> io::Result<()> {
     let mut proactivity_dirty = false;
     let mut proactive_revoked = Vec::new();
     let mut validation_notices = validation_notices::Notices::default();
+    let mut project_dependency_worker = None::<project_dependencies::Worker>;
+    let mut project_dependency_notice = project_dependencies::NoticeState::default();
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
@@ -652,6 +656,7 @@ fn run() -> io::Result<()> {
                             dialogue_progress: false,
                             provider_controls: false,
                             proactivity_controls: false,
+                            project_notices: false,
                             conversation_transfer: false,
                             compositor: false,
                             focused: false,
@@ -936,6 +941,8 @@ fn run() -> io::Result<()> {
                                 p.proposals = features.contains(&HostFeature::CognitionProposalV1);
                                 p.proactivity_controls =
                                     features.contains(&HostFeature::ProactivityControlsV1);
+                                p.project_notices =
+                                    features.contains(&HostFeature::ProjectNoticesV1);
                                 p.delegation =
                                     features.contains(&HostFeature::CognitionDelegationV1);
                                 if features.contains(&HostFeature::AgentTaskProgressV1) {
@@ -5191,6 +5198,124 @@ fn run() -> io::Result<()> {
                     })
                 })
                 .map(|(&id, _)| id);
+            let project_ticket = proactive_body.and_then(|peer_id| {
+                let peer = peers.get(&peer_id).filter(|peer| peer.project_notices)?;
+                let context = peer.context.as_ref().filter(|context| {
+                    context
+                        .project_id
+                        .as_deref()
+                        .is_some_and(project_dependencies::valid_project_id)
+                })?;
+                Some(project_dependencies::Ticket {
+                    peer: peer_id,
+                    context: context.clone(),
+                })
+            });
+            if project_dependency_notice.ticket != project_ticket {
+                revoke_local_notice(
+                    project_dependency_notice.select(project_ticket.clone()),
+                    &mut delivered,
+                    &mut proactive_revoked,
+                );
+                if let Some(worker) = project_dependency_worker.as_mut() {
+                    worker.invalidate();
+                } else if project_ticket.is_some() {
+                    project_dependency_worker = project_dependencies::Worker::new();
+                }
+            }
+            if let Some(worker) = project_dependency_worker.as_mut() {
+                if let Some(ticket) = project_ticket.clone() {
+                    worker.refresh(ticket);
+                }
+                if let Some((ticket, report)) = worker.poll() {
+                    revoke_local_notice(
+                        project_dependency_notice.record(&ticket, report, now),
+                        &mut delivered,
+                        &mut proactive_revoked,
+                    );
+                }
+            }
+            revoke_local_notice(
+                project_dependency_notice.expire(now),
+                &mut delivered,
+                &mut proactive_revoked,
+            );
+            if let (Some(ticket), Some(report)) =
+                (project_ticket, project_dependency_notice.pending())
+            {
+                if let Some(peer) = peers.get_mut(&ticket.peer) {
+                    let cause = format!(
+                        "project:{}:dependencies:{}",
+                        report.project_id, report.revision
+                    );
+                    let conditions = Conditions {
+                        now_ms: now,
+                        proactivity: provider.proactivity(),
+                        desktop_usable,
+                        voice_active: state.voice_lease.is_some(),
+                        inflight: provider.active_turn().is_some()
+                            || provider.background_turn().is_some(),
+                        budget: companion_cognition::budget::State::Normal,
+                        last_input_ms: (peer.input || peer.selecting).then_some(now),
+                        focus_mode: state.quiet,
+                        relevant: true,
+                    };
+                    if matches!(
+                        limiter.evaluate(
+                            Trigger::ProjectDependencyConflict,
+                            &cause,
+                            Observed::New,
+                            &conditions
+                        ),
+                        Wake::Cognize { .. }
+                    ) {
+                        let conflicts = report
+                            .repositories
+                            .iter()
+                            .filter(|repo| repo.state == project_dependencies::State::Conflict)
+                            .collect::<Vec<_>>();
+                        let repositories = conflicts
+                            .iter()
+                            .take(3)
+                            .map(|repo| repo.repository.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        notice_seq += 1;
+                        let notice = Notice {
+                            notice_id: format!("notice-{notice_seq}"),
+                            context: ticket.context,
+                            task_ref: format!("project:{}", report.project_id),
+                            mode: "report_status".into(),
+                            text: format!(
+                                "这个项目有 {} 个仓库的依赖契约不一致，包括 {}。",
+                                conflicts.len(),
+                                repositories
+                            ),
+                            explanation: "Workspace 检查了已登记仓库的生产声明、锁文件和项目要求。"
+                                .into(),
+                            evidence_refs: vec![format!("evt:dependency:{}", report.revision)],
+                            offer: None,
+                        };
+                        if valid_notice(&notice) {
+                            limiter.dispatched(&cause, now);
+                            project_dependency_notice.displayed = Some(notice.notice_id.clone());
+                            if delivered.len() >= 64 {
+                                delivered.clear();
+                            }
+                            delivered.insert(
+                                notice.notice_id.clone(),
+                                Delivered {
+                                    peer: ticket.peer,
+                                    cause,
+                                    displayed: false,
+                                    proactive_task: None,
+                                },
+                            );
+                            peer.queue(&Reply::CognitionNotice { notice })?;
+                        }
+                    }
+                }
+            }
             let mut retired_notices = Vec::new();
             for (operation, entry) in validation_notices.entries_mut() {
                 let binding = operations.binding(operation).filter(|binding| {
@@ -6065,9 +6190,21 @@ fn revoke_validation_notice(
     delivered: &mut HashMap<String, Delivered>,
     revoked: &mut Vec<(u64, String)>,
 ) {
-    if let Some(displayed) = displayed {
-        delivered.remove(&displayed.notice_id);
-        revoked.push((displayed.peer, displayed.notice_id));
+    revoke_local_notice(
+        displayed.map(|entry| (entry.peer, entry.notice_id)),
+        delivered,
+        revoked,
+    );
+}
+
+fn revoke_local_notice(
+    displayed: Option<(u64, String)>,
+    delivered: &mut HashMap<String, Delivered>,
+    revoked: &mut Vec<(u64, String)>,
+) {
+    if let Some((peer, notice_id)) = displayed {
+        delivered.remove(&notice_id);
+        revoked.push((peer, notice_id));
     }
 }
 
@@ -6104,6 +6241,7 @@ fn trigger_name(t: Trigger) -> &'static str {
         Trigger::TaskFailed => "task_failed",
         Trigger::AgentProgressIdle => "agent_progress_idle",
         Trigger::ValidationFailed => "validation_failed",
+        Trigger::ProjectDependencyConflict => "project_dependency_conflict",
         Trigger::TaskNeedsReview => "task_needs_review",
         Trigger::TaskSucceeded => "task_succeeded",
         Trigger::TaskRunning => "task_running",

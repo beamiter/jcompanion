@@ -89,6 +89,9 @@ pub enum HostFeature {
     /// Observation of the accepted native event stream of an authorized handoff.
     /// Requires delegation and proactivity controls.
     AgentTaskProgressV1,
+    /// Local observations addressed to the current project.
+    /// Requires proactivity controls.
+    ProjectNoticesV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -122,6 +125,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
+    if features.contains(&ProjectNoticesV1) && !features.contains(&ProactivityControlsV1) {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -149,6 +155,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanRepairV1,
         ConversationCompactionV1,
         AgentTaskProgressV1,
+        ProjectNoticesV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -370,7 +377,8 @@ pub const MAX_NOTICE_EVIDENCE: usize = 8;
 pub struct Notice {
     pub notice_id: String,
     pub context: ContextRef,
-    /// `task:<id>` the notice is about.
+    /// Notice subject. `task:<id>` for task notices, or `project:<id>` for
+    /// local project observations on a negotiated connection.
     pub task_ref: String,
     /// Decision mode, e.g. `report_status` or `offer_help`.
     pub mode: String,
@@ -391,9 +399,14 @@ fn notice_ref(s: &str) -> bool {
 }
 /// Hosts check every received notice; an invalid one is dropped, never shown.
 pub fn valid_notice(n: &Notice) -> bool {
+    let scoped_project = n.task_ref.strip_prefix("project:").is_some_and(|project| {
+        n.context.project_id.as_deref() == Some(project)
+            && n.mode == "report_status"
+            && n.offer.is_none()
+    });
     identifier(&n.notice_id)
         && valid_context(&n.context)
-        && n.task_ref.strip_prefix("task:").is_some_and(identifier)
+        && (task_ref_ok(&n.task_ref) || scoped_project)
         && identifier(&n.mode)
         && notice_text(&n.text, MAX_NOTICE_TEXT)
         && notice_text(&n.explanation, MAX_NOTICE_EXPLANATION)

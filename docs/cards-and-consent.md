@@ -69,6 +69,8 @@ The host opens its **existing** task composer prefilled. The user edits the titl
 
 With proactivity enabled, Eva can display a local notice for a newly authenticated failed jsh validation on an approved handoff. Workspace verifies the shell receipt against the validation process and its task binding. The notice includes the attempt and exit code and appears in the handoff's project or exact task context. Starting another validation, settling the task, or leaving the context withdraws the notice. Replayed receipts are deduplicated by the operation ledger.
 
+With proactivity enabled, a host that supports project notices can surface dependency conflicts in the selected Mission. Workspace checks the registered repositories against their Cargo lock files and the Mission's explicit required pins. The notice lists the repositories that have a verified conflict. Fixing the inputs, leaving the project, or losing access to the observation withdraws the notice.
+
 ## Tools (read-only)
 Off by default; provider `tools: true` (decision v2) enables them for explicit dialogue turns only (never background turns). The catalog is fixed and local: `get_task_status{task_ref}` (status receipts of a task this turn may already see — same scope rule as the snapshot; no command or output text exists), `search_memory{query, scope}` (literal search, only in a scope the pane's retrieval already allows; paused memory refuses), and `list_goals{}` (visible active goals). There is no shell, file, clipboard or network tool. A call with an unknown name, extra or duplicate argument members, or a target outside this turn runs nothing and returns an error to the model.
 

@@ -301,7 +301,7 @@ impl Worker {
     }
 }
 
-fn workspace_socket() -> Option<PathBuf> {
+pub(crate) fn workspace_socket() -> Option<PathBuf> {
     let state = std::env::var_os("JTERM_WORKSPACE_STATE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -336,7 +336,7 @@ fn workspace_socket() -> Option<PathBuf> {
     Some(runtime.join("host.sock"))
 }
 
-fn connect(socket: &std::path::Path) -> Option<UnixStream> {
+pub(crate) fn connect(socket: &std::path::Path) -> Option<UnixStream> {
     let uid = unsafe { libc::geteuid() };
     let parent = fs::symlink_metadata(socket.parent()?).ok()?;
     let endpoint = fs::symlink_metadata(socket).ok()?;
