@@ -43,7 +43,7 @@ An identical terminal report from the bound executor is a no-op even after a coo
 
 The operation file reads schemas 1 through 8. It writes schema 8 when the approved repair journal contains records, schema 7 for project validation history, schema 6 for a retained typed validation finding, schema 5 for shell validation receipts, schema 4 for typed terminal detail, and schema 3 otherwise. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Downgrade requires state compatible with the older daemon's supported schemas.
 
-The plan book reads schemas 1 through 4. It writes schema 2 until the first control transfer, schema 3 after transfer, and schema 4 when it stores a retained report grant. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable for execution, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
+The plan book reads schemas 1 through 5. It writes schema 2 until the first control transfer, schema 3 after transfer, schema 4 when it stores a retained report grant, and schema 5 when it stores an active recovery code digest. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable for execution, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
 
 ## Candidate checks
 
@@ -291,3 +291,18 @@ Transferred books write schema 3. Untransferred books retain the schema-2 shape.
 XDG_SESSION_ID=eva-fault-test python3 tests/plan_transfer_contracts.py \
   --binary target/debug/jcompaniond --report /tmp/plan-transfer-ipc.json
 ```
+
+## Recover active plan control after a disconnect
+
+With `PlanRecoveryV1`, review the active plan in its owning pane and select **Create recovery code**. Save the code privately before closing the pane. The coordinator persists a digest of the code with the active plan. Creating or cancelling a code requires the current detailed review. Creating another code replaces the previous one.
+
+After the owning host disconnects, enter the saved code in **Plan recovery** from a newly admitted pane in the same Workspace project and select **Recover plan**. The coordinator verifies the project and checks for a connected owner before it consumes the code and advances the plan's control revision in one durable update. Existing node, task and operation identities retain their original execution and reporting origins. Review the recovered plan before approving its next ready node.
+
+Each request and response carries a request ID for the current review or claim. Cancel, successful recovery, ordinary transfer and retirement all invalidate the corresponding saved code. Codes survive coordinator restart while their active plan still has the same controller.
+
+```sh
+XDG_SESSION_ID=eva-fault-test python3 tests/plan_recovery_contracts.py \
+  --binary target/debug/jcompaniond --report /tmp/plan-recovery-ipc.json
+```
+
+The Workspace progression fixture accepts `--recover-plan-control` to run the recovery path with real Workspace and jsh execution evidence.

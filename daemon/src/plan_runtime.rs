@@ -21,7 +21,9 @@ const MAX_PLANS: usize = 16;
 const MAX_NODES: usize = 32;
 const MAX_RETAINED_REPORT_BYTES: u64 = 128 * 1024;
 const MAX_PLAN_BOOK_BYTES: u64 = 512 * 1024;
-const MAX_FILE_BYTES: u64 = MAX_PLAN_BOOK_BYTES + MAX_RETAINED_REPORT_BYTES;
+const RECOVERY_FIELD_BYTES: u64 = b",\"recovery_digest\":\"\"".len() as u64 + 64;
+const MAX_FILE_BYTES: u64 =
+    MAX_PLAN_BOOK_BYTES + MAX_RETAINED_REPORT_BYTES + MAX_PLANS as u64 * RECOVERY_FIELD_BYTES;
 const MAX_PENDING_BYTES: u64 = 4096;
 const MAX_CONVERSATION_PROGRESS_BYTES: usize = 3900;
 
@@ -61,6 +63,8 @@ struct SavedPlan {
     control_revision: u64,
     plan_json: String,
     bindings: BTreeMap<String, NodeBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_digest: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -353,6 +357,28 @@ fn report_digest_valid(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+fn recovery_field_bytes(book: &Book) -> Option<u64> {
+    let mut digests = BTreeSet::new();
+    for plan in book.plans.values() {
+        if let Some(digest) = &plan.recovery_digest {
+            if controller(plan).project_id.is_none()
+                || !report_digest_valid(digest)
+                || !digests.insert(digest.as_str())
+            {
+                return None;
+            }
+        }
+    }
+    Some(digests.len() as u64 * RECOVERY_FIELD_BYTES)
+}
+
+fn recovery_digest(code: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"eva-plan-recovery-v1\0");
+    digest.update(code.as_bytes());
+    format!("{:x}", digest.finalize())
+}
 fn retained_report_field_bytes(book: &Book) -> Option<u64> {
     if book.retained_reports.is_empty() {
         return Some(0);
@@ -410,12 +436,14 @@ impl Store {
             strict_json::parse(&bytes).map_err(|_| ())?;
             let book: Book = serde_json::from_slice(&bytes).map_err(|_| ())?;
             let grant_bytes = retained_report_field_bytes(&book).ok_or(())?;
-            if !matches!(book.schema, 1..=4)
+            let recovery_bytes = recovery_field_bytes(&book).ok_or(())?;
+            if !matches!(book.schema, 1..=5)
                 || book.plans.len() > MAX_PLANS
                 || book.retirements.len() > MAX_PLANS
-                || bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes
+                || bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes + recovery_bytes
                 || (book.schema < 4 && !book.retained_reports.is_empty())
                 || (book.schema == 4 && book.retained_reports.is_empty())
+                || ((book.schema == 5) != (recovery_bytes != 0))
             {
                 return Err(());
             }
@@ -501,7 +529,10 @@ impl Store {
     fn encode_book(mut next: Book) -> Result<(Book, Vec<u8>), &'static str> {
         let grant_bytes =
             retained_report_field_bytes(&next).ok_or("plan_report_access_full_or_invalid")?;
-        next.schema = if !next.retained_reports.is_empty() {
+        let recovery_bytes = recovery_field_bytes(&next).ok_or("plan_recovery_unavailable")?;
+        next.schema = if recovery_bytes != 0 {
+            5
+        } else if !next.retained_reports.is_empty() {
             4
         } else if next.schema >= 3 || next.plans.values().any(|saved| saved.control.is_some()) {
             3
@@ -509,7 +540,7 @@ impl Store {
             2
         };
         let bytes = serde_json::to_vec(&next).map_err(|_| "plan_store_unavailable")?;
-        if bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes {
+        if bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes + recovery_bytes {
             return Err("plan_store_full");
         }
         Ok((next, bytes))
@@ -682,6 +713,7 @@ impl Store {
                 control_revision: 0,
                 plan_json: canonical,
                 bindings: BTreeMap::new(),
+                recovery_digest: None,
             },
         );
         self.persist(next)?;
@@ -1216,20 +1248,117 @@ impl Store {
         if saved.control_revision != expected_revision {
             return Err("plan_transfer_stale");
         }
-        let next_revision = saved
-            .control_revision
-            .checked_add(1)
-            .ok_or("plan_control_revision_exhausted")?;
         let (graph, nodes) = self.view(id, source, log)?;
         if evidence_digest(id, source, &graph, &nodes, saved.control_revision) != expected_evidence
         {
             return Err("plan_evidence_stale");
         }
+        self.persist_control_move(id, receiver)
+    }
+
+    fn persist_control_move(
+        &mut self,
+        id: &str,
+        receiver: &ContextRef,
+    ) -> Result<(), &'static str> {
         let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
         let saved = next.plans.get_mut(id).ok_or("plan_not_found")?;
+        saved.control_revision = saved
+            .control_revision
+            .checked_add(1)
+            .ok_or("plan_control_revision_exhausted")?;
         saved.control = Some(receiver.clone());
-        saved.control_revision = next_revision;
+        saved.recovery_digest = None;
         self.persist(next)
+    }
+
+    fn reviewed_recovery_plan(
+        &self,
+        id: &str,
+        context: &ContextRef,
+        expected_evidence: &str,
+        log: &Log,
+    ) -> Result<&SavedPlan, &'static str> {
+        if context.project_id.is_none() {
+            return Err("plan_recovery_project_required");
+        }
+        let saved = self.saved(id, context)?;
+        let (graph, nodes) = self.view(id, context, log)?;
+        if evidence_digest(id, context, &graph, &nodes, saved.control_revision) != expected_evidence
+        {
+            return Err("plan_evidence_stale");
+        }
+        Ok(saved)
+    }
+
+    pub(super) fn export_recovery_code(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        expected_evidence: &str,
+        log: &Log,
+    ) -> Result<String, &'static str> {
+        self.reviewed_recovery_plan(id, context, expected_evidence, log)?;
+        let code = crate::storage::random_id().map_err(|_| "plan_recovery_unavailable")?;
+        self.save_recovery_digest(id, Some(recovery_digest(&code)))?;
+        Ok(code)
+    }
+
+    pub(super) fn cancel_recovery_code(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        expected_evidence: &str,
+        log: &Log,
+    ) -> Result<(), &'static str> {
+        let saved = self.reviewed_recovery_plan(id, context, expected_evidence, log)?;
+        if saved.recovery_digest.is_some() {
+            self.save_recovery_digest(id, None)?;
+        }
+        Ok(())
+    }
+
+    fn save_recovery_digest(
+        &mut self,
+        id: &str,
+        digest: Option<String>,
+    ) -> Result<(), &'static str> {
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        next.plans
+            .get_mut(id)
+            .ok_or("plan_not_found")?
+            .recovery_digest = digest;
+        self.persist(next)
+    }
+
+    pub(super) fn claim_recovery_code(
+        &mut self,
+        receiver: &ContextRef,
+        code: &str,
+        owner_connected: impl FnOnce(&str) -> bool,
+        log: &Log,
+    ) -> Result<String, &'static str> {
+        if !companion_protocol::valid_transfer_code(code) {
+            return Err("plan_recovery_unavailable");
+        }
+        let digest = recovery_digest(code);
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        let (id, saved) = book
+            .plans
+            .iter()
+            .find(|(_, saved)| saved.recovery_digest.as_deref() == Some(digest.as_str()))
+            .ok_or("plan_recovery_unavailable")?;
+        let source = controller(saved);
+        if !same_project(source, receiver) {
+            return Err("plan_recovery_unavailable");
+        }
+        if owner_connected(&source.host_id) {
+            return Err("plan_recovery_owner_connected");
+        }
+        self.view(id, source, log)?;
+        let id = id.clone();
+        self.persist_control_move(&id, receiver)?;
+        Ok(id)
     }
 
     pub fn proof_page(
@@ -1694,6 +1823,75 @@ mod tests {
         };
         transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
         (path, store, log, id, receiver)
+    }
+
+    #[test]
+    fn recovery_code_survives_reopen_without_changing_prior_execution_proof() {
+        let (path, mut store, log, id, source) = retained_report_fixture();
+        let (plan_json, nodes) = store.view(&id, &source, &log).unwrap();
+        let revision = store.control_revision(&id, &source).unwrap();
+        let evidence = evidence_digest(&id, &source, &plan_json, &nodes, revision);
+        let code = store
+            .export_recovery_code(&id, &source, &evidence, &log)
+            .unwrap();
+        assert!(companion_protocol::valid_transfer_code(&code));
+        let path_plan = path.join("plans.json");
+        let issued = fs::read_to_string(&path_plan).unwrap();
+        assert!(!issued.contains(&code));
+        assert!(issued.contains(&recovery_digest(&code)));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&issued).unwrap()["schema"],
+            5
+        );
+        let receiver = ContextRef {
+            host_id: "reopened-desktop".into(),
+            pane_id: "new-pane".into(),
+            ..source.clone()
+        };
+        let unrelated = ContextRef {
+            project_id: Some("unrelated".into()),
+            ..receiver.clone()
+        };
+        assert_eq!(
+            store.claim_recovery_code(&unrelated, &code, |_| false, &log),
+            Err("plan_recovery_unavailable")
+        );
+        assert_eq!(
+            store.claim_recovery_code(&receiver, &code, |host| host == source.host_id, &log),
+            Err("plan_recovery_owner_connected")
+        );
+        assert_eq!(fs::read_to_string(&path_plan).unwrap(), issued);
+        let previous_operations = fs::read(path.join("operations.json")).unwrap();
+
+        let mut reopened = Store::open(&path);
+        assert_eq!(
+            reopened.claim_recovery_code(&receiver, &code, |_| false, &log),
+            Ok(id.clone())
+        );
+        assert_eq!(
+            reopened.view(&id, &receiver, &log).unwrap(),
+            (plan_json, nodes)
+        );
+        assert_eq!(reopened.control_revision(&id, &receiver), Ok(revision + 1));
+        assert!(matches!(
+            reopened.view(&id, &source, &log),
+            Err("plan_scope_mismatch")
+        ));
+        assert_eq!(
+            fs::read(path.join("operations.json")).unwrap(),
+            previous_operations
+        );
+        let mut restarted = Store::open(&path);
+        assert_eq!(restarted.control_revision(&id, &receiver), Ok(revision + 1));
+        assert_eq!(
+            restarted.claim_recovery_code(&source, &code, |_| false, &log),
+            Err("plan_recovery_unavailable")
+        );
+        let after: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path_plan).unwrap()).unwrap();
+        assert_eq!(after["schema"], 3);
+        assert!(after["plans"][&id].get("recovery_digest").is_none());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

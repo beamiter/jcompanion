@@ -16,6 +16,7 @@ import uuid
 from pathlib import Path
 
 import delegation_contracts as delegation
+import cognition_contracts as cognition
 import handoff_workspace_recovery as recovery
 import ipc_contracts as ipc
 import plan_selection_contracts as selection
@@ -61,6 +62,7 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 or args.repair_resolution
                 or args.repair_resolution_applied
                 or args.include_legacy_route
+                or args.recover_plan_control
             )
             else args.output
         )
@@ -2610,6 +2612,131 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
         self.exercise_reviewed_cycle(application=args.reviewed_repair_application)
 
+    def test_recovered_controller_runs_only_next_native_node(self):
+        self.start_workspace()
+        repo, base = self.prepare_repo()
+        receiver_name = "recovered-window-" + uuid.uuid4().hex
+        receiver_task = "recovered-build-" + uuid.uuid4().hex
+        receiver_offer = cognition.envelope(dict(
+            mode="offer_help", utterance="Review the recovered plan's next task.", gesture=None,
+            attention_ref="task:" + receiver_task,
+            evidence_refs=["evt:task:" + receiver_task + ":3:failed"],
+            proposal=dict(kind="offer_agent_task", target_ref="task:" + receiver_task,
+                          summary="Verify the accepted build from the recovered plan"),
+            memory_candidates=[], explanation="The current admitted task has a verified failure receipt."))
+        self.provider([dict(status=200, body=delegation.offer()), dict(status=200, body=receiver_offer)])
+        features = list(delegation.FULL) + ["plan_recovery_v1"]
+        self.peer = self.host("plan-host", features)
+        self.context = self.peer.context("build", "alpha")
+        original_context = dict(self.context)
+        self.peer.task("build", 3, "failed")
+        proposal = self.another(self.peer, self.context, "recovery-build-proposal")
+        graph = dict(schema_version=1, tasks=[
+            dict(id="build", role="coding", description="Build and commit the private C fixture", dependencies=[]),
+            dict(id="verify", role="testing", description="Verify only the accepted Build commit", dependencies=["build"]),
+        ])
+        self.peer.send(dict(type="plan_create", context=self.context, plan_json=json.dumps(graph)))
+        saved = self.peer.until("plan_result")
+        self.assertEqual(saved["status"], "plan_saved")
+        plan_id = saved["plan_id"]
+        handoff = self.select_and_approve("build", proposal, plan_id)
+        build = self.launch_node("build", handoff, repo, base)
+        self.finish_provider(build)
+        validated, _ = self.validate("build", build, 1, "passed")
+        self.act(build["control"], {"MutateTask": {
+            "expected_sequence": validated["sequence"], "mutation": "Complete"}})
+        original_operation = self.wait_op(build["operation"], "succeeded")
+        self.assertTrue(original_operation["op"]["receipt"]["verified"])
+        self.peer = self.host("plan-host", features)
+        self.context = self.peer.context("build", "alpha")
+        reviewed = self.reviewed(self.peer, self.context, plan_id)
+        request_id = "native-recovery-export-" + uuid.uuid4().hex
+        self.peer.send(dict(type="plan_recovery_export", request_id=request_id,
+                            context=self.context, plan_id=plan_id,
+                            evidence_digest=reviewed["evidence_digest"]))
+        offer = self.peer.until("plan_recovery_offer", lambda reply: reply["request_id"] == request_id)
+        self.assertEqual((offer["context"], offer["plan_id"]), (self.context, plan_id))
+        self.assertRegex(offer["code"], "^[0-9a-f]{32}$")
+        self.assertNotIn(offer["code"].encode(), (self.profile / "plans.json").read_bytes())
+        shadow = self.host("recovery-shadow-" + uuid.uuid4().hex, features)
+        shadow_context = shadow.context(project="alpha", pane="recovery-pane")
+
+        def claim(host, context):
+            request_id = "native-recovery-claim-" + uuid.uuid4().hex
+            host.send(dict(type="plan_recovery_claim", request_id=request_id, context=context, code=offer["code"]))
+            reply = host.until("plan_recovery_result", lambda result: result["request_id"] == request_id)
+            self.assertEqual((reply["context"], reply["action"]), (context, "claim"))
+            return reply
+
+        blocked = claim(shadow, shadow_context)
+        self.assertEqual(blocked["status"], "plan_recovery_owner_connected")
+        stable = self.execution_counts()
+        original_provider = (build["profile"] / "invocations").read_bytes()
+        self.close_origin()
+        self.crash_coordinator()
+        # The debug transport starts its reply index at zero with each daemon.
+        # Its next explicit question belongs to the newly observed receiver task.
+        (self.profile / "provider-fixture-responses.json").write_text(
+            json.dumps([dict(status=200, body=receiver_offer)]))
+        self.start()
+        self.peer = self.host(receiver_name, features)
+        self.context = self.peer.context(receiver_task, "alpha", pane="recovered-pane")
+        self.assertNotEqual(self.context["host_id"], original_context["host_id"])
+        recovered = claim(self.peer, self.context)
+        self.assertEqual((recovered["status"], recovered["plan_id"]), ("plan_recovered", plan_id))
+        repeated = claim(self.peer, self.context)
+        self.assertEqual(repeated["status"], "plan_recovery_unavailable")
+        self.assertIsNone(repeated["plan_id"])
+        stored = json.loads((self.profile / "plans.json").read_text())["plans"][plan_id]
+        self.assertEqual(stored["origin"], original_context)
+        self.assertEqual(stored["control"], self.context)
+        self.assertEqual(stored["bindings"]["build"]["context"], original_context)
+        self.assertEqual(self.execution_counts(), stable)
+        self.assertEqual((build["profile"] / "invocations").read_bytes(), original_provider)
+        self.assertEqual(self.wait_op(build["operation"], "succeeded"), original_operation)
+        view = self.view(self.peer, self.context, plan_id)
+        self.assertEqual(view["build"]["state"], "completed")
+        self.assertEqual(view["verify"]["state"], "ready")
+        self.peer.task(receiver_task, 3, "failed")
+        proposal = self.another(self.peer, self.context, "recovered-native-verify-proposal")
+        handoff = self.select_and_approve("verify", proposal, plan_id)
+        self.assertEqual(json.loads(handoff["goal"].split("\n", 2)[1])[0]["operation_id"], build["operation"])
+        accepted_head = self.git(build["worktree"], "rev-parse", "HEAD")
+        verify = self.launch_node("verify", handoff, repo, accepted_head)
+        self.assertNotEqual(verify["operation"], build["operation"])
+        trace = json.loads((verify["profile"] / "invocations").read_text().splitlines()[0])
+        self.assertEqual(trace["initial_head"], accepted_head)
+        self.assertEqual(trace["initial_artifact_sha256"], hashlib.sha256((build["worktree"] / "fixture-build").read_bytes()).hexdigest())
+        self.finish_provider(verify)
+        self.validate("verify", verify, 1, "failed")
+        (verify["worktree"] / "fixture.c").write_bytes((build["worktree"] / "fixture.c").read_bytes())
+        subprocess.run(["/usr/bin/cc", "fixture.c", "-o", "fixture-build"], cwd=verify["worktree"], check=True)
+        self.git(verify["worktree"], "add", "fixture.c", "fixture-build")
+        self.git(verify["worktree"], "-c", "user.name=Fixture reviewer", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "Explicit recovered Verify correction")
+        passed, _ = self.validate("verify", verify, 2, "passed")
+        self.act(verify["control"], {"MutateTask": {
+            "expected_sequence": passed["sequence"], "mutation": "Complete"}})
+        self.wait_op(verify["operation"], "succeeded")
+        self.peer = self.host(receiver_name, features)
+        self.context = self.peer.context(receiver_task, "alpha", pane="recovered-pane")
+        final = self.view(self.peer, self.context, plan_id)
+        self.assertTrue(all(node["state"] == "completed" for node in final.values()))
+        self.assertEqual(len(self.ops()), 2)
+        self.assertEqual(len(self.requests()), 2)
+        self.assertEqual((build["profile"] / "invocations").read_bytes(), original_provider)
+        self.assertEqual(self.wait_op(build["operation"], "succeeded"), original_operation)
+        for row in self.nodes_started.values():
+            self.assertEqual(len((row["profile"] / "invocations").read_text().splitlines()), 1)
+        self.record("native-plan-recovery-preserves-original-and-runs-successor", {
+            "original_context": original_context, "recovered_context": self.context,
+            "code_sha256": hashlib.sha256(offer["code"].encode()).hexdigest(),
+            "source_connected_rejection": blocked, "recovered": recovered, "one_use_rejection": repeated,
+            "original_operation": build["operation"], "successor_operation": verify["operation"],
+            "original_provider_not_restarted": True, "original_proof_unchanged": True,
+            "execution_counts": self.execution_counts(),
+        })
+
     def test_repair_git_refusal_survives_host_restart(self):
         self.exercise_reviewed_cycle(refusal=True)
 
@@ -2675,6 +2802,8 @@ def main():
                         help="Explicitly release retained access and verify scoped reads end across restart")
     parser.add_argument("--desktop-release-retained-report", action="store_true",
                         help="Release retained access through the admitted desktop host confirmation")
+    parser.add_argument("--recover-plan-control", action="store_true",
+                        help="Also recover a durable plan to a new host and run only its ready native successor")
     args = parser.parse_args()
     if args.desktop_release_retained_report and not (args.release_retained_report and args.desktop_report_retention):
         parser.error("--desktop-release-retained-report requires --release-retained-report and --desktop-report-retention")
@@ -2718,6 +2847,8 @@ def main():
         suite.addTest(
             ReviewedCycle("test_legacy_explicit_operator_application_stays_available")
         )
+    if args.recover_plan_control:
+        suite.addTest(ReviewedCycle("test_recovered_controller_runs_only_next_native_node"))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     report = {
         "passed": result.wasSuccessful(),
@@ -2733,6 +2864,7 @@ def main():
             "desktop_report_retention": args.desktop_report_retention,
             "release_retained_report": args.release_retained_report,
             "desktop_release_retained_report": args.desktop_release_retained_report,
+            "recover_plan_control": args.recover_plan_control,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,
