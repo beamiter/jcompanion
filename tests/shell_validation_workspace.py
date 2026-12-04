@@ -168,7 +168,13 @@ class ShellValidation(recovery.Recovery):
         self.assertEqual(restored_proof, proof)
         self.assertIsNone(restored["op"]["receipt"])
         self.assertEqual(marker.read_text().splitlines(), ["validated"] * validation_attempt)
-        self.assertEqual(json.loads(ledger.read_text())["schema"], 5)
+        persisted = json.loads(ledger.read_text())
+        self.assertEqual(persisted["schema"], 7)
+        attempts = [exit_code, 0] if successful_retry else [exit_code]
+        self.assertEqual(
+            [(entry["attempt"], entry["exit_code"]) for entry in persisted["validation_history"]],
+            list(enumerate(attempts, start=1)),
+        )
         self.assertEqual(len((profile / "invocations").read_text().splitlines()), 1)
         if proactive:
             self.none_within(observer, "cognition_notice", .6)

@@ -241,7 +241,7 @@ fn synthetic_tool(prepared: &Prepared, step: usize, call: &ToolCall) -> io::Resu
             }
         }
         ToolCall::ListGoals => tools::goals(Some(&GoalBook::default()), &prepared.turn.context),
-        ToolCall::GetPlanProgress { .. } => {
+        ToolCall::GetPlanProgress { .. } | ToolCall::GetProjectValidationHistory { .. } => {
             return Err(io::Error::other("provider_acceptance_unselected_tool"));
         }
     };
@@ -292,6 +292,9 @@ fn plan(prepared: &Prepared) -> io::Result<Value> {
                     }
                     ToolCall::ListGoals => json!({}),
                     ToolCall::GetPlanProgress { plan_id } => json!({"plan_id":plan_id}),
+                    ToolCall::GetProjectValidationHistory { outcome } => {
+                        json!({"outcome":outcome})
+                    }
                 };
                 Ok(json!({"name":TOOL_NAMES[step], "arguments":arguments,
                     "output":synthetic_tool(prepared, step, call)?.output}))

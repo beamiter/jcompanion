@@ -31,6 +31,7 @@ mod terminal_exit_notices;
 mod terminal_losses;
 mod terminal_process;
 mod usage_ledger;
+mod validation_history;
 mod validation_notices;
 mod voice_text;
 mod wayland_owner;
@@ -4794,7 +4795,7 @@ fn run() -> io::Result<()> {
                             .and_then(|p| p.host.as_ref())
                             .is_some_and(|h| Some(h.id.as_str()) == body_host),
                 };
-                if !plan_progress_current(
+                if !scoped_evidence_current(
                     &env,
                     view.context.filter(|_| desktop_usable),
                     &plans,
@@ -4831,12 +4832,13 @@ fn run() -> io::Result<()> {
                     cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
                     continue;
                 };
-                if !plan_progress_current(env, origin.context.as_ref(), &plans, &operations) {
+                if !scoped_evidence_current(env, origin.context.as_ref(), &plans, &operations) {
                     cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
                     continue;
                 }
                 if call.name == tool::Tool::SearchMemory.name()
                     || call.name == tool::Tool::GetPlanProgress.name()
+                    || call.name == tool::Tool::GetProjectValidationHistory.name()
                 {
                     origin.conversations.withhold(&completion.turn_id);
                 }
@@ -6115,21 +6117,51 @@ fn goal_visible(g: &Goal, c: &ContextRef) -> bool {
     tool::book_visible(g, c)
 }
 
-fn plan_progress_current(
+fn scoped_evidence_current(
     env: &validate::RuntimeEnvelope,
     context: Option<&ContextRef>,
     plans: &plan_runtime::Store,
     log: &operation_log::Log,
 ) -> bool {
+    let same_context = context == Some(&env.context);
     env.evidence.values().all(|fact| match fact {
         Evidence::PlanProgress { plan_id, digest } => {
-            context == Some(&env.context)
+            same_context
                 && plans
                     .conversation_progress(&env.context, log, plan_id.as_deref())
                     .is_ok_and(|(_, current)| current == *digest)
         }
+        Evidence::ProjectValidationHistory { outcome, digest } => {
+            same_context
+                && log
+                    .project_validation_history(&env.context, *outcome)
+                    .is_ok_and(|(_, current)| current == *digest)
+        }
         _ => true,
     })
+}
+
+fn scoped_tool_result(
+    snapshot: Result<(serde_json::Value, String), &'static str>,
+    prefix: &str,
+    data_key: &str,
+    evidence: impl FnOnce(String) -> Evidence,
+) -> ToolResult {
+    match snapshot {
+        Ok((data, digest)) => {
+            let id = format!("{prefix}:{digest}");
+            let output = serde_json::json!({"evidence_id": id, (data_key): data});
+            if output.to_string().len() > tool::MAX_OUTPUT {
+                return ToolResult::refused("output_too_large");
+            }
+            ToolResult {
+                output,
+                evidence: std::collections::BTreeMap::from([(id, evidence(digest))]),
+                ok: true,
+            }
+        }
+        Err(reason) => ToolResult::refused(reason),
+    }
 }
 
 struct ToolState<'a> {
@@ -6173,34 +6205,28 @@ fn run_tool(
             tool::task_status(state.world, Scope::of(&context), &env.targets, task_ref)
         }
         ToolCall::ListGoals => tool::goals(state.goals, &context),
-        ToolCall::GetPlanProgress { plan_id } => {
-            match state
+        ToolCall::GetPlanProgress { plan_id } => scoped_tool_result(
+            state
                 .plans
-                .conversation_progress(&context, state.operations, plan_id.as_deref())
-            {
-                Ok((progress, digest)) => {
-                    let id = format!("plan-progress:{digest}");
-                    let output =
-                        serde_json::json!({"evidence_id": id, "untrusted_plan_progress": progress});
-                    if output.to_string().len() > tool::MAX_OUTPUT {
-                        ToolResult::refused("output_too_large")
-                    } else {
-                        ToolResult {
-                            output,
-                            evidence: std::collections::BTreeMap::from([(
-                                id,
-                                Evidence::PlanProgress {
-                                    plan_id: plan_id.clone(),
-                                    digest,
-                                },
-                            )]),
-                            ok: true,
-                        }
-                    }
-                }
-                Err(reason) => ToolResult::refused(reason),
-            }
-        }
+                .conversation_progress(&context, state.operations, plan_id.as_deref()),
+            "plan-progress",
+            "untrusted_plan_progress",
+            |digest| Evidence::PlanProgress {
+                plan_id: plan_id.clone(),
+                digest,
+            },
+        ),
+        ToolCall::GetProjectValidationHistory { outcome } => scoped_tool_result(
+            state
+                .operations
+                .project_validation_history(&context, *outcome),
+            "validation-history",
+            "untrusted_project_validation_history",
+            |digest| Evidence::ProjectValidationHistory {
+                outcome: *outcome,
+                digest,
+            },
+        ),
         ToolCall::SearchMemory { query, scope } => {
             let scope = match scope {
                 MemoryScopeHint::Global => Some(MemoryScope::Global),

@@ -3,6 +3,7 @@
 //! is written as dispatched *before* its executor runs and settled after it
 //! returns. On reopen anything still dispatched becomes unknown (to be queried,
 //! never re-sent). Only metadata is kept: no arguments, outputs or content.
+use crate::validation_history;
 use companion_cognition::operation::{Operation, Receipt, State};
 use companion_protocol::{strict_json, AgentTaskState, AgentValidation, ContextRef};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-const LIMIT: u64 = 1024 * 1024;
+const LIMIT: u64 = 1024 * 1024 + validation_history::MAX_SERIALIZED_BYTES as u64;
 pub const MAX_OPERATIONS: usize = 128;
 // At most 16 plans with 32 uniquely bound nodes each.
 pub const MAX_PLAN_PROOFS: usize = 512;
@@ -87,6 +88,8 @@ struct LedgerFile {
     records: VecDeque<Record>,
     retained: BTreeMap<String, Record>,
     plan_pins: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    validation_history: VecDeque<validation_history::Entry>,
 }
 
 pub struct Log {
@@ -94,6 +97,7 @@ pub struct Log {
     ops: VecDeque<Operation>,
     retained: BTreeMap<String, Record>,
     plan_pins: BTreeSet<String>,
+    validation_history: VecDeque<validation_history::Entry>,
     bindings: std::collections::HashMap<String, Binding>,
     last_reports: std::collections::HashMap<String, Report>,
     failed: bool,
@@ -117,6 +121,7 @@ impl Log {
             ops: VecDeque::new(),
             retained: BTreeMap::new(),
             plan_pins: BTreeSet::new(),
+            validation_history: VecDeque::new(),
             bindings: Default::default(),
             last_reports: Default::default(),
             failed: false,
@@ -168,12 +173,15 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3..=6) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=7) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
                     if file.records.len() > MAX_OPERATIONS
                         || file.retained.len() > MAX_PLAN_PROOFS
                         || file.plan_pins.len() > MAX_PLAN_PROOFS
+                        || !validation_history::valid(&file.validation_history)
+                        || (file.schema < 7 && !file.validation_history.is_empty())
+                        || (file.schema == 7 && file.validation_history.is_empty())
                     {
                         return Err(());
                     }
@@ -223,6 +231,36 @@ impl Log {
                                 })
                         }) {
                             return Err(());
+                        }
+                    }
+                    for entry in &file.validation_history {
+                        let record = file
+                            .records
+                            .iter()
+                            .find(|record| record.op.operation_id == entry.operation_id)
+                            .or_else(|| file.retained.get(&entry.operation_id));
+                        if let Some(record) = record {
+                            let binding = record.binding.as_ref().ok_or(())?;
+                            if record.op.tool != "agent.handoff"
+                                || record.op.state == State::Authorized
+                                || binding.created.is_none()
+                                || binding.origin_revision.is_none()
+                                || binding.host_id != entry.host_id
+                                || binding.project_id.as_ref() != Some(&entry.project_id)
+                            {
+                                return Err(());
+                            }
+                            let current = validation_history::Entry::from_binding(
+                                &entry.operation_id,
+                                binding,
+                            )
+                            .ok_or(())?;
+                            if entry.attempt > current.attempt
+                                || (entry.attempt == current.attempt
+                                    && !entry.agrees_with(&current))
+                            {
+                                return Err(());
+                            }
                         }
                     }
                     if file.schema == 6
@@ -302,6 +340,7 @@ impl Log {
                     ops,
                     retained: file.retained,
                     plan_pins: file.plan_pins,
+                    validation_history: file.validation_history,
                     bindings,
                     last_reports: Default::default(),
                     failed: false,
@@ -314,6 +353,7 @@ impl Log {
                 ops: VecDeque::new(),
                 retained: BTreeMap::new(),
                 plan_pins: BTreeSet::new(),
+                validation_history: VecDeque::new(),
                 bindings: Default::default(),
                 last_reports: Default::default(),
                 failed: true,
@@ -342,32 +382,39 @@ impl Log {
         }
         let Some(path) = &self.path else { return };
         let write = (|| -> std::io::Result<()> {
-            let schema = self
-                .ops
-                .iter()
-                .filter_map(|operation| self.bindings.get(&operation.operation_id))
-                .chain(
-                    self.retained
-                        .values()
-                        .filter_map(|record| record.binding.as_ref()),
-                )
-                .map(|binding| {
-                    if binding.validation_finding.is_some() {
-                        6
-                    } else if binding.shell_validation.is_some() {
-                        5
-                    } else if binding.terminal_detail.is_some() {
-                        4
-                    } else {
-                        3
-                    }
-                })
-                .max()
-                .unwrap_or(3);
+            if !validation_history::valid(&self.validation_history) {
+                return Err(std::io::Error::other("validation_history_invalid"));
+            }
+            let schema = if self.validation_history.is_empty() {
+                self.ops
+                    .iter()
+                    .filter_map(|operation| self.bindings.get(&operation.operation_id))
+                    .chain(
+                        self.retained
+                            .values()
+                            .filter_map(|record| record.binding.as_ref()),
+                    )
+                    .map(|binding| {
+                        if binding.validation_finding.is_some() {
+                            6
+                        } else if binding.shell_validation.is_some() {
+                            5
+                        } else if binding.terminal_detail.is_some() {
+                            4
+                        } else {
+                            3
+                        }
+                    })
+                    .max()
+                    .unwrap_or(3)
+            } else {
+                7
+            };
             let bytes = serde_json::to_vec(&LedgerFile {
                 schema,
                 retained: self.retained.clone(),
                 plan_pins: self.plan_pins.clone(),
+                validation_history: self.validation_history.clone(),
                 records: self
                     .ops
                     .iter()
@@ -438,6 +485,15 @@ impl Log {
             // Drop the oldest settled record; never an unsettled one.
             match self.ops.iter().position(|o| o.state.terminal()) {
                 Some(i) => {
+                    if let Some(old) = self.ops.get(i).filter(|old| old.tool == "agent.handoff") {
+                        if let Some(entry) =
+                            self.bindings.get(&old.operation_id).and_then(|binding| {
+                                validation_history::Entry::from_binding(&old.operation_id, binding)
+                            })
+                        {
+                            validation_history::record(&mut self.validation_history, entry)?;
+                        }
+                    }
                     if let Some(old) = self.ops.remove(i) {
                         self.last_reports.remove(&old.operation_id);
                         if self.plan_pins.contains(&old.operation_id) {
@@ -703,7 +759,7 @@ impl Log {
             return Err("shell_validation_binding_changed");
         }
         let finding = finding.filter(|finding| finding.valid_for(&receipt));
-        let binding = self.bindings.get_mut(&candidate.operation_id).unwrap();
+        let binding = self.bindings.get(&candidate.operation_id).unwrap();
         if let Some(previous) = &binding.shell_validation {
             if previous == &receipt {
                 match (&binding.validation_finding, &finding) {
@@ -717,16 +773,54 @@ impl Log {
                 return Err("shell_validation_attempt_changed");
             }
         }
-        binding.shell_validation = Some(receipt);
-        binding.validation_finding = finding;
+        let mut history = self.validation_history.clone();
+        if let Some(previous) =
+            validation_history::Entry::from_binding(&candidate.operation_id, binding)
+        {
+            validation_history::record(&mut history, previous)?;
+        }
+        let mut updated = binding.clone();
+        updated.shell_validation = Some(receipt);
+        updated.validation_finding = finding;
+        if let Some(entry) =
+            validation_history::Entry::from_binding(&candidate.operation_id, &updated)
+        {
+            validation_history::record(&mut history, entry)?;
+        }
+        self.bindings
+            .insert(candidate.operation_id.clone(), updated.clone());
+        self.validation_history = history;
         if let Some(record) = self.retained.get_mut(&candidate.operation_id) {
-            record.binding = Some(binding.clone());
+            record.binding = Some(updated);
         }
         self.persist();
         if self.failed {
             return Err("operation_log_unavailable");
         }
         Ok(true)
+    }
+
+    pub fn project_validation_history(
+        &self,
+        context: &ContextRef,
+        outcome: companion_cognition::world::ValidationHistoryOutcome,
+    ) -> Result<(serde_json::Value, String), &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        let fallback = self
+            .ops
+            .iter()
+            .chain(self.retained.values().map(|record| &record.op))
+            .filter(|operation| operation.tool == "agent.handoff")
+            .filter_map(|operation| {
+                self.bindings
+                    .get(&operation.operation_id)
+                    .and_then(|binding| {
+                        validation_history::Entry::from_binding(&operation.operation_id, binding)
+                    })
+            });
+        validation_history::project(context, outcome, &self.validation_history, fallback)
     }
 
     pub fn recovery_unverified(&mut self, candidate: &RecoveryCandidate) -> Option<Binding> {
@@ -988,6 +1082,249 @@ mod tests {
         fs::create_dir(&p).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         p
+    }
+
+    fn scoped_validation(log: &mut Log) -> (String, RecoveryCandidate) {
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "approved task",
+                Binding {
+                    host_id: "history-host".into(),
+                    project_id: Some("history-project".into()),
+                    origin_revision: Some(7),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        log.report(
+            &id,
+            "history-host",
+            State::Running,
+            None,
+            Some("native-task"),
+            None,
+        )
+        .unwrap();
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .find(|candidate| candidate.operation_id == id)
+            .unwrap();
+        (id, candidate)
+    }
+
+    fn history_context() -> ContextRef {
+        ContextRef {
+            host_id: "history-host".into(),
+            pane_id: "history-pane".into(),
+            project_id: Some("history-project".into()),
+            task_id: None,
+            revision: 7,
+        }
+    }
+
+    #[test]
+    fn validation_journal_keeps_prior_failure_after_success_and_restart() {
+        use crate::shell_validation::{tests::finding, FindingKind};
+        use companion_cognition::world::ValidationHistoryOutcome as Outcome;
+
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate) = scoped_validation(&mut log);
+        let mut receipt = crate::shell_validation::tests::receipt(&id);
+        log.record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap();
+        receipt.validation_attempt = 2;
+        receipt.completed_at_ms = 20;
+        receipt.exit_code = 7;
+        let typed = finding(&receipt, FindingKind::TestRegression);
+        log.record_shell_validation(&candidate, receipt.clone(), Some(typed))
+            .unwrap();
+        let (failed, before) = log
+            .project_validation_history(&history_context(), Outcome::Failed)
+            .unwrap();
+        assert_eq!(failed["entries"][0]["attempt"], 2);
+        assert_eq!(failed["entries"][0]["latest_recorded"], true);
+        receipt.validation_attempt = 3;
+        receipt.completed_at_ms = 30;
+        receipt.exit_code = 0;
+        log.record_shell_validation(&candidate, receipt, None)
+            .unwrap();
+        let (failed, after) = log
+            .project_validation_history(&history_context(), Outcome::Failed)
+            .unwrap();
+        assert_ne!(before, after);
+        assert_eq!(failed["matching_count"], 1);
+        assert_eq!(failed["entries"][0]["attempt"], 2);
+        assert_eq!(failed["entries"][0]["latest_recorded"], false);
+        assert_eq!(failed["entries"][0]["finding"]["kind"], "test_regression");
+        assert_eq!(failed["entries"][0]["finding"]["baseline_attempt"], 1);
+        assert_eq!(log.get(&id).unwrap().state, State::Running);
+        assert!(log.get(&id).unwrap().receipt.is_none());
+        let file = path.join("operations.json");
+        let encoded: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(encoded["schema"], 7);
+        assert_eq!(encoded["validation_history"].as_array().unwrap().len(), 3);
+        let compact = encoded["validation_history"].to_string();
+        for absent in [
+            "run_id",
+            "validation_operation_id",
+            "native-task",
+            "raw_command",
+        ] {
+            assert!(!compact.contains(absent), "{absent}");
+        }
+        drop(log);
+        let reopened = Log::open(&path);
+        assert!(!reopened.failed());
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(
+            reopened
+                .project_validation_history(&history_context(), Outcome::Failed)
+                .unwrap(),
+            (failed, after)
+        );
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        for foreign in [
+            ContextRef {
+                host_id: "other-host".into(),
+                ..history_context()
+            },
+            ContextRef {
+                project_id: Some("other-project".into()),
+                ..history_context()
+            },
+        ] {
+            assert_eq!(
+                reopened
+                    .project_validation_history(&foreign, Outcome::All)
+                    .unwrap()
+                    .0["matching_count"],
+                0
+            );
+        }
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_receipt_fallback_is_read_only_and_survives_audit_eviction() {
+        use companion_cognition::world::ValidationHistoryOutcome as Outcome;
+
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate) = scoped_validation(&mut log);
+        let mut receipt = crate::shell_validation::tests::receipt(&id);
+        receipt.exit_code = 7;
+        log.record_shell_validation(&candidate, receipt.clone(), None)
+            .unwrap();
+        log.report(
+            &id,
+            "history-host",
+            State::Failed,
+            Some(Receipt {
+                executor: "history-host".into(),
+                reference: "native-task".into(),
+                verified: false,
+            }),
+            Some("native-task"),
+            Some((AgentTaskState::Failed, AgentValidation::Failed)),
+        )
+        .unwrap();
+        drop(log);
+        let file = path.join("operations.json");
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        old["schema"] = 5.into();
+        old.as_object_mut().unwrap().remove("validation_history");
+        let old_bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&file, &old_bytes).unwrap();
+        let mut reopened = Log::open(&path);
+        assert!(!reopened.failed());
+        assert!(reopened.validation_history.is_empty());
+        let (fallback, _) = reopened
+            .project_validation_history(&history_context(), Outcome::Failed)
+            .unwrap();
+        assert_eq!(fallback["matching_count"], 1);
+        assert_eq!(fs::read(&file).unwrap(), old_bytes);
+        for _ in 0..MAX_OPERATIONS {
+            let audit = reopened.dispatch("get_task_status", "{}").unwrap();
+            reopened.settle(&audit, true, "fixture");
+        }
+        assert!(reopened.get(&id).is_none());
+        assert_eq!(reopened.validation_history.len(), 1);
+        assert_eq!(
+            reopened
+                .project_validation_history(&history_context(), Outcome::Failed)
+                .unwrap()
+                .0,
+            fallback
+        );
+        assert_eq!(
+            reopened.record_shell_validation(&candidate, receipt, None),
+            Err("shell_validation_binding_changed")
+        );
+        drop(reopened);
+        let reopened = Log::open(&path);
+        assert!(!reopened.failed());
+        assert_eq!(
+            reopened
+                .project_validation_history(&history_context(), Outcome::Failed)
+                .unwrap()
+                .0,
+            fallback
+        );
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(stored["schema"], 7);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn poisoned_validation_journal_cannot_override_authoritative_bindings() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate) = scoped_validation(&mut log);
+        let mut receipt = crate::shell_validation::tests::receipt(&id);
+        receipt.exit_code = 7;
+        log.record_shell_validation(&candidate, receipt, None)
+            .unwrap();
+        drop(log);
+        let file = path.join("operations.json");
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for mutate in [
+            |value: &mut serde_json::Value| value["schema"] = 6.into(),
+            |value: &mut serde_json::Value| value["validation_history"] = serde_json::json!([]),
+            |value: &mut serde_json::Value| {
+                value["validation_history"][0]["host_id"] = "other".into()
+            },
+            |value: &mut serde_json::Value| value["validation_history"][0]["attempt"] = 99.into(),
+            |value: &mut serde_json::Value| value["validation_history"][0]["exit_code"] = 3.into(),
+            |value: &mut serde_json::Value| {
+                value["validation_history"][0]["completed_at_ms"] = 99.into()
+            },
+            |value: &mut serde_json::Value| {
+                value["validation_history"][0]["raw_command"] = "unapproved".into()
+            },
+            |value: &mut serde_json::Value| {
+                value["records"][0]["binding"]["shell_validation"] = serde_json::Value::Null
+            },
+            |value: &mut serde_json::Value| {
+                let duplicate = value["validation_history"][0].clone();
+                value["validation_history"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(duplicate);
+            },
+        ] {
+            let mut corrupt = original.clone();
+            mutate(&mut corrupt);
+            let bytes = serde_json::to_vec(&corrupt).unwrap();
+            fs::write(&file, &bytes).unwrap();
+            assert!(Log::open(&path).failed());
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

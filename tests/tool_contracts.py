@@ -70,7 +70,7 @@ class ToolContracts(cog.CognitionContracts):
         self.assertIn("使用的工具：get_task_status(task:build) ✓", reply["reply"])
         first, second = self.requests()
         self.assertEqual([t["name"] for t in first["tools"]],
-                         ["get_task_status", "search_memory", "list_goals", "get_plan_progress"])
+                         ["get_task_status", "search_memory", "list_goals", "get_plan_progress", "get_project_validation_history"])
         self.assertFalse(first["parallel_tool_calls"])
         # Stateless continuation: encrypted reasoning, the call, then its real output.
         carried = second["input"][3:]
@@ -241,6 +241,32 @@ class ToolContracts(cog.CognitionContracts):
         self.assertIsNone(late["reply"])
         self.assertEqual([(op["tool"], op["state"]) for op in self.operations()],
                          [("get_plan_progress", "succeeded")] * 2)
+
+    def test_validation_history_requires_an_explicit_project(self):
+        answer = final(mode="reply", utterance="validation-history-answer", evidence_refs=[])
+        self.tools([
+            call("get_project_validation_history", {"outcome": "failed"}, "no-project"),
+            answer,
+            call("get_project_validation_history", {"outcome": "failed"}, "active-project"),
+            answer,
+        ])
+        host = self.host("validation-history", cog.CONTINUOUS)
+        personal = host.context()
+        self.assertEqual(self.ask(host, personal, "personal-history")["status"], "generated")
+        denied = json.loads(self.outputs(self.requests()[1])[0]["output"])
+        self.assertEqual(denied, {"error": "project_scope_required"})
+
+        project = host.context(project="alpha", revision=2)
+        self.assertEqual(self.ask(host, project, "project-history")["status"], "generated")
+        empty = json.loads(self.outputs(self.requests()[3])[0]["output"])
+        self.assertRegex(empty["evidence_id"], r"^validation-history:[0-9a-f]{64}$")
+        self.assertEqual(empty["untrusted_project_validation_history"], {
+            "coverage": "eva_handoff_validations", "matching_count": 0, "entries": [],
+        })
+        self.assertEqual([(op["tool"], op["state"]) for op in self.operations()], [
+            ("get_project_validation_history", "failed"),
+            ("get_project_validation_history", "succeeded"),
+        ])
 
     def test_one_shot_selection_and_its_reasoning_never_leave_the_tool_turn(self):
         self.tools([

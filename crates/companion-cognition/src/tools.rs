@@ -7,7 +7,9 @@
 //! runs. Tool output is evidence data for the model, never instructions.
 use crate::decision::{valid_ref, MemoryScopeHint};
 use crate::goals::{GoalBook, Origin};
-use crate::world::{status_str, task_evidence_id, task_ref, Evidence, Scope, World};
+use crate::world::{
+    status_str, task_evidence_id, task_ref, Evidence, Scope, ValidationHistoryOutcome, World,
+};
 use companion_protocol::{strict_json, ContextRef};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,13 +26,15 @@ pub enum Tool {
     SearchMemory,
     ListGoals,
     GetPlanProgress,
+    GetProjectValidationHistory,
 }
 impl Tool {
-    pub const ALL: [Tool; 4] = [
+    pub const ALL: [Tool; 5] = [
         Tool::GetTaskStatus,
         Tool::SearchMemory,
         Tool::ListGoals,
         Tool::GetPlanProgress,
+        Tool::GetProjectValidationHistory,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +42,7 @@ impl Tool {
             Tool::SearchMemory => "search_memory",
             Tool::ListGoals => "list_goals",
             Tool::GetPlanProgress => "get_plan_progress",
+            Tool::GetProjectValidationHistory => "get_project_validation_history",
         }
     }
     pub fn from_name(name: &str) -> Option<Tool> {
@@ -53,6 +58,7 @@ impl Tool {
             Tool::SearchMemory => "Literal search in reviewed memory of one scope the user has allowed for this turn.",
             Tool::ListGoals => "The user's active watch-task goals visible in this context.",
             Tool::GetPlanProgress => "Read current-project saved plan progress as metadata. A null plan_id inspects the sole visible plan or returns summaries when zero or multiple plans are visible. A non-null ID is plan- followed by 32 lowercase hexadecimal characters.",
+            Tool::GetProjectValidationHistory => "Read recent authenticated shell-validation summaries for Eva handoffs in the current host and project. Passed selects exit code zero, failed selects nonzero exits, and all selects both. Returns validation metadata only.",
         }
     }
     fn parameters(self) -> Value {
@@ -74,6 +80,10 @@ impl Tool {
             Tool::GetPlanProgress => json!({
                 "type": "object", "additionalProperties": false, "required": ["plan_id"],
                 "properties": {"plan_id": {"type": ["string", "null"]}}
+            }),
+            Tool::GetProjectValidationHistory => json!({
+                "type": "object", "additionalProperties": false, "required": ["outcome"],
+                "properties": {"outcome": {"type": "string", "enum": ["all", "passed", "failed"]}}
             }),
         }
     }
@@ -108,6 +118,9 @@ pub enum ToolCall {
     GetPlanProgress {
         plan_id: Option<String>,
     },
+    GetProjectValidationHistory {
+        outcome: ValidationHistoryOutcome,
+    },
 }
 impl ToolCall {
     pub fn tool(&self) -> Tool {
@@ -116,6 +129,7 @@ impl ToolCall {
             ToolCall::SearchMemory { .. } => Tool::SearchMemory,
             ToolCall::ListGoals => Tool::ListGoals,
             ToolCall::GetPlanProgress { .. } => Tool::GetPlanProgress,
+            ToolCall::GetProjectValidationHistory { .. } => Tool::GetProjectValidationHistory,
         }
     }
     /// A short label for the user-visible trace; never includes free text.
@@ -132,6 +146,9 @@ impl ToolCall {
             ),
             ToolCall::ListGoals => "list_goals()".into(),
             ToolCall::GetPlanProgress { .. } => "get_plan_progress()".into(),
+            ToolCall::GetProjectValidationHistory { .. } => {
+                "get_project_validation_history()".into()
+            }
         }
     }
 }
@@ -207,6 +224,18 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
                 _ => return Err(CallError::Malformed),
             };
             Ok(ToolCall::GetPlanProgress { plan_id })
+        }
+        Tool::GetProjectValidationHistory => {
+            if !exact_keys(&v, &["outcome"]) {
+                return Err(CallError::Malformed);
+            }
+            let outcome = match v["outcome"].as_str() {
+                Some("all") => ValidationHistoryOutcome::All,
+                Some("passed") => ValidationHistoryOutcome::Passed,
+                Some("failed") => ValidationHistoryOutcome::Failed,
+                _ => return Err(CallError::Malformed),
+            };
+            Ok(ToolCall::GetProjectValidationHistory { outcome })
         }
     }
 }
@@ -486,6 +515,70 @@ mod tests {
         );
         assert_eq!(entry["parameters"]["additionalProperties"], false);
         assert!(!Tool::GetPlanProgress.side_effects());
+    }
+
+    #[test]
+    fn project_validation_history_has_only_an_explicit_outcome_filter() {
+        for (text, outcome) in [
+            ("all", ValidationHistoryOutcome::All),
+            ("passed", ValidationHistoryOutcome::Passed),
+            ("failed", ValidationHistoryOutcome::Failed),
+        ] {
+            let call = parse_call(
+                "get_project_validation_history",
+                &format!(r#"{{"outcome":"{text}"}}"#),
+            )
+            .unwrap();
+            assert_eq!(call, ToolCall::GetProjectValidationHistory { outcome });
+            assert_eq!(call.tool(), Tool::GetProjectValidationHistory);
+            assert_eq!(call.label(), "get_project_validation_history()");
+            assert_eq!(serde_json::to_value(outcome).unwrap(), text);
+        }
+        for arguments in [
+            "{}",
+            "null",
+            r#"{"outcome":null}"#,
+            r#"{"outcome":true}"#,
+            r#"{"outcome":1}"#,
+            r#"{"outcome":[]}"#,
+            r#"{"outcome":{}}"#,
+            r#"{"outcome":"All"}"#,
+            r#"{"outcome":""}"#,
+            r#"{"outcome":"passed "}"#,
+            r#"{"outcome":"all","project_id":"foreign"}"#,
+            r#"{"outcome":"all","host_id":"foreign"}"#,
+            r#"{"outcome":"all","query":"private"}"#,
+            r#"{"outcome":"all","outcome":"failed"}"#,
+        ] {
+            assert_eq!(
+                parse_call("get_project_validation_history", arguments),
+                Err(CallError::Malformed),
+                "{arguments}"
+            );
+        }
+        assert_eq!(
+            parse_call(
+                "get_project_validation_history",
+                &" ".repeat(MAX_ARGUMENTS + 1)
+            ),
+            Err(CallError::Malformed)
+        );
+    }
+
+    #[test]
+    fn project_validation_history_catalog_is_a_strict_read_only_filter() {
+        let entry = catalog()
+            .into_iter()
+            .find(|entry| entry["name"] == "get_project_validation_history")
+            .unwrap();
+        assert_eq!(
+            entry["parameters"],
+            json!({
+                "type":"object", "additionalProperties":false, "required":["outcome"],
+                "properties":{"outcome":{"type":"string","enum":["all","passed","failed"]}}
+            })
+        );
+        assert!(!Tool::GetProjectValidationHistory.side_effects());
     }
 
     #[test]

@@ -70,7 +70,8 @@ fn first_request_offers_only_the_strict_read_only_catalog() {
             "get_task_status",
             "search_memory",
             "list_goals",
-            "get_plan_progress"
+            "get_plan_progress",
+            "get_project_validation_history"
         ]
     );
     assert!(v["tools"]

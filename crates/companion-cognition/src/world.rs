@@ -67,6 +67,14 @@ pub struct World {
     order: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationHistoryOutcome {
+    All,
+    Passed,
+    Failed,
+}
+
 /// What may be cited as evidence in one turn. Only the daemon creates these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Evidence {
@@ -90,6 +98,11 @@ pub enum Evidence {
     /// The exact scoped plan detail or catalog digest observed by a local tool.
     PlanProgress {
         plan_id: Option<String>,
+        digest: String,
+    },
+    /// The exact retained validation summary for the current host and project.
+    ProjectValidationHistory {
+        outcome: ValidationHistoryOutcome,
         digest: String,
     },
 }

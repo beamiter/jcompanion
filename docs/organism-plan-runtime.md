@@ -41,7 +41,7 @@ A node completes only when the existing operation ledger has verified success an
 
 An identical terminal report from the bound executor is a no-op even after a coordinator restart. The ledger and reviewed plan digests stay stable across that replay. A changed typed validation result with the same receipt still updates the active proof. Conflicting receipts or task identities are refused. Legacy records without typed detail adopt it on the next compatible report. Startup also uses exact durable terminal evidence to repair an active watch whose update failed after the ledger commit.
 
-The operation file reads schemas 1 through 6. It writes schema 6 when an authenticated typed validation finding is retained, schema 5 for shell validation receipts alone, schema 4 for typed terminal detail without those receipts, and schema 3 otherwise. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Downgrade requires state compatible with the older daemon's supported schemas.
+The operation file reads schemas 1 through 7. It writes schema 7 when the project validation journal contains records, schema 6 for a retained typed validation finding, schema 5 for shell validation receipts, schema 4 for typed terminal detail, and schema 3 otherwise. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Downgrade requires state compatible with the older daemon's supported schemas.
 
 The plan book reads schemas 1 through 3. It writes schema 2 until the first control transfer and schema 3 thereafter. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
 
@@ -144,6 +144,29 @@ Eva checks the plan evidence again before a follow-up model request or final
 answer. A changed context, control revision or plan projection can invalidate
 the turn. Plan progress answers are withheld from conversation reuse. Node
 selection and execution continue through the existing approval flow.
+
+## Project validation history in Eva dialogue
+
+An explicit decision v2 dialogue with local tools enabled can call
+`get_project_validation_history` with `all`, `passed` or `failed` as its
+`outcome`. The tool reads recorded Eva handoff validations for the current
+authenticated host and logical project. It returns up to eight matching
+attempts in recorded completion-time order, with their exit codes and any
+verified failure classification. `passed` selects exit code zero and `failed`
+selects nonzero exits. `latest_recorded` identifies the most recent recorded
+attempt for the same handoff across all outcomes.
+
+The operation ledger keeps a bounded journal of the 128 most recently recorded
+authenticated results. Advancing a validation preserves earlier attempts in
+that journal. The current receipt still governs repair approvals. Receipts
+already present in an older ledger are also available while their handoff
+binding is retained.
+
+Eva rechecks the result and the dialogue context before continuing the model
+turn or delivering an answer. New receipts or a change in the retained results
+can invalidate the snapshot. History-derived replies are withheld from
+conversation reuse. The model receives handoff references and validation
+metadata within this project's recorded coverage.
 
 ## Reviewed node delegation
 
