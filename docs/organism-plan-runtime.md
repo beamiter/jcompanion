@@ -43,7 +43,7 @@ An identical terminal report from the bound executor is a no-op even after a coo
 
 The operation file reads schemas 1 through 8. It writes schema 8 when the approved repair journal contains records, schema 7 for project validation history, schema 6 for a retained typed validation finding, schema 5 for shell validation receipts, schema 4 for typed terminal detail, and schema 3 otherwise. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Downgrade requires state compatible with the older daemon's supported schemas.
 
-The plan book reads schemas 1 through 3. It writes schema 2 until the first control transfer and schema 3 thereafter. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
+The plan book reads schemas 1 through 4. It writes schema 2 until the first control transfer, schema 3 after transfer, and schema 4 when it stores a retained report grant. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable for execution, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
 
 ## Candidate checks
 
@@ -128,6 +128,14 @@ jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json --retain-
 ```
 
 On `plan_retired_report_retained`, start a fresh `--plan-report-read` from that host, pane and project. The retired controller can read the original sealed bytes after a restart. The original sealing scope remains authorized. The approved retirement releases the plan's terminal proof, and the report grant authorizes reads only.
+
+Use the same context to find the reports you explicitly retained during retirement. The catalog includes the plan ID, report SHA-256 and the label from the first authored task. An unavailable entry identifies a retained grant whose report could not be verified at read time.
+
+```sh
+jcompaniond --plan-report-list --context /path/to/plan-context.json
+```
+
+The command reads every bounded catalog page and returns one JSON value. The catalog digest binds the requested context and the ordered set of retained grants. Requests for later pages fail if that set changes. Use an available entry's `plan_id` with `--plan-report-read` to retrieve the sealed report.
 
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 
@@ -249,7 +257,7 @@ Fresh failed-validation notices follow the same proven handoff scope after a con
 
 The catalog preserves immutable `origin` and supplies optional `control` for a transferred plan. Each accepted move increments a durable control revision included in evidence digests. Returning to the original pane retains a new revision, keeping old offers and reviews stale. Proof inspection shows the actual historical operation origins within the same authorized project.
 
-Transferred books write schema 3, with readers accepting schemas 1, 2 and 3. Untransferred books retain the schema-2 shape. Older schema-2 daemon packages refuse a transferred book while preserving its bytes. An isolated compatibility fixture also reopens a matched pre-transfer schema-2 book and compatible schema-3 operation ledger with its original proof. That fixture performs no new node execution after the backup and establishes no general live-data rollback procedure.
+Transferred books write schema 3. Untransferred books retain the schema-2 shape. A retained report grant upgrades either shape to schema 4. Older daemon packages refuse plan books with unsupported schemas while preserving their bytes. An isolated compatibility fixture also reopens a matched pre-transfer schema-2 book and compatible schema-3 operation ledger with its original proof. That fixture performs no new node execution after the backup and establishes no general live-data rollback procedure.
 
 ```sh
 XDG_SESSION_ID=eva-fault-test python3 tests/plan_transfer_contracts.py \

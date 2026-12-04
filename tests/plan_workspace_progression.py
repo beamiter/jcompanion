@@ -1201,14 +1201,14 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             automatic_repair=False,
         )
 
-    def plan_cli(self, mode, plan_id, context=None, digest=None, retain=False):
+    def plan_cli(self, mode, plan_id=None, context=None, digest=None, retain=False):
         context = self.context if context is None else context
         context_file = self.root / "verified-report-context.json"
         context_file.write_text(json.dumps(context))
-        command = [
-            str(args.daemon),
-            mode,
-            plan_id,
+        command = [str(args.daemon), mode]
+        if plan_id is not None:
+            command.append(plan_id)
+        command += [
             "--context",
             str(context_file),
             "--socket",
@@ -1221,6 +1221,25 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         return subprocess.run(
             command, env=self.env, text=True, capture_output=True, timeout=20
         )
+
+    def report_catalog(self, context):
+        result = self.plan_cli("--plan-report-list", context=context)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        catalog = json.loads(result.stdout)
+        self.assertEqual(catalog["context"], context)
+        self.assertRegex(catalog["catalog_digest"], "^[0-9a-f]{64}$")
+        self.assertIsInstance(catalog["reports"], list)
+        identities = [entry["plan_id"] for entry in catalog["reports"]]
+        self.assertEqual(len(identities), len(set(identities)))
+        for entry in catalog["reports"]:
+            self.assertRegex(entry["report_digest"], "^[0-9a-f]{64}$")
+            self.assertIsInstance(entry["available"], bool)
+            if entry["available"]:
+                self.assertIsInstance(entry["label"], str)
+                self.assertTrue(entry["label"].strip())
+            else:
+                self.assertIsNone(entry["label"])
+        return catalog
 
     def transfer_report_control(self, source, context, plan_id, receiver, destination):
         review = self.reviewed(source, context, plan_id)
@@ -1292,12 +1311,17 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "execution_counts": stable,
         })
         if args.retain_transferred_report:
+            before_preview = self.report_catalog(destination)
+            self.assertNotIn(plan_id, [entry["plan_id"] for entry in before_preview["reports"]])
+            preview_files = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
             preview = self.plan_cli("--plan-retire", plan_id, context=destination, retain=True)
             self.assertEqual(preview.returncode, 0, preview.stderr)
             observed = json.loads(preview.stdout)
             self.assertIsInstance(observed["retention_digest"], str)
             self.assertEqual(observed["report_digest"], expected_digest)
             self.assertIsInstance(observed["retirement_digest"], str)
+            self.assertEqual(self.report_catalog(destination), before_preview)
+            self.assertEqual(preview_files, {name: (self.profile / name).read_bytes() for name in preview_files})
             before_wrong = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
             wrong = self.plan_cli("--plan-retire", plan_id, context=destination, digest="0" * 64, retain=True)
             self.assertNotEqual(wrong.returncode, 0)
@@ -1309,6 +1333,11 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             self.assertEqual(direct_wrong["status"], "plan_report_retention_digest_mismatch")
             receiver.send({"type": "plan_report_retention_preview", "context": destination, "plan_id": plan_id})
             self.assertEqual(receiver.until("plan_result")["status"], "operator_plan_report_only")
+            receiver.send({"type": "plan_report_catalog", "context": destination,
+                           "offset": 0, "catalog_digest": None})
+            host_catalog = receiver.until("plan_result")
+            self.assertEqual(host_catalog["status"], "operator_plan_report_only")
+            self.assertIsNone(host_catalog["plan_id"])
             self.assertEqual(before_wrong, {name: (self.profile / name).read_bytes() for name in before_wrong})
             away = self.transfer_report_control(receiver, destination, plan_id, third, third_context)
             self.claim_report_control(receiver, third, third_context, away)
@@ -1331,7 +1360,9 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             self.record("retention-preview-rejects-wrong-and-aba", {
                 "preview": observed, "wrong_digest_error": wrong.stderr,
                 "stale_after_transfer_error": stale.stderr, "direct_wrong": direct_wrong,
-                "direct_stale": direct_stale, "execution_counts": stable,
+                "direct_stale": direct_stale, "preview_catalog": before_preview,
+                "host_catalog_rejected": host_catalog,
+                "execution_counts": stable,
             })
         return destination
 
@@ -1636,12 +1667,22 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                                     "offset": retained_page["next_offset"], "report_digest": retained_page["digest"]})
             stale = retained_operator.until("plan_result")
             self.assertEqual(stale["status"], "plan_report_cursor_stale")
+            catalogs = {}
             for phase in ("before-restart", "after-restart"):
                 if phase == "after-restart":
                     self.crash_coordinator()
                     self.start()
                     self.peer = None
-                retained = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
+                catalog_files = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+                catalog = self.report_catalog(retirement_context)
+                discovered = [entry for entry in catalog["reports"] if entry["plan_id"] == plan_id]
+                self.assertEqual(len(discovered), 1)
+                self.assertEqual(discovered[0]["report_digest"], retention["report_digest"])
+                self.assertTrue(discovered[0]["available"])
+                self.assertTrue(discovered[0]["label"].strip())
+                self.assertEqual(catalog_files, {name: (self.profile / name).read_bytes() for name in catalog_files})
+                catalogs[phase] = catalog
+                retained = self.plan_cli("--plan-report-read", discovered[0]["plan_id"], context=catalog["context"])
                 self.assertEqual(retained.returncode, 0, retained.stderr)
                 self.assertEqual(retained.stdout, sealed.stdout)
                 source_archive = self.plan_cli("--plan-report-read", plan_id)
@@ -1652,9 +1693,13 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                                        dict(retirement_context, project_id="wrong-project")):
                     denied = self.plan_cli("--plan-report-read", plan_id, context=denied_context)
                     self.assertNotEqual(denied.returncode, 0)
+                    denied_catalog = self.report_catalog(denied_context)
+                    self.assertNotIn(plan_id, [entry["plan_id"] for entry in denied_catalog["reports"]])
                 self.assertEqual(self.execution_counts(), stable)
+            self.assertEqual(catalogs["before-restart"], catalogs["after-restart"])
             self.record("retained-report-survives-retirement-and-restart", {
                 "preview": retention, "old_cursor": stale,
+                "catalogs": catalogs, "report_identity_discovered_after_restart": True,
                 "source_and_controller_bytes_unchanged": True,
                 "third_and_wrong_scopes_denied": True, "execution_counts": stable,
             })
@@ -1662,7 +1707,9 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             revoked = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
             self.assertNotEqual(revoked.returncode, 0)
             self.assertIn("plan_scope_mismatch", revoked.stderr)
-            self.record("retired-report-revokes-borrower", {"error": revoked.stderr})
+            catalog = self.report_catalog(retirement_context)
+            self.assertNotIn(plan_id, [entry["plan_id"] for entry in catalog["reports"]])
+            self.record("retired-report-revokes-borrower", {"error": revoked.stderr, "catalog": catalog})
         archived = self.plan_cli("--plan-report-read", plan_id)
         self.assertEqual(archived.returncode, 0, archived.stderr)
         self.assertEqual(json.loads(archived.stdout), report)

@@ -5,7 +5,7 @@ use crate::operation_log::{Binding, Log};
 use crate::shell_validation::FindingKind;
 use companion_protocol::{
     strict_json, ContextRef, PlanCatalogEntry, PlanNodeCounts, PlanNodeView, PlanOperationProof,
-    PlanReceiptView, MAX_HANDOFF_GOAL,
+    PlanReceiptView, MAX_HANDOFF_GOAL, MAX_RETAINED_PLAN_REPORTS,
 };
 use jagent::planning::{AgentRole, TaskPlan};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 const MAX_PLAN_BYTES: usize = 16 * 1024;
 const MAX_PLANS: usize = 16;
 const MAX_NODES: usize = 32;
-const MAX_RETAINED_REPORTS: usize = 128;
 const MAX_RETAINED_REPORT_BYTES: u64 = 128 * 1024;
 const MAX_PLAN_BOOK_BYTES: u64 = 512 * 1024;
 const MAX_FILE_BYTES: u64 = MAX_PLAN_BOOK_BYTES + MAX_RETAINED_REPORT_BYTES;
@@ -88,6 +87,17 @@ struct Book {
     retirements: BTreeMap<String, Retirement>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retained_reports: BTreeMap<String, RetainedReport>,
+}
+
+impl Book {
+    fn report_grant(&self, id: &str, context: &ContextRef) -> Option<&RetainedReport> {
+        if self.plans.contains_key(id) || self.retirements.contains_key(id) {
+            return None;
+        }
+        self.retained_reports
+            .get(id)
+            .filter(|grant| same_scope(&grant.scope, context))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +170,27 @@ pub(crate) fn graph(json: &str) -> Result<TaskPlan, &'static str> {
         return Err("plan_task_limit");
     }
     Ok(plan)
+}
+
+pub(crate) fn plan_label(graph: &TaskPlan) -> String {
+    let label: String = graph.tasks()[0]
+        .description()
+        .chars()
+        .map(|character| {
+            if character.is_whitespace() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .filter(|character| !character.is_control())
+        .take(120)
+        .collect();
+    if label.trim().is_empty() {
+        format!("Plan with {} tasks", graph.tasks().len())
+    } else {
+        label
+    }
 }
 
 fn zero(value: &u64) -> bool {
@@ -321,7 +352,7 @@ fn retained_report_field_bytes(book: &Book) -> Option<u64> {
     if book.retained_reports.is_empty() {
         return Some(0);
     }
-    if book.retained_reports.len() > MAX_RETAINED_REPORTS
+    if book.retained_reports.len() > MAX_RETAINED_PLAN_REPORTS
         || book.retained_reports.iter().any(|(id, grant)| {
             !companion_protocol::identifier(id)
                 || !companion_protocol::valid_context(&grant.scope)
@@ -737,27 +768,9 @@ impl Store {
             .filter(|(_, saved)| same_scope(controller(saved), context))
         {
             let graph = graph(&saved.plan_json)?;
-            let label: String = graph.tasks()[0]
-                .description()
-                .chars()
-                .map(|character| {
-                    if character.is_whitespace() {
-                        ' '
-                    } else {
-                        character
-                    }
-                })
-                .filter(|character| !character.is_control())
-                .take(120)
-                .collect();
-            let label = if label.trim().is_empty() {
-                format!("Plan with {} tasks", graph.tasks().len())
-            } else {
-                label
-            };
             let mut entry = PlanCatalogEntry {
                 plan_id: id.clone(),
-                label,
+                label: plan_label(&graph),
                 origin: saved.origin.clone(),
                 control: saved.control.clone(),
                 node_count: graph.tasks().len() as u32,
@@ -1340,7 +1353,7 @@ impl Store {
         }
         let proofs = self.retirement_proofs(id, context, log)?;
         let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
-        if next.retained_reports.len() >= MAX_RETAINED_REPORTS {
+        if next.retained_reports.len() >= MAX_RETAINED_PLAN_REPORTS {
             return Err("plan_report_access_full");
         }
         if next.retained_reports.contains_key(id) {
@@ -1374,13 +1387,26 @@ impl Store {
         if !companion_protocol::valid_context(ctx) || !report_digest_valid(report_digest) {
             return None;
         }
-        let book = self.book.as_ref()?;
-        if book.plans.contains_key(id) || book.retirements.contains_key(id) {
-            return None;
+        let grant = self.book.as_ref()?.report_grant(id, ctx)?;
+        (grant.report_digest == report_digest).then_some(grant.control_revision)
+    }
+
+    pub(super) fn retained_report_catalog(
+        &self,
+        context: &ContextRef,
+    ) -> Result<Vec<(&str, &str)>, &'static str> {
+        if !companion_protocol::valid_context(context) {
+            return Err("invalid_plan_report_context");
         }
-        let grant = book.retained_reports.get(id)?;
-        (same_scope(&grant.scope, ctx) && grant.report_digest == report_digest)
-            .then_some(grant.control_revision)
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        Ok(book
+            .retained_reports
+            .keys()
+            .filter_map(|id| {
+                let grant = book.report_grant(id, context)?;
+                Some((id.as_str(), grant.report_digest.as_str()))
+            })
+            .collect())
     }
 
     pub fn select(&self, selection: &Selection, log: &Log) -> Result<(), &'static str> {
@@ -1691,6 +1717,7 @@ mod tests {
             store.persist(next).unwrap();
             assert_eq!(fs::read(path.join("operations.json")).unwrap(), before_log);
             assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
+            assert!(store.retained_report_catalog(&receiver).unwrap().is_empty());
             if released_before_restart {
                 log.release_plan_proofs(&proofs).unwrap();
             }
@@ -1699,10 +1726,15 @@ mod tests {
             let mut store = Store::open(&path);
             let mut log = Log::open(&path);
             assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
+            assert!(store.retained_report_catalog(&receiver).unwrap().is_empty());
             store.retain_existing_operations(&mut log).unwrap();
             assert_eq!(
                 store.retained_report_scope(&id, &receiver, &report),
                 Some(1)
+            );
+            assert_eq!(
+                store.retained_report_catalog(&receiver).unwrap(),
+                vec![(id.as_str(), report.as_str())]
             );
             assert!(!store.book.as_ref().unwrap().plans.contains_key(&id));
             fs::remove_dir_all(path).unwrap();
@@ -1720,7 +1752,7 @@ mod tests {
             Err("plan_report_digest_invalid")
         );
         assert_eq!(fs::read(path.join("plans.json")).unwrap(), before);
-        for index in 0..MAX_RETAINED_REPORTS {
+        for index in 0..MAX_RETAINED_PLAN_REPORTS {
             store.book.as_mut().unwrap().retained_reports.insert(
                 format!("plan-archived-{index}"),
                 RetainedReport {

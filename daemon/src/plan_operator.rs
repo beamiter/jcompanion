@@ -11,6 +11,40 @@ use std::{
 fn usage() -> io::Error {
     io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
 }
+
+fn read_context(path: Option<PathBuf>, usage: fn() -> io::Error) -> io::Result<ContextRef> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path.ok_or_else(usage)?)?
+        .take(8193)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(usage());
+    }
+    companion_protocol::strict_json::parse(&bytes).map_err(|_| usage())?;
+    serde_json::from_slice(&bytes).map_err(|_| usage())
+}
+
+fn connect_operator(socket: Option<PathBuf>, source_prefix: &str) -> io::Result<Client> {
+    let session =
+        std::env::var("XDG_SESSION_ID").map_err(|_| io::Error::other("XDG_SESSION_ID required"))?;
+    let socket = socket
+        .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|path| PathBuf::from(path).join("jcompanion/eva.sock"))
+        })
+        .ok_or_else(|| io::Error::other("select the local daemon socket with --socket"))?;
+    let source = format!(
+        "{source_prefix}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos()
+    );
+    Client::connect_operator(socket, session, source)
+}
+
 fn service_error(reply: &Reply) -> Option<io::Error> {
     match reply {
         Reply::Rejected { reason } | Reply::OperationError { reason, .. } => {
@@ -81,37 +115,12 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
     if retire && !retain_report && confirmation.is_none() {
         return Err(usage());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(context_file.ok_or_else(usage)?)?
-        .take(8193)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 8192 {
-        return Err(usage());
-    }
-    companion_protocol::strict_json::parse(&bytes).map_err(|_| usage())?;
-    let context: ContextRef = serde_json::from_slice(&bytes).map_err(|_| usage())?;
+    let context = read_context(context_file, usage)?;
     let mut controller = PlanController::default();
     let request = controller
         .begin_review(plan.clone(), context.clone())
         .map_err(io::Error::other)?;
-    let session =
-        std::env::var("XDG_SESSION_ID").map_err(|_| io::Error::other("XDG_SESSION_ID required"))?;
-    let socket = socket
-        .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|path| PathBuf::from(path).join("jcompanion/eva.sock"))
-        })
-        .ok_or_else(|| io::Error::other("select the local daemon socket with --socket"))?;
-    let source = format!(
-        "plan-operator-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos()
-    );
-    let mut client = Client::connect_operator(socket, session, source)?;
+    let mut client = connect_operator(socket, "plan-operator")?;
     client.send(request)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while controller.reviewed().is_none() {
@@ -349,15 +358,7 @@ pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> 
     {
         return Err(report_usage());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(context_file.ok_or_else(report_usage)?)?
-        .take(8193)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > 8192 {
-        return Err(report_usage());
-    }
-    companion_protocol::strict_json::parse(&bytes).map_err(|_| report_usage())?;
-    let context: ContextRef = serde_json::from_slice(&bytes).map_err(|_| report_usage())?;
+    let context = read_context(context_file, report_usage)?;
     let mut report = ReportBuffer {
         plan: plan.clone(),
         context: context.clone(),
@@ -377,24 +378,7 @@ pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> 
     {
         return Err(report_usage());
     }
-    let session =
-        std::env::var("XDG_SESSION_ID").map_err(|_| io::Error::other("XDG_SESSION_ID required"))?;
-    let socket = socket
-        .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
-        .or_else(|| {
-            std::env::var_os("XDG_RUNTIME_DIR")
-                .map(|path| PathBuf::from(path).join("jcompanion/eva.sock"))
-        })
-        .ok_or_else(|| io::Error::other("select the local daemon socket with --socket"))?;
-    let source = format!(
-        "plan-report-operator-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos()
-    );
-    let mut client = Client::connect_operator(socket, session, source)?;
+    let mut client = connect_operator(socket, "plan-report-operator")?;
     client.send(first)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut awaiting_seal = seal;
@@ -447,6 +431,153 @@ pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> 
             let mut stdout = io::stdout().lock();
             stdout.write_all(&report.bytes)?;
             stdout.write_all(b"\n")?;
+            return stdout.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct ReportCatalogBuffer {
+    context: ContextRef,
+    digest: Option<String>,
+    reports: Vec<companion_protocol::RetainedPlanReportEntry>,
+}
+
+impl ReportCatalogBuffer {
+    fn request(&self) -> companion_protocol::Request {
+        companion_protocol::Request::PlanReportCatalog {
+            context: self.context.clone(),
+            offset: self.reports.len() as u32,
+            catalog_digest: self.digest.clone(),
+        }
+    }
+
+    fn page(&mut self, reply: Reply) -> io::Result<bool> {
+        let Reply::PlanReportCatalogPage {
+            context,
+            offset,
+            catalog_digest,
+            reports,
+            next_offset,
+        } = reply
+        else {
+            return Err(io::Error::other(
+                "expected a retained plan report catalog page",
+            ));
+        };
+        let end = self.reports.len() + reports.len();
+        let mut previous = self.reports.last().map(|entry| entry.plan_id.as_str());
+        for entry in &reports {
+            if !companion_protocol::identifier(&entry.plan_id)
+                || !report_digest_valid(&entry.report_digest)
+                || entry.available != entry.label.is_some()
+                || entry.label.as_ref().is_some_and(|label| {
+                    label.trim().is_empty()
+                        || label.chars().count() > 120
+                        || label.chars().any(char::is_control)
+                })
+                || previous.is_some_and(|id| id >= entry.plan_id.as_str())
+            {
+                return Err(io::Error::other(
+                    "invalid or unordered retained report entry",
+                ));
+            }
+            previous = Some(&entry.plan_id);
+        }
+        if context != self.context
+            || offset as usize != self.reports.len()
+            || !report_digest_valid(&catalog_digest)
+            || self
+                .digest
+                .as_ref()
+                .is_some_and(|pinned| pinned != &catalog_digest)
+            || reports.len() > companion_protocol::RETAINED_PLAN_REPORTS_PAGE_SIZE
+            || end > companion_protocol::MAX_RETAINED_PLAN_REPORTS
+            || (reports.is_empty() && offset != 0)
+            || next_offset.is_some_and(|next| {
+                next as usize != end
+                    || reports.len() != companion_protocol::RETAINED_PLAN_REPORTS_PAGE_SIZE
+                    || end >= companion_protocol::MAX_RETAINED_PLAN_REPORTS
+            })
+        {
+            return Err(io::Error::other(
+                "retained report catalog context, digest or cursor mismatch",
+            ));
+        }
+        self.digest = Some(catalog_digest);
+        self.reports.extend(reports);
+        Ok(next_offset.is_none())
+    }
+}
+
+fn report_catalog_usage() -> io::Error {
+    io::Error::other("usage: jcompaniond --plan-report-list --context FILE [--socket PATH]")
+}
+
+/// Read the exact scope's explicitly retained report grants before rendering one JSON value.
+pub fn run_report_catalog(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (mut context_file, mut socket) = (None, None);
+    while let Some(flag) = arguments.next() {
+        let value = arguments.next().ok_or_else(report_catalog_usage)?;
+        match flag.to_str() {
+            Some("--context") if context_file.is_none() => {
+                context_file = Some(PathBuf::from(value))
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(value)),
+            _ => return Err(report_catalog_usage()),
+        }
+    }
+    let context = read_context(context_file, report_catalog_usage)?;
+    if !companion_protocol::valid_context(&context) {
+        return Err(report_catalog_usage());
+    }
+    let mut client = connect_operator(socket, "plan-report-list")?;
+    let mut catalog = ReportCatalogBuffer {
+        context,
+        digest: None,
+        reports: Vec::new(),
+    };
+    client.send(catalog.request())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "retained plan report catalog timed out",
+            ));
+        }
+        let mut completed = false;
+        for reply in client.poll()? {
+            if let Some(error) = service_error(&reply) {
+                return Err(error);
+            }
+            match reply {
+                page @ Reply::PlanReportCatalogPage { .. } if !completed => {
+                    completed = catalog.page(page)?;
+                    if !completed {
+                        client.send(catalog.request())?;
+                    }
+                }
+                Reply::PlanResult {
+                    plan_id: None,
+                    status,
+                } => return Err(io::Error::other(status)),
+                Reply::PlanResult { .. } | Reply::PlanReportCatalogPage { .. } => {
+                    return Err(io::Error::other(
+                        "unexpected retained plan report catalog response",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if completed {
+            let value = serde_json::json!({
+                "context": catalog.context,
+                "catalog_digest": catalog.digest.expect("validated catalog page"),
+                "reports": catalog.reports,
+            });
+            let mut stdout = io::stdout().lock();
+            writeln!(stdout, "{}", companion_client::terminal_safe_json(&value))?;
             return stdout.flush();
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -523,6 +654,103 @@ mod report_tests {
             }
             assert!(retention_review(&invalid, "plan-1", &context, Some(&"c".repeat(64))).is_err());
         }
+    }
+
+    fn catalog_buffer() -> ReportCatalogBuffer {
+        ReportCatalogBuffer {
+            context: buffer().context,
+            digest: None,
+            reports: Vec::new(),
+        }
+    }
+
+    fn catalog_page(
+        context: ContextRef,
+        offset: u32,
+        count: u32,
+        next_offset: Option<u32>,
+    ) -> Reply {
+        Reply::PlanReportCatalogPage {
+            context,
+            offset,
+            catalog_digest: "a".repeat(64),
+            reports: (offset..offset + count)
+                .map(|index| companion_protocol::RetainedPlanReportEntry {
+                    plan_id: format!("plan-{index:03}"),
+                    report_digest: "b".repeat(64),
+                    label: Some(format!("Report {index}")),
+                    available: true,
+                })
+                .collect(),
+            next_offset,
+        }
+    }
+
+    #[test]
+    fn retained_report_catalog_collects_exact_bounded_pages_and_unavailable_rows() {
+        let mut catalog = catalog_buffer();
+        let first = catalog_page(catalog.context.clone(), 0, 8, Some(8));
+        assert!(!catalog.page(first).unwrap());
+        assert!(matches!(
+            catalog.request(),
+            companion_protocol::Request::PlanReportCatalog {
+                offset: 8,
+                catalog_digest: Some(_),
+                ..
+            }
+        ));
+        let mut final_page = catalog_page(catalog.context.clone(), 8, 1, None);
+        if let Reply::PlanReportCatalogPage { reports, .. } = &mut final_page {
+            reports[0].available = false;
+            reports[0].label = None;
+        }
+        assert!(catalog.page(final_page).unwrap());
+        assert_eq!(catalog.reports.len(), 9);
+        let mut empty = catalog_buffer();
+        assert!(empty
+            .page(catalog_page(empty.context.clone(), 0, 0, None))
+            .unwrap());
+    }
+
+    #[test]
+    fn retained_report_catalog_rejects_stale_scope_digest_order_and_cursor() {
+        for kind in 0..10 {
+            let mut catalog = catalog_buffer();
+            let mut page = catalog_page(catalog.context.clone(), 0, 8, Some(8));
+            if let Reply::PlanReportCatalogPage {
+                context,
+                offset,
+                catalog_digest,
+                reports,
+                next_offset,
+            } = &mut page
+            {
+                match kind {
+                    0 => context.revision += 1,
+                    1 => *offset = 8,
+                    2 => *catalog_digest = "A".repeat(64),
+                    3 => reports[1].plan_id = reports[0].plan_id.clone(),
+                    4 => reports[0].report_digest.clear(),
+                    5 => *next_offset = Some(7),
+                    6 => reports[0].label = None,
+                    7 => reports[0].label = Some("x".repeat(121)),
+                    8 => reports[0].label = Some("unsafe\nlabel".into()),
+                    _ => reports.clear(),
+                }
+            }
+            assert!(catalog.page(page).is_err(), "case {kind}");
+            assert!(catalog.reports.is_empty());
+        }
+        let mut catalog = catalog_buffer();
+        assert!(!catalog
+            .page(catalog_page(catalog.context.clone(), 0, 8, Some(8)))
+            .unwrap());
+        let mut stale = catalog_page(catalog.context.clone(), 8, 1, None);
+        if let Reply::PlanReportCatalogPage { catalog_digest, .. } = &mut stale {
+            *catalog_digest = "c".repeat(64);
+        }
+        assert!(catalog.page(stale).is_err());
+        assert_eq!(catalog.reports.len(), 8);
     }
 
     #[test]

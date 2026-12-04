@@ -4,7 +4,10 @@ use crate::{
     operation_log::Log, plan_runtime, repair_application, repair_history, shell_validation,
 };
 use companion_client::terminal_safe_json;
-use companion_protocol::{AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply};
+use companion_protocol::{
+    AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply, RetainedPlanReportEntry,
+    RETAINED_PLAN_REPORTS_PAGE_SIZE,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -417,6 +420,52 @@ impl Archive {
         })
     }
 
+    pub(crate) fn retained_catalog_page(
+        &self,
+        plans: &plan_runtime::Store,
+        context: ContextRef,
+        offset: u32,
+        expected_digest: Option<&str>,
+    ) -> Result<Reply, &'static str> {
+        let catalog = plans.retained_report_catalog(&context)?;
+        let identity = serde_json::to_vec(&("retained-plan-reports-v1", &context, &catalog))
+            .map_err(|_| "plan_report_catalog_unavailable")?;
+        let catalog_digest = sha256(&identity);
+        if expected_digest.is_some_and(|expected| expected != catalog_digest) {
+            return Err("plan_report_catalog_stale");
+        }
+        let start = offset as usize;
+        if (start == 0) != expected_digest.is_none() || (start != 0 && start >= catalog.len()) {
+            return Err("invalid_plan_report_catalog_cursor");
+        }
+        let end = (start + RETAINED_PLAN_REPORTS_PAGE_SIZE).min(catalog.len());
+        let reports = catalog[start..end]
+            .iter()
+            .map(|&(plan_id, report_digest)| {
+                let label = self
+                    .load_validated(plan_id)
+                    .ok()
+                    .flatten()
+                    .filter(|(_, bytes)| sha256(bytes.as_bytes()) == report_digest)
+                    .and_then(|(report, _)| plan_runtime::graph(&report.plan_json).ok())
+                    .map(|graph| plan_runtime::plan_label(&graph));
+                RetainedPlanReportEntry {
+                    plan_id: plan_id.into(),
+                    report_digest: report_digest.into(),
+                    available: label.is_some(),
+                    label,
+                }
+            })
+            .collect();
+        Ok(Reply::PlanReportCatalogPage {
+            context,
+            offset,
+            catalog_digest,
+            reports,
+            next_offset: (end < catalog.len()).then_some(end as u32),
+        })
+    }
+
     pub(crate) fn read_page_with_access(
         &self,
         plan_id: String,
@@ -530,6 +579,94 @@ impl Archive {
 mod tests {
     use super::*;
     use companion_protocol::{PlanOperationProof, PlanReceiptView};
+
+    #[test]
+    fn retained_catalog_pages_exact_grants_and_checks_archived_bytes() {
+        let profile = Profile::new();
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let mut report = report_with_repair();
+        let original = report_bytes(&report);
+        let digest = sha256(original.as_bytes());
+        let path = archive.path(&report.plan_id);
+        plan_runtime::write_atomic(&path, original.as_bytes()).unwrap();
+
+        let mut receiver = context();
+        receiver.host_id = "receiver".into();
+        let grant = serde_json::json!({"scope": receiver, "report_digest": digest,
+                                      "control_revision": 1});
+        let mut retained = serde_json::Map::new();
+        for index in 0..RETAINED_PLAN_REPORTS_PAGE_SIZE {
+            retained.insert(format!("plan-{index:02}"), grant.clone());
+        }
+        retained.insert(report.plan_id.clone(), grant.clone());
+        let mut book = serde_json::json!({"schema": 4, "plans": {}, "retained_reports": retained});
+        let save_book = |book: &serde_json::Value| {
+            plan_runtime::write_atomic(
+                &profile.0.join("plans.json"),
+                &serde_json::to_vec(book).unwrap(),
+            )
+            .unwrap();
+            plan_runtime::Store::open(&profile.0)
+        };
+        let plans = save_book(&book);
+        let first = archive
+            .retained_catalog_page(&plans, receiver.clone(), 0, None)
+            .unwrap();
+        let Reply::PlanReportCatalogPage {
+            reports,
+            catalog_digest,
+            next_offset: Some(next),
+            ..
+        } = first
+        else {
+            panic!("expected a full first catalog page");
+        };
+        assert_eq!(reports.len(), RETAINED_PLAN_REPORTS_PAGE_SIZE);
+        assert!(reports
+            .iter()
+            .all(|row| !row.available && row.label.is_none()));
+
+        let last_page = |store: &plan_runtime::Store| {
+            archive.retained_catalog_page(store, receiver.clone(), next, Some(&catalog_digest))
+        };
+        let Reply::PlanReportCatalogPage {
+            reports,
+            next_offset: None,
+            ..
+        } = last_page(&plans).unwrap()
+        else {
+            panic!("expected a final catalog page");
+        };
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].available);
+        assert_eq!(reports[0].plan_id, report.plan_id);
+        assert_eq!(reports[0].report_digest, digest);
+        assert!(reports[0]
+            .label
+            .as_deref()
+            .unwrap()
+            .starts_with("Review exact evidence."));
+        assert!(
+            matches!(archive.retained_catalog_page(&plans, context(), 0, None),
+            Ok(Reply::PlanReportCatalogPage { reports, next_offset: None, .. }) if reports.is_empty())
+        );
+
+        report.repairs[0].approved_at_ms += 1;
+        plan_runtime::write_atomic(&path, report_bytes(&report).as_bytes()).unwrap();
+        assert!(archive.load_validated(&report.plan_id).unwrap().is_some());
+        assert!(
+            matches!(last_page(&plans), Ok(Reply::PlanReportCatalogPage { reports, .. })
+            if !reports[0].available && reports[0].label.is_none())
+        );
+
+        book["retained_reports"]["plan-added"] = grant;
+        let changed = save_book(&book);
+        assert!(matches!(
+            last_page(&changed),
+            Err("plan_report_catalog_stale")
+        ));
+    }
 
     struct Profile(PathBuf);
     impl Profile {

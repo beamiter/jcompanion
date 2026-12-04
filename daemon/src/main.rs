@@ -399,6 +399,7 @@ fn main() {
         Some("--plan-retire") => plan_operator::run(true, arguments),
         Some("--plan-report") => plan_operator::run_report(true, arguments),
         Some("--plan-report-read") => plan_operator::run_report(false, arguments),
+        Some("--plan-report-list") => plan_operator::run_report_catalog(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         _ => run(),
     };
@@ -1260,6 +1261,24 @@ fn run() -> io::Result<()> {
                                         )
                                         .unwrap_or_else(|status| Reply::PlanResult {
                                             plan_id: Some(plan_id),
+                                            status: status.into(),
+                                        });
+                                    p.queue(&reply)?;
+                                }
+                                Request::PlanReportCatalog {
+                                    context,
+                                    offset,
+                                    catalog_digest,
+                                } => {
+                                    let reply = plan_reports
+                                        .retained_catalog_page(
+                                            &plans,
+                                            context,
+                                            offset,
+                                            catalog_digest.as_deref(),
+                                        )
+                                        .unwrap_or_else(|status| Reply::PlanResult {
+                                            plan_id: None,
                                             status: status.into(),
                                         });
                                     p.queue(&reply)?;
@@ -3872,6 +3891,13 @@ fn run() -> io::Result<()> {
                             | Request::PlanReportRead { plan_id, .. } => {
                                 p.queue(&Reply::PlanResult {
                                     plan_id: Some(plan_id),
+                                    status: "operator_plan_report_only".into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanReportCatalog { .. } => {
+                                p.queue(&Reply::PlanResult {
+                                    plan_id: None,
                                     status: "operator_plan_report_only".into(),
                                 })?;
                                 None

@@ -11,6 +11,8 @@ pub use proactivity::{ProactivityAction, ProactivityStatus, ProactivityView};
 pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 65536;
 pub const MAX_REGIONS: usize = 64;
+pub const MAX_RETAINED_PLAN_REPORTS: usize = 128;
+pub const RETAINED_PLAN_REPORTS_PAGE_SIZE: usize = 8;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Token {
@@ -977,6 +979,12 @@ pub enum Request {
         offset: u32,
         report_digest: Option<String>,
     },
+    /// Page the exact scoped explicitly retained report grants.
+    PlanReportCatalog {
+        context: ContextRef,
+        offset: u32,
+        catalog_digest: Option<String>,
+    },
     /// Preview explicit retention of the exact sealed report during retirement.
     PlanReportRetentionPreview {
         context: ContextRef,
@@ -1178,6 +1186,15 @@ pub struct PlanCatalogEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct RetainedPlanReportEntry {
+    pub plan_id: String,
+    pub label: Option<String>,
+    pub report_digest: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct PlanReceiptView {
     pub executor: String,
     pub reference: String,
@@ -1261,6 +1278,13 @@ pub enum Reply {
         selection_id: String,
         proposal_id: Option<String>,
         status: String,
+    },
+    PlanReportCatalogPage {
+        context: ContextRef,
+        offset: u32,
+        catalog_digest: String,
+        reports: Vec<RetainedPlanReportEntry>,
+        next_offset: Option<u32>,
     },
     PlanReportRetentionReview {
         plan_id: String,
@@ -1852,6 +1876,21 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_report_read".into());
         }
+        Request::PlanReportCatalog {
+            context,
+            offset,
+            catalog_digest,
+        } if !valid_context(context)
+            || *offset as usize >= MAX_RETAINED_PLAN_REPORTS
+            || !(*offset as usize).is_multiple_of(RETAINED_PLAN_REPORTS_PAGE_SIZE)
+            || (*offset == 0 && catalog_digest.is_some())
+            || (*offset != 0 && catalog_digest.is_none())
+            || catalog_digest
+                .as_ref()
+                .is_some_and(|digest| !digest_hex(digest)) =>
+        {
+            return Err("invalid_plan_report_catalog".into());
+        }
         Request::PlanReportRetentionPreview { context, plan_id }
             if !valid_context(context) || !identifier(plan_id) =>
         {
@@ -2442,6 +2481,48 @@ mod tests {
         assert!(decode(&wire(invalid)).is_err());
         let mut invalid = seal;
         invalid["context"]["host_id"] = serde_json::json!("bad host");
+        assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn retained_report_catalog_requests_require_bounded_digest_pagination() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"catalog","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let first = serde_json::json!({"type":"plan_report_catalog","context":context,"offset":0,"catalog_digest":null});
+        let next = serde_json::json!({"type":"plan_report_catalog","context":context,"offset":8,"catalog_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(first.clone())).unwrap().body,
+            Request::PlanReportCatalog { offset: 0, .. }
+        ));
+        assert!(matches!(
+            decode(&wire(next.clone())).unwrap().body,
+            Request::PlanReportCatalog { offset: 8, .. }
+        ));
+        for offset in [1, 7, 9, 128, u32::MAX] {
+            let mut invalid = next.clone();
+            invalid["offset"] = serde_json::json!(offset);
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        for digest in [
+            serde_json::Value::Null,
+            serde_json::json!("A".repeat(64)),
+            serde_json::json!("a".repeat(63)),
+        ] {
+            let mut invalid = next.clone();
+            invalid["catalog_digest"] = digest;
+            assert!(decode(&wire(invalid)).is_err());
+        }
+        let mut invalid = first;
+        invalid["catalog_digest"] = serde_json::json!("a".repeat(64));
+        assert!(decode(&wire(invalid)).is_err());
+        let mut invalid = next;
+        invalid["context"]["pane_id"] = serde_json::json!("bad pane");
         assert!(decode(&wire(invalid)).is_err());
     }
 
