@@ -71,8 +71,8 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 or args.include_legacy_route
                 or args.recover_plan_control
                 or args.retained_report_dialogue
-                or args.retained_report_procedure
-                or args.parallel_plan_nodes
+                or getattr(args, "retained_report_procedure", False)
+                or getattr(args, "parallel_plan_nodes", False)
             )
             else args.output
         )
