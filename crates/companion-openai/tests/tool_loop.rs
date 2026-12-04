@@ -71,7 +71,8 @@ fn first_request_offers_only_the_strict_read_only_catalog() {
             "search_memory",
             "list_goals",
             "get_plan_progress",
-            "get_project_validation_history"
+            "get_project_validation_history",
+            "get_retained_plan_report"
         ]
     );
     assert!(v["tools"]
@@ -100,6 +101,26 @@ fn first_request_offers_only_the_strict_read_only_catalog() {
         Err(Error::InvalidConfig),
         "tools need decision v2"
     );
+}
+
+#[test]
+fn retained_report_tool_exposes_both_required_nullable_selectors() {
+    let (request, _) = start();
+    let tool = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "get_retained_plan_report")
+        .unwrap();
+    assert_eq!(tool["strict"], true);
+    assert_eq!(tool["parameters"]["additionalProperties"], false);
+    assert_eq!(tool["parameters"]["required"], json!(["plan_id", "cursor"]));
+    for field in ["plan_id", "cursor"] {
+        assert_eq!(
+            tool["parameters"]["properties"][field],
+            json!({"type":["string","null"]})
+        );
+    }
 }
 
 #[test]

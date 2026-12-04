@@ -251,6 +251,29 @@ fresh read even when the same history rows become visible again. New receipts
 or changes in retained results can also invalidate the snapshot.
 History-derived replies are withheld from conversation reuse.
 
+## Retained plan reports in Eva dialogue
+
+Ask Eva about a retired plan's final validation from the pane holding the
+report grant. With decision v2 and local tools enabled, Eva can call
+`get_retained_plan_report` with the plan ID and a null cursor. A null ID and
+cursor read the sole retained report or return the pane's grant catalog. The
+catalog lists up to eight plan IDs and report digests per page. Pass its
+`next_cursor` with a null ID to continue. A grant entry identifies a report
+to look up. Eva verifies the archived bytes against that grant before
+returning a report summary.
+
+The summary gives the report SHA-256, schema version, accepted node count,
+and recorded shell-validation count and last completion time. It counts
+reviewed repairs, recorded Workspace applications and reconciled postimages
+separately. An accepted node with no shell receipt has verified completion
+evidence and an unknown shell validation result. Report text, task contents
+and command output stay in the archive.
+
+Eva can cite a summary for the current turn after the coordinator rechecks
+the bytes, pane context and grant revision. Releasing or recovering the grant
+invalidates a citation made under its previous access. Report answers stay
+on the local dialogue card and are withheld from later conversation context.
+
 ## Reviewed node delegation
 
 A native host obtains a current Agent task suggestion from `ProposalBoard::handoff_proposal`. The shared `PlanSelectionController::begin_selection` combines that exact proposal ID, proposal digest and context with a ready node and the displayed `ReviewedPlan::evidence_digest()`. It creates `PlanSelectReviewed` with a fresh request ID. The coordinator returns `PlanSelectionResult` echoing every selected field, a status and an opaque selection ID for a successful binding.

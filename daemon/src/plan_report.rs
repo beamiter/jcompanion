@@ -4,6 +4,7 @@ use crate::{
     operation_log::Log, plan_runtime, repair_application, repair_history, shell_validation,
 };
 use companion_client::terminal_safe_json;
+use companion_cognition::tools::parse_retained_report_cursor;
 use companion_protocol::{
     AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply, RetainedPlanReportEntry,
     RETAINED_PLAN_REPORTS_PAGE_SIZE,
@@ -477,6 +478,127 @@ impl Archive {
         })
     }
 
+    /// Dialogue reads the current retained-host grant, including after a
+    /// recovery. It never uses the operator's independent sealer access.
+    pub(crate) fn conversation_report(
+        &self,
+        plans: &plan_runtime::Store,
+        context: &ContextRef,
+        plan_id: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<(serde_json::Value, String), &'static str> {
+        let catalog = plans.retained_report_catalog(context)?;
+        match (plan_id, cursor, catalog.as_slice()) {
+            (Some(id), None, _) => {
+                let entry = catalog
+                    .iter()
+                    .find(|&&(plan_id, _, _)| plan_id == id)
+                    .ok_or("plan_report_not_visible")?;
+                self.conversation_report_detail(plans, context, entry.0, entry.1)
+            }
+            (None, None, &[(id, digest, _)]) => {
+                self.conversation_report_detail(plans, context, id, digest)
+            }
+            (None, cursor, _) => Self::conversation_report_catalog(context, &catalog, cursor),
+            (Some(_), Some(_), _) => Err("invalid_plan_report_catalog_cursor"),
+        }
+    }
+
+    fn conversation_report_detail(
+        &self,
+        plans: &plan_runtime::Store,
+        context: &ContextRef,
+        plan_id: &str,
+        report_digest: &str,
+    ) -> Result<(serde_json::Value, String), &'static str> {
+        let (control_revision, access_revision) = plans
+            .retained_report_scope(plan_id, context, report_digest)
+            .ok_or("plan_report_not_visible")?;
+        let (report, _) = self
+            .load_validated(plan_id)
+            .ok()
+            .flatten()
+            .filter(|(report, bytes)| {
+                report.context.project_id == context.project_id
+                    && sha256(bytes.as_bytes()) == report_digest
+            })
+            .ok_or("plan_report_unavailable")?;
+        let validations = report
+            .nodes
+            .iter()
+            .filter_map(|accepted| accepted.shell_validation.as_ref());
+        let last_validation = validations.clone().map(|proof| proof.completed_at_ms).max();
+        let workspace_applied = report
+            .applications
+            .iter()
+            .filter(|application| {
+                application.confirmation == repair_application::Confirmation::WorkspaceApplied
+            })
+            .count();
+        let data = serde_json::json!({
+            "kind": "report",
+            "plan_id": plan_id,
+            "report_digest": report_digest,
+            "schema_version": report.schema_version,
+            "accepted_nodes": report.nodes.len(),
+            "verified_shell_validations": validations.count(),
+            "last_shell_validation_completed_at_ms": last_validation,
+            "reviewed_repairs": report.repairs.len(),
+            "workspace_applied_repairs": workspace_applied,
+            "reconciled_postimage_repairs": report.applications.len() - workspace_applied,
+        });
+        let identity = serde_json::to_vec(&(
+            "retained-plan-report-detail-v1",
+            context,
+            plan_id,
+            report_digest,
+            control_revision,
+            access_revision,
+        ))
+        .map_err(|_| "plan_report_unavailable")?;
+        Ok((data, sha256(&identity)))
+    }
+
+    fn conversation_report_catalog(
+        context: &ContextRef,
+        catalog: &[plan_runtime::RetainedReportEntry<'_>],
+        cursor: Option<&str>,
+    ) -> Result<(serde_json::Value, String), &'static str> {
+        let catalog_digest = plan_runtime::retained_report_catalog_digest(context, catalog)?;
+        let start = match cursor {
+            None => 0,
+            Some(cursor) => {
+                let (expected, start) = parse_retained_report_cursor(cursor)
+                    .ok_or("invalid_plan_report_catalog_cursor")?;
+                if expected != catalog_digest || start >= catalog.len() {
+                    return Err("plan_report_catalog_stale");
+                }
+                start
+            }
+        };
+        let end = (start + RETAINED_PLAN_REPORTS_PAGE_SIZE).min(catalog.len());
+        let reports: Vec<_> = catalog[start..end]
+            .iter()
+            .map(|&(plan_id, report_digest, _)| {
+                serde_json::json!({"plan_id": plan_id, "report_digest": report_digest})
+            })
+            .collect();
+        let next_cursor = (end < catalog.len()).then(|| format!("rr1:{catalog_digest}:{end}"));
+        let data = serde_json::json!({
+            "kind": "catalog",
+            "total": catalog.len(),
+            "reports": reports,
+            "next_cursor": next_cursor,
+        });
+        let identity = serde_json::to_vec(&(
+            "retained-plan-report-catalog-page-v1",
+            catalog_digest,
+            start,
+        ))
+        .map_err(|_| "plan_report_catalog_unavailable")?;
+        Ok((data, sha256(&identity)))
+    }
+
     pub(crate) fn read_page_with_access(
         &self,
         plan_id: String,
@@ -722,9 +844,66 @@ mod tests {
             Ok(Reply::PlanReportCatalogPage { reports, next_offset: None, .. }) if reports.is_empty())
         );
 
+        let (dialogue_catalog, first_stamp) = archive
+            .conversation_report(&plans, &receiver, None, None)
+            .unwrap();
+        assert_eq!(dialogue_catalog["kind"], "catalog");
+        assert_eq!(dialogue_catalog["reports"].as_array().unwrap().len(), 8);
+        let cursor = format!("rr1:{catalog_digest}:{next}");
+        assert_eq!(dialogue_catalog["next_cursor"], cursor);
+        let (next_catalog, next_stamp) = archive
+            .conversation_report(&plans, &receiver, None, Some(&cursor))
+            .unwrap();
+        assert_ne!(first_stamp, next_stamp);
+        assert_eq!(next_catalog["reports"][0]["plan_id"], report.plan_id);
+        assert!(next_catalog["next_cursor"].is_null());
+
+        let detail = |store: &plan_runtime::Store, context: &ContextRef| {
+            archive.conversation_report(store, context, Some("plan-repaired"), None)
+        };
+        let (projection, stamp) = detail(&plans, &receiver).unwrap();
+        assert_eq!(
+            projection,
+            serde_json::json!({
+                "kind": "report",
+                "plan_id": report.plan_id,
+                "report_digest": digest,
+                "schema_version": 2,
+                "accepted_nodes": 1,
+                "verified_shell_validations": 0,
+                "last_shell_validation_completed_at_ms": null,
+                "reviewed_repairs": 1,
+                "workspace_applied_repairs": 0,
+                "reconciled_postimage_repairs": 0,
+            })
+        );
+        assert_eq!(detail(&plans, &context()), Err("plan_report_not_visible"));
+        let mut next_context = receiver.clone();
+        next_context.revision += 1;
+        assert_ne!(stamp, detail(&plans, &next_context).unwrap().1);
+        assert_eq!(
+            archive.conversation_report(&plans, &next_context, None, Some(&cursor)),
+            Err("plan_report_catalog_stale")
+        );
+
+        book["schema"] = 6.into();
+        book["retained_reports"]["plan-repaired"]["access_revision"] = 2.into();
+        let recovered = save_book(&book);
+        let (recovered_projection, recovered_stamp) = detail(&recovered, &receiver).unwrap();
+        assert_eq!(projection, recovered_projection);
+        assert_ne!(stamp, recovered_stamp);
+        assert_eq!(
+            archive.conversation_report(&recovered, &receiver, None, Some(&cursor)),
+            Err("plan_report_catalog_stale")
+        );
+
         report.repairs[0].approved_at_ms += 1;
         plan_runtime::write_atomic(&path, report_bytes(&report).as_bytes()).unwrap();
         assert!(archive.load_validated(&report.plan_id).unwrap().is_some());
+        assert_eq!(
+            detail(&recovered, &receiver),
+            Err("plan_report_unavailable")
+        );
         assert!(
             matches!(last_page(&plans), Ok(Reply::PlanReportCatalogPage { reports, .. })
             if !reports[0].available && reports[0].label.is_none())

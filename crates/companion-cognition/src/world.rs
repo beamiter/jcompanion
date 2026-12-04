@@ -107,6 +107,12 @@ pub enum Evidence {
         cursor: Option<String>,
         digest: String,
     },
+    /// Exact seal-time report metadata under the current pane's retained grant.
+    RetainedPlanReport {
+        plan_id: Option<String>,
+        cursor: Option<String>,
+        digest: String,
+    },
 }
 
 /// One consented memory entry offered to the model. Provenance labels are

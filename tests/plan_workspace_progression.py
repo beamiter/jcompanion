@@ -20,6 +20,7 @@ import cognition_contracts as cognition
 import handoff_workspace_recovery as recovery
 import ipc_contracts as ipc
 import plan_selection_contracts as selection
+import tool_contracts
 from plan_operator_contracts import OperatorPeer
 
 args: argparse.Namespace
@@ -63,6 +64,7 @@ class ReviewedCycle(selection.SelectionContracts, recovery.Recovery):
                 or args.repair_resolution_applied
                 or args.include_legacy_route
                 or args.recover_plan_control
+                or args.retained_report_dialogue
             )
             else args.output
         )
@@ -398,7 +400,10 @@ assert (root/'close-reviewed.sha256').read_text().strip()==hashlib.sha256((root/
     def finish_provider(self, row):
         (row["profile"] / "release").touch()
         ended = self.await_native(
-            row["session"], lambda s: s["can_prompt"] or not s["ownership_locked"]
+            row["session"],
+            lambda s: (
+                s["can_prompt"] and s["task"]["status"] == "ready_for_review"
+            ) or not s["ownership_locked"],
         )
         if ended["ownership_locked"]:
             self.act(row["control"], "Finish")
@@ -2756,6 +2761,172 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
     def test_reviewed_failure_repair_is_separate_and_attempt_fenced(self):
         self.exercise_reviewed_cycle(application=args.reviewed_repair_application)
 
+    def test_retained_report_dialogue_is_grounded_and_revocable(self):
+        global args
+        requested = args
+        isolated = vars(requested).copy()
+        isolated.update(release_retained_report=False, desktop_release_retained_report=False,
+                        recover_retained_report=False, recover_plan_control=False)
+        args = argparse.Namespace(**isolated)
+        try:
+            self.exercise_reviewed_cycle(application=True)
+        finally:
+            args = requested
+
+        retained = json.loads((self.output / "retained-report-survives-retirement-and-restart.json").read_text())
+        context = retained["catalogs"]["after-restart"]["context"]
+        plan_id = self.proof["plan_id"]
+        report = json.loads((self.output / "verified-report-survives-retirement.json").read_text())["report"]
+        grant = json.loads((self.profile / "plans.json").read_text())["retained_reports"][plan_id]
+        report_digest = grant["report_digest"]
+        ordered_context = {name: context[name] for name in
+                           ("host_id", "pane_id", "task_id", "project_id", "revision")}
+        snapshot = ["retained-plan-report-detail-v1", ordered_context, plan_id, report_digest,
+                    grant["control_revision"], grant.get("access_revision", 0)]
+        snapshot_digest = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False,
+                                                   separators=(",", ":")).encode()).hexdigest()
+        citation = "retained-plan-report:" + snapshot_digest
+        validations = [node["shell_validation"] for node in report["nodes"] if node.get("shell_validation")]
+        applications = report.get("applications", [])
+        expected_detail = {
+            "kind": "report", "plan_id": plan_id, "report_digest": report_digest,
+            "schema_version": report["schema_version"], "accepted_nodes": len(report["nodes"]),
+            "verified_shell_validations": len(validations),
+            "last_shell_validation_completed_at_ms": max(proof["completed_at_ms"] for proof in validations),
+            "reviewed_repairs": len(report.get("repairs", [])),
+            "workspace_applied_repairs": sum(row["confirmation"] == "workspace_applied" for row in applications),
+            "reconciled_postimage_repairs": sum(row["confirmation"] != "workspace_applied" for row in applications),
+        }
+        expected_output = {"evidence_id": citation, "untrusted_retained_plan_report": expected_detail}
+        before = self.execution_counts()
+        native_operations = self.ops()
+        archived = self.profile / "plan-reports" / (hashlib.sha256(plan_id.encode()).hexdigest() + ".json")
+        archived_bytes = archived.read_bytes()
+        self.assertEqual(hashlib.sha256(archived_bytes).hexdigest(), report_digest)
+
+        def answer(refs):
+            return tool_contracts.final(mode="reply", utterance="Verified archived report summary.",
+                                        evidence_refs=refs, explanation="Use only the current report evidence.")
+
+        responses = []
+        queries = [(plan_id, [citation]), (None, [citation]),
+                   (plan_id, [citation]), (plan_id, [citation]), (None, []),
+                   (plan_id, [citation]), (plan_id, [citation]), (None, [])]
+        for index, (selected, refs) in enumerate(queries):
+            responses.append({"status": 200, "body": tool_contracts.call(
+                "get_retained_plan_report", {"plan_id": selected, "cursor": None}, "archived-report-" + str(index))})
+            responses.append({"status": 200, "body": answer(refs), **({"delay_ms": 3000} if index == 5 else {})})
+        self.provider(responses, tools=True, max_requests_per_session=32, daily_budget_usd=5)
+        self.peer = None
+        reader = self.host(context["host_id"], list(delegation.FULL) +
+                           ["conversation_context_v1", "retained_plan_reports_v1"])
+        self.observe_report_context(reader, context)
+        desktop = cognition.history_contracts.DesktopPeer(self.path, "retained-report-dialogue-desktop")
+        self.peers.append(desktop)
+        desktop.lock(False)
+        deadline = time.monotonic() + 3
+        while reader.history(context, "context")["status"] != "ok":
+            self.assertLess(time.monotonic(), deadline, "report dialogue desktop never became unlocked")
+            time.sleep(0.01)
+        request_offset = len(self.requests())
+        observed = []
+
+        def output_after(offset):
+            sent = self.requests()[offset:]
+            self.assertEqual(len(sent), 2)
+            outputs = [item for item in sent[1]["input"] if item.get("type") == "function_call_output"]
+            self.assertEqual(len(outputs), 1)
+            value = json.loads(outputs[0]["output"])
+            self.assertLessEqual(len(outputs[0]["output"].encode()), 4096)
+            observed.append(value)
+            return value
+
+        def ask_report(host, scope, turn, expected_status):
+            offset = len(self.requests())
+            result = self.ask(host, scope, turn, "Summarize the verified archived plan report.")
+            self.assertEqual(result["status"], expected_status, result)
+            if expected_status != "generated":
+                self.assertIsNone(result["reply"])
+            return result, output_after(offset)
+
+        generated, first = ask_report(reader, context, "retained-report-cited", "generated")
+        self.assertEqual(first, expected_output)
+        self.assertIn("get_retained_plan_report", generated["reply"])
+        self.assertIn(citation, generated["reply"])
+        inferred_offset = len(self.requests())
+        _, inferred = ask_report(reader, context, "retained-report-inferred", "generated")
+        self.assertEqual(inferred, expected_output)
+        fresh_request = json.dumps(self.requests()[inferred_offset])
+        for private in (citation, "Verified archived report summary.",
+                        "ENCRYPTED-archived-report-0", "function_call_output"):
+            self.assertNotIn(private, fresh_request)
+        wrong_pane = dict(context, pane_id=context["pane_id"] + "-wrong")
+        self.observe_report_context(reader, wrong_pane)
+        _, hidden = ask_report(reader, wrong_pane, "retained-report-wrong-pane", "decision_rejected_forged_evidence")
+        self.assertEqual(hidden, {"error": "plan_report_not_visible"})
+        self.observe_report_context(reader, context)
+        foreign_context = dict(context, host_id=context["host_id"] + "-foreign", task_id=None)
+        foreign = self.retained_report_host(foreign_context)
+        _, hidden = ask_report(foreign, foreign_context, "retained-report-wrong-host", "decision_rejected_forged_evidence")
+        self.assertEqual(hidden, {"error": "plan_report_not_visible"})
+        _, empty = ask_report(foreign, foreign_context, "retained-report-foreign-catalog", "generated")
+        self.assertRegex(empty["evidence_id"], r"^retained-plan-report:[0-9a-f]{64}$")
+        self.assertEqual(empty["untrusted_retained_plan_report"],
+                         {"kind": "catalog", "total": 0, "reports": [], "next_cursor": None})
+
+        late_offset = len(self.requests())
+        reader.send({"type": "dialogue_start", "turn_id": "retained-report-late-release", "context": context,
+                     "text": "Review the archived report before completing this answer.", "approved_selection": None})
+        generating = reader.until("dialogue", lambda row: row["turn_id"] == "retained-report-late-release")
+        self.assertEqual(generating["status"], "generating")
+        deadline = time.monotonic() + 3
+        while len(self.requests()) < late_offset + 2:
+            self.assertLess(time.monotonic(), deadline, "retained report tool output never reached the final provider request")
+            time.sleep(0.01)
+        self.assertEqual(output_after(late_offset), expected_output)
+        preview = self.plan_cli("--plan-report-release", plan_id, context=context)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        release = json.loads(preview.stdout)
+        self.assertEqual(release["report_digest"], report_digest)
+        committed = self.plan_cli("--plan-report-release", plan_id, context=context, digest=release["release_digest"])
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        late = reader.until("dialogue", lambda row: row["turn_id"] == "retained-report-late-release", timeout=8)
+        self.assertEqual(late["status"], "decision_rejected_stale_evidence")
+        self.assertIsNone(late["reply"])
+        _, hidden = ask_report(reader, context, "retained-report-after-release", "decision_rejected_forged_evidence")
+        self.assertEqual(hidden, {"error": "plan_report_not_visible"})
+        _, empty = ask_report(reader, context, "retained-report-released-catalog", "generated")
+        self.assertEqual(empty["untrusted_retained_plan_report"],
+                         {"kind": "catalog", "total": 0, "reports": [], "next_cursor": None})
+
+        after = self.execution_counts()
+        self.assertEqual(after["provider_starts"], before["provider_starts"])
+        self.assertEqual(after["validation_runs"], before["validation_runs"])
+        self.assertEqual(len(self.requests()) - request_offset, len(responses))
+        operations = self.ops()
+        tool_operations = [record["op"] for record in operations if record["op"]["tool"] == "get_retained_plan_report"]
+        self.assertEqual(len(tool_operations), len(queries))
+        self.assertTrue(all(operation["state"] in ("succeeded", "failed") for operation in tool_operations))
+        self.assertEqual([record for record in operations if record["op"]["tool"] != "get_retained_plan_report"],
+                         native_operations)
+        self.assertEqual(archived.read_bytes(), archived_bytes)
+        source_read = self.plan_cli("--plan-report-read", plan_id)
+        self.assertEqual(source_read.returncode, 0, source_read.stderr)
+        self.assertEqual(source_read.stdout.rstrip("\n").encode(), archived_bytes)
+        self.none_within(reader, "agent_handoff", seconds=0.1)
+        self.record("retained-report-dialogue-citation-and-revocation", {
+            "plan_id": plan_id, "context": context, "report_digest": report_digest,
+            "evidence_id": citation, "tool_outputs": observed, "late_release": late,
+            "citation_displayed_and_withheld_from_follow_up_context": True,
+            "same_project_wrong_pane_and_host_denied": True,
+            "read_tool_operations": len(tool_operations), "synthetic_provider_requests": len(responses),
+            "native_executions_and_validations_unchanged": True,
+            "native_counts_before": before, "counts_after": after,
+            "original_sealer_archive_bytes_unchanged": True,
+        })
+        self.proof.update(retained_report_dialogue=True, native_cycle_provider_requests=self.proof["provider_requests"],
+                          provider_requests=len(self.requests()), read_only_tool_operations=len(tool_operations))
+
     def test_recovered_controller_runs_only_next_native_node(self):
         self.start_workspace()
         repo, base = self.prepare_repo()
@@ -2950,7 +3121,11 @@ def main():
                         help="Also recover a durable plan to a new host and run only its ready native successor")
     parser.add_argument("--recover-retained-report", action="store_true",
                         help="Recover the retired report grant to a new host after the former host disconnects")
+    parser.add_argument("--retained-report-dialogue", action="store_true",
+                        help="Cite one real retired report through the read-only conversation tool and revoke it mid-answer")
     args = parser.parse_args()
+    if args.retained_report_dialogue and not (args.desktop_report_retention and args.transferred_plan_report):
+        parser.error("--retained-report-dialogue requires --desktop-report-retention and --transferred-plan-report")
     if args.recover_retained_report and not args.retain_transferred_report:
         parser.error("--recover-retained-report requires --retain-transferred-report")
     if args.recover_retained_report and args.release_retained_report:
@@ -2980,9 +3155,13 @@ def main():
     ipc.BINARY = args.daemon
     recovery.WORKSPACE_BINARY = args.workspace
     recovery.APPLICATION = "fixture"
-    suite = unittest.TestSuite(
-        [ReviewedCycle("test_reviewed_failure_repair_is_separate_and_attempt_fenced")]
-    )
+    dialogue_only = args.retained_report_dialogue and not (args.release_retained_report or args.recover_retained_report)
+    suite = unittest.TestSuite([ReviewedCycle(
+        "test_retained_report_dialogue_is_grounded_and_revocable" if dialogue_only
+        else "test_reviewed_failure_repair_is_separate_and_attempt_fenced"
+    )])
+    if args.retained_report_dialogue and not dialogue_only:
+        suite.addTest(ReviewedCycle("test_retained_report_dialogue_is_grounded_and_revocable"))
     if args.repair_git_refusal:
         suite.addTest(ReviewedCycle("test_repair_git_refusal_survives_host_restart"))
     if args.repair_resolution:
@@ -3016,6 +3195,7 @@ def main():
             "desktop_release_retained_report": args.desktop_release_retained_report,
             "recover_plan_control": args.recover_plan_control,
             "recover_retained_report": args.recover_retained_report,
+            "retained_report_dialogue": args.retained_report_dialogue,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,
@@ -3039,6 +3219,7 @@ def main():
                 "delegation_contracts.py",
                 "cognition_contracts.py",
                 "ipc_contracts.py",
+                "tool_contracts.py",
             ]
         },
         "proofs": PROOFS,

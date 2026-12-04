@@ -70,7 +70,7 @@ class ToolContracts(cog.CognitionContracts):
         self.assertIn("使用的工具：get_task_status(task:build) ✓", reply["reply"])
         first, second = self.requests()
         self.assertEqual([t["name"] for t in first["tools"]],
-                         ["get_task_status", "search_memory", "list_goals", "get_plan_progress", "get_project_validation_history"])
+                         ["get_task_status", "search_memory", "list_goals", "get_plan_progress", "get_project_validation_history", "get_retained_plan_report"])
         self.assertFalse(first["parallel_tool_calls"])
         # Stateless continuation: encrypted reasoning, the call, then its real output.
         carried = second["input"][3:]

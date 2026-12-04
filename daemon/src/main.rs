@@ -214,6 +214,16 @@ fn retained_report_context(
     Ok(())
 }
 
+fn dialogue_retained_archive<'a>(
+    archive: &'a plan_report::Archive,
+    peer: &Peer,
+    context: &ContextRef,
+) -> Option<&'a plan_report::Archive> {
+    let host = peer.host.as_ref()?;
+    (peer.retained_plan_reports_supported && retained_report_context(peer, host, context).is_ok())
+        .then_some(archive)
+}
+
 fn plan_recovery_context(
     peer: &Peer,
     host: &Host,
@@ -5598,6 +5608,9 @@ fn run() -> io::Result<()> {
                     view.context.filter(|_| desktop_usable),
                     &plans,
                     &operations,
+                    origin.and_then(|peer| {
+                        dialogue_retained_archive(&plan_reports, peer, &env.context)
+                    }),
                 ) {
                     return Err(validate::Reject::StaleEvidence);
                 }
@@ -5630,13 +5643,22 @@ fn run() -> io::Result<()> {
                     cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
                     continue;
                 };
-                if !scoped_evidence_current(env, origin.context.as_ref(), &plans, &operations) {
+                let retained_archive =
+                    dialogue_retained_archive(&plan_reports, origin, &env.context);
+                if !scoped_evidence_current(
+                    env,
+                    origin.context.as_ref(),
+                    &plans,
+                    &operations,
+                    retained_archive,
+                ) {
                     cancel_context_turn(&mut provider, &mut cognition, Some(completion.turn_id));
                     continue;
                 }
                 if call.name == tool::Tool::SearchMemory.name()
                     || call.name == tool::Tool::GetPlanProgress.name()
                     || call.name == tool::Tool::GetProjectValidationHistory.name()
+                    || call.name == tool::Tool::GetRetainedPlanReport.name()
                 {
                     origin.conversations.withhold(&completion.turn_id);
                 }
@@ -5660,6 +5682,7 @@ fn run() -> io::Result<()> {
                         goals: goals.book(),
                         memories: &memories,
                         plans: &plans,
+                        retained_archive,
                         operations: &mut operations,
                     },
                 );
@@ -6971,6 +6994,7 @@ fn scoped_evidence_current(
     context: Option<&ContextRef>,
     plans: &plan_runtime::Store,
     log: &operation_log::Log,
+    retained_archive: Option<&plan_report::Archive>,
 ) -> bool {
     let same_context = context == Some(&env.context);
     env.evidence.values().all(|fact| match fact {
@@ -6996,6 +7020,23 @@ fn scoped_evidence_current(
                     log,
                 )
                 .is_ok_and(|(_, current)| current == *digest)
+        }
+        Evidence::RetainedPlanReport {
+            plan_id,
+            cursor,
+            digest,
+        } => {
+            same_context
+                && retained_archive.is_some_and(|archive| {
+                    archive
+                        .conversation_report(
+                            plans,
+                            &env.context,
+                            plan_id.as_deref(),
+                            cursor.as_deref(),
+                        )
+                        .is_ok_and(|(_, current)| current == *digest)
+                })
         }
         _ => true,
     })
@@ -7056,6 +7097,7 @@ struct ToolState<'a> {
     goals: Option<&'a GoalBook>,
     memories: &'a memory_gateway::Gateway,
     plans: &'a plan_runtime::Store,
+    retained_archive: Option<&'a plan_report::Archive>,
     operations: &'a mut operation_log::Log,
 }
 
@@ -7120,6 +7162,26 @@ fn run_tool(
             "untrusted_project_validation_history",
             |digest| Evidence::ProjectValidationHistory {
                 outcome: *outcome,
+                plan_id: plan_id.clone(),
+                cursor: cursor.clone(),
+                digest,
+            },
+        ),
+        ToolCall::GetRetainedPlanReport { plan_id, cursor } => scoped_tool_result(
+            state
+                .retained_archive
+                .ok_or("plan_report_not_visible")
+                .and_then(|archive| {
+                    archive.conversation_report(
+                        state.plans,
+                        &context,
+                        plan_id.as_deref(),
+                        cursor.as_deref(),
+                    )
+                }),
+            "retained-plan-report",
+            "untrusted_retained_plan_report",
+            |digest| Evidence::RetainedPlanReport {
                 plan_id: plan_id.clone(),
                 cursor: cursor.clone(),
                 digest,

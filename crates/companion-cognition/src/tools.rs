@@ -28,14 +28,16 @@ pub enum Tool {
     ListGoals,
     GetPlanProgress,
     GetProjectValidationHistory,
+    GetRetainedPlanReport,
 }
 impl Tool {
-    pub const ALL: [Tool; 5] = [
+    pub const ALL: [Tool; 6] = [
         Tool::GetTaskStatus,
         Tool::SearchMemory,
         Tool::ListGoals,
         Tool::GetPlanProgress,
         Tool::GetProjectValidationHistory,
+        Tool::GetRetainedPlanReport,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -44,6 +46,7 @@ impl Tool {
             Tool::ListGoals => "list_goals",
             Tool::GetPlanProgress => "get_plan_progress",
             Tool::GetProjectValidationHistory => "get_project_validation_history",
+            Tool::GetRetainedPlanReport => "get_retained_plan_report",
         }
     }
     pub fn from_name(name: &str) -> Option<Tool> {
@@ -60,6 +63,7 @@ impl Tool {
             Tool::ListGoals => "The user's active watch-task goals visible in this context.",
             Tool::GetPlanProgress => "Read current-project saved plan progress as metadata. A null plan_id inspects the sole visible plan or returns summaries when zero or multiple plans are visible. A non-null ID is plan- followed by 32 lowercase hexadecimal characters.",
             Tool::GetProjectValidationHistory => "Read authenticated validation metadata for the current host's project and verified plans explicitly transferred to this pane. Select an exact visible plan with plan_id, or use null for local and transferred-plan scopes. A non-null ID is plan- followed by 32 lowercase hexadecimal characters. Outcome passed selects exit code zero, failed selects nonzero exits, and all selects both. Use cursor null for a fresh snapshot; continue only with the next cursor returned by that snapshot.",
+            Tool::GetRetainedPlanReport => "Read seal-time accepted completion metadata from reports explicitly retained for this pane. With plan_id and cursor null, inspect the sole visible grant or return a scoped catalog. Select an exact plan ID for report metadata or continue with the catalog's next cursor; only one argument may be non-null. All accepted node receipts are verified, and the shell-validated count includes only present shell receipts. These are historical sealed outcomes.",
         }
     }
     fn parameters(self) -> Value {
@@ -86,6 +90,13 @@ impl Tool {
                 "type": "object", "additionalProperties": false, "required": ["outcome", "plan_id", "cursor"],
                 "properties": {
                     "outcome": {"type": "string", "enum": ["all", "passed", "failed"]},
+                    "plan_id": {"type": ["string", "null"]},
+                    "cursor": {"type": ["string", "null"]}
+                }
+            }),
+            Tool::GetRetainedPlanReport => json!({
+                "type": "object", "additionalProperties": false, "required": ["plan_id", "cursor"],
+                "properties": {
                     "plan_id": {"type": ["string", "null"]},
                     "cursor": {"type": ["string", "null"]}
                 }
@@ -128,6 +139,10 @@ pub enum ToolCall {
         plan_id: Option<String>,
         cursor: Option<String>,
     },
+    GetRetainedPlanReport {
+        plan_id: Option<String>,
+        cursor: Option<String>,
+    },
 }
 impl ToolCall {
     pub fn tool(&self) -> Tool {
@@ -137,6 +152,7 @@ impl ToolCall {
             ToolCall::ListGoals => Tool::ListGoals,
             ToolCall::GetPlanProgress { .. } => Tool::GetPlanProgress,
             ToolCall::GetProjectValidationHistory { .. } => Tool::GetProjectValidationHistory,
+            ToolCall::GetRetainedPlanReport { .. } => Tool::GetRetainedPlanReport,
         }
     }
     /// A short label for the user-visible trace; never includes free text.
@@ -156,6 +172,7 @@ impl ToolCall {
             ToolCall::GetProjectValidationHistory { .. } => {
                 "get_project_validation_history()".into()
             }
+            ToolCall::GetRetainedPlanReport { .. } => "get_retained_plan_report()".into(),
         }
     }
 }
@@ -189,6 +206,27 @@ pub fn parse_validation_history_cursor(cursor: &str) -> Option<(&str, usize)> {
     let offset: usize = offset.parse().ok()?;
     (offset <= 768 && offset.is_multiple_of(VALIDATION_HISTORY_PAGE_SIZE))
         .then_some((digest, offset))
+}
+
+/// Parse a retained-report catalog continuation bound to its exact scoped snapshot.
+pub fn parse_retained_report_cursor(cursor: &str) -> Option<(&str, usize)> {
+    let rest = cursor.strip_prefix("rr1:")?;
+    let (digest, offset) = rest.split_once(':')?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || offset.is_empty()
+        || offset.len() > 3
+        || offset.starts_with('0')
+        || !offset.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let offset: usize = offset.parse().ok()?;
+    (offset < companion_protocol::MAX_RETAINED_PLAN_REPORTS
+        && offset.is_multiple_of(companion_protocol::RETAINED_PLAN_REPORTS_PAGE_SIZE))
+    .then_some((digest, offset))
 }
 
 fn nullable_plan_id(value: &Value) -> Result<Option<String>, CallError> {
@@ -282,6 +320,23 @@ pub fn parse_call(name: &str, arguments: &str) -> Result<ToolCall, CallError> {
                 plan_id,
                 cursor,
             })
+        }
+        Tool::GetRetainedPlanReport => {
+            if !exact_keys(&v, &["plan_id", "cursor"]) {
+                return Err(CallError::Malformed);
+            }
+            let plan_id = nullable_plan_id(&v["plan_id"])?;
+            let cursor = match &v["cursor"] {
+                Value::Null => None,
+                Value::String(cursor) if parse_retained_report_cursor(cursor).is_some() => {
+                    Some(cursor.clone())
+                }
+                _ => return Err(CallError::Malformed),
+            };
+            if plan_id.is_some() && cursor.is_some() {
+                return Err(CallError::Malformed);
+            }
+            Ok(ToolCall::GetRetainedPlanReport { plan_id, cursor })
         }
     }
 }
@@ -561,6 +616,109 @@ mod tests {
         );
         assert_eq!(entry["parameters"]["additionalProperties"], false);
         assert!(!Tool::GetPlanProgress.side_effects());
+    }
+
+    #[test]
+    fn retained_report_arguments_require_nullable_exclusive_plan_and_cursor_selectors() {
+        let plan_id = "plan-0123456789abcdef0123456789abcdef";
+        let cursor = format!("rr1:{}:8", "a".repeat(64));
+        for (arguments, expected) in [
+            (
+                json!({"plan_id":null,"cursor":null}),
+                ToolCall::GetRetainedPlanReport {
+                    plan_id: None,
+                    cursor: None,
+                },
+            ),
+            (
+                json!({"plan_id":plan_id,"cursor":null}),
+                ToolCall::GetRetainedPlanReport {
+                    plan_id: Some(plan_id.into()),
+                    cursor: None,
+                },
+            ),
+            (
+                json!({"plan_id":null,"cursor":cursor}),
+                ToolCall::GetRetainedPlanReport {
+                    plan_id: None,
+                    cursor: Some(cursor.clone()),
+                },
+            ),
+        ] {
+            let parsed = parse_call("get_retained_plan_report", &arguments.to_string()).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.tool(), Tool::GetRetainedPlanReport);
+            assert_eq!(parsed.label(), "get_retained_plan_report()");
+        }
+        for arguments in [
+            "{}".to_owned(),
+            json!({"plan_id":null}).to_string(),
+            json!({"cursor":null}).to_string(),
+            json!({"plan_id":plan_id,"cursor":cursor}).to_string(),
+            json!({"plan_id":"plan-1","cursor":null}).to_string(),
+            json!({"plan_id":7,"cursor":null}).to_string(),
+            json!({"plan_id":null,"cursor":false}).to_string(),
+            json!({"plan_id":null,"cursor":""}).to_string(),
+            json!({"plan_id":null,"cursor":null,"scope":"global"}).to_string(),
+            r#"{"plan_id":null,"cursor":null,"cursor":null}"#.to_owned(),
+        ] {
+            assert_eq!(
+                parse_call("get_retained_plan_report", &arguments),
+                Err(CallError::Malformed),
+                "{arguments}"
+            );
+        }
+        let entry = catalog()
+            .into_iter()
+            .find(|entry| entry["name"] == "get_retained_plan_report")
+            .unwrap();
+        assert_eq!(
+            entry["parameters"]["required"],
+            json!(["plan_id", "cursor"])
+        );
+        assert_eq!(entry["parameters"]["additionalProperties"], false);
+        for field in ["plan_id", "cursor"] {
+            assert_eq!(
+                entry["parameters"]["properties"][field],
+                json!({"type":["string","null"]})
+            );
+        }
+        assert!(!Tool::GetRetainedPlanReport.side_effects());
+    }
+
+    #[test]
+    fn retained_report_cursors_accept_only_canonical_bounded_catalog_pages() {
+        let digest = "0123456789abcdef".repeat(4);
+        for offset in (companion_protocol::RETAINED_PLAN_REPORTS_PAGE_SIZE
+            ..companion_protocol::MAX_RETAINED_PLAN_REPORTS)
+            .step_by(companion_protocol::RETAINED_PLAN_REPORTS_PAGE_SIZE)
+        {
+            let cursor = format!("rr1:{digest}:{offset}");
+            assert_eq!(
+                parse_retained_report_cursor(&cursor),
+                Some((digest.as_str(), offset))
+            );
+        }
+        for offset in [
+            "", "0", "00", "08", "+8", "-8", " 8", "8 ", "7", "9", "127", "128", "136", "1000",
+            "8:16", "٨",
+        ] {
+            assert_eq!(
+                parse_retained_report_cursor(&format!("rr1:{digest}:{offset}")),
+                None,
+                "offset {offset}"
+            );
+        }
+        for cursor in [
+            format!("vh1:{digest}:8"),
+            format!("rr2:{digest}:8"),
+            format!("rr1:{}:8", "a".repeat(63)),
+            format!("rr1:{}:8", "a".repeat(65)),
+            format!("rr1:{}:8", "A".repeat(64)),
+            format!("rr1:{}:8", "z".repeat(64)),
+        ] {
+            assert_eq!(parse_retained_report_cursor(&cursor), None, "{cursor}");
+        }
     }
 
     #[test]
