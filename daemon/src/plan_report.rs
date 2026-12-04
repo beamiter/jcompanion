@@ -27,7 +27,7 @@ pub struct Archive {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ScopedReportAccess {
     Transferred(u64),
-    Retained(u64),
+    Retained((u64, u64)),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -441,9 +441,7 @@ impl Archive {
         expected_digest: Option<&str>,
     ) -> Result<Reply, &'static str> {
         let catalog = plans.retained_report_catalog(&context)?;
-        let identity = serde_json::to_vec(&("retained-plan-reports-v1", &context, &catalog))
-            .map_err(|_| "plan_report_catalog_unavailable")?;
-        let catalog_digest = sha256(&identity);
+        let catalog_digest = plan_runtime::retained_report_catalog_digest(&context, &catalog)?;
         if expected_digest.is_some_and(|expected| expected != catalog_digest) {
             return Err("plan_report_catalog_stale");
         }
@@ -454,7 +452,7 @@ impl Archive {
         let end = (start + RETAINED_PLAN_REPORTS_PAGE_SIZE).min(catalog.len());
         let reports = catalog[start..end]
             .iter()
-            .map(|&(plan_id, report_digest)| {
+            .map(|&(plan_id, report_digest, _)| {
                 let label = self
                     .load_validated(plan_id)
                     .ok()

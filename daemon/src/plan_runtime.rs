@@ -22,8 +22,13 @@ const MAX_NODES: usize = 32;
 const MAX_RETAINED_REPORT_BYTES: u64 = 128 * 1024;
 const MAX_PLAN_BOOK_BYTES: u64 = 512 * 1024;
 const RECOVERY_FIELD_BYTES: u64 = b",\"recovery_digest\":\"\"".len() as u64 + 64;
-const MAX_FILE_BYTES: u64 =
-    MAX_PLAN_BOOK_BYTES + MAX_RETAINED_REPORT_BYTES + MAX_PLANS as u64 * RECOVERY_FIELD_BYTES;
+const ACCESS_REVISION_PREFIX_BYTES: u64 = b",\"access_revision\":".len() as u64;
+const MAX_REPORT_RECOVERY_BYTES: u64 =
+    MAX_RETAINED_PLAN_REPORTS as u64 * (RECOVERY_FIELD_BYTES + ACCESS_REVISION_PREFIX_BYTES + 20);
+const MAX_FILE_BYTES: u64 = MAX_PLAN_BOOK_BYTES
+    + MAX_RETAINED_REPORT_BYTES
+    + MAX_PLANS as u64 * RECOVERY_FIELD_BYTES
+    + MAX_REPORT_RECOVERY_BYTES;
 const MAX_PENDING_BYTES: u64 = 4096;
 const MAX_CONVERSATION_PROGRESS_BYTES: usize = 3900;
 
@@ -80,7 +85,13 @@ struct RetainedReport {
     scope: ContextRef,
     report_digest: String,
     control_revision: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    access_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_digest: Option<String>,
 }
+
+pub(super) type RetainedReportEntry<'a> = (&'a str, &'a str, u64);
 
 pub(super) struct ReportReleaseReview {
     pub(super) report_digest: String,
@@ -379,9 +390,16 @@ fn recovery_digest(code: &str) -> String {
     digest.update(code.as_bytes());
     format!("{:x}", digest.finalize())
 }
-fn retained_report_field_bytes(book: &Book) -> Option<u64> {
+fn report_recovery_digest(code: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"eva-retained-report-recovery-v1\0");
+    digest.update(code.as_bytes());
+    format!("{:x}", digest.finalize())
+}
+
+fn retained_report_field_bytes(book: &Book) -> Option<(u64, u64)> {
     if book.retained_reports.is_empty() {
-        return Some(0);
+        return Some((0, 0));
     }
     if book.retained_reports.len() > MAX_RETAINED_PLAN_REPORTS
         || book.retained_reports.iter().any(|(id, grant)| {
@@ -397,10 +415,38 @@ fn retained_report_field_bytes(book: &Book) -> Option<u64> {
     {
         return None;
     }
+    let mut recovery = 0;
+    let mut digests = BTreeSet::new();
+    for (id, grant) in &book.retained_reports {
+        if (grant.access_revision != 0 || grant.recovery_digest.is_some())
+            && (grant.scope.project_id.is_none() || book.retirements.contains_key(id))
+        {
+            return None;
+        }
+        if grant.access_revision != 0 {
+            recovery +=
+                ACCESS_REVISION_PREFIX_BYTES + u64::from(grant.access_revision.ilog10()) + 1;
+        }
+        if let Some(digest) = &grant.recovery_digest {
+            if !report_digest_valid(digest) || !digests.insert(digest.as_str()) {
+                return None;
+            }
+            recovery += RECOVERY_FIELD_BYTES;
+        }
+    }
     // Only the serialized grant field draws from the separate archive budget.
     let map = serde_json::to_vec(&book.retained_reports).ok()?;
     let bytes = (b",\"retained_reports\":".len() + map.len()) as u64;
-    (bytes <= MAX_RETAINED_REPORT_BYTES).then_some(bytes)
+    (bytes <= MAX_RETAINED_REPORT_BYTES + recovery).then_some((bytes, recovery))
+}
+
+pub(super) fn retained_report_catalog_digest(
+    context: &ContextRef,
+    catalog: &[RetainedReportEntry<'_>],
+) -> Result<String, &'static str> {
+    let identity = serde_json::to_vec(&("retained-plan-reports-v1", context, catalog))
+        .map_err(|_| "plan_report_catalog_unavailable")?;
+    Ok(format!("{:x}", Sha256::digest(&identity)))
 }
 
 impl Store {
@@ -435,15 +481,18 @@ impl Store {
             }
             strict_json::parse(&bytes).map_err(|_| ())?;
             let book: Book = serde_json::from_slice(&bytes).map_err(|_| ())?;
-            let grant_bytes = retained_report_field_bytes(&book).ok_or(())?;
+            let (grant_bytes, report_recovery_bytes) =
+                retained_report_field_bytes(&book).ok_or(())?;
             let recovery_bytes = recovery_field_bytes(&book).ok_or(())?;
-            if !matches!(book.schema, 1..=5)
+            if !matches!(book.schema, 1..=6)
                 || book.plans.len() > MAX_PLANS
                 || book.retirements.len() > MAX_PLANS
                 || bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes + recovery_bytes
                 || (book.schema < 4 && !book.retained_reports.is_empty())
                 || (book.schema == 4 && book.retained_reports.is_empty())
-                || ((book.schema == 5) != (recovery_bytes != 0))
+                || (book.schema == 5 && recovery_bytes == 0)
+                || (book.schema < 5 && recovery_bytes != 0)
+                || ((book.schema == 6) != (report_recovery_bytes != 0))
             {
                 return Err(());
             }
@@ -527,10 +576,12 @@ impl Store {
     }
 
     fn encode_book(mut next: Book) -> Result<(Book, Vec<u8>), &'static str> {
-        let grant_bytes =
+        let (grant_bytes, report_recovery_bytes) =
             retained_report_field_bytes(&next).ok_or("plan_report_access_full_or_invalid")?;
         let recovery_bytes = recovery_field_bytes(&next).ok_or("plan_recovery_unavailable")?;
-        next.schema = if recovery_bytes != 0 {
+        next.schema = if report_recovery_bytes != 0 {
+            6
+        } else if recovery_bytes != 0 {
             5
         } else if !next.retained_reports.is_empty() {
             4
@@ -1498,6 +1549,8 @@ impl Store {
             scope: context.clone(),
             report_digest: report_digest.into(),
             control_revision: saved.control_revision,
+            access_revision: 0,
+            recovery_digest: None,
         };
         next.retirements.insert(
             id.into(),
@@ -1517,18 +1570,19 @@ impl Store {
         id: &str,
         ctx: &ContextRef,
         report_digest: &str,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         if !companion_protocol::valid_context(ctx) || !report_digest_valid(report_digest) {
             return None;
         }
         let grant = self.book.as_ref()?.report_grant(id, ctx)?;
-        (grant.report_digest == report_digest).then_some(grant.control_revision)
+        (grant.report_digest == report_digest)
+            .then_some((grant.control_revision, grant.access_revision))
     }
 
     pub(super) fn retained_report_catalog(
         &self,
         context: &ContextRef,
-    ) -> Result<Vec<(&str, &str)>, &'static str> {
+    ) -> Result<Vec<RetainedReportEntry<'_>>, &'static str> {
         if !companion_protocol::valid_context(context) {
             return Err("invalid_plan_report_context");
         }
@@ -1538,9 +1592,106 @@ impl Store {
             .keys()
             .filter_map(|id| {
                 let grant = book.report_grant(id, context)?;
-                Some((id.as_str(), grant.report_digest.as_str()))
+                Some((
+                    id.as_str(),
+                    grant.report_digest.as_str(),
+                    grant.access_revision,
+                ))
             })
             .collect())
+    }
+
+    fn reviewed_report_recovery(
+        &self,
+        id: &str,
+        context: &ContextRef,
+        report_digest: &str,
+        catalog_digest: &str,
+    ) -> Result<&RetainedReport, &'static str> {
+        if context.project_id.is_none() {
+            return Err("report_recovery_project_required");
+        }
+        let catalog = self.retained_report_catalog(context)?;
+        if retained_report_catalog_digest(context, &catalog)? != catalog_digest {
+            return Err("report_recovery_catalog_stale");
+        }
+        self.book
+            .as_ref()
+            .and_then(|book| book.report_grant(id, context))
+            .filter(|grant| grant.report_digest == report_digest)
+            .ok_or("report_recovery_unavailable")
+    }
+
+    pub(super) fn export_report_recovery_code(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        report_digest: &str,
+        catalog_digest: &str,
+    ) -> Result<String, &'static str> {
+        self.reviewed_report_recovery(id, context, report_digest, catalog_digest)?;
+        let code = crate::storage::random_id().map_err(|_| "report_recovery_unavailable")?;
+        self.save_report_recovery_digest(id, Some(report_recovery_digest(&code)))?;
+        Ok(code)
+    }
+
+    pub(super) fn cancel_report_recovery_code(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        report_digest: &str,
+        catalog_digest: &str,
+    ) -> Result<(), &'static str> {
+        let grant = self.reviewed_report_recovery(id, context, report_digest, catalog_digest)?;
+        if grant.recovery_digest.is_some() {
+            self.save_report_recovery_digest(id, None)?;
+        }
+        Ok(())
+    }
+
+    fn save_report_recovery_digest(
+        &mut self,
+        id: &str,
+        digest: Option<String>,
+    ) -> Result<(), &'static str> {
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        next.retained_reports
+            .get_mut(id)
+            .ok_or("report_recovery_unavailable")?
+            .recovery_digest = digest;
+        self.persist(next)
+    }
+
+    pub(super) fn claim_report_recovery_code(
+        &mut self,
+        receiver: &ContextRef,
+        code: &str,
+        owner_connected: impl FnOnce(&str) -> bool,
+    ) -> Result<String, &'static str> {
+        if !companion_protocol::valid_transfer_code(code) {
+            return Err("report_recovery_unavailable");
+        }
+        let digest = report_recovery_digest(code);
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        let Some((id, grant)) = next.retained_reports.iter_mut().find(|(id, grant)| {
+            grant.recovery_digest.as_deref() == Some(digest.as_str())
+                && same_project(&grant.scope, receiver)
+                && !next.retirements.contains_key(*id)
+        }) else {
+            return Err("report_recovery_unavailable");
+        };
+        if owner_connected(&grant.scope.host_id) {
+            return Err("report_recovery_owner_connected");
+        }
+        grant.access_revision = grant
+            .access_revision
+            .checked_add(1)
+            .ok_or("report_access_revision_exhausted")?;
+        grant.scope = receiver.clone();
+        grant.recovery_digest = None;
+        let id = id.clone();
+        self.persist(next)?;
+        Ok(id)
     }
 
     pub(super) fn review_report_release(
@@ -1826,6 +1977,98 @@ mod tests {
     }
 
     #[test]
+    fn retired_report_recovery_fences_scope_aba_and_preserves_ledger() {
+        let (path, mut store, mut log, id, source) = retained_report_fixture();
+        let report = "a".repeat(64);
+        let retire = store.retirement_digest(&id, &source, &log).unwrap();
+        store
+            .retire_retaining_report(&id, &source, &retire, &report, &mut log)
+            .unwrap();
+        let source_epoch = store.retained_report_scope(&id, &source, &report).unwrap();
+        let release = store.review_report_release(&id, &source).unwrap();
+        let initial_catalog = retained_report_catalog_digest(
+            &source,
+            &store.retained_report_catalog(&source).unwrap(),
+        )
+        .unwrap();
+        let operations = fs::read(path.join("operations.json")).unwrap();
+        let code = store
+            .export_report_recovery_code(&id, &source, &report, &initial_catalog)
+            .unwrap();
+        let saved = fs::read_to_string(path.join("plans.json")).unwrap();
+        assert!(!saved.contains(&code));
+        assert!(saved.contains(&report_recovery_digest(&code)));
+        assert_ne!(recovery_digest(&code), report_recovery_digest(&code));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).unwrap()["schema"],
+            6
+        );
+
+        let mut reopened = Store::open(&path);
+        let receiver = ContextRef {
+            host_id: "recovered-window".into(),
+            ..source.clone()
+        };
+        let other_project = ContextRef {
+            project_id: Some("unrelated".into()),
+            ..receiver.clone()
+        };
+        assert_eq!(
+            reopened.claim_report_recovery_code(&receiver, &code, |_| true),
+            Err("report_recovery_owner_connected")
+        );
+        assert_eq!(
+            reopened.claim_report_recovery_code(&other_project, &code, |_| false),
+            Err("report_recovery_unavailable")
+        );
+        assert_eq!(
+            reopened.claim_report_recovery_code(&receiver, &code, |_| false),
+            Ok(id.clone())
+        );
+        assert_eq!(reopened.retained_report_scope(&id, &source, &report), None);
+        assert_eq!(
+            reopened.claim_report_recovery_code(&receiver, &code, |_| false),
+            Err("report_recovery_unavailable")
+        );
+        let receiver_catalog = retained_report_catalog_digest(
+            &receiver,
+            &reopened.retained_report_catalog(&receiver).unwrap(),
+        )
+        .unwrap();
+        let replacement = reopened
+            .export_report_recovery_code(&id, &receiver, &report, &receiver_catalog)
+            .unwrap();
+        assert_eq!(
+            reopened.claim_report_recovery_code(&source, &replacement, |_| false),
+            Ok(id.clone())
+        );
+
+        let mut reopened = Store::open(&path);
+        let returned_rows = reopened.retained_report_catalog(&source).unwrap();
+        assert_eq!(returned_rows, vec![(id.as_str(), report.as_str(), 2)]);
+        assert_eq!(
+            reopened.retained_report_scope(&id, &source, &report),
+            Some((source_epoch.0, 2))
+        );
+        assert_ne!(
+            initial_catalog,
+            retained_report_catalog_digest(&source, &returned_rows).unwrap()
+        );
+        assert!(matches!(
+            reopened.export_report_recovery_code(&id, &source, &report, &initial_catalog),
+            Err("report_recovery_catalog_stale")
+        ));
+        assert_eq!(
+            reopened.release_retained_report(&id, &source, &release.release_digest),
+            Err("plan_report_release_digest_mismatch")
+        );
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), operations);
+        assert!(reopened.book.as_ref().unwrap().plans.is_empty());
+        assert!(reopened.book.as_ref().unwrap().retirements.is_empty());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn recovery_code_survives_reopen_without_changing_prior_execution_proof() {
         let (path, mut store, log, id, source) = retained_report_fixture();
         let (plan_json, nodes) = store.view(&id, &source, &log).unwrap();
@@ -1904,7 +2147,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.retained_report_scope(&id, &receiver, &report),
-            Some(1)
+            Some((1, 0))
         );
         assert_eq!(store.retained_report_scope(&id, &context(), &report), None);
         assert_eq!(
@@ -1924,7 +2167,7 @@ mod tests {
         let store = Store::open(&path);
         assert_eq!(
             store.retained_report_scope(&id, &receiver, &report),
-            Some(1)
+            Some((1, 0))
         );
         fs::remove_dir_all(path).unwrap();
     }
@@ -1951,6 +2194,8 @@ mod tests {
                     scope: receiver.clone(),
                     report_digest: report.clone(),
                     control_revision: saved.control_revision,
+                    access_revision: 0,
+                    recovery_digest: None,
                 },
             );
             store.persist(next).unwrap();
@@ -1977,11 +2222,11 @@ mod tests {
             store.retain_existing_operations(&mut log).unwrap();
             assert_eq!(
                 store.retained_report_scope(&id, &receiver, &report),
-                Some(1)
+                Some((1, 0))
             );
             assert_eq!(
                 store.retained_report_catalog(&receiver).unwrap(),
-                vec![(id.as_str(), report.as_str())]
+                vec![(id.as_str(), report.as_str(), 0)]
             );
             assert!(!store.book.as_ref().unwrap().plans.contains_key(&id));
             fs::remove_dir_all(path).unwrap();
@@ -2034,7 +2279,7 @@ mod tests {
         assert_eq!(fs::read(&plan_path).unwrap(), plans);
         assert_eq!(
             Store::open(&path).retained_report_scope(&id, &receiver, &digest),
-            Some(1)
+            Some((1, 0))
         );
 
         assert_eq!(
@@ -2070,6 +2315,8 @@ mod tests {
                     scope: receiver.clone(),
                     report_digest: report_digest.clone(),
                     control_revision: 1,
+                    access_revision: 0,
+                    recovery_digest: None,
                 },
             );
         }
@@ -2091,7 +2338,7 @@ mod tests {
             .unwrap();
         let catalog = reopened.retained_report_catalog(&receiver).unwrap();
         assert_eq!(catalog.len(), MAX_RETAINED_PLAN_REPORTS);
-        assert!(catalog.iter().any(|(plan_id, _)| *plan_id == id));
+        assert!(catalog.iter().any(|(plan_id, _, _)| *plan_id == id));
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -2113,6 +2360,8 @@ mod tests {
                     scope: receiver.clone(),
                     report_digest: report.clone(),
                     control_revision: 1,
+                    access_revision: 0,
+                    recovery_digest: None,
                 },
             );
         }

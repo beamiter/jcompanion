@@ -96,6 +96,7 @@ struct Peer {
     plan_report_retention_supported: bool,
     plan_report_release_supported: bool,
     plan_recovery_supported: bool,
+    plan_report_recovery_supported: bool,
     workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
@@ -221,6 +222,21 @@ fn plan_recovery_context(
 ) -> Result<(), &'static str> {
     if !peer.plan_recovery_supported {
         return Err("plan_recovery_not_negotiated");
+    }
+    if state.locked || (state.desktop_observed && !state.desktop_known) {
+        return Err("desktop_locked_or_unknown");
+    }
+    retained_report_context(peer, host, context)
+}
+
+fn report_recovery_context(
+    peer: &Peer,
+    host: &Host,
+    context: &ContextRef,
+    state: &State,
+) -> Result<(), &'static str> {
+    if !peer.plan_report_recovery_supported {
+        return Err("report_recovery_not_negotiated");
     }
     if state.locked || (state.desktop_observed && !state.desktop_known) {
         return Err("desktop_locked_or_unknown");
@@ -800,6 +816,7 @@ fn run() -> io::Result<()> {
                             plan_report_retention_supported: false,
                             plan_report_release_supported: false,
                             plan_recovery_supported: false,
+                            plan_report_recovery_supported: false,
                             workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
@@ -944,13 +961,16 @@ fn run() -> io::Result<()> {
                     }
                 }
                 Ok((e, extension)) => {
-                    let connected_recovery_owners =
-                        matches!(&e.body, Request::PlanRecoveryClaim { .. }).then(|| {
-                            peers
-                                .values()
-                                .filter_map(|peer| peer.host.as_ref().map(|host| host.id.clone()))
-                                .collect::<HashSet<_>>()
-                        });
+                    let connected_recovery_owners = matches!(
+                        &e.body,
+                        Request::PlanRecoveryClaim { .. } | Request::PlanReportRecoveryClaim { .. }
+                    )
+                    .then(|| {
+                        peers
+                            .values()
+                            .filter_map(|peer| peer.host.as_ref().map(|host| host.id.clone()))
+                            .collect::<HashSet<_>>()
+                    });
                     let p = peers.get_mut(&id).unwrap();
                     if e.session_id != session
                         || e.source_seq <= p.seq
@@ -1109,6 +1129,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::PlanReportReleaseV1);
                                 p.plan_recovery_supported =
                                     features.contains(&HostFeature::PlanRecoveryV1);
+                                p.plan_report_recovery_supported =
+                                    features.contains(&HostFeature::PlanReportRecoveryV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -4461,6 +4483,101 @@ fn run() -> io::Result<()> {
                                         .map(|_| "plan_retired")
                                         .unwrap_or_else(|error| error)
                                         .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanReportRecoveryExport {
+                                request_id,
+                                context,
+                                plan_id,
+                                report_digest,
+                                catalog_digest,
+                            } => {
+                                let result = report_recovery_context(p, &h, &context, &state)
+                                    .and_then(|()| {
+                                        plans.export_report_recovery_code(
+                                            &plan_id,
+                                            &context,
+                                            &report_digest,
+                                            &catalog_digest,
+                                        )
+                                    });
+                                let reply = match result {
+                                    Ok(code) => {
+                                        p.prepared_report_release = None;
+                                        Reply::PlanReportRecoveryOffer {
+                                            request_id,
+                                            context,
+                                            plan_id,
+                                            report_digest,
+                                            code,
+                                        }
+                                    }
+                                    Err(status) => Reply::PlanReportRecoveryResult {
+                                        request_id,
+                                        context,
+                                        plan_id: Some(plan_id),
+                                        action: PlanReportRecoveryAction::Export,
+                                        status: status.into(),
+                                    },
+                                };
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanReportRecoveryCancel {
+                                request_id,
+                                context,
+                                plan_id,
+                                report_digest,
+                                catalog_digest,
+                            } => {
+                                let result = report_recovery_context(p, &h, &context, &state)
+                                    .and_then(|()| {
+                                        plans.cancel_report_recovery_code(
+                                            &plan_id,
+                                            &context,
+                                            &report_digest,
+                                            &catalog_digest,
+                                        )
+                                    });
+                                if result.is_ok() {
+                                    p.prepared_report_release = None;
+                                }
+                                p.queue(&Reply::PlanReportRecoveryResult {
+                                    request_id,
+                                    context,
+                                    plan_id: Some(plan_id),
+                                    action: PlanReportRecoveryAction::Cancel,
+                                    status: result
+                                        .map(|()| "report_recovery_cancelled")
+                                        .unwrap_or_else(|error| error)
+                                        .into(),
+                                })?;
+                                None
+                            }
+                            Request::PlanReportRecoveryClaim {
+                                request_id,
+                                context,
+                                code,
+                            } => {
+                                let result = report_recovery_context(p, &h, &context, &state)
+                                    .and_then(|()| {
+                                        plans.claim_report_recovery_code(&context, &code, |owner| {
+                                            connected_recovery_owners
+                                                .as_ref()
+                                                .is_none_or(|hosts| hosts.contains(owner))
+                                        })
+                                    });
+                                let (plan_id, status) = match result {
+                                    Ok(plan_id) => (Some(plan_id), "report_access_recovered"),
+                                    Err(status) => (None, status),
+                                };
+                                p.queue(&Reply::PlanReportRecoveryResult {
+                                    request_id,
+                                    context,
+                                    plan_id,
+                                    action: PlanReportRecoveryAction::Claim,
+                                    status: status.into(),
                                 })?;
                                 None
                             }

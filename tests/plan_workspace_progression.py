@@ -1574,6 +1574,147 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "execution_counts": stable,
         })
 
+    def exercise_retained_report_recovery(self, context, plan_id, digest, sealed, stable, reader):
+        self.disconnect_host(reader)
+        features = list(delegation.FULL) + ["retained_plan_reports_v1", "plan_report_recovery_v1"]
+        source = self.host(context["host_id"], features)
+        self.observe_report_context(source, context)
+        report_path = "plan-reports/" + hashlib.sha256(plan_id.encode()).hexdigest() + ".json"
+        immutable = {name: (self.profile / name).read_bytes() for name in ("operations.json", report_path)}
+        grants_before = len(json.loads((self.profile / "plans.json").read_text())["retained_reports"])
+
+        def request_result(host, current, action, **fields):
+            request_id = "report-recovery-" + action + "-" + uuid.uuid4().hex
+            host.send(dict(type="plan_report_recovery_" + action, request_id=request_id,
+                           context=current, **fields))
+            result = host.until("plan_report_recovery_result",
+                                lambda reply: reply["request_id"] == request_id)
+            self.assertEqual((result["context"], result["action"]), (current, action))
+            return result
+
+        def export(host, current):
+            catalog = self.native_report_catalog(host, current)
+            entry = next(row for row in catalog["reports"] if row["plan_id"] == plan_id)
+            self.assertEqual(entry["report_digest"], digest)
+            self.assertTrue(entry["available"])
+            request_id = "report-recovery-export-" + uuid.uuid4().hex
+            host.send(dict(type="plan_report_recovery_export", request_id=request_id,
+                           context=current, plan_id=plan_id, report_digest=entry["report_digest"],
+                           catalog_digest=catalog["catalog_digest"]))
+            offer = host.until("plan_report_recovery_offer",
+                               lambda reply: reply["request_id"] == request_id)
+            self.assertEqual((offer["context"], offer["plan_id"], offer["report_digest"]),
+                             (current, plan_id, digest))
+            self.assertRegex(offer["code"], "^[0-9a-f]{32}$")
+            self.assertNotIn(offer["code"].encode(), (self.profile / "plans.json").read_bytes())
+            return offer
+
+        def unavailable(host, current, code):
+            result = request_result(host, current, "claim", code=code)
+            self.assertEqual(result["status"], "report_recovery_unavailable")
+            self.assertIsNone(result["plan_id"])
+            return result
+
+        catalog = self.native_report_catalog(source, context)
+        before_stale = (self.profile / "plans.json").read_bytes()
+        stale = request_result(source, context, "export", plan_id=plan_id,
+                               report_digest=digest, catalog_digest="0" * 64)
+        self.assertEqual(stale["status"], "report_recovery_catalog_stale")
+        self.assertEqual((self.profile / "plans.json").read_bytes(), before_stale)
+        cancelled_offer = export(source, context)
+        fresh = self.native_report_catalog(source, context)
+        cancelled = request_result(source, context, "cancel", plan_id=plan_id,
+                                   report_digest=digest, catalog_digest=fresh["catalog_digest"])
+        self.assertEqual(cancelled["status"], "report_recovery_cancelled")
+        self.assertEqual(cancelled["plan_id"], plan_id)
+        superseded = export(source, context)
+        offer = export(source, context)
+        self.assertNotEqual(superseded["code"], offer["code"])
+        shadow = self.host("report-recovery-shadow-" + uuid.uuid4().hex, features)
+        shadow_context = shadow.context(project=context["project_id"], pane="recovery-shadow")
+        unavailable(shadow, shadow_context, cancelled_offer["code"])
+        unavailable(shadow, shadow_context, superseded["code"])
+        foreign_context = shadow.context(project="wrong-project", revision=2, pane="foreign-report")
+        before_claims = (self.profile / "plans.json").read_bytes()
+        foreign = unavailable(shadow, foreign_context, offer["code"])
+        shadow_context = shadow.context(project=context["project_id"], revision=3, pane="recovery-shadow")
+        blocked = request_result(shadow, shadow_context, "claim", code=offer["code"])
+        self.assertEqual(blocked["status"], "report_recovery_owner_connected")
+        self.assertEqual((self.profile / "plans.json").read_bytes(), before_claims)
+        self.assertEqual(immutable, {name: (self.profile / name).read_bytes() for name in immutable})
+        self.assertEqual(self.execution_counts(), stable)
+        self.disconnect_host(source)
+        self.crash_coordinator()
+        self.start()
+        self.peer = None
+        target_name = "recovered-report-window-" + uuid.uuid4().hex
+        target = self.host(target_name, features)
+        target_context = target.context(project=context["project_id"], pane="recovered-report-pane")
+        self.assertNotEqual(target_context["host_id"], context["host_id"])
+        unavailable(target, target_context, cancelled_offer["code"])
+        unavailable(target, target_context, superseded["code"])
+        unavailable(target, target_context, "0" * 32)
+        recovered = request_result(target, target_context, "claim", code=offer["code"])
+        self.assertEqual((recovered["status"], recovered["plan_id"]), ("report_access_recovered", plan_id))
+        unavailable(target, target_context, offer["code"])
+        moved_book = json.loads((self.profile / "plans.json").read_text())
+        self.assertNotIn(plan_id, moved_book["plans"])
+        self.assertNotIn(plan_id, moved_book.get("retirements", {}))
+        self.assertEqual(len(moved_book["retained_reports"]), grants_before)
+        self.assertEqual(moved_book["retained_reports"][plan_id]["scope"], target_context)
+        self.assertEqual(moved_book["retained_reports"][plan_id]["report_digest"], digest)
+        for phase in ("after-recovery", "after-second-restart"):
+            if phase == "after-second-restart":
+                self.crash_coordinator()
+                self.start()
+                self.peer = None
+                target = self.host(target_name, features)
+                self.observe_report_context(target, target_context)
+            new_catalog = self.native_report_catalog(target, target_context)
+            entry = next(row for row in new_catalog["reports"] if row["plan_id"] == plan_id)
+            self.assertTrue(entry["available"])
+            self.assertEqual(entry["report_digest"], digest)
+            self.assertTrue(entry["label"].strip())
+            data = bytearray()
+            while True:
+                target.send(dict(type="plan_report_read", context=target_context, plan_id=entry["plan_id"],
+                                 offset=len(data), report_digest=entry["report_digest"]))
+                page = target.until("plan_report_page")
+                self.assertEqual((page["context"], page["plan_id"], page["offset"], page["digest"]),
+                                 (target_context, plan_id, len(data), digest))
+                data.extend(page["data"].encode())
+                self.assertLessEqual(len(data), 512 * 1024)
+                if page["next_offset"] is None:
+                    break
+                self.assertEqual(page["next_offset"], len(data))
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+            self.assertEqual(bytes(data), sealed.stdout.rstrip("\n").encode())
+            old_catalog = self.report_catalog(context)
+            self.assertNotIn(plan_id, [row["plan_id"] for row in old_catalog["reports"]])
+            old_read = self.plan_cli("--plan-report-read", plan_id, context=context)
+            self.assertNotEqual(old_read.returncode, 0)
+            self.assertIn("plan_scope_mismatch", old_read.stderr)
+            old_host = self.host(context["host_id"], features)
+            self.observe_report_context(old_host, context)
+            self.assertNotIn(plan_id, [row["plan_id"] for row in self.native_report_catalog(old_host, context)["reports"]])
+            self.native_report_result(old_host, context, plan_id, 0, digest, "plan_scope_mismatch")
+            unavailable(old_host, context, offer["code"])
+            original = self.plan_cli("--plan-report-read", plan_id)
+            self.assertEqual(original.returncode, 0, original.stderr)
+            self.assertEqual(original.stdout, sealed.stdout)
+            unavailable(target, target_context, offer["code"])
+            self.assertEqual(immutable, {name: (self.profile / name).read_bytes() for name in immutable})
+            self.assertEqual(self.execution_counts(), stable)
+        self.record("retained-report-recovered-to-new-host-after-restart", {
+            "old_context": context, "new_context": target_context,
+            "initial_catalog": catalog, "new_catalog": new_catalog,
+            "code_sha256": hashlib.sha256(offer["code"].encode()).hexdigest(),
+            "stale_catalog": stale, "cancelled": cancelled, "wrong_project": foreign,
+            "owner_connected": blocked, "recovered": recovered,
+            "single_use_across_restart": True, "original_sealer_bytes_unchanged": True,
+            "operation_journal_and_executions_unchanged": True, "execution_counts": stable,
+        })
+
     def transfer_report_control(self, source, context, plan_id, receiver, destination):
         review = self.reviewed(source, context, plan_id)
         source.send({"type": "plan_transfer_export", "context": context, "plan_id": plan_id,
@@ -2078,6 +2219,9 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                 "source_and_controller_bytes_unchanged": True,
                 "third_and_wrong_scopes_denied": True, "execution_counts": stable,
             })
+            if args.recover_retained_report:
+                self.exercise_retained_report_recovery(retirement_context, plan_id,
+                                                        retention["report_digest"], sealed, stable, report_reader)
             if args.release_retained_report:
                 self.exercise_retained_report_release(retirement_context, plan_id,
                                                        retention["report_digest"], sealed, stable, report_reader)
@@ -2804,7 +2948,13 @@ def main():
                         help="Release retained access through the admitted desktop host confirmation")
     parser.add_argument("--recover-plan-control", action="store_true",
                         help="Also recover a durable plan to a new host and run only its ready native successor")
+    parser.add_argument("--recover-retained-report", action="store_true",
+                        help="Recover the retired report grant to a new host after the former host disconnects")
     args = parser.parse_args()
+    if args.recover_retained_report and not args.retain_transferred_report:
+        parser.error("--recover-retained-report requires --retain-transferred-report")
+    if args.recover_retained_report and args.release_retained_report:
+        parser.error("--recover-retained-report is incompatible with --release-retained-report")
     if args.desktop_release_retained_report and not (args.release_retained_report and args.desktop_report_retention):
         parser.error("--desktop-release-retained-report requires --release-retained-report and --desktop-report-retention")
     if args.release_retained_report and not args.retain_transferred_report:
@@ -2865,6 +3015,7 @@ def main():
             "release_retained_report": args.release_retained_report,
             "desktop_release_retained_report": args.desktop_release_retained_report,
             "recover_plan_control": args.recover_plan_control,
+            "recover_retained_report": args.recover_retained_report,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,

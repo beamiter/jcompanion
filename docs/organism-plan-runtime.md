@@ -43,7 +43,7 @@ An identical terminal report from the bound executor is a no-op even after a coo
 
 The operation file reads schemas 1 through 8. It writes schema 8 when the approved repair journal contains records, schema 7 for project validation history, schema 6 for a retained typed validation finding, schema 5 for shell validation receipts, schema 4 for typed terminal detail, and schema 3 otherwise. On upgrade, the coordinator pins existing exact plan-to-operation associations before processing new requests. Restart keeps archived terminal proof and never redelivers it. Missing, mismatched or corrupt proof grants no completion. Downgrade requires state compatible with the older daemon's supported schemas.
 
-The plan book reads schemas 1 through 5. It writes schema 2 until the first control transfer, schema 3 after transfer, schema 4 when it stores a retained report grant, and schema 5 when it stores an active recovery code digest. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable for execution, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
+The plan book reads schemas 1 through 6. It writes schema 2 until the first control transfer, schema 3 after transfer, schema 4 when it stores a retained report grant, and schema 5 when it stores an active recovery code digest. Explicit retirement first persists an authorization marker alongside removal of the active plan. Only then may the ledger release the reviewed terminal pins. The final plan write clears that marker. Startup finishes a durable marker whether a crash happened before or after proof release. It never releases unresolved owner evidence. A completed retirement leaves normal bounded operation history available until its ordinary retirement, while removing the plan's separate archived proof. Retired plan identities remain unavailable for execution, including on request replay. Earlier plan-book readers require a compatible migration before downgrade.
 
 ## Candidate checks
 
@@ -171,6 +171,14 @@ The focused normal-entry test uses a private daemon and synthetic task receipts.
 XDG_SESSION_ID=eva-fault-test python3 tests/plan_operator_contracts.py \
   --binary target/debug/jcompaniond --report /tmp/plan-operator-ipc.json
 ```
+
+### Recover retained report access after a disconnect
+
+With the report recovery capability, load **Retained reports**, select a report and choose **Create report recovery code**. Save the code privately before closing the window. The coordinator stores its digest and binds the request to the selected report SHA-256 and the current catalog. **Cancel report recovery code** revokes the code. Creating a replacement or releasing report access also invalidates the earlier code.
+
+After the owning window disconnects, open a newly admitted pane in the same Workspace project. Enter the saved code under **Report access recovery** and select **Recover report access**. The coordinator consumes the code and moves the grant to the new scope in one durable update. Load the retained reports in the new pane to find the recovered archive.
+
+Each move advances the report access revision. A scope that receives the grant again must open a fresh catalog and begin a new read. The report SHA-256 and the original sealing scope remain available for verifying the archive. The plan book uses schema 6 for this recovery state.
 
 ## Desktop plan discovery
 
