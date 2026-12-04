@@ -977,6 +977,17 @@ pub enum Request {
         offset: u32,
         report_digest: Option<String>,
     },
+    /// Preview explicit retention of the exact sealed report during retirement.
+    PlanReportRetentionPreview {
+        context: ContextRef,
+        plan_id: String,
+    },
+    /// Confirm only the fresh combined retirement and report-retention digest.
+    PlanRetireRetainingReport {
+        context: ContextRef,
+        plan_id: String,
+        retention_digest: String,
+    },
     /// Retire this exact reviewed plan and release only settled owner proof.
     PlanRetire {
         context: ContextRef,
@@ -1250,6 +1261,13 @@ pub enum Reply {
         selection_id: String,
         proposal_id: Option<String>,
         status: String,
+    },
+    PlanReportRetentionReview {
+        plan_id: String,
+        context: ContextRef,
+        report_digest: String,
+        retention_digest: String,
+        retirement_digest: String,
     },
     PlanReportPage {
         plan_id: String,
@@ -1834,6 +1852,18 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_plan_report_read".into());
         }
+        Request::PlanReportRetentionPreview { context, plan_id }
+            if !valid_context(context) || !identifier(plan_id) =>
+        {
+            return Err("invalid_plan_report_retention_preview".into());
+        }
+        Request::PlanRetireRetainingReport {
+            context,
+            plan_id,
+            retention_digest,
+        } if !valid_context(context) || !identifier(plan_id) || !digest_hex(retention_digest) => {
+            return Err("invalid_plan_report_retention".into());
+        }
         Request::PlanRetire {
             context,
             plan_id,
@@ -2413,6 +2443,45 @@ mod tests {
         let mut invalid = seal;
         invalid["context"]["host_id"] = serde_json::json!("bad host");
         assert!(decode(&wire(invalid)).is_err());
+    }
+
+    #[test]
+    fn report_retention_wire_is_explicit_and_requires_canonical_scope_and_digest() {
+        let wire = |body: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol_version":1,"event_id":"retain","source_id":"operator","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":body
+            }))
+            .unwrap()
+        };
+        let context = serde_json::json!({"host_id":"host","pane_id":"pane","task_id":null,"project_id":"project","revision":7});
+        let preview = serde_json::json!({"type":"plan_report_retention_preview","plan_id":"plan-1","context":context});
+        assert!(matches!(
+            decode(&wire(preview.clone())).unwrap().body,
+            Request::PlanReportRetentionPreview { .. }
+        ));
+        let confirm = serde_json::json!({"type":"plan_retire_retaining_report","plan_id":"plan-1","context":context,"retention_digest":"a".repeat(64)});
+        assert!(matches!(
+            decode(&wire(confirm.clone())).unwrap().body,
+            Request::PlanRetireRetainingReport { .. }
+        ));
+        for bad in ["", "abc", &"A".repeat(64), &"a".repeat(65)] {
+            let mut value = confirm.clone();
+            value["retention_digest"] = serde_json::json!(bad);
+            assert!(decode(&wire(value)).is_err());
+        }
+        for mut value in [preview, confirm] {
+            value["context"]["pane_id"] = serde_json::json!("bad pane");
+            assert!(decode(&wire(value)).is_err());
+        }
+        let mut missing = serde_json::to_value(Request::PlanRetireRetainingReport {
+            plan_id: "plan-1".into(),
+            context: serde_json::from_value(context).unwrap(),
+            retention_digest: "a".repeat(64),
+        })
+        .unwrap();
+        missing.as_object_mut().unwrap().remove("retention_digest");
+        assert!(decode(&wire(missing)).is_err());
     }
 
     #[test]

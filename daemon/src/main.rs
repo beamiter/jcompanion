@@ -75,7 +75,7 @@ struct Peer {
     admission: host_admission::Admission,
     desktop: Option<String>,
     operator: Option<String>,
-    transferred_report_cursor: Option<plan_report::TransferredReportCursor>,
+    scoped_report_cursor: Option<plan_report::ScopedReportCursor>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     terminal_process: Option<terminal_process::ProcessProbe>,
@@ -644,7 +644,7 @@ fn run() -> io::Result<()> {
                             admission: host_admission::Admission::default(),
                             desktop: None,
                             operator: None,
-                            transferred_report_cursor: None,
+                            scoped_report_cursor: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
                             native_owner: desktop_exe
                                 .is_some()
@@ -1178,6 +1178,71 @@ fn run() -> io::Result<()> {
                                             .into(),
                                     })?;
                                 }
+                                Request::PlanReportRetentionPreview { context, plan_id } => {
+                                    let reply = match plan_reports.prepare_report_retention(
+                                        &plans,
+                                        &operations,
+                                        &plan_id,
+                                        &context,
+                                    ) {
+                                        Ok(preview) => Reply::PlanReportRetentionReview {
+                                            plan_id,
+                                            context,
+                                            retirement_digest: preview.retirement_digest,
+                                            report_digest: preview.report_digest,
+                                            retention_digest: preview.retention_digest,
+                                        },
+                                        Err(status) => Reply::PlanResult {
+                                            plan_id: Some(plan_id),
+                                            status: status.into(),
+                                        },
+                                    };
+                                    p.queue(&reply)?;
+                                }
+                                Request::PlanRetireRetainingReport {
+                                    context,
+                                    plan_id,
+                                    retention_digest,
+                                } => {
+                                    let result = (|| {
+                                        if state.locked
+                                            || (state.desktop_observed && !state.desktop_known)
+                                        {
+                                            return Err("desktop_locked_or_unknown");
+                                        }
+                                        let preview = plan_reports.prepare_report_retention(
+                                            &plans,
+                                            &operations,
+                                            &plan_id,
+                                            &context,
+                                        )?;
+                                        if preview.retention_digest != retention_digest {
+                                            return Err("plan_report_retention_digest_mismatch");
+                                        }
+                                        plans.retire_retaining_report(
+                                            &plan_id,
+                                            &context,
+                                            &preview.retirement_digest,
+                                            &preview.report_digest,
+                                            &mut operations,
+                                        )
+                                    })();
+                                    if result.is_ok() {
+                                        plan_transfers.invalidate_plan(&plan_id);
+                                        cancel_plan_selections(
+                                            &plan_id,
+                                            &mut plan_selections,
+                                            &mut proposals,
+                                        );
+                                    }
+                                    p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: result
+                                            .map(|_| "plan_retired_report_retained")
+                                            .unwrap_or_else(|error| error)
+                                            .into(),
+                                    })?;
+                                }
                                 Request::PlanReportRead {
                                     context,
                                     plan_id,
@@ -1191,7 +1256,7 @@ fn run() -> io::Result<()> {
                                             offset,
                                             report_digest.as_deref(),
                                             &plans,
-                                            &mut p.transferred_report_cursor,
+                                            &mut p.scoped_report_cursor,
                                         )
                                         .unwrap_or_else(|status| Reply::PlanResult {
                                             plan_id: Some(plan_id),
@@ -3802,6 +3867,8 @@ fn run() -> io::Result<()> {
                                 None
                             }
                             Request::PlanReportSeal { plan_id, .. }
+                            | Request::PlanReportRetentionPreview { plan_id, .. }
+                            | Request::PlanRetireRetainingReport { plan_id, .. }
                             | Request::PlanReportRead { plan_id, .. } => {
                                 p.queue(&Reply::PlanResult {
                                     plan_id: Some(plan_id),

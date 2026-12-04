@@ -102,7 +102,7 @@ Sealing still requires accepted completion of every original plan node. A succes
 
 An absent application entry means evidence was unavailable or unsupported at seal time; it does not prove no repair was applied. Manual cherry-picks, matching Git ancestry, and later successful tests do not establish this Workspace application provenance. The query neither changes Git state nor resolves an interrupted operation, and the resulting report grants no execution or replay authority. Previously sealed reports remain unchanged even if application evidence becomes available later.
 
-Read the archived report again after a daemon restart or plan retirement. Use the same host, pane and project scope. That original sealing scope keeps its archive access, independent of later live plan control. An explicitly accepted current plan controller may also borrow read access while the exact transferred plan remains active and its original graph and node bindings still match the sealed report. This does not change the archived context, contents, digest or original sealer's rights.
+Read the archived report again after a daemon restart or plan retirement. Use the same host, pane and project scope. The original sealing scope keeps its archive access. An explicitly accepted current plan controller may also borrow read access while the transferred plan is active and its graph and node bindings match the sealed report. Ordinary retirement ends that borrowed access.
 
 A borrowed read must start at page zero on the same operator connection. Every later page checks the exact requesting context, current control revision and report digest against that connection's cursor. Transfer away, transfer out and back, context substitution, retirement or loss of the matching active plan invalidates continuation; start a fresh authorized read when appropriate. A shared project name or report digest alone never grants borrowed access. The operator CLI handles the existing wire pages; reports remain operator-only and no new execution authority is introduced.
 
@@ -111,6 +111,23 @@ jcompaniond --plan-report-read PLAN_ID --context /path/to/plan-context.json
 ```
 
 Repeated sealing with the original context and evidence digest yields the same archived report. If sealing times out, read the archived report before deciding whether to repeat the confirmation.
+
+### Retire a plan and keep access to its sealed report
+
+Use the current controller's context to preview the retirement and report together. The command displays the exact context, sealed report SHA-256 and `retention_digest`.
+
+```sh
+jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json --retain-report
+```
+
+Approve that preview by supplying its `retention_digest`. The approval covers the reviewed terminal proof, the current control revision and the sealed report bytes. A transfer, including a transfer away and back, requires a fresh preview.
+
+```sh
+jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json --retain-report \
+  --confirm-digest OBSERVED_RETENTION_DIGEST
+```
+
+On `plan_retired_report_retained`, start a fresh `--plan-report-read` from that host, pane and project. The retired controller can read the original sealed bytes after a restart. The original sealing scope remains authorized. The approved retirement releases the plan's terminal proof, and the report grant authorizes reads only.
 
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 

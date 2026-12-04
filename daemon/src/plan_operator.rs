@@ -9,7 +9,7 @@ use std::{
 };
 
 fn usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]")
+    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
 }
 fn service_error(reply: &Reply) -> Option<io::Error> {
     match reply {
@@ -19,6 +19,36 @@ fn service_error(reply: &Reply) -> Option<io::Error> {
         _ => None,
     }
 }
+fn retention_review(
+    reply: &Reply,
+    plan: &str,
+    expected: &ContextRef,
+    expected_retirement: Option<&str>,
+) -> io::Result<Option<(String, String)>> {
+    let Reply::PlanReportRetentionReview {
+        plan_id,
+        context,
+        report_digest,
+        retention_digest,
+        retirement_digest,
+    } = reply
+    else {
+        return Ok(None);
+    };
+    if plan_id != plan
+        || context != expected
+        || !report_digest_valid(report_digest)
+        || !report_digest_valid(retention_digest)
+        || !report_digest_valid(retirement_digest)
+        || Some(retirement_digest.as_str()) != expected_retirement
+    {
+        return Err(io::Error::other(
+            "report retention preview identity or digest mismatch",
+        ));
+    }
+    Ok(Some((report_digest.clone(), retention_digest.clone())))
+}
+
 pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let plan = arguments
         .next()
@@ -27,7 +57,15 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
     let mut context_file = None;
     let mut socket = None;
     let mut confirmation = None;
+    let mut retain_report = false;
     while let Some(flag) = arguments.next() {
+        if flag == "--retain-report" {
+            if !retire || retain_report {
+                return Err(usage());
+            }
+            retain_report = true;
+            continue;
+        }
         let value = arguments.next().ok_or_else(usage)?;
         match flag.to_str() {
             Some("--context") if context_file.is_none() => {
@@ -40,7 +78,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
             _ => return Err(usage()),
         }
     }
-    if retire && confirmation.is_none() {
+    if retire && !retain_report && confirmation.is_none() {
         return Err(usage());
     }
     let mut bytes = Vec::new();
@@ -54,7 +92,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
     let context: ContextRef = serde_json::from_slice(&bytes).map_err(|_| usage())?;
     let mut controller = PlanController::default();
     let request = controller
-        .begin_review(plan.clone(), context)
+        .begin_review(plan.clone(), context.clone())
         .map_err(io::Error::other)?;
     let session =
         std::env::var("XDG_SESSION_ID").map_err(|_| io::Error::other("XDG_SESSION_ID required"))?;
@@ -93,20 +131,78 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    let retention = if retain_report {
+        client.send(companion_protocol::Request::PlanReportRetentionPreview {
+            context: context.clone(),
+            plan_id: plan.clone(),
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let review = loop {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "report retention preview timed out",
+                ));
+            }
+            let mut observed = None;
+            for reply in client.poll()? {
+                if let Some(error) = service_error(&reply) {
+                    return Err(error);
+                }
+                if let Reply::PlanResult { status, .. } = &reply {
+                    return Err(io::Error::other(status.clone()));
+                }
+                if let Some(review) = retention_review(
+                    &reply,
+                    &plan,
+                    &context,
+                    controller
+                        .reviewed()
+                        .and_then(|review| review.retirement_digest()),
+                )? {
+                    observed = Some(review);
+                }
+            }
+            if let Some(review) = observed {
+                break review;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        Some(review)
+    } else {
+        None
+    };
+    let mut rendered = controller.reviewed().expect("review completed").render();
+    if let Some((report_digest, retention_digest)) = &retention {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&rendered).map_err(io::Error::other)?;
+        value["report_digest"] = serde_json::json!(report_digest);
+        value["retention_digest"] = serde_json::json!(retention_digest);
+        rendered = companion_client::terminal_safe_json(&value);
+    }
     let mut stdout = io::stdout().lock();
-    writeln!(
-        stdout,
-        "{}",
-        controller.reviewed().expect("review completed").render()
-    )?;
+    writeln!(stdout, "{rendered}")?;
     stdout.flush()?;
-    if !retire {
+    if !retire || (retain_report && confirmation.is_none()) {
         return Ok(());
     }
     let confirmation = confirmation.expect("explicit argument required");
-    let request = controller
-        .confirm_retirement(&confirmation)
-        .map_err(io::Error::other)?;
+    let request = if let Some((_, retention_digest)) = retention {
+        if confirmation != retention_digest {
+            return Err(io::Error::other(
+                "report retention confirmation digest mismatch",
+            ));
+        }
+        companion_protocol::Request::PlanRetireRetainingReport {
+            context,
+            plan_id: plan.clone(),
+            retention_digest,
+        }
+    } else {
+        controller
+            .confirm_retirement(&confirmation)
+            .map_err(io::Error::other)?
+    };
     client.send(request)?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -128,10 +224,15 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 if id != plan {
                     return Err(io::Error::other("retirement reply identifies another plan"));
                 }
-                if status != "plan_retired" {
+                let expected = if retain_report {
+                    "plan_retired_report_retained"
+                } else {
+                    "plan_retired"
+                };
+                if status != expected {
                     return Err(io::Error::other(status));
                 }
-                eprintln!("plan_retired {id}");
+                eprintln!("{expected} {id}");
                 return Ok(());
             }
         }
@@ -386,6 +487,44 @@ mod report_tests {
             next_offset,
         }
     }
+    #[test]
+    fn retention_preview_pins_exact_plan_context_and_both_digests() {
+        let context = buffer().context;
+        let valid = Reply::PlanReportRetentionReview {
+            plan_id: "plan-1".into(),
+            context: context.clone(),
+            report_digest: "a".repeat(64),
+            retention_digest: "b".repeat(64),
+            retirement_digest: "c".repeat(64),
+        };
+        assert_eq!(
+            retention_review(&valid, "plan-1", &context, Some(&"c".repeat(64))).unwrap(),
+            Some(("a".repeat(64), "b".repeat(64)))
+        );
+        assert!(retention_review(&valid, "other-plan", &context, Some(&"c".repeat(64))).is_err());
+        assert!(retention_review(&valid, "plan-1", &context, Some(&"d".repeat(64))).is_err());
+        assert!(retention_review(&valid, "plan-1", &context, None).is_err());
+        let mut changed = context.clone();
+        changed.revision += 1;
+        assert!(retention_review(&valid, "plan-1", &changed, Some(&"c".repeat(64))).is_err());
+        for report in [true, false] {
+            let mut invalid = valid.clone();
+            if let Reply::PlanReportRetentionReview {
+                report_digest,
+                retention_digest,
+                ..
+            } = &mut invalid
+            {
+                if report {
+                    *report_digest = "INVALID".into();
+                } else {
+                    *retention_digest = "a".repeat(63);
+                }
+            }
+            assert!(retention_review(&invalid, "plan-1", &context, Some(&"c".repeat(64))).is_err());
+        }
+    }
+
     #[test]
     fn verified_report_uses_byte_offsets_and_preserves_json_bytes() {
         let mut b = buffer();

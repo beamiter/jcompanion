@@ -20,13 +20,25 @@ pub struct Archive {
     directory: PathBuf,
 }
 
-/// A connection-local borrowed read, never durable execution authority.
+/// The authorization checked for a connection-local page sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScopedReportAccess {
+    Transferred(u64),
+    Retained(u64),
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct TransferredReportCursor {
+pub(crate) struct ScopedReportCursor {
     plan_id: String,
     context: ContextRef,
-    control_revision: u64,
+    access: ScopedReportAccess,
     report_digest: String,
+}
+
+pub(crate) struct ReportRetentionPreview {
+    pub retirement_digest: String,
+    pub report_digest: String,
+    pub retention_digest: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -360,6 +372,51 @@ impl Archive {
             .map_err(|_| "plan_report_store_unavailable")
     }
 
+    fn transferred_revision(
+        plans: &plan_runtime::Store,
+        report: &Report,
+        context: &ContextRef,
+    ) -> Option<u64> {
+        plans.transferred_report_revision(
+            &report.plan_id,
+            context,
+            &report.context,
+            report.control_revision,
+            &report.plan_json,
+            report.nodes.iter().map(|accepted| &accepted.node),
+        )
+    }
+
+    pub(crate) fn prepare_report_retention(
+        &self,
+        plans: &plan_runtime::Store,
+        log: &Log,
+        plan_id: &str,
+        context: &ContextRef,
+    ) -> Result<ReportRetentionPreview, &'static str> {
+        let retirement_digest = plans.retirement_digest(plan_id, context, log)?;
+        let (report, bytes) = self
+            .load_validated(plan_id)?
+            .ok_or("plan_report_not_found")?;
+        if !same_scope(&report.context, context)
+            && Self::transferred_revision(plans, &report, context).is_none()
+        {
+            return Err("plan_scope_mismatch");
+        }
+        let report_digest = sha256(bytes.as_bytes());
+        let approval = serde_json::to_vec(&(
+            "retire-plan-retaining-sealed-report-v1",
+            &retirement_digest,
+            &report_digest,
+        ))
+        .map_err(|_| "plan_report_retention_proof")?;
+        Ok(ReportRetentionPreview {
+            retirement_digest,
+            report_digest,
+            retention_digest: sha256(&approval),
+        })
+    }
+
     pub(crate) fn read_page_with_access(
         &self,
         plan_id: String,
@@ -367,7 +424,7 @@ impl Archive {
         offset: u32,
         report_digest: Option<&str>,
         plans: &plan_runtime::Store,
-        cursor: &mut Option<TransferredReportCursor>,
+        cursor: &mut Option<ScopedReportCursor>,
     ) -> Result<Reply, &'static str> {
         let result = (|| {
             if offset != 0 && report_digest.is_none() {
@@ -381,21 +438,19 @@ impl Archive {
                 *cursor = None;
                 return Self::page(plan_id, context, offset, report_digest, &bytes, digest);
             }
-            let revision = plans
-                .transferred_report_revision(
-                    &plan_id,
-                    &context,
-                    &report.context,
-                    report.control_revision,
-                    &report.plan_json,
-                    report.nodes.iter().map(|accepted| &accepted.node),
-                )
+            let access = Self::transferred_revision(plans, &report, &context)
+                .map(ScopedReportAccess::Transferred)
+                .or_else(|| {
+                    plans
+                        .retained_report_scope(&plan_id, &context, &digest)
+                        .map(ScopedReportAccess::Retained)
+                })
                 .ok_or("plan_scope_mismatch")?;
             if offset != 0
                 && !cursor.as_ref().is_some_and(|previous| {
                     previous.plan_id == plan_id
                         && previous.context == context
-                        && previous.control_revision == revision
+                        && previous.access == access
                         && previous.report_digest == digest
                 })
             {
@@ -409,10 +464,10 @@ impl Archive {
                 &bytes,
                 digest.clone(),
             )?;
-            *cursor = Some(TransferredReportCursor {
+            *cursor = Some(ScopedReportCursor {
                 plan_id,
                 context,
-                control_revision: revision,
+                access,
                 report_digest: digest,
             });
             Ok(reply)

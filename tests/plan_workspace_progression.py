@@ -1201,7 +1201,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             automatic_repair=False,
         )
 
-    def plan_cli(self, mode, plan_id, context=None, digest=None):
+    def plan_cli(self, mode, plan_id, context=None, digest=None, retain=False):
         context = self.context if context is None else context
         context_file = self.root / "verified-report-context.json"
         context_file.write_text(json.dumps(context))
@@ -1214,6 +1214,8 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "--socket",
             str(self.path),
         ]
+        if retain:
+            command.append("--retain-report")
         if digest is not None:
             command += ["--confirm-digest", digest]
         return subprocess.run(
@@ -1289,6 +1291,48 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "source_archive_retained": True, "pending_offer_denied": True,
             "execution_counts": stable,
         })
+        if args.retain_transferred_report:
+            preview = self.plan_cli("--plan-retire", plan_id, context=destination, retain=True)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            observed = json.loads(preview.stdout)
+            self.assertIsInstance(observed["retention_digest"], str)
+            self.assertEqual(observed["report_digest"], expected_digest)
+            self.assertIsInstance(observed["retirement_digest"], str)
+            before_wrong = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+            wrong = self.plan_cli("--plan-retire", plan_id, context=destination, digest="0" * 64, retain=True)
+            self.assertNotEqual(wrong.returncode, 0)
+            direct = OperatorPeer(self.path)
+            self.addCleanup(direct.close)
+            direct.send({"type": "plan_retire_retaining_report", "context": destination,
+                         "plan_id": plan_id, "retention_digest": "0" * 64})
+            direct_wrong = direct.until("plan_result")
+            self.assertEqual(direct_wrong["status"], "plan_report_retention_digest_mismatch")
+            receiver.send({"type": "plan_report_retention_preview", "context": destination, "plan_id": plan_id})
+            self.assertEqual(receiver.until("plan_result")["status"], "operator_plan_report_only")
+            self.assertEqual(before_wrong, {name: (self.profile / name).read_bytes() for name in before_wrong})
+            away = self.transfer_report_control(receiver, destination, plan_id, third, third_context)
+            self.claim_report_control(receiver, third, third_context, away)
+            returned = self.transfer_report_control(third, third_context, plan_id, receiver, destination)
+            self.claim_report_control(third, receiver, destination, returned)
+            before_stale = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+            stale = self.plan_cli("--plan-retire", plan_id, context=destination,
+                                  digest=observed["retention_digest"], retain=True)
+            self.assertNotEqual(stale.returncode, 0)
+            direct.send({"type": "plan_retire_retaining_report", "context": destination,
+                         "plan_id": plan_id, "retention_digest": observed["retention_digest"]})
+            direct_stale = direct.until("plan_result")
+            self.assertEqual(direct_stale["status"], "plan_report_retention_digest_mismatch")
+            self.assertEqual(before_stale, {name: (self.profile / name).read_bytes() for name in before_stale})
+            still_live = self.plan_cli("--plan-report-read", plan_id, context=destination)
+            self.assertEqual(still_live.returncode, 0, still_live.stderr)
+            self.assertEqual(still_live.stdout, sealed.stdout)
+            self.assertEqual(self.execution_counts(), stable)
+            self.retained_third_context = third_context
+            self.record("retention-preview-rejects-wrong-and-aba", {
+                "preview": observed, "wrong_digest_error": wrong.stderr,
+                "stale_after_transfer_error": stale.stderr, "direct_wrong": direct_wrong,
+                "direct_stale": direct_stale, "execution_counts": stable,
+            })
         return destination
 
     def refuse_unfinished_report(self, plan_id, label):
@@ -1559,9 +1603,62 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(latest.returncode, 0, latest.stderr)
         retirement = json.loads(latest.stdout)["retirement_digest"]
         self.assertTrue(retirement)
-        retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context, digest=retirement)
+        retain_report = verify_transfer and args.retain_transferred_report
+        retained_operator = None
+        if retain_report:
+            preview = self.plan_cli("--plan-retire", plan_id, context=retirement_context, retain=True)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            retention = json.loads(preview.stdout)
+            self.assertEqual(retention["report_digest"], hashlib.sha256(sealed.stdout.rstrip("\n").encode()).hexdigest())
+            retained_operator = OperatorPeer(self.path)
+            self.addCleanup(retained_operator.close)
+            retained_operator.send({"type": "plan_report_read", "plan_id": plan_id, "context": retirement_context,
+                                    "offset": 0, "report_digest": None})
+            retained_page = retained_operator.until("plan_report_page")
+            self.assertIsNotNone(retained_page["next_offset"])
+            retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context,
+                                    digest=retention["retention_digest"], retain=True)
+        else:
+            retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context, digest=retirement)
         self.assertEqual(retired.returncode, 0, retired.stderr)
-        if verify_transfer:
+        retired_book = json.loads((self.profile / "plans.json").read_text())
+        self.assertNotIn(plan_id, retired_book["plans"])
+        retired_ledger = json.loads((self.profile / "operations.json").read_text())
+        retired_operations = {task["operation"] for node, task in self.nodes_started.items() if node in ("build", "verify", "close")}
+        self.assertTrue(retired_operations.isdisjoint(retired_ledger.get("plan_pins", [])))
+        self.record("retirement-removes-plan-and-releases-proofs", {
+            "plan_removed": True, "released_operations": sorted(retired_operations),
+            "remaining_plan_pins": retired_ledger.get("plan_pins", []),
+        })
+        if retain_report:
+            self.assertIn("plan_retired_report_retained", retired.stderr)
+            retained_operator.send({"type": "plan_report_read", "plan_id": plan_id, "context": retirement_context,
+                                    "offset": retained_page["next_offset"], "report_digest": retained_page["digest"]})
+            stale = retained_operator.until("plan_result")
+            self.assertEqual(stale["status"], "plan_report_cursor_stale")
+            for phase in ("before-restart", "after-restart"):
+                if phase == "after-restart":
+                    self.crash_coordinator()
+                    self.start()
+                    self.peer = None
+                retained = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
+                self.assertEqual(retained.returncode, 0, retained.stderr)
+                self.assertEqual(retained.stdout, sealed.stdout)
+                source_archive = self.plan_cli("--plan-report-read", plan_id)
+                self.assertEqual(source_archive.returncode, 0, source_archive.stderr)
+                self.assertEqual(source_archive.stdout, sealed.stdout)
+                for denied_context in (self.retained_third_context,
+                                       dict(retirement_context, pane_id="wrong-pane"),
+                                       dict(retirement_context, project_id="wrong-project")):
+                    denied = self.plan_cli("--plan-report-read", plan_id, context=denied_context)
+                    self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(self.execution_counts(), stable)
+            self.record("retained-report-survives-retirement-and-restart", {
+                "preview": retention, "old_cursor": stale,
+                "source_and_controller_bytes_unchanged": True,
+                "third_and_wrong_scopes_denied": True, "execution_counts": stable,
+            })
+        elif verify_transfer:
             revoked = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
             self.assertNotEqual(revoked.returncode, 0)
             self.assertIn("plan_scope_mismatch", revoked.stderr)
@@ -2135,7 +2232,11 @@ def main():
         action="store_true",
         help="Verify borrowed report access and stale pagination after explicit transfers",
     )
+    parser.add_argument("--retain-transferred-report", action="store_true",
+                        help="Explicitly retain final transferred controller archive scope at retirement")
     args = parser.parse_args()
+    if args.retain_transferred_report and not args.transferred_plan_report:
+        parser.error("--retain-transferred-report requires --transferred-plan-report")
     if args.transferred_plan_report and not (args.verified_plan_report and args.reviewed_repair_application):
         parser.error("--transferred-plan-report requires --verified-plan-report and --reviewed-repair-application")
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:

@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 const MAX_PLAN_BYTES: usize = 16 * 1024;
 const MAX_PLANS: usize = 16;
 const MAX_NODES: usize = 32;
-const MAX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_RETAINED_REPORTS: usize = 128;
+const MAX_RETAINED_REPORT_BYTES: u64 = 128 * 1024;
+const MAX_PLAN_BOOK_BYTES: u64 = 512 * 1024;
+const MAX_FILE_BYTES: u64 = MAX_PLAN_BOOK_BYTES + MAX_RETAINED_REPORT_BYTES;
 const MAX_PENDING_BYTES: u64 = 4096;
 const MAX_CONVERSATION_PROGRESS_BYTES: usize = 3900;
 
@@ -70,11 +73,21 @@ struct Retirement {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RetainedReport {
+    scope: ContextRef,
+    report_digest: String,
+    control_revision: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Book {
     schema: u32,
     plans: BTreeMap<String, SavedPlan>,
     #[serde(default)]
     retirements: BTreeMap<String, Retirement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained_reports: BTreeMap<String, RetainedReport>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -298,6 +311,36 @@ fn with_prerequisites(
     Ok(goal)
 }
 
+fn report_digest_valid(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn retained_report_field_bytes(book: &Book) -> Option<u64> {
+    if book.retained_reports.is_empty() {
+        return Some(0);
+    }
+    if book.retained_reports.len() > MAX_RETAINED_REPORTS
+        || book.retained_reports.iter().any(|(id, grant)| {
+            !companion_protocol::identifier(id)
+                || !companion_protocol::valid_context(&grant.scope)
+                || !report_digest_valid(&grant.report_digest)
+                || book.plans.contains_key(id)
+                || book
+                    .retirements
+                    .get(id)
+                    .is_some_and(|retired| !same_scope(&retired.origin, &grant.scope))
+        })
+    {
+        return None;
+    }
+    // Only the serialized grant field draws from the separate archive budget.
+    let map = serde_json::to_vec(&book.retained_reports).ok()?;
+    let bytes = (b",\"retained_reports\":".len() + map.len()) as u64;
+    (bytes <= MAX_RETAINED_REPORT_BYTES).then_some(bytes)
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("plans.json");
@@ -313,6 +356,7 @@ impl Store {
                         schema: 2,
                         plans: BTreeMap::new(),
                         retirements: BTreeMap::new(),
+                        retained_reports: BTreeMap::new(),
                     })
                 }
                 Err(_) => return Err(()),
@@ -329,9 +373,13 @@ impl Store {
             }
             strict_json::parse(&bytes).map_err(|_| ())?;
             let book: Book = serde_json::from_slice(&bytes).map_err(|_| ())?;
-            if !matches!(book.schema, 1..=3)
+            let grant_bytes = retained_report_field_bytes(&book).ok_or(())?;
+            if !matches!(book.schema, 1..=4)
                 || book.plans.len() > MAX_PLANS
                 || book.retirements.len() > MAX_PLANS
+                || bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes
+                || (book.schema < 4 && !book.retained_reports.is_empty())
+                || (book.schema == 4 && book.retained_reports.is_empty())
             {
                 return Err(());
             }
@@ -357,7 +405,7 @@ impl Store {
                         || operation.operation_id.is_empty()
                         || !companion_protocol::valid_context(&operation.context)
                         || !(same_scope(&saved.origin, &operation.context)
-                            || (book.schema == 3
+                            || (book.schema >= 3
                                 && same_project(&saved.origin, &operation.context)))
                         || !operations.insert(operation.operation_id.clone())
                     {
@@ -376,7 +424,7 @@ impl Store {
                 for (operation, context, digest) in &retired.proofs {
                     if !operations.insert(operation.clone())
                         || !(same_scope(&retired.origin, context)
-                            || (book.schema == 3 && same_project(&retired.origin, context)))
+                            || (book.schema >= 3 && same_project(&retired.origin, context)))
                         || !companion_protocol::identifier(operation)
                         || digest.len() != 64
                         || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -415,14 +463,17 @@ impl Store {
     }
 
     fn encode_book(mut next: Book) -> Result<(Book, Vec<u8>), &'static str> {
-        next.schema =
-            if next.schema == 3 || next.plans.values().any(|saved| saved.control.is_some()) {
-                3
-            } else {
-                2
-            };
+        let grant_bytes =
+            retained_report_field_bytes(&next).ok_or("plan_report_access_full_or_invalid")?;
+        next.schema = if !next.retained_reports.is_empty() {
+            4
+        } else if next.schema >= 3 || next.plans.values().any(|saved| saved.control.is_some()) {
+            3
+        } else {
+            2
+        };
         let bytes = serde_json::to_vec(&next).map_err(|_| "plan_store_unavailable")?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
+        if bytes.len() as u64 > MAX_PLAN_BOOK_BYTES + grant_bytes {
             return Err("plan_store_full");
         }
         Ok((next, bytes))
@@ -581,6 +632,12 @@ impl Store {
             "plan-{}",
             crate::storage::random_id().map_err(|_| "plan_id_unavailable")?
         );
+        if next.plans.contains_key(&id)
+            || next.retirements.contains_key(&id)
+            || next.retained_reports.contains_key(&id)
+        {
+            return Err("plan_id_unavailable");
+        }
         next.plans.insert(
             id.clone(),
             SavedPlan {
@@ -1265,6 +1322,67 @@ impl Store {
         self.complete_retirements(log)
     }
 
+    /// The caller has validated and explicitly reviewed these immutable report bytes.
+    /// The grant and proof-release marker commit together before any log mutation.
+    pub(super) fn retire_retaining_report(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        retirement_digest: &str,
+        report_digest: &str,
+        log: &mut Log,
+    ) -> Result<(), &'static str> {
+        if !report_digest_valid(report_digest) {
+            return Err("plan_report_digest_invalid");
+        }
+        if self.retirement_digest(id, context, log)? != retirement_digest {
+            return Err("plan_retirement_stale");
+        }
+        let proofs = self.retirement_proofs(id, context, log)?;
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        if next.retained_reports.len() >= MAX_RETAINED_REPORTS {
+            return Err("plan_report_access_full");
+        }
+        if next.retained_reports.contains_key(id) {
+            return Err("plan_report_access_conflict");
+        }
+        let saved = next.plans.remove(id).ok_or("plan_not_found")?;
+        let grant = RetainedReport {
+            scope: context.clone(),
+            report_digest: report_digest.into(),
+            control_revision: saved.control_revision,
+        };
+        next.retirements.insert(
+            id.into(),
+            Retirement {
+                origin: controller(&saved).clone(),
+                proofs,
+            },
+        );
+        next.retained_reports.insert(id.into(), grant);
+        self.persist(next)?;
+        self.complete_retirements(log)
+    }
+
+    /// Pending proof release never grants archival access, even after a restart.
+    pub(super) fn retained_report_scope(
+        &self,
+        id: &str,
+        ctx: &ContextRef,
+        report_digest: &str,
+    ) -> Option<u64> {
+        if !companion_protocol::valid_context(ctx) || !report_digest_valid(report_digest) {
+            return None;
+        }
+        let book = self.book.as_ref()?;
+        if book.plans.contains_key(id) || book.retirements.contains_key(id) {
+            return None;
+        }
+        let grant = book.retained_reports.get(id)?;
+        (same_scope(&grant.scope, ctx) && grant.report_digest == report_digest)
+            .then_some(grant.control_revision)
+    }
+
     pub fn select(&self, selection: &Selection, log: &Log) -> Result<(), &'static str> {
         let (_, nodes) = self.view(&selection.plan_id, &selection.context, log)?;
         require_ready(&nodes, &selection.node_id)
@@ -1470,6 +1588,176 @@ mod tests {
         log.record_shell_validation(&candidate, receipt, None)
             .unwrap();
         (id, operation)
+    }
+
+    fn retained_report_fixture() -> (PathBuf, Store, Log, String, ContextRef) {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let id = store.create(&context(), r#"{"schema_version":1,"tasks":[{"id":"build","role":"coding","description":"Build","dependencies":[]}]}"#).unwrap();
+        let (op, _) = store
+            .dispatch_handoff(
+                Some(selection(&id, "build")),
+                &context(),
+                ("proposal-a", "digest-a"),
+                "Build",
+                binding(),
+                &mut log,
+            )
+            .unwrap();
+        log.report(&op, "host-a", State::Running, None, Some("task-a"), None)
+            .unwrap();
+        log.report(
+            &op,
+            "host-a",
+            State::Succeeded,
+            Some(Receipt {
+                executor: "host-a".into(),
+                reference: "task-a".into(),
+                verified: true,
+            }),
+            None,
+            Some((AgentTaskState::Completed, AgentValidation::Passed)),
+        )
+        .unwrap();
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            pane_id: "receiver-pane".into(),
+            ..context()
+        };
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        (path, store, log, id, receiver)
+    }
+
+    #[test]
+    fn explicit_retained_report_scope_survives_retirement_and_restart() {
+        let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+        let report = "a".repeat(64);
+        let digest = store.retirement_digest(&id, &receiver, &log).unwrap();
+        store
+            .retire_retaining_report(&id, &receiver, &digest, &report, &mut log)
+            .unwrap();
+        assert_eq!(
+            store.retained_report_scope(&id, &receiver, &report),
+            Some(1)
+        );
+        assert_eq!(store.retained_report_scope(&id, &context(), &report), None);
+        assert_eq!(
+            store.retained_report_scope(&id, &receiver, &"b".repeat(64)),
+            None
+        );
+        let wrong = ContextRef {
+            pane_id: "wrong".into(),
+            ..receiver.clone()
+        };
+        assert_eq!(store.retained_report_scope(&id, &wrong, &report), None);
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("plans.json")).unwrap()).unwrap();
+        assert_eq!(encoded["schema"], 4);
+        assert!(encoded["retirements"].as_object().unwrap().is_empty());
+        drop(store);
+        let store = Store::open(&path);
+        assert_eq!(
+            store.retained_report_scope(&id, &receiver, &report),
+            Some(1)
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn retained_report_grant_stays_disabled_until_pending_proof_release_completes() {
+        for released_before_restart in [false, true] {
+            let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+            let report = "a".repeat(64);
+            let proofs = store.retirement_proofs(&id, &receiver, &log).unwrap();
+            let before_log = fs::read(path.join("operations.json")).unwrap();
+            let mut next = store.book.clone().unwrap();
+            let saved = next.plans.remove(&id).unwrap();
+            next.retirements.insert(
+                id.clone(),
+                Retirement {
+                    origin: controller(&saved).clone(),
+                    proofs: proofs.clone(),
+                },
+            );
+            next.retained_reports.insert(
+                id.clone(),
+                RetainedReport {
+                    scope: receiver.clone(),
+                    report_digest: report.clone(),
+                    control_revision: saved.control_revision,
+                },
+            );
+            store.persist(next).unwrap();
+            assert_eq!(fs::read(path.join("operations.json")).unwrap(), before_log);
+            assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
+            if released_before_restart {
+                log.release_plan_proofs(&proofs).unwrap();
+            }
+            drop(store);
+            drop(log);
+            let mut store = Store::open(&path);
+            let mut log = Log::open(&path);
+            assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
+            store.retain_existing_operations(&mut log).unwrap();
+            assert_eq!(
+                store.retained_report_scope(&id, &receiver, &report),
+                Some(1)
+            );
+            assert!(!store.book.as_ref().unwrap().plans.contains_key(&id));
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn full_report_grant_archive_does_not_block_ordinary_retirement_or_change_legacy_schema() {
+        let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+        let report = "a".repeat(64);
+        let digest = store.retirement_digest(&id, &receiver, &log).unwrap();
+        let before = fs::read(path.join("plans.json")).unwrap();
+        assert_eq!(
+            store.retire_retaining_report(&id, &receiver, &digest, "invalid", &mut log),
+            Err("plan_report_digest_invalid")
+        );
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), before);
+        for index in 0..MAX_RETAINED_REPORTS {
+            store.book.as_mut().unwrap().retained_reports.insert(
+                format!("plan-archived-{index}"),
+                RetainedReport {
+                    scope: receiver.clone(),
+                    report_digest: report.clone(),
+                    control_revision: 1,
+                },
+            );
+        }
+        store.persist(store.book.clone().unwrap()).unwrap();
+        let before = fs::read(path.join("plans.json")).unwrap();
+        assert_eq!(
+            store.retire_retaining_report(&id, &receiver, &digest, &report, &mut log),
+            Err("plan_report_access_full")
+        );
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), before);
+        store.retire(&id, &receiver, &digest, &mut log).unwrap();
+        assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
+        let mut poisoned: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("plans.json")).unwrap()).unwrap();
+        poisoned["schema"] = serde_json::json!(3);
+        fs::write(
+            path.join("plans.json"),
+            serde_json::to_vec(&poisoned).unwrap(),
+        )
+        .unwrap();
+        assert!(Store::open(&path).book.is_none());
+        fs::remove_dir_all(path).unwrap();
+
+        let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+        let digest = store.retirement_digest(&id, &receiver, &log).unwrap();
+        store.retire(&id, &receiver, &digest, &mut log).unwrap();
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("plans.json")).unwrap()).unwrap();
+        assert_eq!(encoded["schema"], 3);
+        assert!(encoded.get("retained_reports").is_none());
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
