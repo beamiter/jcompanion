@@ -1851,8 +1851,7 @@ impl SharedHost {
             self.provider_card.disconnect();
         }
         if !self.gate.admits_work_card() || self.failed {
-            self.history.withdraw_transferred_history();
-            self.history_context = None;
+            self.history.hide_transferred_history();
             self.plans.withdrawn();
             self.owner_diagnostics.dismiss();
         }
@@ -1884,8 +1883,10 @@ impl SharedHost {
         changed
     }
     fn clear_work_card(&mut self) {
-        self.history.withdraw_transferred_history();
-        self.history_context = None;
+        self.history.hide_transferred_history();
+        if !self.gate.history_supported || self.failed {
+            self.history_context = None;
+        }
         self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
         self.conversation = None;
         self.conversation_transfer = None;
@@ -3190,7 +3191,7 @@ mod modern_admission_tests {
                 receipts: None,
             };
             {
-                let mut page = || {
+                let page = |h: &mut SharedHost| {
                     h.request_history(&context, false).unwrap();
                     let request = requests
                         .try_iter()
@@ -3212,7 +3213,15 @@ mod modern_admission_tests {
                     h.poll();
                     !h.history.entries().is_empty()
                 };
-                assert_eq!(page(), negotiated);
+                assert_eq!(page(&mut h), negotiated);
+                events
+                    .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    }))
+                    .unwrap();
+                h.poll();
+                assert!(h.history.entries().is_empty());
+                assert_eq!(page(&mut h), negotiated);
             }
             h.send(Request::ConversationControl {
                 context: context.clone(),

@@ -534,6 +534,23 @@ class CognitionContracts(legacy.DaemonContracts):
         self.assertEqual(target.history(tc, "project")["entries"], previous_project_history)
         self.assertEqual(target.history(tc, "task")["status"], "scope_unavailable")
 
+        desktop = history_contracts.DesktopPeer(self.path, "transfer-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        target.until("dialogue_history_withdrawn")
+        locked = target.history(tc, "context")
+        self.assertEqual((locked["status"], locked["entries"]), ("desktop_locked_or_unknown", []))
+        desktop.lock(False)
+        deadline = time.monotonic() + 3
+        while True:
+            reopened = target.history(tc, "context")
+            if reopened["status"] == "ok":
+                break
+            self.assertEqual(reopened["status"], "desktop_locked_or_unknown")
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        self.assertEqual(reopened["entries"], [entry])
+
         self.assertEqual(self.ask(target, tc, "continued")["status"], "generated")
         continued = target.until("conversation_context", lambda r: r["turn_id"] == "continued")
         self.assertEqual(continued["used_turn_ids"], ["clean"])

@@ -31,7 +31,7 @@ Open **Continue in another window** in Eva's work card. Create a one-use code in
 
 The five-minute code remains valid after the source connection closes. An accepted code moves the conversation's ID and eligible user and assistant exchanges to the destination. The source can start a fresh conversation and read its original local history. A new source turn, changed scope or selection approval, explicit revocation, desktop lock or coordinator restart invalidates the code. Selection grants, turns using one-time or reusable selections, independently authorized memory, tool results and opaque reasoning remain outside the move. The receiving host acquires conversation context only. Existing task execution and approval rights remain bound to their owners.
 
-After a successful move, choose **This pane** and **Load** in the destination's history panel to read the imported exchanges. Hosts that negotiate `transferred_dialogue_history_v1` show those live messages with their original host and pane labels. This view follows the current working conversation. Task, project and voice history keep their existing scopes.
+After a successful move, choose **This pane** and **Load** in the destination's history panel to read the imported exchanges. Hosts that negotiate `transferred_dialogue_history_v1` show those live messages with their original host and pane labels. This view follows the current working conversation. Locking the desktop hides history. After unlocking the same connection, use **Load** to see it again. Task, project and voice history keep their existing scopes.
 
 ### Models and connection
 

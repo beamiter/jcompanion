@@ -123,6 +123,12 @@ impl HistoryView {
             self.clear();
         }
     }
+    /// Privacy hide retires outstanding reads, not the clean consumed conversation.
+    /// The caller must still re-admit the exact current scope before another load.
+    pub(crate) fn hide_transferred_history(&mut self) {
+        self.transfer_import = None;
+        self.clear();
+    }
     pub(crate) fn withdraw_transferred_history(&mut self) {
         self.transfer_import = None;
         self.transferred_contexts.clear();
@@ -260,7 +266,7 @@ impl HistoryView {
     pub fn observe(&mut self, reply: &Reply) -> bool {
         match reply {
             Reply::DialogueHistoryWithdrawn { .. } => {
-                self.withdraw_transferred_history();
+                self.hide_transferred_history();
                 self.clear_with("History hidden: the session is locked or its state is unknown.");
                 true
             }
@@ -299,7 +305,7 @@ impl HistoryView {
                         _ => "This coordinator does not provide history.",
                     };
                     if status == "desktop_locked_or_unknown" {
-                        self.withdraw_transferred_history();
+                        self.hide_transferred_history();
                     }
                     self.clear_with(message);
                     return true;
@@ -943,6 +949,75 @@ mod tests {
             view.observe(&page(&request, vec![invalid], None));
             assert!(view.entries().is_empty(), "non-live foreign pair {case}");
         }
+    }
+
+    #[test]
+    fn privacy_hide_retires_reads_and_unconsumed_import_but_preserves_consumed_history() {
+        let destination = context("destination", Some("project"));
+        let source = context("source", Some("project"));
+        for withdrawal_reply in [true, false] {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&destination);
+            view.observe_transfer(&destination, "imported");
+            let request = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &request,
+                vec![imported_entry(1, Some(source.clone()))],
+                Some("aa".repeat(32)),
+            ));
+            let before_lock = view.request(&destination, true).unwrap();
+            view.begin_transfer_import(&destination);
+            if withdrawal_reply {
+                view.observe(&Reply::DialogueHistoryWithdrawn {
+                    reason: "desktop_locked_or_unknown".into(),
+                });
+            } else {
+                let mut locked = page(&before_lock, vec![], None);
+                if let Reply::DialogueHistory { status, .. } = &mut locked {
+                    *status = "desktop_locked_or_unknown".into();
+                }
+                view.observe(&locked);
+            }
+            assert!(view.entries().is_empty() && !view.pending() && !view.can_load_older());
+            assert!(view.transfer_import.is_none());
+            assert!(view.status().contains("hidden"));
+            view.observe(&page(
+                &before_lock,
+                vec![imported_entry(2, Some(source.clone()))],
+                None,
+            ));
+            assert!(
+                view.entries().is_empty(),
+                "pre-lock page cannot resurrect text"
+            );
+            let after_unlock = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &after_unlock,
+                vec![imported_entry(3, Some(source.clone()))],
+                None,
+            ));
+            assert_eq!(
+                view.entries().len(),
+                1,
+                "same admitted scope may load its consumed history again"
+            );
+            view.withdraw_transferred_history();
+            let revoked = view.request(&destination, false).unwrap();
+            view.observe(&page(
+                &revoked,
+                vec![imported_entry(4, Some(source.clone()))],
+                None,
+            ));
+            assert!(
+                view.entries().is_empty(),
+                "actual withdrawal still revokes authority"
+            );
+        }
+        let mut unconsumed = HistoryView::default();
+        unconsumed.begin_transfer_import(&destination);
+        unconsumed.hide_transferred_history();
+        unconsumed.observe_transfer(&destination, "imported");
+        assert!(unconsumed.transferred_contexts.is_empty());
     }
 
     #[test]
