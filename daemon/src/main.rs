@@ -76,6 +76,7 @@ struct Peer {
     desktop: Option<String>,
     operator: Option<String>,
     scoped_report_cursor: Option<plan_report::ScopedReportCursor>,
+    prepared_report_retention: Option<PreparedReportRetention>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     terminal_process: Option<terminal_process::ProcessProbe>,
@@ -91,6 +92,7 @@ struct Peer {
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     retained_plan_reports_supported: bool,
+    plan_report_retention_supported: bool,
     workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
@@ -156,6 +158,12 @@ fn isolate_delivery(failed: &mut bool, result: io::Result<()>) {
     }
 }
 
+struct PreparedReportRetention {
+    context: ContextRef,
+    plan_id: String,
+    digest: String,
+}
+
 fn retained_report_context(
     peer: &Peer,
     host: &Host,
@@ -169,6 +177,58 @@ fn retained_report_context(
         return Err("stale_context");
     }
     Ok(())
+}
+
+fn report_retention_context(
+    peer: &Peer,
+    host: &Host,
+    context: &ContextRef,
+) -> Result<(), &'static str> {
+    if !peer.plan_report_retention_supported {
+        return Err("operator_plan_report_only");
+    }
+    retained_report_context(peer, host, context)
+}
+
+fn commit_report_retention(
+    archive: &plan_report::Archive,
+    plans: &mut plan_runtime::Store,
+    operations: &mut operation_log::Log,
+    plan_id: &str,
+    context: &ContextRef,
+    retention_digest: &str,
+) -> Result<(), &'static str> {
+    let preview = archive.prepare_report_retention(plans, operations, plan_id, context)?;
+    if preview.retention_digest != retention_digest {
+        return Err("plan_report_retention_digest_mismatch");
+    }
+    plans.retire_retaining_report(
+        plan_id,
+        context,
+        &preview.retirement_digest,
+        &preview.report_digest,
+        operations,
+    )
+}
+
+fn plan_report_action_result(
+    context: ContextRef,
+    plan_id: String,
+    action: PlanReportAction,
+    status: &'static str,
+) -> Reply {
+    if status == "operator_plan_report_only" {
+        return Reply::PlanResult {
+            plan_id: Some(plan_id),
+            status: status.into(),
+        };
+    }
+    Reply::PlanReportChangeResult {
+        context,
+        plan_id,
+        action,
+        status: status.into(),
+    }
 }
 
 impl Peer {
@@ -663,6 +723,7 @@ fn run() -> io::Result<()> {
                             desktop: None,
                             operator: None,
                             scoped_report_cursor: None,
+                            prepared_report_retention: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
                             native_owner: desktop_exe
                                 .is_some()
@@ -685,6 +746,7 @@ fn run() -> io::Result<()> {
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             retained_plan_reports_supported: false,
+                            plan_report_retention_supported: false,
                             workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
@@ -980,6 +1042,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::PlanRepairV1);
                                 p.retained_plan_reports_supported =
                                     features.contains(&HostFeature::RetainedPlanReportsV1);
+                                p.plan_report_retention_supported =
+                                    features.contains(&HostFeature::PlanReportRetentionV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -1231,21 +1295,13 @@ fn run() -> io::Result<()> {
                                         {
                                             return Err("desktop_locked_or_unknown");
                                         }
-                                        let preview = plan_reports.prepare_report_retention(
-                                            &plans,
-                                            &operations,
-                                            &plan_id,
-                                            &context,
-                                        )?;
-                                        if preview.retention_digest != retention_digest {
-                                            return Err("plan_report_retention_digest_mismatch");
-                                        }
-                                        plans.retire_retaining_report(
-                                            &plan_id,
-                                            &context,
-                                            &preview.retirement_digest,
-                                            &preview.report_digest,
+                                        commit_report_retention(
+                                            &plan_reports,
+                                            &mut plans,
                                             &mut operations,
+                                            &plan_id,
+                                            &context,
+                                            &retention_digest,
                                         )
                                     })();
                                     if result.is_ok() {
@@ -2150,6 +2206,7 @@ fn run() -> io::Result<()> {
                                     }
 
                                     p.scoped_report_cursor = None;
+                                    p.prepared_report_retention = None;
                                     p.selection = None;
                                     p.workspace_context = None;
                                     let memory_turn = if p.clear_memory_grant() {
@@ -3011,6 +3068,7 @@ fn run() -> io::Result<()> {
                                         plan_transfers.context_changed(id, None);
                                         p.context = None;
                                         p.scoped_report_cursor = None;
+                                        p.prepared_report_retention = None;
                                         p.selection = None;
                                         p.workspace_context = None;
                                         if p.clear_memory_grant() {
@@ -3074,6 +3132,7 @@ fn run() -> io::Result<()> {
                                             plan_transfers.context_changed(id, None);
                                             p.context = None;
                                             p.scoped_report_cursor = None;
+                                            p.prepared_report_retention = None;
                                             p.selection = None;
                                             p.workspace_context = None;
                                             p.clear_memory_grant();
@@ -3908,13 +3967,121 @@ fn run() -> io::Result<()> {
                                 }
                                 None
                             }
-                            Request::PlanReportSeal { plan_id, .. }
-                            | Request::PlanReportRetentionPreview { plan_id, .. }
-                            | Request::PlanRetireRetainingReport { plan_id, .. } => {
-                                p.queue(&Reply::PlanResult {
-                                    plan_id: Some(plan_id),
-                                    status: "operator_plan_report_only".into(),
-                                })?;
+                            Request::PlanReportSeal {
+                                context,
+                                plan_id,
+                                evidence_digest,
+                            } => {
+                                let status = report_retention_context(p, &h, &context)
+                                    .and_then(|()| {
+                                        if state.locked
+                                            || (state.desktop_observed && !state.desktop_known)
+                                        {
+                                            return Err("desktop_locked_or_unknown");
+                                        }
+                                        plan_reports.seal(
+                                            &plans,
+                                            &operations,
+                                            &plan_id,
+                                            &context,
+                                            &evidence_digest,
+                                        )
+                                    })
+                                    .map(|()| "plan_report_sealed")
+                                    .unwrap_or_else(|error| error);
+                                p.queue(&plan_report_action_result(
+                                    context,
+                                    plan_id,
+                                    PlanReportAction::Seal,
+                                    status,
+                                ))?;
+                                None
+                            }
+                            Request::PlanReportRetentionPreview { context, plan_id } => {
+                                let result =
+                                    report_retention_context(p, &h, &context).and_then(|()| {
+                                        p.prepared_report_retention = None;
+                                        plan_reports.prepare_report_retention(
+                                            &plans,
+                                            &operations,
+                                            &plan_id,
+                                            &context,
+                                        )
+                                    });
+                                let reply = match result {
+                                    Ok(preview) => {
+                                        p.prepared_report_retention =
+                                            Some(PreparedReportRetention {
+                                                context: context.clone(),
+                                                plan_id: plan_id.clone(),
+                                                digest: preview.retention_digest.clone(),
+                                            });
+                                        Reply::PlanReportRetentionReview {
+                                            plan_id,
+                                            context,
+                                            retirement_digest: preview.retirement_digest,
+                                            report_digest: preview.report_digest,
+                                            retention_digest: preview.retention_digest,
+                                        }
+                                    }
+                                    Err(status) => plan_report_action_result(
+                                        context,
+                                        plan_id,
+                                        PlanReportAction::PreviewRetention,
+                                        status,
+                                    ),
+                                };
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanRetireRetainingReport {
+                                context,
+                                plan_id,
+                                retention_digest,
+                            } => {
+                                let result =
+                                    report_retention_context(p, &h, &context).and_then(|()| {
+                                        if state.locked
+                                            || (state.desktop_observed && !state.desktop_known)
+                                        {
+                                            return Err("desktop_locked_or_unknown");
+                                        }
+                                        if p.prepared_report_retention
+                                            .take_if(|prepared| {
+                                                prepared.plan_id == plan_id
+                                                    && prepared.context == context
+                                                    && prepared.digest == retention_digest
+                                            })
+                                            .is_none()
+                                        {
+                                            return Err("plan_report_retention_not_prepared");
+                                        }
+                                        commit_report_retention(
+                                            &plan_reports,
+                                            &mut plans,
+                                            &mut operations,
+                                            &plan_id,
+                                            &context,
+                                            &retention_digest,
+                                        )
+                                    });
+                                if result.is_ok() {
+                                    plan_transfers.invalidate_plan(&plan_id);
+                                    cancel_plan_selections(
+                                        &plan_id,
+                                        &mut plan_selections,
+                                        &mut proposals,
+                                    );
+                                }
+                                let status = result
+                                    .map(|()| "plan_retired_report_retained")
+                                    .unwrap_or_else(|error| error);
+                                p.queue(&plan_report_action_result(
+                                    context,
+                                    plan_id,
+                                    PlanReportAction::RetireRetaining,
+                                    status,
+                                ))?;
                                 None
                             }
                             Request::PlanReportCatalog {

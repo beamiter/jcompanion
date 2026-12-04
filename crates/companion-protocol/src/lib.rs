@@ -102,6 +102,8 @@ pub enum HostFeature {
     PlanValidationNoticesV1,
     /// Explicit scoped reads of retained plan reports. Requires delegation.
     RetainedPlanReportsV1,
+    /// Explicitly reviewed report sealing and retention. Requires retained report reads.
+    PlanReportRetentionV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -148,6 +150,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     {
         return false;
     }
+    if features.contains(&PlanReportRetentionV1) && !features.contains(&RetainedPlanReportsV1) {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -179,6 +184,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         TerminalHostNoticesV1,
         PlanValidationNoticesV1,
         RetainedPlanReportsV1,
+        PlanReportRetentionV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1189,6 +1195,14 @@ pub struct PlanCatalogEntry {
     pub detail: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReportAction {
+    Seal,
+    PreviewRetention,
+    RetireRetaining,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RetainedPlanReportEntry {
@@ -1297,6 +1311,12 @@ pub enum Reply {
         catalog_digest: String,
         reports: Vec<RetainedPlanReportEntry>,
         next_offset: Option<u32>,
+    },
+    PlanReportChangeResult {
+        context: ContextRef,
+        plan_id: String,
+        action: PlanReportAction,
+        status: String,
     },
     PlanReportRetentionReview {
         plan_id: String,
@@ -2707,6 +2727,39 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn plan_report_retention_requires_read_negotiation_and_ordered_tail() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            RetainedPlanReportsV1,
+            PlanReportRetentionV1,
+        ];
+        assert!(valid_host_features(&features));
+        assert!(valid_host_features(&features[..features.len() - 1]));
+        features.retain(|feature| *feature != RetainedPlanReportsV1);
+        assert!(!valid_host_features(&features));
+        features.insert(6, RetainedPlanReportsV1);
+        features.retain(|feature| *feature != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::PreviewRetention).unwrap(),
+            "preview_retention"
+        );
+        assert_eq!(
+            serde_json::to_value(PlanReportAction::RetireRetaining).unwrap(),
+            "retire_retaining"
+        );
+    }
 
     #[test]
     fn retained_plan_report_reads_require_delegation_and_ordered_tail_negotiation() {

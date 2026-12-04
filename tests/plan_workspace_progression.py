@@ -1246,6 +1246,12 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.observe_report_context(host, context)
         return host
 
+    def report_retention_host(self, context):
+        features = list(delegation.FULL) + ["retained_plan_reports_v1", "plan_report_retention_v1"]
+        host = self.host(context["host_id"], features)
+        self.observe_report_context(host, context)
+        return host
+
     def observe_report_context(self, host, context):
         observed = host.context(context["task_id"], context["project_id"],
                                 revision=context["revision"], pane=context["pane_id"])
@@ -1258,6 +1264,121 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertEqual(result, {"type": "plan_report_result", "context": context,
                                   "plan_id": plan_id, "offset": offset, "status": status})
         return result
+
+    def report_change_result(self, host, context, plan_id, action, status):
+        result = host.until("plan_report_change_result")
+        self.assertEqual(result, {"type": "plan_report_change_result", "context": context,
+                                  "plan_id": plan_id, "action": action, "status": status})
+        return result
+
+    def desktop_seal_report(self, plan_id, expected_review, stale_digest, stable):
+        host = self.report_retention_host(self.context)
+        self.peer = host
+        review = self.reviewed(host, self.context, plan_id)
+        self.assertEqual(review["evidence_digest"], expected_review["evidence_digest"])
+        files = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+        for context, digest, status in (
+            (dict(self.context, revision=self.context["revision"] + 1), review["evidence_digest"], "stale_context"),
+            (self.context, stale_digest, "plan_report_stale"),
+        ):
+            host.send({"type": "plan_report_seal", "context": context, "plan_id": plan_id,
+                       "evidence_digest": digest})
+            self.report_change_result(host, context, plan_id, "seal", status)
+        self.assertEqual(files, {name: (self.profile / name).read_bytes() for name in files})
+        absent = self.plan_cli("--plan-report-read", plan_id)
+        self.assertNotEqual(absent.returncode, 0)
+        host.send({"type": "plan_report_seal", "context": self.context, "plan_id": plan_id,
+                   "evidence_digest": review["evidence_digest"]})
+        sealed = self.report_change_result(host, self.context, plan_id, "seal", "plan_report_sealed")
+        self.assertEqual(self.execution_counts(), stable)
+        self.record("desktop-owner-seals-verified-report", {
+            "review": review, "result": sealed, "execution_counts": stable,
+        })
+
+    def desktop_retention_preview(self, context, plan_id, report_digest, stable):
+        host = self.report_retention_host(context)
+        report_path = "plan-reports/" + hashlib.sha256(plan_id.encode()).hexdigest() + ".json"
+        files = {name: (self.profile / name).read_bytes()
+                 for name in ("plans.json", "operations.json", report_path)}
+
+        def preview():
+            review = self.reviewed(host, context, plan_id)
+            host.send({"type": "plan_report_retention_preview", "context": context, "plan_id": plan_id})
+            result = host.until("plan_report_retention_review")
+            self.assertEqual(result["context"], context)
+            self.assertEqual(result["plan_id"], plan_id)
+            self.assertEqual(result["retirement_digest"], review["retirement_digest"])
+            self.assertEqual(result["report_digest"], report_digest)
+            self.assertRegex(result["retention_digest"], "^[0-9a-f]{64}$")
+            return result
+
+        wrong_context = dict(context, revision=context["revision"] + 1)
+        host.send({"type": "plan_report_retention_preview", "context": wrong_context, "plan_id": plan_id})
+        self.report_change_result(host, wrong_context, plan_id, "preview_retention", "stale_context")
+        initial = preview()
+        host.send({"type": "plan_retire_retaining_report", "context": context, "plan_id": plan_id,
+                   "retention_digest": "0" * 64})
+        self.report_change_result(host, context, plan_id, "retire_retaining", "plan_report_retention_not_prepared")
+        self.assertEqual(files, {name: (self.profile / name).read_bytes() for name in files})
+
+        third = self.report_retention_host(self.retained_third_context)
+        away = self.transfer_report_control(host, context, plan_id, third, self.retained_third_context)
+        self.claim_report_control(host, third, self.retained_third_context, away)
+        returned = self.transfer_report_control(third, self.retained_third_context, plan_id, host, context)
+        self.claim_report_control(third, host, context, returned)
+        transferred_files = {name: (self.profile / name).read_bytes() for name in files}
+        host.send({"type": "plan_retire_retaining_report", "context": context, "plan_id": plan_id,
+                   "retention_digest": initial["retention_digest"]})
+        aba = self.report_change_result(host, context, plan_id, "retire_retaining", "plan_report_retention_digest_mismatch")
+        current = preview()
+        self.assertNotEqual(current["retention_digest"], initial["retention_digest"])
+        self.assertEqual(transferred_files, {name: (self.profile / name).read_bytes() for name in files})
+
+        self.observe_report_context(host, dict(context, pane_id=context["pane_id"] + "-away"))
+        self.observe_report_context(host, context)
+        host.send({"type": "plan_retire_retaining_report", "context": context, "plan_id": plan_id,
+                   "retention_digest": current["retention_digest"]})
+        pane_aba = self.report_change_result(host, context, plan_id, "retire_retaining", "plan_report_retention_not_prepared")
+        current = preview()
+
+        host.send({"type": "withdraw_intent", "connection_nonce": host.nonce,
+                   "intent": 1, "previous_token": None})
+        host.until("withdrawal_ready", lambda result: result["intent"] == 1)
+        host.send({"type": "plan_retire_retaining_report", "context": context, "plan_id": plan_id,
+                   "retention_digest": current["retention_digest"]})
+        admission = host.until("operation_error")
+        self.assertEqual(admission["operation"], "host_admission")
+        self.assertEqual(admission["reason"], "host_not_admitted")
+        old_epoch = host.epoch
+        host.send({"type": "resume_withdrawal", "connection_nonce": host.nonce, "intent": 1})
+        host.epoch = host.until("withdrawal_resumed")["admission_epoch"]
+        host.send({"type": "host_metadata", "connection_nonce": host.nonce, "admission_epoch": old_epoch,
+                   "metadata": {"type": "context_observed", "context": context}})
+        old_admission = host.until("operation_error")
+        self.assertEqual(old_admission["reason"], "stale_host_admission")
+        host.send({"type": "plan_report_retention_preview", "context": context, "plan_id": plan_id})
+        self.report_change_result(host, context, plan_id, "preview_retention", "stale_context")
+        self.observe_report_context(host, context)
+        current = preview()
+        old_nonce = host.nonce
+        self.disconnect_host(host)
+        host = self.report_retention_host(context)
+        self.assertNotEqual(host.nonce, old_nonce)
+        host.send({"type": "plan_retire_retaining_report", "context": context, "plan_id": plan_id,
+                   "retention_digest": current["retention_digest"]})
+        reconnect = self.report_change_result(host, context, plan_id, "retire_retaining", "plan_report_retention_not_prepared")
+        current = preview()
+        self.assertEqual(transferred_files, {name: (self.profile / name).read_bytes() for name in files})
+        self.assertEqual(self.execution_counts(), stable)
+        self.disconnect_host(third)
+        self.record("desktop-retention-preview-is-explicit-and-fenced", {
+            "initial_preview": initial, "fresh_preview": current, "transfer_aba": aba,
+            "pane_aba_requires_new_preview": pane_aba,
+            "withdrawn_commit": admission, "old_admission": old_admission,
+            "reconnect_requires_new_preview": reconnect,
+            "preview_and_rejections_leave_journals_unchanged": True, "execution_counts": stable,
+        })
+        return host, current
 
     def native_report_catalog(self, host, context):
         rows = []
@@ -1424,6 +1545,14 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             self.assertEqual(direct_wrong["status"], "plan_report_retention_digest_mismatch")
             receiver.send({"type": "plan_report_retention_preview", "context": destination, "plan_id": plan_id})
             self.assertEqual(receiver.until("plan_result")["status"], "operator_plan_report_only")
+            for change in (
+                {"type": "plan_report_seal", "evidence_digest": observed["evidence_digest"]},
+                {"type": "plan_retire_retaining_report", "retention_digest": observed["retention_digest"]},
+            ):
+                receiver.send(dict(change, context=destination, plan_id=plan_id))
+                legacy_change = receiver.until("plan_result")
+                self.assertEqual(legacy_change["status"], "operator_plan_report_only")
+                self.assertEqual(legacy_change["plan_id"], plan_id)
             receiver.send({"type": "plan_report_catalog", "context": destination,
                            "offset": 0, "catalog_digest": None})
             host_catalog = receiver.until("plan_result")
@@ -1614,9 +1743,13 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         observed = self.plan_cli("--plan-review", plan_id)
         self.assertEqual(observed.returncode, 0, observed.stderr)
         review = json.loads(observed.stdout)
-        sealed = self.plan_cli(
-            "--plan-report", plan_id, digest=review["evidence_digest"]
-        )
+        if args.desktop_report_retention:
+            self.desktop_seal_report(plan_id, review, ready_review["evidence_digest"], stable)
+            sealed = self.plan_cli("--plan-report-read", plan_id)
+        else:
+            sealed = self.plan_cli(
+                "--plan-report", plan_id, digest=review["evidence_digest"]
+            )
         self.assertEqual(sealed.returncode, 0, sealed.stderr)
         report = json.loads(sealed.stdout)
         application_receipt = getattr(self, "workspace_applied_receipt", None)
@@ -1727,10 +1860,16 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertTrue(retirement)
         retain_report = verify_transfer and args.retain_transferred_report
         retained_operator = None
+        retired = None
         if retain_report:
-            preview = self.plan_cli("--plan-retire", plan_id, context=retirement_context, retain=True)
-            self.assertEqual(preview.returncode, 0, preview.stderr)
-            retention = json.loads(preview.stdout)
+            if args.desktop_report_retention:
+                expected_report_digest = hashlib.sha256(sealed.stdout.rstrip("\n").encode()).hexdigest()
+                retention_host, retention = self.desktop_retention_preview(
+                    retirement_context, plan_id, expected_report_digest, stable)
+            else:
+                preview = self.plan_cli("--plan-retire", plan_id, context=retirement_context, retain=True)
+                self.assertEqual(preview.returncode, 0, preview.stderr)
+                retention = json.loads(preview.stdout)
             self.assertEqual(retention["report_digest"], hashlib.sha256(sealed.stdout.rstrip("\n").encode()).hexdigest())
             retained_operator = OperatorPeer(self.path)
             self.addCleanup(retained_operator.close)
@@ -1738,11 +1877,33 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                                     "offset": 0, "report_digest": None})
             retained_page = retained_operator.until("plan_report_page")
             self.assertIsNotNone(retained_page["next_offset"])
-            retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context,
-                                    digest=retention["retention_digest"], retain=True)
+            if args.desktop_report_retention:
+                retention_host.send({"type": "plan_retire_retaining_report", "context": retirement_context,
+                                     "plan_id": plan_id, "retention_digest": retention["retention_digest"]})
+                committed = self.report_change_result(retention_host, retirement_context, plan_id,
+                                                       "retire_retaining", "plan_retired_report_retained")
+                retirement_status = committed["status"]
+                retirement_stdout = json.dumps(retention)
+                committed_files = {name: (self.profile / name).read_bytes()
+                                   for name in ("plans.json", "operations.json")}
+                retention_host.send({"type": "plan_retire_retaining_report", "context": retirement_context,
+                                     "plan_id": plan_id, "retention_digest": retention["retention_digest"]})
+                replay = self.report_change_result(retention_host, retirement_context, plan_id,
+                                                    "retire_retaining", "plan_report_retention_not_prepared")
+                self.assertEqual(committed_files, {name: (self.profile / name).read_bytes() for name in committed_files})
+                self.record("desktop-receiver-explicitly-retires-with-report", {
+                    "preview": retention, "result": committed, "consumed_preview_replay": replay,
+                    "execution_counts": self.execution_counts(),
+                })
+            else:
+                retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context,
+                                        digest=retention["retention_digest"], retain=True)
         else:
             retired = self.plan_cli("--plan-retire", plan_id, context=retirement_context, digest=retirement)
-        self.assertEqual(retired.returncode, 0, retired.stderr)
+        if retired is not None:
+            self.assertEqual(retired.returncode, 0, retired.stderr)
+            retirement_status = retired.stderr.split()[0]
+            retirement_stdout = retired.stdout
         retired_book = json.loads((self.profile / "plans.json").read_text())
         self.assertNotIn(plan_id, retired_book["plans"])
         retired_ledger = json.loads((self.profile / "operations.json").read_text())
@@ -1753,7 +1914,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "remaining_plan_pins": retired_ledger.get("plan_pins", []),
         })
         if retain_report:
-            self.assertIn("plan_retired_report_retained", retired.stderr)
+            self.assertEqual(retirement_status, "plan_retired_report_retained")
             retained_operator.send({"type": "plan_report_read", "plan_id": plan_id, "context": retirement_context,
                                     "offset": retained_page["next_offset"], "report_digest": retained_page["digest"]})
             stale = retained_operator.until("plan_result")
@@ -1826,7 +1987,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             {
                 "report": report,
                 "execution_counts": stable,
-                "retire_stdout": retired.stdout,
+                "retire_stdout": retirement_stdout,
             },
         )
         self.proof.update(
@@ -2386,7 +2547,11 @@ def main():
     )
     parser.add_argument("--retain-transferred-report", action="store_true",
                         help="Explicitly retain final transferred controller archive scope at retirement")
+    parser.add_argument("--desktop-report-retention", action="store_true",
+                        help="Seal and explicitly retain reports through admitted desktop host requests")
     args = parser.parse_args()
+    if args.desktop_report_retention and not args.retain_transferred_report:
+        parser.error("--desktop-report-retention requires --retain-transferred-report")
     if args.retain_transferred_report and not args.transferred_plan_report:
         parser.error("--retain-transferred-report requires --transferred-plan-report")
     if args.transferred_plan_report and not (args.verified_plan_report and args.reviewed_repair_application):
@@ -2435,6 +2600,7 @@ def main():
             "repair_resolution_applied": args.repair_resolution_applied,
             "include_legacy_route": args.include_legacy_route,
             "verified_plan_report": args.verified_plan_report,
+            "desktop_report_retention": args.desktop_report_retention,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,

@@ -139,7 +139,17 @@ The command reads every bounded catalog page and returns one JSON value. The cat
 
 In the desktop plan card, open **Retained reports**, choose **Load retained reports**, then choose an available report and select **Read retained report**. The desktop verifies the full report digest before displaying the JSON as selectable text.
 
-The admitted desktop connection negotiates `RetainedPlanReportsV1` and requests the report with the digest returned by its catalog. The coordinator checks the current host, pane, project and context revision on every request. The saved grant controls which retired plans appear. Changing context, withdrawing the desktop connection or reconnecting clears displayed report content. Seal and retirement approvals use the operator commands above.
+The admitted desktop connection negotiates `RetainedPlanReportsV1` and requests the report with the digest returned by its catalog. The coordinator checks the current host, pane, project and context revision on every request. The saved grant controls which retired plans appear. Changing context, withdrawing the desktop connection or reconnecting clears displayed report content.
+
+### Seal and retain a report from the desktop
+
+A desktop that negotiates `PlanReportRetentionV1` can complete the same reviewed flow in the project plan card.
+
+1. Open the completed plan's detailed review and select **Seal report**.
+2. Select **Preview report retention** and review the displayed SHA-256 of the sealed report.
+3. Check **Confirm report retention** and select **Retire and retain report**.
+
+The confirmation uses the current pane's preview and is checked again against the current retirement proof and report bytes. A context change, withdrawal or reconnect requires a new preview. After retirement, load **Retained reports** from the pane that approved retention.
 
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 
