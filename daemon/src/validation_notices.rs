@@ -5,11 +5,27 @@ use std::collections::VecDeque;
 
 const MAX_NOTICES: usize = 64;
 const PENDING_LIFETIME_MS: u64 = 5 * 60 * 1000;
+const MAX_PLAN_DESTINATIONS: usize = 64;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Audience {
+    Origin,
+    Plan(crate::plan_runtime::PlanValidationGrant),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Displayed {
     pub peer: u64,
     pub notice_id: String,
     pub context: ContextRef,
+    pub audience: Audience,
+    pub body: companion_protocol::Token,
+}
+
+struct PlanDestination {
+    plan_id: String,
+    host_id: String,
+    pane_id: String,
 }
 
 pub(crate) struct Entry {
@@ -17,11 +33,51 @@ pub(crate) struct Entry {
     pub finding: Option<Finding>,
     pub expires_at_ms: u64,
     pub displayed: Option<Displayed>,
+    origin_seen: bool,
+    plan_destinations: Vec<PlanDestination>,
 }
 
 impl Entry {
     pub fn pending(&self, now_ms: u64) -> bool {
         self.displayed.is_none() && now_ms < self.expires_at_ms
+    }
+
+    pub fn can_display(&self, now_ms: u64, audience: &Audience, context: &ContextRef) -> bool {
+        if !self.pending(now_ms) {
+            return false;
+        }
+        match audience {
+            Audience::Origin => !self.origin_seen,
+            Audience::Plan(grant) => {
+                self.plan_destinations.len() < MAX_PLAN_DESTINATIONS
+                    && !self.plan_destinations.iter().any(|destination| {
+                        destination.plan_id == grant.plan_id
+                            && destination.host_id == context.host_id
+                            && destination.pane_id == context.pane_id
+                    })
+            }
+        }
+    }
+
+    pub fn mark_displayed(&mut self, displayed: Displayed) {
+        match &displayed.audience {
+            Audience::Origin => self.origin_seen = true,
+            Audience::Plan(grant) => {
+                let seen = self.plan_destinations.iter().any(|destination| {
+                    destination.plan_id == grant.plan_id
+                        && destination.host_id == displayed.context.host_id
+                        && destination.pane_id == displayed.context.pane_id
+                });
+                if !seen && self.plan_destinations.len() < MAX_PLAN_DESTINATIONS {
+                    self.plan_destinations.push(PlanDestination {
+                        plan_id: grant.plan_id.clone(),
+                        host_id: displayed.context.host_id.clone(),
+                        pane_id: displayed.context.pane_id.clone(),
+                    });
+                }
+            }
+        }
+        self.displayed = Some(displayed);
     }
 
     pub fn notice_text(&self) -> String {
@@ -79,6 +135,8 @@ impl Notices {
                 finding,
                 expires_at_ms: now_ms.saturating_add(PENDING_LIFETIME_MS),
                 displayed: None,
+                origin_seen: false,
+                plan_destinations: Vec::new(),
             },
         ));
         removed.and_then(|(_, entry)| entry.displayed)
@@ -125,6 +183,15 @@ mod tests {
                 task_id: None,
                 revision: 1,
             },
+            audience: Audience::Origin,
+            body: companion_protocol::Token {
+                companion_id: "eva".into(),
+                host_id: "host".into(),
+                incarnation: 1,
+                boot_id: "boot".into(),
+                epoch: 1,
+                surface_id: "surface".into(),
+            },
         }
     }
 
@@ -132,7 +199,7 @@ mod tests {
     fn duplicate_receipts_preserve_the_deadline_and_replacements_withdraw() {
         let mut notices = Notices::default();
         notices.record(failed("op"), None, 10);
-        notices.0[0].1.displayed = Some(displayed("old"));
+        notices.0[0].1.mark_displayed(displayed("old"));
         assert!(notices.record(failed("op"), None, 20).is_none());
         assert_eq!(notices.0[0].1.expires_at_ms, 10 + PENDING_LIFETIME_MS);
         let mut replacement = failed("op");
@@ -151,12 +218,12 @@ mod tests {
         for index in 0..MAX_NOTICES {
             notices.record(failed(&format!("op-{index}")), None, 0);
         }
-        notices.0[0].1.displayed = Some(displayed("keep"));
+        notices.0[0].1.mark_displayed(displayed("keep"));
         assert!(notices.record(failed("next"), None, 1).is_none());
         assert_eq!(notices.0.len(), MAX_NOTICES);
         assert!(!notices.0.iter().any(|(operation, _)| operation == "op-1"));
         for (_, entry) in &mut notices.0 {
-            entry.displayed = Some(displayed("shown"));
+            entry.mark_displayed(displayed("shown"));
         }
         assert_eq!(
             notices
@@ -192,7 +259,7 @@ mod tests {
         let typed = finding(&receipt, FindingKind::CompilationFailed);
         notices.record(receipt.clone(), Some(typed), 0);
         assert!(notices.0[0].1.notice_text().contains("编译失败"));
-        notices.0[0].1.displayed = Some(displayed("shown"));
+        notices.0[0].1.mark_displayed(displayed("shown"));
         assert!(notices.record(receipt.clone(), None, 1).is_none());
         assert_eq!(
             notices.0[0].1.displayed.as_ref().unwrap().notice_id,
@@ -208,5 +275,91 @@ mod tests {
         assert_eq!(revoked.notice_id, "shown");
         assert!(notices.0[0].1.finding.is_none());
         assert!(notices.0[0].1.notice_text().contains("验证失败"));
+    }
+
+    fn plan_audience(revision: u64) -> Audience {
+        Audience::Plan(crate::plan_runtime::PlanValidationGrant {
+            plan_id: "plan-shared".into(),
+            control_revision: revision,
+            origin: displayed("source").context,
+            task_id: "native-task".into(),
+        })
+    }
+
+    #[test]
+    fn withdrawn_notices_can_reach_an_unseen_receiver_without_aba_reposts() {
+        let mut notices = Notices::default();
+        notices.record(failed("op"), None, 0);
+        let entry = &mut notices.0[0].1;
+        let origin = displayed("origin");
+        assert!(entry.can_display(1, &Audience::Origin, &origin.context));
+        entry.mark_displayed(origin);
+        assert!(!entry.can_display(2, &plan_audience(1), &displayed("other").context));
+        let revoked = entry.displayed.take().unwrap();
+        assert_eq!(revoked.notice_id, "origin");
+        assert!(!entry.can_display(3, &Audience::Origin, &revoked.context));
+
+        let mut receiver = displayed("receiver");
+        receiver.context.host_id = "receiver".into();
+        receiver.body.host_id = "receiver".into();
+        receiver.audience = plan_audience(1);
+        assert!(entry.can_display(4, &receiver.audience, &receiver.context));
+        entry.mark_displayed(receiver.clone());
+        let mut new_body = receiver.clone();
+        new_body.body.epoch += 1;
+        assert_ne!(entry.displayed.as_ref().unwrap(), &new_body);
+        let mut aba = receiver.clone();
+        aba.audience = plan_audience(3);
+        aba.context.revision += 1;
+        aba.body.epoch += 1;
+        assert_ne!(entry.displayed.as_ref().unwrap(), &aba);
+        entry.displayed.take();
+        assert!(!entry.can_display(5, &aba.audience, &aba.context));
+        let mut next = aba;
+        next.context.pane_id = "next-pane".into();
+        assert!(entry.can_display(6, &next.audience, &next.context));
+        entry.mark_displayed(next);
+        entry.displayed.take();
+        assert!(!entry.can_display(PENDING_LIFETIME_MS, &plan_audience(5), &revoked.context));
+    }
+
+    #[test]
+    fn duplicate_receipts_keep_seen_routes_and_new_attempts_reset_them() {
+        let mut notices = Notices::default();
+        notices.record(failed("op"), None, 10);
+        let original = displayed("origin");
+        notices.0[0].1.mark_displayed(original.clone());
+        notices.0[0].1.displayed.take();
+        notices.record(failed("op"), None, 100);
+        assert_eq!(notices.0[0].1.expires_at_ms, 10 + PENDING_LIFETIME_MS);
+        assert!(!notices.0[0]
+            .1
+            .can_display(101, &Audience::Origin, &original.context));
+        let mut newer = failed("op");
+        newer.validation_attempt += 1;
+        notices.record(newer, None, 200);
+        assert!(notices.0[0]
+            .1
+            .can_display(201, &Audience::Origin, &original.context));
+        assert_eq!(notices.0[0].1.expires_at_ms, 200 + PENDING_LIFETIME_MS);
+    }
+
+    #[test]
+    fn plan_destinations_are_bounded_without_forgetting_seen_routes() {
+        let mut notices = Notices::default();
+        notices.record(failed("op"), None, 0);
+        let entry = &mut notices.0[0].1;
+        for index in 0..MAX_PLAN_DESTINATIONS {
+            let mut destination = displayed("route");
+            destination.context.pane_id = format!("pane-{index}");
+            destination.audience = plan_audience(1);
+            assert!(entry.can_display(1, &destination.audience, &destination.context));
+            entry.mark_displayed(destination);
+            entry.displayed.take();
+        }
+        let unseen = displayed("unseen");
+        assert!(!entry.can_display(2, &plan_audience(2), &unseen.context));
+        assert_eq!(entry.plan_destinations.len(), MAX_PLAN_DESTINATIONS);
+        assert!(entry.can_display(3, &Audience::Origin, &unseen.context));
     }
 }

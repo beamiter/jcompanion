@@ -95,6 +95,9 @@ pub enum HostFeature {
     /// Local observations of authenticated terminal host exits.
     /// Requires proactivity controls.
     TerminalHostNoticesV1,
+    /// Validation observations bound to the exact current plan controller context.
+    /// Requires delegation and proactivity controls.
+    PlanValidationNoticesV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -134,6 +137,11 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&TerminalHostNoticesV1) && !features.contains(&ProactivityControlsV1) {
         return false;
     }
+    if features.contains(&PlanValidationNoticesV1)
+        && !(features.contains(&CognitionDelegationV1) && features.contains(&ProactivityControlsV1))
+    {
+        return false;
+    }
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
@@ -163,6 +171,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         AgentTaskProgressV1,
         ProjectNoticesV1,
         TerminalHostNoticesV1,
+        PlanValidationNoticesV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -403,6 +412,12 @@ fn notice_ref(s: &str) -> bool {
         && s.len() <= 192
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+}
+/// Identifies notices whose authority follows an exact transferred plan context.
+pub fn is_plan_validation_notice(n: &Notice) -> bool {
+    n.evidence_refs
+        .iter()
+        .any(|reference| reference.starts_with("evt:plan-validation:"))
 }
 /// Hosts check every received notice; an invalid one is dropped, never shown.
 pub fn valid_notice(n: &Notice) -> bool {
@@ -2530,6 +2545,27 @@ mod tests {
 #[cfg(test)]
 mod host_feature_tests {
     use super::*;
+
+    #[test]
+    fn plan_validation_notices_require_delegation_and_proactivity() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            CognitionDelegationV1,
+            ProactivityControlsV1,
+            PlanValidationNoticesV1,
+        ];
+        assert!(valid_host_features(&features));
+        features.retain(|f| *f != CognitionDelegationV1);
+        assert!(!valid_host_features(&features));
+        features.insert(5, CognitionDelegationV1);
+        features.retain(|f| *f != ProactivityControlsV1);
+        assert!(!valid_host_features(&features));
+    }
 
     #[test]
     fn compaction_requires_negotiated_context_and_sources() {

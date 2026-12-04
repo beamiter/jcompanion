@@ -99,6 +99,7 @@ struct Peer {
     proactivity_controls: bool,
     project_notices: bool,
     terminal_host_notices: bool,
+    plan_validation_notices: bool,
     conversation_transfer: bool,
     compositor: bool,
     focused: bool,
@@ -673,6 +674,7 @@ fn run() -> io::Result<()> {
                             proactivity_controls: false,
                             project_notices: false,
                             terminal_host_notices: false,
+                            plan_validation_notices: false,
                             conversation_transfer: false,
                             compositor: false,
                             focused: false,
@@ -968,6 +970,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::ProjectNoticesV1);
                                 p.terminal_host_notices =
                                     features.contains(&HostFeature::TerminalHostNoticesV1);
+                                p.plan_validation_notices =
+                                    features.contains(&HostFeature::PlanValidationNoticesV1);
                                 if !p.terminal_host_notices {
                                     p.terminal_process = None;
                                 }
@@ -5426,6 +5430,7 @@ fn run() -> io::Result<()> {
                 }
             }
             let mut retired_notices = Vec::new();
+            let mut plan_validation_access = None;
             for (operation, entry) in validation_notices.entries_mut() {
                 let binding = operations.binding(operation).filter(|binding| {
                     !operations.failed()
@@ -5440,36 +5445,83 @@ fn run() -> io::Result<()> {
                     continue;
                 };
                 let recipient = proactive_body
-                    .filter(|_| !proactivity.suppresses(operation, policy_now))
-                    .and_then(|id| peers.get_mut(&id).map(|peer| (id, peer)))
-                    .filter(|(_, peer)| {
-                        peer.host
-                            .as_ref()
-                            .is_some_and(|host| host.id == binding.host_id)
+                    .filter(|_| {
+                        !proactivity.suppresses(operation, policy_now)
+                            && binding
+                                .created
+                                .as_deref()
+                                .is_none_or(|task| !proactivity.suppresses(task, policy_now))
                     })
-                    .and_then(|(id, peer)| {
-                        let context = peer.context.clone().filter(|context| {
-                            operation_context_matches(context, operation, binding)
-                        })?;
-                        Some((id, peer, context))
+                    .and_then(|id| {
+                        let body = state.possible_body.as_ref()?;
+                        let peer = peers.get_mut(&id)?;
+                        let context = peer.context.clone()?;
+                        if context.host_id != body.host_id {
+                            return None;
+                        }
+                        let audience = if body.host_id == binding.host_id
+                            && operation_context_matches(&context, operation, binding)
+                        {
+                            validation_notices::Audience::Origin
+                        } else if peer.plan_validation_notices {
+                            let grant = plan_validation_access
+                                .get_or_insert_with(|| {
+                                    plans
+                                        .validation_history_access(&context, &operations, None)
+                                        .unwrap_or_default()
+                                })
+                                .get(operation)?
+                                .clone();
+                            validation_notices::Audience::Plan(grant)
+                        } else {
+                            return None;
+                        };
+                        Some((id, peer, context, audience, body))
                     });
                 if let Some(shown) = &entry.displayed {
-                    if !recipient.as_ref().is_some_and(|(id, _, context)| {
-                        *id == shown.peer && context == &shown.context
-                    }) {
-                        retired_notices.push(operation.to_owned());
+                    if recipient
+                        .as_ref()
+                        .is_some_and(|(id, _, context, audience, body)| {
+                            *id == shown.peer
+                                && context == &shown.context
+                                && audience == &shown.audience
+                                && *body == &shown.body
+                        })
+                    {
+                        continue;
                     }
-                    continue;
+                    revoke_validation_notice(
+                        entry.displayed.take(),
+                        &mut delivered,
+                        &mut proactive_revoked,
+                    );
                 }
                 if !entry.pending(now) {
                     retired_notices.push(operation.to_owned());
                     continue;
                 }
-                let Some((peer_id, peer, context)) = recipient else {
+                let Some((peer_id, peer, context, audience, body)) = recipient else {
                     continue;
                 };
+                if !entry.can_display(now, &audience, &context) {
+                    continue;
+                }
                 let attempt = entry.receipt.validation_attempt;
-                let cause = format!("{}:validation_failed:{attempt}", task_ref(operation));
+                let mut cause = format!("{}:validation_failed:{attempt}", task_ref(operation));
+                let (evidence_kind, explanation) = match &audience {
+                    validation_notices::Audience::Origin => (
+                        "validation",
+                        "Workspace 已核对这次 jsh 验证的完成回执与验证进程。可以在任务面板查看结果。",
+                    ),
+                    validation_notices::Audience::Plan(grant) => {
+                        use std::fmt::Write as _;
+                        let _ = write!(cause, ":plan:{}:{}", grant.plan_id, grant.control_revision);
+                        (
+                            "plan-validation",
+                            "这是当前窗格接手的计划中的一次验证。Workspace 已核对 jsh 完成回执。",
+                        )
+                    }
+                };
                 let conditions = Conditions {
                     now_ms: now,
                     proactivity: provider.proactivity(),
@@ -5500,18 +5552,21 @@ fn run() -> io::Result<()> {
                     task_ref: task_ref(operation),
                     mode: "report_status".into(),
                     text: entry.notice_text(),
-                    explanation: "Workspace 已核对这次 jsh 验证的完成回执与验证进程。可以在任务面板查看结果。".into(),
+                    explanation: explanation.into(),
                     evidence_refs: vec![format!(
-                        "evt:validation:{}:{}", operation, entry.receipt.validation_operation_id
+                        "evt:{evidence_kind}:{}:{}",
+                        operation, entry.receipt.validation_operation_id
                     )],
                     offer: None,
                 };
                 if valid_notice(&notice) {
                     limiter.dispatched(&cause, now);
-                    entry.displayed = Some(validation_notices::Displayed {
+                    entry.mark_displayed(validation_notices::Displayed {
                         peer: peer_id,
                         notice_id: notice.notice_id.clone(),
                         context,
+                        audience,
+                        body: body.clone(),
                     });
                     if delivered.len() >= 64 {
                         delivered.clear();
