@@ -1452,6 +1452,125 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
             "stale_context": stale, "unpinned": unpinned, "pane_aba": aba,
             "ungranted_sealer_and_previous_controller": refused, "execution_counts": stable,
         })
+        return host
+
+    def exercise_retained_report_release(self, context, plan_id, digest, sealed, stable, reader):
+        self.disconnect_host(reader)
+        host = self.host(context["host_id"], list(delegation.FULL) +
+                         ["retained_plan_reports_v1", "plan_report_release_v1"])
+        self.observe_report_context(host, context)
+        report_path = "plan-reports/" + hashlib.sha256(plan_id.encode()).hexdigest() + ".json"
+        before = {name: (self.profile / name).read_bytes()
+                  for name in ("plans.json", "operations.json", report_path)}
+        preview = self.plan_cli("--plan-report-release", plan_id, context=context)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        review = json.loads(preview.stdout)
+        self.assertEqual(review["context"], context)
+        self.assertEqual(review["plan_id"], plan_id)
+        self.assertEqual(review["report_digest"], digest)
+        self.assertRegex(review["release_digest"], "^[0-9a-f]{64}$")
+        wrong = self.plan_cli("--plan-report-release", plan_id, context=context, digest="0" * 64)
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertEqual(json.loads(wrong.stdout), review)
+        operator = OperatorPeer(self.path)
+        self.addCleanup(operator.close)
+        operator.send({"type": "plan_report_release", "context": context, "plan_id": plan_id,
+                       "release_digest": "0" * 64})
+        raw_wrong = operator.until("plan_result")
+        self.assertEqual(raw_wrong["plan_id"], plan_id)
+        self.assertEqual(raw_wrong["status"], "plan_report_release_digest_mismatch")
+        for denied_context in (self.context, dict(context, pane_id="wrong-pane"),
+                               dict(context, project_id="wrong-project")):
+            denied = self.plan_cli("--plan-report-release", plan_id, context=denied_context)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("plan_report_access_unavailable", denied.stderr)
+
+        host.send({"type": "plan_report_release_preview", "context": context, "plan_id": plan_id})
+        native_preview = host.until("plan_report_release_review")
+        self.assertEqual(native_preview["context"], context)
+        self.assertEqual(native_preview["plan_id"], plan_id)
+        self.assertEqual(native_preview["report_digest"], digest)
+        self.assertRegex(native_preview["release_digest"], "^[0-9a-f]{64}$")
+        host.send({"type": "plan_report_release", "context": context, "plan_id": plan_id,
+                   "release_digest": "0" * 64})
+        native_wrong = host.until("plan_report_release_result")
+        self.assertEqual(native_wrong, {"type": "plan_report_release_result", "context": context,
+                                       "plan_id": plan_id, "action": "release",
+                                       "status": "plan_report_release_not_prepared"})
+        self.assertEqual(before, {name: (self.profile / name).read_bytes() for name in before})
+
+        host.send({"type": "plan_report_read", "context": context, "plan_id": plan_id,
+                   "offset": 0, "report_digest": digest})
+        native_page = host.until("plan_report_page")
+        self.assertIsNotNone(native_page["next_offset"])
+        operator.send({"type": "plan_report_read", "context": context, "plan_id": plan_id,
+                       "offset": 0, "report_digest": digest})
+        operator_page = operator.until("plan_report_page")
+        self.assertIsNotNone(operator_page["next_offset"])
+        native_release = None
+        release_replay = None
+        if args.desktop_release_retained_report:
+            host.send({"type": "plan_report_release", "context": context, "plan_id": plan_id,
+                       "release_digest": native_preview["release_digest"]})
+            native_release = host.until("plan_report_release_result")
+            self.assertEqual(native_release, {"type": "plan_report_release_result", "context": context,
+                                              "plan_id": plan_id, "action": "release",
+                                              "status": "plan_report_access_released"})
+            committed = {name: (self.profile / name).read_bytes() for name in before}
+            host.send({"type": "plan_report_release", "context": context, "plan_id": plan_id,
+                       "release_digest": native_preview["release_digest"]})
+            release_replay = host.until("plan_report_release_result")
+            self.assertEqual(release_replay, {"type": "plan_report_release_result", "context": context,
+                                              "plan_id": plan_id, "action": "release",
+                                              "status": "plan_report_release_not_prepared"})
+            self.assertEqual(committed, {name: (self.profile / name).read_bytes() for name in committed})
+        else:
+            released = self.plan_cli("--plan-report-release", plan_id, context=context,
+                                     digest=review["release_digest"])
+            self.assertEqual(released.returncode, 0, released.stderr)
+            self.assertEqual(json.loads(released.stdout), review)
+            self.assertIn("plan_report_access_released " + plan_id, released.stderr)
+        event = host.until("retained_plan_report_released")
+        self.assertEqual(event, {"type": "retained_plan_report_released", "context": context,
+                                 "plan_id": plan_id, "report_digest": digest})
+        stale_native = self.native_report_result(host, context, plan_id, native_page["next_offset"],
+                                                 digest, "plan_scope_mismatch")
+        operator.send({"type": "plan_report_read", "context": context, "plan_id": plan_id,
+                       "offset": operator_page["next_offset"], "report_digest": digest})
+        stale_operator = operator.until("plan_result")
+        self.assertEqual(stale_operator["status"], "plan_scope_mismatch")
+        self.assertEqual((self.profile / "operations.json").read_bytes(), before["operations.json"])
+        self.assertEqual((self.profile / report_path).read_bytes(), before[report_path])
+        self.assertNotIn(plan_id, json.loads((self.profile / "plans.json").read_text()).get("retained_reports", {}))
+
+        for phase in ("before-restart", "after-restart"):
+            if phase == "after-restart":
+                self.crash_coordinator()
+                self.start()
+                self.peer = None
+                host = self.host(context["host_id"], list(delegation.FULL) +
+                                 ["retained_plan_reports_v1", "plan_report_release_v1"])
+                self.observe_report_context(host, context)
+            self.assertNotIn(plan_id, [row["plan_id"] for row in self.report_catalog(context)["reports"]])
+            self.assertNotIn(plan_id, [row["plan_id"] for row in self.native_report_catalog(host, context)["reports"]])
+            denied = self.plan_cli("--plan-report-read", plan_id, context=context)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn("plan_scope_mismatch", denied.stderr)
+            self.native_report_result(host, context, plan_id, 0, digest, "plan_scope_mismatch")
+            source = self.plan_cli("--plan-report-read", plan_id)
+            self.assertEqual(source.returncode, 0, source.stderr)
+            self.assertEqual(source.stdout, sealed.stdout)
+            self.assertEqual((self.profile / report_path).read_bytes(), before[report_path])
+            self.assertEqual(self.execution_counts(), stable)
+        self.record("retained-report-access-release", {
+            "preview": review, "wrong_cli_error": wrong.stderr, "wrong_operator": raw_wrong,
+            "native_preview": native_preview, "wrong_native": native_wrong,
+            "release_route": "desktop" if args.desktop_release_retained_report else "operator",
+            "native_release": native_release, "consumed_native_preview_replay": release_replay,
+            "release_event": event, "old_native_page": stale_native, "old_operator_page": stale_operator,
+            "original_sealer_bytes_unchanged": True, "released_scope_hidden_after_restart": True,
+            "execution_counts": stable,
+        })
 
     def transfer_report_control(self, source, context, plan_id, receiver, destination):
         review = self.reviewed(source, context, plan_id)
@@ -1949,14 +2068,17 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
                     self.assertNotIn(plan_id, [entry["plan_id"] for entry in denied_catalog["reports"]])
                 self.assertEqual(self.execution_counts(), stable)
             self.assertEqual(catalogs["before-restart"], catalogs["after-restart"])
-            self.exercise_native_retained_report(retirement_context, plan_id,
-                                                retention["report_digest"], sealed, stable)
+            report_reader = self.exercise_native_retained_report(retirement_context, plan_id,
+                                                                retention["report_digest"], sealed, stable)
             self.record("retained-report-survives-retirement-and-restart", {
                 "preview": retention, "old_cursor": stale,
                 "catalogs": catalogs, "report_identity_discovered_after_restart": True,
                 "source_and_controller_bytes_unchanged": True,
                 "third_and_wrong_scopes_denied": True, "execution_counts": stable,
             })
+            if args.release_retained_report:
+                self.exercise_retained_report_release(retirement_context, plan_id,
+                                                       retention["report_digest"], sealed, stable, report_reader)
         elif verify_transfer:
             revoked = self.plan_cli("--plan-report-read", plan_id, context=retirement_context)
             self.assertNotEqual(revoked.returncode, 0)
@@ -2549,7 +2671,15 @@ def main():
                         help="Explicitly retain final transferred controller archive scope at retirement")
     parser.add_argument("--desktop-report-retention", action="store_true",
                         help="Seal and explicitly retain reports through admitted desktop host requests")
+    parser.add_argument("--release-retained-report", action="store_true",
+                        help="Explicitly release retained access and verify scoped reads end across restart")
+    parser.add_argument("--desktop-release-retained-report", action="store_true",
+                        help="Release retained access through the admitted desktop host confirmation")
     args = parser.parse_args()
+    if args.desktop_release_retained_report and not (args.release_retained_report and args.desktop_report_retention):
+        parser.error("--desktop-release-retained-report requires --release-retained-report and --desktop-report-retention")
+    if args.release_retained_report and not args.retain_transferred_report:
+        parser.error("--release-retained-report requires --retain-transferred-report")
     if args.desktop_report_retention and not args.retain_transferred_report:
         parser.error("--desktop-report-retention requires --retain-transferred-report")
     if args.retain_transferred_report and not args.transferred_plan_report:
@@ -2601,6 +2731,8 @@ def main():
             "include_legacy_route": args.include_legacy_route,
             "verified_plan_report": args.verified_plan_report,
             "desktop_report_retention": args.desktop_report_retention,
+            "release_retained_report": args.release_retained_report,
+            "desktop_release_retained_report": args.desktop_release_retained_report,
         },
         "real_provider_requests": False,
         "synthetic_coordinator_provider": True,

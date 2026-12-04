@@ -151,6 +151,20 @@ A desktop that negotiates `PlanReportRetentionV1` can complete the same reviewed
 
 The confirmation uses the current pane's preview and is checked again against the current retirement proof and report bytes. A context change, withdrawal or reconnect requires a new preview. After retirement, load **Retained reports** from the pane that approved retention.
 
+### Release retained report access
+
+In **Retained reports**, select the grant and choose **Preview access release**. Review the report SHA-256, check **Confirm release of report access**, then select **Release access**. Unavailable reports can be selected for release. Releasing a grant makes its catalog slot available and clears its displayed report in a connected pane that negotiates release support.
+
+The operator CLI prints a read-only preview with the report SHA-256 and an approval digest. To release the grant, repeat the command with the exact approval digest.
+
+```sh
+jcompaniond --plan-report-release PLAN_ID --context /path/to/plan-context.json
+jcompaniond --plan-report-release PLAN_ID --context /path/to/plan-context.json \
+  --confirm-digest APPROVAL_DIGEST
+```
+
+Release removes the retained grant for that host, pane and project. The original sealer can still retrieve the archived report. Any earlier retained report pagination is checked against the updated grant on the next page.
+
 The focused normal-entry test uses a private daemon and synthetic task receipts.
 
 ```sh

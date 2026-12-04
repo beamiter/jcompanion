@@ -434,9 +434,195 @@ pub fn run_report_catalog(mut arguments: impl Iterator<Item = OsString>) -> io::
     }
 }
 
+fn report_release_usage() -> io::Error {
+    io::Error::other("usage: jcompaniond --plan-report-release PLAN_ID --context FILE [--confirm-digest RELEASE_DIGEST] [--socket PATH]")
+}
+
+fn release_review(
+    reply: &Reply,
+    plan: &str,
+    expected: &ContextRef,
+) -> io::Result<Option<(String, String)>> {
+    let Reply::PlanReportReleaseReview {
+        context,
+        plan_id,
+        report_digest,
+        release_digest,
+    } = reply
+    else {
+        return Ok(None);
+    };
+    if plan_id != plan
+        || context != expected
+        || !report_digest_valid(report_digest)
+        || !report_digest_valid(release_digest)
+    {
+        return Err(io::Error::other(
+            "report access release preview identity or digest mismatch",
+        ));
+    }
+    Ok(Some((report_digest.clone(), release_digest.clone())))
+}
+
+/// Preview the exact retained grant, then release it only with explicit confirmation.
+pub fn run_report_release(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let plan = arguments
+        .next()
+        .and_then(|value| value.into_string().ok())
+        .ok_or_else(report_release_usage)?;
+    let (mut context_file, mut socket, mut confirmation) = (None, None, None);
+    while let Some(flag) = arguments.next() {
+        let value = arguments.next().ok_or_else(report_release_usage)?;
+        match flag.to_str() {
+            Some("--context") if context_file.is_none() => {
+                context_file = Some(PathBuf::from(value))
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(value)),
+            Some("--confirm-digest") if confirmation.is_none() => {
+                confirmation = Some(value.into_string().map_err(|_| report_release_usage())?)
+            }
+            _ => return Err(report_release_usage()),
+        }
+    }
+    let context = read_context(context_file, report_release_usage)?;
+    if !companion_protocol::identifier(&plan)
+        || !companion_protocol::valid_context(&context)
+        || confirmation
+            .as_ref()
+            .is_some_and(|digest| !report_digest_valid(digest))
+    {
+        return Err(report_release_usage());
+    }
+    let mut client = connect_operator(socket, "plan-report-release")?;
+    client.send(companion_protocol::Request::PlanReportReleasePreview {
+        context: context.clone(),
+        plan_id: plan.clone(),
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (report_digest, release_digest) = loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "report access release preview timed out",
+            ));
+        }
+        let mut observed = None;
+        for reply in client.poll()? {
+            if let Some(error) = service_error(&reply) {
+                return Err(error);
+            }
+            if let Reply::PlanResult { plan_id, status } = &reply {
+                if plan_id.as_deref() != Some(plan.as_str()) {
+                    return Err(io::Error::other(
+                        "report access release reply identifies another plan",
+                    ));
+                }
+                return Err(io::Error::other(status.clone()));
+            }
+            if let Some(review) = release_review(&reply, &plan, &context)? {
+                if observed.replace(review).is_some() {
+                    return Err(io::Error::other("duplicate report access release preview"));
+                }
+            }
+        }
+        if let Some(review) = observed {
+            break review;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let value = serde_json::json!({
+        "context": context,
+        "plan_id": plan,
+        "report_digest": report_digest,
+        "release_digest": release_digest,
+    });
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", companion_client::terminal_safe_json(&value))?;
+    stdout.flush()?;
+    let Some(confirmation) = confirmation else {
+        return Ok(());
+    };
+    if confirmation != release_digest {
+        return Err(io::Error::other(
+            "report access release confirmation digest mismatch",
+        ));
+    }
+    client.send(companion_protocol::Request::PlanReportRelease {
+        context,
+        plan_id: plan.clone(),
+        release_digest,
+    })?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "report access release outcome unknown; list retained reports in the same context before retrying",
+            ));
+        }
+        for reply in client.poll()? {
+            if let Some(error) = service_error(&reply) {
+                return Err(error);
+            }
+            match reply {
+                Reply::PlanResult { plan_id, status } => {
+                    if plan_id.as_deref() != Some(plan.as_str()) {
+                        return Err(io::Error::other(
+                            "report access release reply identifies another plan",
+                        ));
+                    }
+                    if status != "plan_report_access_released" {
+                        return Err(io::Error::other(status));
+                    }
+                    eprintln!("plan_report_access_released {plan}");
+                    return Ok(());
+                }
+                Reply::PlanReportReleaseReview { .. } => {
+                    return Err(io::Error::other(
+                        "unexpected report access release preview after confirmation",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[cfg(test)]
 mod report_tests {
     use super::*;
+
+    #[test]
+    fn release_preview_requires_exact_scope_plan_and_canonical_digests() {
+        let context = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 1,
+        };
+        let review = Reply::PlanReportReleaseReview {
+            context: context.clone(),
+            plan_id: "plan-1".into(),
+            report_digest: "a".repeat(64),
+            release_digest: "b".repeat(64),
+        };
+        assert_eq!(
+            release_review(&review, "plan-1", &context).unwrap(),
+            Some(("a".repeat(64), "b".repeat(64)))
+        );
+        assert!(release_review(&review, "another-plan", &context).is_err());
+        let mut changed = context.clone();
+        changed.revision += 1;
+        assert!(release_review(&review, "plan-1", &changed).is_err());
+        for field in ["report_digest", "release_digest"] {
+            let mut value = serde_json::to_value(&review).unwrap();
+            value[field] = serde_json::json!("A".repeat(64));
+            let invalid = serde_json::from_value(value).unwrap();
+            assert!(release_review(&invalid, "plan-1", &context).is_err());
+        }
+    }
 
     #[test]
     fn retention_preview_pins_exact_plan_context_and_both_digests() {

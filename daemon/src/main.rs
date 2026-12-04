@@ -76,7 +76,8 @@ struct Peer {
     desktop: Option<String>,
     operator: Option<String>,
     scoped_report_cursor: Option<plan_report::ScopedReportCursor>,
-    prepared_report_retention: Option<PreparedReportRetention>,
+    prepared_report_retention: Option<PreparedReportApproval>,
+    prepared_report_release: Option<PreparedReportApproval>,
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     terminal_process: Option<terminal_process::ProcessProbe>,
@@ -93,6 +94,7 @@ struct Peer {
     plan_repair_supported: bool,
     retained_plan_reports_supported: bool,
     plan_report_retention_supported: bool,
+    plan_report_release_supported: bool,
     workspace_context: Option<workspace_context::Upload>,
     memory_scopes: Vec<MemoryScope>,
     memory_grant_until: Option<Instant>,
@@ -158,10 +160,41 @@ fn isolate_delivery(failed: &mut bool, result: io::Result<()>) {
     }
 }
 
-struct PreparedReportRetention {
+struct PreparedReportApproval {
     context: ContextRef,
     plan_id: String,
     digest: String,
+}
+
+fn report_release_context(
+    peer: &Peer,
+    host: &Host,
+    context: &ContextRef,
+) -> Result<(), &'static str> {
+    if !peer.plan_report_release_supported {
+        return Err("operator_plan_report_only");
+    }
+    retained_report_context(peer, host, context)
+}
+
+fn report_release_result(
+    context: ContextRef,
+    plan_id: String,
+    action: PlanReportReleaseAction,
+    status: &'static str,
+) -> Reply {
+    if status == "operator_plan_report_only" {
+        return Reply::PlanResult {
+            plan_id: Some(plan_id),
+            status: status.into(),
+        };
+    }
+    Reply::PlanReportReleaseResult {
+        context,
+        plan_id,
+        action,
+        status: status.into(),
+    }
 }
 
 fn retained_report_context(
@@ -477,6 +510,7 @@ fn main() {
         Some("--plan-report") => plan_operator::run_report(true, arguments),
         Some("--plan-report-read") => plan_operator::run_report(false, arguments),
         Some("--plan-report-list") => plan_operator::run_report_catalog(arguments),
+        Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         _ => run(),
     };
@@ -724,6 +758,7 @@ fn run() -> io::Result<()> {
                             operator: None,
                             scoped_report_cursor: None,
                             prepared_report_retention: None,
+                            prepared_report_release: None,
                             desktop_authorized: desktop_exe.as_ref() == Some(&executable),
                             native_owner: desktop_exe
                                 .is_some()
@@ -747,6 +782,7 @@ fn run() -> io::Result<()> {
                             plan_repair_supported: false,
                             retained_plan_reports_supported: false,
                             plan_report_retention_supported: false,
+                            plan_report_release_supported: false,
                             workspace_context: None,
                             memory_scopes: vec![],
                             memory_grant_until: None,
@@ -827,6 +863,7 @@ fn run() -> io::Result<()> {
         let mut owner_locates = Vec::new();
         let mut owner_locations = Vec::new();
         let mut transferred_pushes = Vec::new();
+        let mut report_releases = Vec::new();
         for (id, bytes) in incoming {
             let plan_participants: HashMap<_, _> = peers
                 .iter()
@@ -1044,6 +1081,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::RetainedPlanReportsV1);
                                 p.plan_report_retention_supported =
                                     features.contains(&HostFeature::PlanReportRetentionV1);
+                                p.plan_report_release_supported =
+                                    features.contains(&HostFeature::PlanReportReleaseV1);
                                 p.dialogue_progress =
                                     features.contains(&HostFeature::DialogueProgressV1);
                                 p.provider_controls =
@@ -1147,6 +1186,54 @@ fn run() -> io::Result<()> {
                             p.seq = e.source_seq;
                             p.events.insert(e.event_id);
                             match e.body {
+                                Request::PlanReportReleasePreview { context, plan_id } => {
+                                    let reply =
+                                        match plans.review_report_release(&plan_id, &context) {
+                                            Ok(review) => Reply::PlanReportReleaseReview {
+                                                context,
+                                                plan_id,
+                                                report_digest: review.report_digest,
+                                                release_digest: review.release_digest,
+                                            },
+                                            Err(status) => Reply::PlanResult {
+                                                plan_id: Some(plan_id),
+                                                status: status.into(),
+                                            },
+                                        };
+                                    p.queue(&reply)?;
+                                }
+                                Request::PlanReportRelease {
+                                    context,
+                                    plan_id,
+                                    release_digest,
+                                } => {
+                                    let result = if state.locked
+                                        || (state.desktop_observed && !state.desktop_known)
+                                    {
+                                        Err("desktop_locked_or_unknown")
+                                    } else {
+                                        plans.release_retained_report(
+                                            &plan_id,
+                                            &context,
+                                            &release_digest,
+                                        )
+                                    };
+                                    let status = match result {
+                                        Ok(report_digest) => {
+                                            report_releases.push((
+                                                context,
+                                                plan_id.clone(),
+                                                report_digest,
+                                            ));
+                                            "plan_report_access_released"
+                                        }
+                                        Err(status) => status,
+                                    };
+                                    p.queue(&Reply::PlanResult {
+                                        plan_id: Some(plan_id),
+                                        status: status.into(),
+                                    })?;
+                                }
                                 Request::PlanRead { context, plan_id }
                                 | Request::PlanReview { context, plan_id } => {
                                     match plans.view(&plan_id, &context, &operations) {
@@ -2207,6 +2294,7 @@ fn run() -> io::Result<()> {
 
                                     p.scoped_report_cursor = None;
                                     p.prepared_report_retention = None;
+                                    p.prepared_report_release = None;
                                     p.selection = None;
                                     p.workspace_context = None;
                                     let memory_turn = if p.clear_memory_grant() {
@@ -3069,6 +3157,7 @@ fn run() -> io::Result<()> {
                                         p.context = None;
                                         p.scoped_report_cursor = None;
                                         p.prepared_report_retention = None;
+                                        p.prepared_report_release = None;
                                         p.selection = None;
                                         p.workspace_context = None;
                                         if p.clear_memory_grant() {
@@ -3133,6 +3222,7 @@ fn run() -> io::Result<()> {
                                             p.context = None;
                                             p.scoped_report_cursor = None;
                                             p.prepared_report_retention = None;
+                                            p.prepared_report_release = None;
                                             p.selection = None;
                                             p.workspace_context = None;
                                             p.clear_memory_grant();
@@ -4011,7 +4101,7 @@ fn run() -> io::Result<()> {
                                 let reply = match result {
                                     Ok(preview) => {
                                         p.prepared_report_retention =
-                                            Some(PreparedReportRetention {
+                                            Some(PreparedReportApproval {
                                                 context: context.clone(),
                                                 plan_id: plan_id.clone(),
                                                 digest: preview.retention_digest.clone(),
@@ -4112,6 +4202,83 @@ fn run() -> io::Result<()> {
                                     })
                                 };
                                 p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanReportReleasePreview { context, plan_id } => {
+                                let result =
+                                    report_release_context(p, &h, &context).and_then(|()| {
+                                        p.prepared_report_release = None;
+                                        plans.review_report_release(&plan_id, &context)
+                                    });
+                                let reply = match result {
+                                    Ok(review) => {
+                                        p.prepared_report_release = Some(PreparedReportApproval {
+                                            context: context.clone(),
+                                            plan_id: plan_id.clone(),
+                                            digest: review.release_digest.clone(),
+                                        });
+                                        Reply::PlanReportReleaseReview {
+                                            context,
+                                            plan_id,
+                                            report_digest: review.report_digest,
+                                            release_digest: review.release_digest,
+                                        }
+                                    }
+                                    Err(status) => report_release_result(
+                                        context,
+                                        plan_id,
+                                        PlanReportReleaseAction::Preview,
+                                        status,
+                                    ),
+                                };
+                                p.queue(&reply)?;
+                                None
+                            }
+                            Request::PlanReportRelease {
+                                context,
+                                plan_id,
+                                release_digest,
+                            } => {
+                                let result =
+                                    report_release_context(p, &h, &context).and_then(|()| {
+                                        if state.locked
+                                            || (state.desktop_observed && !state.desktop_known)
+                                        {
+                                            return Err("desktop_locked_or_unknown");
+                                        }
+                                        if p.prepared_report_release
+                                            .take_if(|prepared| {
+                                                prepared.context == context
+                                                    && prepared.plan_id == plan_id
+                                                    && prepared.digest == release_digest
+                                            })
+                                            .is_none()
+                                        {
+                                            return Err("plan_report_release_not_prepared");
+                                        }
+                                        plans.release_retained_report(
+                                            &plan_id,
+                                            &context,
+                                            &release_digest,
+                                        )
+                                    });
+                                let status = match result {
+                                    Ok(report_digest) => {
+                                        report_releases.push((
+                                            context.clone(),
+                                            plan_id.clone(),
+                                            report_digest,
+                                        ));
+                                        "plan_report_access_released"
+                                    }
+                                    Err(status) => status,
+                                };
+                                p.queue(&report_release_result(
+                                    context,
+                                    plan_id,
+                                    PlanReportReleaseAction::Release,
+                                    status,
+                                ))?;
                                 None
                             }
                             Request::PlanReportRead {
@@ -4998,6 +5165,26 @@ fn run() -> io::Result<()> {
                         &mut native_loss,
                     )?;
                 }
+            }
+        }
+        for (scope, plan_id, report_digest) in report_releases {
+            for peer in peers.values_mut().filter(|peer| {
+                peer.plan_report_release_supported && peer.admission.admitted && !peer.withdrawing
+            }) {
+                let Some(context) = peer
+                    .context
+                    .as_ref()
+                    .filter(|context| plan_runtime::same_scope(context, &scope))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let result = peer.queue(&Reply::RetainedPlanReportReleased {
+                    context,
+                    plan_id: plan_id.clone(),
+                    report_digest: report_digest.clone(),
+                });
+                isolate_delivery(&mut peer.delivery_failed, result);
             }
         }
         if state.locked || (state.desktop_observed && !state.desktop_known) {

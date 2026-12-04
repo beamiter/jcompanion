@@ -78,6 +78,11 @@ struct RetainedReport {
     control_revision: u64,
 }
 
+pub(super) struct ReportReleaseReview {
+    pub(super) report_digest: String,
+    pub(super) release_digest: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Book {
@@ -202,7 +207,7 @@ fn controller(saved: &SavedPlan) -> &ContextRef {
 fn same_project(a: &ContextRef, b: &ContextRef) -> bool {
     a.project_id.is_some() && a.project_id == b.project_id
 }
-fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
+pub(super) fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
     a.host_id == b.host_id && a.pane_id == b.pane_id && a.project_id == b.project_id
 }
 
@@ -1409,6 +1414,42 @@ impl Store {
             .collect())
     }
 
+    pub(super) fn review_report_release(
+        &self,
+        id: &str,
+        context: &ContextRef,
+    ) -> Result<ReportReleaseReview, &'static str> {
+        if !companion_protocol::valid_context(context) {
+            return Err("invalid_plan_report_context");
+        }
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        let grant = book
+            .report_grant(id, context)
+            .ok_or("plan_report_access_unavailable")?;
+        let identity = serde_json::to_vec(&("release-retained-plan-report-v1", id, context, grant))
+            .map_err(|_| "plan_store_unavailable")?;
+        Ok(ReportReleaseReview {
+            report_digest: grant.report_digest.clone(),
+            release_digest: format!("{:x}", Sha256::digest(&identity)),
+        })
+    }
+
+    pub(super) fn release_retained_report(
+        &mut self,
+        id: &str,
+        context: &ContextRef,
+        release_digest: &str,
+    ) -> Result<String, &'static str> {
+        let review = self.review_report_release(id, context)?;
+        if review.release_digest != release_digest {
+            return Err("plan_report_release_digest_mismatch");
+        }
+        let mut next = self.book.clone().ok_or("plan_store_unavailable")?;
+        next.retained_reports.remove(id);
+        self.persist(next)?;
+        Ok(review.report_digest)
+    }
+
     pub fn select(&self, selection: &Selection, log: &Log) -> Result<(), &'static str> {
         let (_, nodes) = self.view(&selection.plan_id, &selection.context, log)?;
         require_ready(&nodes, &selection.node_id)
@@ -1718,6 +1759,10 @@ mod tests {
             assert_eq!(fs::read(path.join("operations.json")).unwrap(), before_log);
             assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
             assert!(store.retained_report_catalog(&receiver).unwrap().is_empty());
+            assert!(matches!(
+                store.review_report_release(&id, &receiver),
+                Err("plan_report_access_unavailable")
+            ));
             if released_before_restart {
                 log.release_plan_proofs(&proofs).unwrap();
             }
@@ -1727,6 +1772,10 @@ mod tests {
             let mut log = Log::open(&path);
             assert_eq!(store.retained_report_scope(&id, &receiver, &report), None);
             assert!(store.retained_report_catalog(&receiver).unwrap().is_empty());
+            assert!(matches!(
+                store.review_report_release(&id, &receiver),
+                Err("plan_report_access_unavailable")
+            ));
             store.retain_existing_operations(&mut log).unwrap();
             assert_eq!(
                 store.retained_report_scope(&id, &receiver, &report),
@@ -1739,6 +1788,113 @@ mod tests {
             assert!(!store.book.as_ref().unwrap().plans.contains_key(&id));
             fs::remove_dir_all(path).unwrap();
         }
+    }
+
+    #[test]
+    fn release_checks_scope_and_review_before_persisting_without_report_bytes() {
+        let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+        let digest = "a".repeat(64);
+        let retire = store.retirement_digest(&id, &receiver, &log).unwrap();
+        store
+            .retire_retaining_report(&id, &receiver, &retire, &digest, &mut log)
+            .unwrap();
+        let plan_path = path.join("plans.json");
+        let log_path = path.join("operations.json");
+        let plans = fs::read(&plan_path).unwrap();
+        let operations = fs::read(&log_path).unwrap();
+        let review = store.review_report_release(&id, &receiver).unwrap();
+        assert_eq!(review.report_digest, digest);
+        let other_pane = ContextRef {
+            pane_id: "other-pane".into(),
+            ..receiver.clone()
+        };
+        assert!(matches!(
+            store.review_report_release(&id, &other_pane),
+            Err("plan_report_access_unavailable")
+        ));
+        let later = ContextRef {
+            revision: receiver.revision + 1,
+            ..receiver.clone()
+        };
+        assert_eq!(
+            store.release_retained_report(&id, &later, &review.release_digest),
+            Err("plan_report_release_digest_mismatch")
+        );
+        assert_eq!(
+            store.release_retained_report(&id, &receiver, &"0".repeat(64)),
+            Err("plan_report_release_digest_mismatch")
+        );
+        assert_eq!(fs::read(&plan_path).unwrap(), plans);
+        assert_eq!(fs::read(&log_path).unwrap(), operations);
+
+        let mut failed = Store::open(&path);
+        failed.path = path.join("absent-directory/plans.json");
+        assert_eq!(
+            failed.release_retained_report(&id, &receiver, &review.release_digest),
+            Err("plan_store_unavailable")
+        );
+        assert_eq!(fs::read(&plan_path).unwrap(), plans);
+        assert_eq!(
+            Store::open(&path).retained_report_scope(&id, &receiver, &digest),
+            Some(1)
+        );
+
+        assert_eq!(
+            store.release_retained_report(&id, &receiver, &review.release_digest),
+            Ok(digest.clone())
+        );
+        assert_eq!(
+            store.release_retained_report(&id, &receiver, &review.release_digest),
+            Err("plan_report_access_unavailable")
+        );
+        let reopened = Store::open(&path);
+        assert!(reopened
+            .retained_report_catalog(&receiver)
+            .unwrap()
+            .is_empty());
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&fs::read(&plan_path).unwrap()).unwrap();
+        assert_eq!(encoded["schema"], 3);
+        assert!(encoded.get("retained_reports").is_none());
+        assert_eq!(fs::read(&log_path).unwrap(), operations);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn released_report_grant_makes_room_at_the_retained_report_limit() {
+        let (path, mut store, mut log, id, receiver) = retained_report_fixture();
+        let report_digest = "b".repeat(64);
+        let mut next = store.book.clone().unwrap();
+        for index in 0..MAX_RETAINED_PLAN_REPORTS {
+            next.retained_reports.insert(
+                format!("plan-archived-{index}"),
+                RetainedReport {
+                    scope: receiver.clone(),
+                    report_digest: report_digest.clone(),
+                    control_revision: 1,
+                },
+            );
+        }
+        store.persist(next).unwrap();
+        let retire = store.retirement_digest(&id, &receiver, &log).unwrap();
+        assert_eq!(
+            store.retire_retaining_report(&id, &receiver, &retire, &report_digest, &mut log),
+            Err("plan_report_access_full")
+        );
+        let review = store
+            .review_report_release("plan-archived-0", &receiver)
+            .unwrap();
+        store
+            .release_retained_report("plan-archived-0", &receiver, &review.release_digest)
+            .unwrap();
+        let mut reopened = Store::open(&path);
+        reopened
+            .retire_retaining_report(&id, &receiver, &retire, &report_digest, &mut log)
+            .unwrap();
+        let catalog = reopened.retained_report_catalog(&receiver).unwrap();
+        assert_eq!(catalog.len(), MAX_RETAINED_PLAN_REPORTS);
+        assert!(catalog.iter().any(|(plan_id, _)| *plan_id == id));
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
