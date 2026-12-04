@@ -150,6 +150,7 @@ pub struct HostGate {
     delegation_supported: bool,
     conversation_supported: bool,
     conversation_sources_supported: bool,
+    conversation_compaction_supported: bool,
     provider_controls_supported: bool,
     proactivity_supported: bool,
     conversation_transfer_supported: bool,
@@ -201,6 +202,7 @@ impl HostGate {
             delegation_supported: false,
             conversation_supported: false,
             conversation_sources_supported: false,
+            conversation_compaction_supported: false,
             provider_controls_supported: false,
             proactivity_supported: false,
             conversation_transfer_supported: false,
@@ -461,6 +463,7 @@ impl HostGate {
         self.delegation_supported = false;
         self.conversation_supported = false;
         self.conversation_sources_supported = false;
+        self.conversation_compaction_supported = false;
         self.provider_controls_supported = false;
         self.conversation_transfer_supported = false;
         self.dialogue_progress_supported = false;
@@ -517,6 +520,8 @@ impl HostGate {
                     features.contains(&HostFeature::ConversationContextV1);
                 self.conversation_sources_supported =
                     features.contains(&HostFeature::ConversationSourcesV1);
+                self.conversation_compaction_supported =
+                    features.contains(&HostFeature::ConversationCompactionV1);
                 self.conversation_transfer_supported =
                     features.contains(&HostFeature::ConversationTransferV1);
                 self.dialogue_progress_supported =
@@ -1442,6 +1447,7 @@ impl SharedHost {
                         turn_id,
                         used_turn_ids,
                         used_turns,
+                        used_compacted_turn_ids,
                         ..
                     } = &mut r
                     {
@@ -1455,6 +1461,20 @@ impl SharedHost {
                                     .all(|(id, source)| id == &source.turn_id)
                             {
                                 used_turns.clear();
+                            }
+                            if !self.gate.conversation_compaction_supported
+                                || turn_id.is_none()
+                                || used_compacted_turn_ids.len() > 16
+                                || used_compacted_turn_ids
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(index, id)| {
+                                        !identifier(id)
+                                            || used_compacted_turn_ids[..index].contains(id)
+                                            || used_turn_ids.contains(id)
+                                    })
+                            {
+                                used_compacted_turn_ids.clear();
                             }
                             self.conversation = Some(r);
                         }
@@ -2895,7 +2915,7 @@ mod modern_admission_tests {
         let mut extended = accepted("typed", "boot");
         if let Reply::HostAccepted { features, .. } = &mut extended {
             *features = worker_features(usize::MAX, false, false);
-            let legacy = &features[..features.len() - 1];
+            let legacy = &features[..features.len() - 2];
             assert!(valid_host_features(legacy));
             assert!(!legacy.contains(&HostFeature::MemoryTypedV1));
         }
