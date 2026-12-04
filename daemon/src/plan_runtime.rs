@@ -1549,6 +1549,34 @@ impl Store {
         Ok(id)
     }
 
+    /// Sidecar for an already authenticated, digest-checked displayed proof page.
+    pub fn prepared_goal_checks(
+        nodes: &[PlanNodeView],
+        log: &Log,
+    ) -> Vec<companion_protocol::PreparedGoalCheck> {
+        nodes
+            .iter()
+            .filter_map(|node| {
+                let operation_id = node.operation_id.as_ref()?;
+                let proof = node.proof.as_ref()?;
+                let binding = log.binding(operation_id)?;
+                if binding.host_id != proof.origin.host_id
+                    || binding.project_id != proof.origin.project_id
+                    || binding.origin_revision != Some(proof.origin.revision)
+                    || binding.created != proof.task_id
+                    || binding.reports != proof.report_revision
+                {
+                    return None;
+                }
+                Some(companion_protocol::PreparedGoalCheck {
+                    node_id: node.node_id.clone(),
+                    operation_id: operation_id.clone(),
+                    verdict: log.prepared_goal_verdict(operation_id)?,
+                })
+            })
+            .collect()
+    }
+
     pub fn proof_page(
         &self,
         id: &str,

@@ -1383,6 +1383,26 @@ impl Log {
         Ok(changes.len())
     }
 
+    pub fn prepared_goal_verdict(
+        &self,
+        id: &str,
+    ) -> Option<companion_protocol::PreparedGoalVerdict> {
+        use companion_protocol::PreparedGoalVerdict;
+        if self.failed {
+            return None;
+        }
+        let operation = self.get(id)?;
+        let binding = self.bindings.get(id)?;
+        if operation.tool != "agent.handoff" || !binding.prepared_goal_required {
+            return None;
+        }
+        Some(match binding.saved_goal_digest {
+            None => PreparedGoalVerdict::Awaiting,
+            Some(_) if self.prepared_goal_satisfied(id) => PreparedGoalVerdict::Matched,
+            Some(_) => PreparedGoalVerdict::Mismatch,
+        })
+    }
+
     pub fn prepared_goal_satisfied(&self, id: &str) -> bool {
         if self.failed {
             return false;
@@ -3020,6 +3040,58 @@ mod tests {
     }
 
     #[test]
+    fn prepared_goal_sidecar_is_read_only_and_requires_exact_displayed_proof() {
+        use companion_protocol::{PlanNodeView, PlanOperationProof, PreparedGoalVerdict};
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (id, candidate, _) = prepared_goal_fixture(&mut log);
+        let binding = &candidate.binding;
+        let node = PlanNodeView {
+            node_id: "build".into(),
+            operation_id: Some(id.clone()),
+            state: "in_flight".into(),
+            proof: Some(PlanOperationProof {
+                origin: ContextRef {
+                    host_id: binding.host_id.clone(),
+                    pane_id: "review-pane".into(),
+                    task_id: None,
+                    project_id: binding.project_id.clone(),
+                    revision: binding.origin_revision.unwrap(),
+                },
+                task_id: binding.created.clone(),
+                owner_state: "running".into(),
+                report_revision: binding.reports,
+                receipt: None,
+            }),
+        };
+        let before = fs::read(path.join("operations.json")).unwrap();
+        let attempts = log.persistence_attempts;
+        let checks =
+            crate::plan_runtime::Store::prepared_goal_checks(std::slice::from_ref(&node), &log);
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].node_id, "build");
+        assert_eq!(checks[0].operation_id, id);
+        assert_eq!(checks[0].verdict, PreparedGoalVerdict::Awaiting);
+        for case in 0..5 {
+            let mut stale = node.clone();
+            match case {
+                0 => stale.proof = None,
+                1 => stale.proof.as_mut().unwrap().origin.host_id = "another-host".into(),
+                2 => stale.proof.as_mut().unwrap().origin.revision += 1,
+                3 => stale.proof.as_mut().unwrap().task_id = Some("another-task".into()),
+                _ => stale.proof.as_mut().unwrap().report_revision += 1,
+            }
+            assert!(crate::plan_runtime::Store::prepared_goal_checks(&[stale], &log).is_empty());
+        }
+        assert_eq!(log.persistence_attempts, attempts);
+        assert_eq!(fs::read(path.join("operations.json")).unwrap(), before);
+        log.bindings.get_mut(&id).unwrap().prepared_goal_required = false;
+        assert!(crate::plan_runtime::Store::prepared_goal_checks(&[node], &log).is_empty());
+        assert!(log.prepared_goal_verdict("missing-operation").is_none());
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
     fn prepared_goal_defers_terminal_success_until_authentic_exact_task_digest_and_survives_restart(
     ) {
         let path = dir();
@@ -3042,11 +3114,19 @@ mod tests {
         assert_eq!(log.get(&id).unwrap().state, State::Running);
         assert_eq!(log.persistence_attempts, attempts);
         assert!(!log.prepared_goal_satisfied(&id));
+        assert_eq!(
+            log.prepared_goal_verdict(&id),
+            Some(companion_protocol::PreparedGoalVerdict::Awaiting)
+        );
         let mismatch = format!("sha256:{}", "0".repeat(64));
         let (candidate, matches) = log
             .observe_prepared_goal(&candidate, "native-task", &mismatch)
             .unwrap();
         assert!(!matches);
+        assert_eq!(
+            log.prepared_goal_verdict(&id),
+            Some(companion_protocol::PreparedGoalVerdict::Mismatch)
+        );
         assert_eq!(
             log.report(
                 &id,
@@ -3078,6 +3158,10 @@ mod tests {
             "proof changes fence older probes"
         );
         assert!(log.prepared_goal_satisfied(&id));
+        assert_eq!(
+            log.prepared_goal_verdict(&id),
+            Some(companion_protocol::PreparedGoalVerdict::Matched)
+        );
         assert!(log
             .report(
                 &id,

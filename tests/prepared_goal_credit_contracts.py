@@ -19,6 +19,7 @@ class PreparedCredit(base.ReviewedCycle):
     def setUp(self):
         self.keep_live = False
         self.created_reports = set()
+        self.negotiate_goal_evidence = True
         super().setUp()
         self.peer = None
         self.output = args.output / self._testMethodName
@@ -30,6 +31,14 @@ class PreparedCredit(base.ReviewedCycle):
         if self.keep_live and self.peer is not None:
             return
         super().connect_origin()
+
+    def host(self, name, features=None):
+        if features is None and name == 'plan-host' and self.negotiate_goal_evidence:
+            features = base.delegation.FULL + ['plan_repair_v1']
+            if self.prepared_handoffs:
+                features.append('plan_node_preparation_v1')
+            features.append('plan_prepared_goal_evidence_v1')
+        return super().host(name, features)
 
     def close_origin(self):
         if not self.keep_live:
@@ -69,6 +78,7 @@ class PreparedCredit(base.ReviewedCycle):
     def begin_case(self, *, edited, generic=False, legacy_daemon=False):
         self.prepared_handoffs = not generic
         if legacy_daemon:
+            self.negotiate_goal_evidence = False
             self.stop()
             current = base.ipc.BINARY
             try:
@@ -120,9 +130,31 @@ class PreparedCredit(base.ReviewedCycle):
         before=self.execution_counts()
         self.keep_live=False
         self.crash_coordinator();self.start();self.peer=None
+        self.negotiate_goal_evidence=True
         self.keep_live=True;self.connect_origin()
         self.assertEqual(self.execution_counts(),before,'restart cannot redispatch model, native task or validation')
         self.assertTrue(self.operation(task['operation'])['binding'].get('prepared_goal_required',False))
+
+    def detailed_plan(self, plan):
+        self.peer.send(dict(type='plan_review', context=self.context, plan_id=plan))
+        review = self.peer.until('plan_view')
+        self.assertNotIn('prepared_goal_checks', review)
+        self.peer.send(dict(type='plan_proof_read', context=self.context, plan_id=plan,
+                            digest=review['evidence_digest'], offset=0))
+        page = self.peer.until('plan_proof_page')
+        self.assertEqual(page['context'], self.context)
+        self.assertEqual(page['plan_id'], plan)
+        self.assertEqual(page['offset'], 0)
+        self.assertEqual(page['digest'], review['evidence_digest'])
+        self.assertIsNone(page['next_offset'])
+        return page
+
+    def assert_goal_verdict(self, plan, task, verdict):
+        page = self.detailed_plan(plan)
+        self.assertEqual(page['prepared_goal_checks'], [
+            dict(node_id='build', operation_id=task['operation'], verdict=verdict),
+        ])
+        return page
 
     def deny_credit(self, plan, task):
         operation=self.operation(task['operation'])
@@ -139,10 +171,12 @@ class PreparedCredit(base.ReviewedCycle):
         self.settle_validation(task)
         self.wait_digest(task,sha(actual))
         operation,nodes=self.deny_credit(plan,task)
+        self.assert_goal_verdict(plan, task, 'mismatch')
         self.restart_without_execution(task)
         self.status(self.peer,task['operation'],task['task'],'completed','passed')
         self.wait_digest(task,sha(actual))
         operation,nodes=self.deny_credit(plan,task)
+        self.assert_goal_verdict(plan, task, 'mismatch')
         self.assertEqual(self.execution_counts()['provider_starts']['build'],1)
         OBSERVATIONS.append(dict(case='prepared-edited-goal',workspace_task_completed=True,
             saved_and_started_goal_digest=sha(actual),approved_goal_digest=sha(approved),
@@ -160,6 +194,7 @@ class PreparedCredit(base.ReviewedCycle):
         self.assertTrue(operation['op']['receipt']['verified'])
         self.assertEqual(self.plan_nodes(plan)['build']['state'],'completed')
         self.assertEqual(self.plan_nodes(plan)['verify']['state'],'ready')
+        self.assert_goal_verdict(plan, task, 'matched')
         self.restart_without_execution(task)
         self.status(self.peer,task['operation'],task['task'],'completed','passed')
         self.assertTrue(self.wait_op(task['operation'],'succeeded')['op']['receipt']['verified'])
@@ -183,6 +218,7 @@ class PreparedCredit(base.ReviewedCycle):
             operation,_=self.deny_credit(plan,task)
             self.assertIsNone(operation['binding'].get('saved_goal_digest'))
             self.assertIn(operation['op']['state'],['running','unknown'])
+            pending = self.assert_goal_verdict(plan, task, 'awaiting')
             self.restart_without_execution(task)
             self.status(self.peer,task['operation'],task['task'],'completed','passed')
             time.sleep(1)
@@ -196,6 +232,10 @@ class PreparedCredit(base.ReviewedCycle):
             accepted = self.wait_op(task['operation'],'succeeded')
             self.assertTrue(accepted['op']['receipt']['verified'])
             self.assertEqual(self.plan_nodes(plan)['build']['state'],'completed')
+            self.assert_goal_verdict(plan, task, 'matched')
+            self.peer.send(dict(type='plan_proof_read', context=self.context, plan_id=plan,
+                                digest=pending['digest'], offset=0))
+            self.assertEqual(self.peer.until('plan_result')['status'], 'plan_evidence_stale')
             self.assertEqual(self.execution_counts(),before_upgrade,'explicit metadata host upgrade cannot rerun provider or validation')
             OBSERVATIONS.append(dict(case='legacy-workspace-missing-proof',legacy_core='2305de8',
                 status_and_validation_available=True,verified_credit_before_upgrade=False,
@@ -224,18 +264,13 @@ class PreparedCredit(base.ReviewedCycle):
         previous = self.wait_op(task['operation'], 'succeeded')
         self.assertTrue(previous['op']['receipt']['verified'])
         self.assertEqual(self.plan_nodes(plan)['verify']['state'], 'ready')
+        self.assertNotIn('prepared_goal_checks', self.detailed_plan(plan))
         self.restart_without_execution(task)
         rechecked = self.wait_digest(task, sha(saved))
         self.assertEqual(rechecked['op']['args_digest'], previous['op']['args_digest'])
         self.assertEqual(rechecked['op']['receipt'], previous['op']['receipt'])
         self.assertEqual(rechecked['binding']['legacy_prepared_goal_digest'], sha(approved.strip()))
-        self.peer.send(dict(type='plan_review', context=self.context, plan_id=plan))
-        review = self.peer.until('plan_view')
-        self.peer.send(dict(type='plan_proof_read', context=self.context, plan_id=plan,
-                            digest=review['evidence_digest'], offset=0))
-        page = self.peer.until('plan_proof_page')
-        self.assertEqual(page['digest'], review['evidence_digest'])
-        self.assertIsNone(page['next_offset'])
+        page = self.assert_goal_verdict(plan, task, 'mismatch' if edited else 'matched')
         nodes = {node['node_id']: node for node in page['nodes']}
         self.assertEqual(nodes['build']['state'], 'unknown' if edited else 'completed')
         self.assertEqual(nodes['verify']['state'], 'blocked' if edited else 'ready')

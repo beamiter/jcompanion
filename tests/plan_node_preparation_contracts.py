@@ -116,6 +116,37 @@ class PreparationContracts(selection.SelectionContracts):
         self.assertFalse((self.profile/'provider.json').exists())
         self.assertNotIn('task_observation',self.sent_types)
 
+    def test_prepared_goal_evidence_is_opt_in_scoped_and_read_only(self):
+        host, context, plan_id, _ = self.fresh(FEATURES + ['plan_prepared_goal_evidence_v1'])
+
+        def proof():
+            host.send(dict(type='plan_review', context=context, plan_id=plan_id))
+            review = host.until('plan_view')
+            self.assertNotIn('prepared_goal_checks', review)
+            host.send(dict(type='plan_proof_read', context=context, plan_id=plan_id,
+                           digest=review['evidence_digest'], offset=0))
+            page = host.until('plan_proof_page')
+            self.assertEqual(page['digest'], review['evidence_digest'])
+            return page['prepared_goal_checks']
+
+        self.assertEqual(proof(), [])
+        _, _, prepared = self.prepared(host, context, plan_id)
+        approved = self.approve_selection(host, context, prepared['selection_id'])
+        self.assertEqual(approved['status'], 'handoff_sent')
+        operation = host.until('agent_handoff')['handoff']['operation_id']
+        before = read_optional(self.profile/'operations.json')
+        self.assertEqual(proof(), [
+            dict(node_id='inspect', operation_id=operation, verdict='awaiting'),
+        ])
+        self.assertEqual(read_optional(self.profile/'operations.json'), before)
+
+        other = self.host('unrelated-plan-reader', FEATURES + ['plan_prepared_goal_evidence_v1'])
+        other_context = other.context(project=MISSION)
+        other.send(dict(type='plan_review', context=other_context, plan_id=plan_id))
+        self.assertEqual(other.until('plan_result')['status'], 'plan_scope_mismatch')
+        self.none_within(other, 'plan_proof_page', seconds=.05)
+        self.no_provider()
+
     def test_taskless_preview_is_read_only_exact_idempotent_and_requires_explicit_approval(self):
         host,context,plan_id,tasks = self.fresh()
         plan_bytes = (self.profile/'plans.json').read_bytes()
@@ -162,6 +193,11 @@ class PreparationContracts(selection.SelectionContracts):
         self.assertIsNone(record['binding'].get('created'),'approval opens a draft; it does not start a native task')
         self.assertIsNone(record['op'].get('receipt'))
         self.assertEqual(self.view(host,context,plan_id)['inspect']['operation_id'],handoff['operation_id'])
+        host.send(dict(type='plan_review', context=context, plan_id=plan_id))
+        review = host.until('plan_view')
+        host.send(dict(type='plan_proof_read', context=context, plan_id=plan_id,
+                       digest=review['evidence_digest'], offset=0))
+        self.assertNotIn('prepared_goal_checks', host.until('plan_proof_page'))
         after = (self.profile/'operations.json').read_bytes()
         self.assertEqual(self.approve_selection(host,context,prepared['selection_id'])['status'],'plan_selection_stale')
         replay = self.stage(host,request)

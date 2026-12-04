@@ -93,6 +93,7 @@ struct Peer {
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_node_preparation_supported: bool,
+    plan_prepared_goal_evidence_supported: bool,
     retained_plan_reports_supported: bool,
     plan_report_retention_supported: bool,
     plan_report_release_supported: bool,
@@ -835,6 +836,7 @@ fn run() -> io::Result<()> {
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_node_preparation_supported: false,
+                            plan_prepared_goal_evidence_supported: false,
                             retained_plan_reports_supported: false,
                             plan_report_retention_supported: false,
                             plan_report_release_supported: false,
@@ -1147,6 +1149,8 @@ fn run() -> io::Result<()> {
                                     features.contains(&HostFeature::PlanRepairV1);
                                 p.plan_node_preparation_supported =
                                     features.contains(&HostFeature::PlanNodePreparationV1);
+                                p.plan_prepared_goal_evidence_supported =
+                                    features.contains(&HostFeature::PlanPreparedGoalEvidenceV1);
                                 p.retained_plan_reports_supported =
                                     features.contains(&HostFeature::RetainedPlanReportsV1);
                                 p.plan_report_retention_supported =
@@ -1363,6 +1367,7 @@ fn run() -> io::Result<()> {
                                                 digest,
                                                 offset,
                                                 nodes,
+                                                prepared_goal_checks: None,
                                                 next_offset,
                                             })?
                                         }
@@ -4479,14 +4484,24 @@ fn run() -> io::Result<()> {
                                     )
                                 };
                                 match result {
-                                    Ok((nodes, next_offset)) => p.queue(&Reply::PlanProofPage {
-                                        plan_id,
-                                        context,
-                                        digest,
-                                        offset,
-                                        nodes,
-                                        next_offset,
-                                    })?,
+                                    Ok((nodes, next_offset)) => {
+                                        let prepared_goal_checks =
+                                            p.plan_prepared_goal_evidence_supported.then(|| {
+                                                plan_runtime::Store::prepared_goal_checks(
+                                                    &nodes,
+                                                    &operations,
+                                                )
+                                            });
+                                        p.queue(&Reply::PlanProofPage {
+                                            plan_id,
+                                            context,
+                                            digest,
+                                            offset,
+                                            nodes,
+                                            prepared_goal_checks,
+                                            next_offset,
+                                        })?
+                                    }
                                     Err(error) => p.queue(&Reply::PlanResult {
                                         plan_id: Some(plan_id),
                                         status: error.into(),
