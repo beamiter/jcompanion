@@ -501,6 +501,16 @@ fn query(
     socket: &std::path::Path,
     command: serde_json::Value,
 ) -> Option<Result<WorkspaceReply, String>> {
+    let parsed = query_json(socket, command, MAX_REPLY_BYTES)?;
+    let Response::Reply(result) = serde_json::from_value(parsed).ok()?;
+    Some(result)
+}
+
+pub(crate) fn query_json(
+    socket: &std::path::Path,
+    command: serde_json::Value,
+    max_reply_bytes: usize,
+) -> Option<serde_json::Value> {
     let mut stream = connect(socket)?;
     let request = json!({"Command": {"version": 2, "command": command}});
     let mut request = serde_json::to_vec(&request).ok()?;
@@ -513,7 +523,7 @@ fn query(
         let time_left = deadline.checked_duration_since(Instant::now())?;
         stream.set_read_timeout(Some(time_left)).ok()?;
         let length = stream.read(&mut chunk).ok()?;
-        if length == 0 || bytes.len() + length > MAX_REPLY_BYTES {
+        if length == 0 || bytes.len() + length > max_reply_bytes {
             return None;
         }
         bytes.extend_from_slice(&chunk[..length]);
@@ -524,9 +534,7 @@ fn query(
             break;
         }
     }
-    let parsed = strict_json::parse(&bytes).ok()?;
-    let Response::Reply(result) = serde_json::from_value(parsed).ok()?;
-    Some(result)
+    strict_json::parse(&bytes).ok()
 }
 
 #[cfg(test)]

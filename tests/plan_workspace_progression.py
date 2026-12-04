@@ -1001,6 +1001,7 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.start_workspace()
         recovered = self.repair_application_receipt(target, operation)
         self.assertEqual(recovered, receipt)
+        self.workspace_applied_receipt = recovered
         self.assertEqual(self.git(target["worktree"], "rev-parse", "HEAD"), source_head)
         self.assertEqual(
             self.git(target["worktree"], "reflog", "show", "--format=%H %gs", "HEAD"),
@@ -1380,20 +1381,15 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         )
         self.assertEqual(sealed.returncode, 0, sealed.stderr)
         report = json.loads(sealed.stdout)
-        self.assertEqual(
-            set(report),
-            {
-                "schema_version",
-                "plan_id",
-                "context",
-                "plan_json",
-                "evidence_digest",
-                "control_revision",
-                "nodes",
-                "repairs",
-            },
-        )
-        self.assertEqual(report["schema_version"], 2)
+        application_receipt = getattr(self, "workspace_applied_receipt", None)
+        expected_keys = {
+            "schema_version", "plan_id", "context", "plan_json",
+            "evidence_digest", "control_revision", "nodes", "repairs",
+        }
+        if application_receipt is not None:
+            expected_keys.add("applications")
+        self.assertEqual(set(report), expected_keys)
+        self.assertEqual(report["schema_version"], 3 if application_receipt is not None else 2)
         self.assertEqual(report["plan_id"], plan_id)
         self.assertEqual(report["context"], self.context)
         self.assertEqual(json.loads(report["plan_json"]), review["plan"])
@@ -1429,6 +1425,38 @@ print(json.dumps({'pid':os.getpid(),'uid':os.geteuid(),'reply':reply}))
         self.assertGreater(source_pass["validation_attempt"], origin["shell_validation"]["validation_attempt"])
         self.assertNotEqual(source_pass["run_id"], origin["shell_validation"]["run_id"])
         self.assertEqual(source_pass["exit_code"], 0)
+        if application_receipt is not None:
+            evidence = application_receipt["evidence"]
+            self.assertTrue(application_receipt["applied"])
+            expected_application = {
+                "repair_operation_id": self.approved_repair_operation,
+                "target_task_id": self.approved_repair_source_task,
+                "source_task_id": self.approved_repair_task,
+                "application_id": application_receipt["operation"],
+                "review_digest": application_receipt["digest"],
+                "confirmation": "reconciled_postimage" if application_receipt.get("resolution_digest") else "workspace_applied",
+            }
+            for field in (
+                "target_head", "repair_head", "target_validation_run_id",
+                "source_validation_run_id", "target_validation_attempt", "source_validation_attempt",
+            ):
+                expected_application[field] = evidence[field]
+            if application_receipt.get("resolution_digest"):
+                expected_application["resolution_digest"] = application_receipt["resolution_digest"]
+            self.assertEqual(report["applications"], [expected_application])
+            self.assertEqual(evidence["target_validation_run_id"], origin["shell_validation"]["run_id"])
+            self.assertEqual(evidence["target_validation_attempt"], origin["shell_validation"]["validation_attempt"])
+            accepted_repair = self.wait_op(self.approved_repair_operation, "succeeded")
+            self.assertEqual(evidence["source_validation_run_id"], accepted_repair["binding"]["shell_validation"]["run_id"])
+            self.assertEqual(evidence["source_validation_attempt"], accepted_repair["binding"]["shell_validation"]["validation_attempt"])
+        else:
+            # A manually matching Git result cannot manufacture Workspace consent.
+            self.assertNotIn("applications", report)
+        self.record("report-distinguishes-workspace-and-manual-application", {
+            "schema_version": report["schema_version"],
+            "workspace_receipt": application_receipt,
+            "applications": report.get("applications", []),
+        })
         repeated = self.plan_cli(
             "--plan-report", plan_id, digest=review["evidence_digest"]
         )

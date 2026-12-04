@@ -23,6 +23,7 @@ mod project_dependencies;
 mod provider_check;
 mod provider_controls;
 mod providers;
+mod repair_application;
 mod repair_history;
 mod shell_validation;
 mod storage;

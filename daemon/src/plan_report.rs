@@ -1,6 +1,8 @@
 //! Explicitly sealed reports of accepted plan results. Report files outlive
 //! the active plan and the operation proof released by retirement.
-use crate::{operation_log::Log, plan_runtime, repair_history, shell_validation};
+use crate::{
+    operation_log::Log, plan_runtime, repair_application, repair_history, shell_validation,
+};
 use companion_client::terminal_safe_json;
 use companion_protocol::{AgentTaskState, AgentValidation, ContextRef, PlanNodeView, Reply};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,8 @@ struct Report {
     nodes: Vec<AcceptedNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     repairs: Vec<repair_history::Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    applications: Vec<repair_application::Application>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +101,32 @@ fn verified_repairs(report: &Report) -> bool {
                         })
                 })
         })
+}
+
+fn verified_applications(report: &Report) -> bool {
+    let mut identities = BTreeSet::new();
+    report.applications.len() <= repair_history::MAX_ENTRIES
+        && report.applications.iter().all(|application| {
+            identities.insert(&application.application_id)
+                && report.repairs.iter().any(|repair| {
+                    let final_validation = report
+                        .nodes
+                        .iter()
+                        .find(|accepted| accepted.node.node_id == repair.origin.node_id)
+                        .and_then(|accepted| accepted.shell_validation.as_ref());
+                    application.valid_for(repair, final_validation)
+                })
+        })
+}
+
+fn schema(report: &Report) -> u32 {
+    if !report.applications.is_empty() {
+        3
+    } else if !report.repairs.is_empty() {
+        2
+    } else {
+        1
+    }
 }
 
 fn same_scope(a: &ContextRef, b: &ContextRef) -> bool {
@@ -179,7 +209,8 @@ impl Archive {
             .map_err(|_| "plan_report_unreadable")?;
         let report: Report = serde_json::from_str(&bytes).map_err(|_| "plan_report_unreadable")?;
         let graph = plan_runtime::graph(&report.plan_json).map_err(|_| "plan_report_unreadable")?;
-        if report.schema_version != if report.repairs.is_empty() { 1 } else { 2 }
+        if report.schema_version != schema(&report)
+            || !verified_applications(&report)
             || !verified_repairs(&report)
             || report.plan_id != plan_id
             || !companion_protocol::valid_context(&report.context)
@@ -275,7 +306,7 @@ impl Archive {
             })
             .collect();
         let repairs = log.repair_records(plan_id)?;
-        let report = Report {
+        let mut report = Report {
             schema_version: if repairs.is_empty() { 1 } else { 2 },
             plan_id: plan_id.into(),
             context: context.clone(),
@@ -284,10 +315,23 @@ impl Archive {
             control_revision,
             nodes,
             repairs,
+            applications: Vec::new(),
         };
         if !verified_repairs(&report) {
             return Err("plan_report_repair_mismatch");
         }
+        report.applications = repair_application::inspect(&report.repairs);
+        report.applications.retain(|application| {
+            report.repairs.iter().any(|repair| {
+                let final_validation = report
+                    .nodes
+                    .iter()
+                    .find(|accepted| accepted.node.node_id == repair.origin.node_id)
+                    .and_then(|accepted| accepted.shell_validation.as_ref());
+                application.valid_for(repair, final_validation)
+            })
+        });
+        report.schema_version = schema(&report);
         let bytes = report_bytes(&report);
         if bytes.len() > MAX_REPORT_BYTES {
             return Err("plan_report_too_large");
@@ -453,6 +497,7 @@ mod tests {
                 node,
                 shell_validation: None,
             }],
+            applications: Vec::new(),
             repairs: vec![repair_history::Record {
                 operation_id: format!("op-{}", "2".repeat(32)),
                 approved_context: context,
@@ -465,6 +510,101 @@ mod tests {
                 }),
             }],
         }
+    }
+
+    #[test]
+    fn application_schema_three_is_scoped_linked_and_immutable() {
+        let profile = Profile::new();
+        let archive = Archive::new(&profile.0);
+        archive.ensure_directory().unwrap();
+        let mut report = report_with_repair();
+        let repair = &report.repairs[0];
+        let application = repair_application::Application {
+            repair_operation_id: repair.operation_id.clone(),
+            target_task_id: repair.origin.source_task_id.clone(),
+            source_task_id: repair.outcome.as_ref().unwrap().task_id.clone().unwrap(),
+            application_id: "33333333-3333-3333-3333-333333333333".into(),
+            review_digest: "c".repeat(64),
+            target_head: "d".repeat(40),
+            repair_head: "e".repeat(40),
+            target_validation_run_id: repair.origin.shell_validation.run_id.clone(),
+            source_validation_run_id: "validation-44444444-4444-4444-4444-444444444444".into(),
+            target_validation_attempt: 1,
+            source_validation_attempt: 1,
+            resolution_digest: None,
+            confirmation: repair_application::Confirmation::WorkspaceApplied,
+        };
+        report.applications.push(application.clone());
+        report.schema_version = 3;
+        let mut final_validation = report.repairs[0].origin.shell_validation.clone();
+        final_validation.validation_attempt = 2;
+        final_validation.exit_code = 0;
+        final_validation.run_id = "validation-55555555-5555-5555-5555-555555555555".into();
+        report.nodes[0].shell_validation = Some(final_validation);
+        assert!(verified_applications(&report));
+        let bytes = report_bytes(&report);
+        plan_runtime::write_atomic(&archive.path(&report.plan_id), bytes.as_bytes()).unwrap();
+        assert_eq!(
+            archive
+                .load(&report.plan_id, &report.context)
+                .unwrap()
+                .unwrap()
+                .1,
+            bytes
+        );
+        let plans = plan_runtime::Store::open(&profile.0);
+        let log = Log::open(&profile.0);
+        assert_eq!(
+            archive.seal(
+                &plans,
+                &log,
+                &report.plan_id,
+                &report.context,
+                &report.evidence_digest
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            archive
+                .load(&report.plan_id, &report.context)
+                .unwrap()
+                .unwrap()
+                .1,
+            bytes
+        );
+        let mut foreign = report.context.clone();
+        foreign.host_id = "foreign".into();
+        assert!(matches!(
+            archive.load(&report.plan_id, &foreign),
+            Err("plan_scope_mismatch")
+        ));
+        for field in [
+            "repair_operation_id",
+            "target_task_id",
+            "source_task_id",
+            "application_id",
+            "review_digest",
+            "target_head",
+            "source_validation_run_id",
+        ] {
+            let mut value = serde_json::to_value(&report).unwrap();
+            value["applications"][0][field] = serde_json::json!("foreign");
+            let changed: Report = serde_json::from_value(value).unwrap();
+            assert!(!verified_applications(&changed), "{field}");
+        }
+        report.applications[0].target_validation_run_id =
+            "validation-66666666-6666-6666-6666-666666666666".into();
+        assert!(!verified_applications(&report));
+        report.applications[0] = application.clone();
+        report.applications[0].target_validation_attempt = 2;
+        assert!(!verified_applications(&report));
+        report.applications[0] = application.clone();
+        report.applications[0].confirmation = repair_application::Confirmation::ReconciledPostimage;
+        assert!(!verified_applications(&report));
+        report.applications[0].resolution_digest = Some("f".repeat(64));
+        assert!(verified_applications(&report));
+        report.applications.push(application);
+        assert!(!verified_applications(&report));
     }
 
     #[test]
@@ -608,11 +748,13 @@ mod tests {
                 })
                 .collect(),
             repairs: Vec::new(),
+            applications: Vec::new(),
         };
         let archive = Archive::new(&profile.0);
         archive.ensure_directory().unwrap();
         let expected = report_bytes(&report);
         assert!(!expected.contains("\"repairs\""));
+        assert!(!expected.contains("\"applications\""));
         assert!(!expected.chars().any(char::is_control));
         plan_runtime::write_atomic(&archive.path(plan_id), expected.as_bytes()).unwrap();
         let archive = Archive::new(&profile.0);
