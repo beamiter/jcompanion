@@ -66,8 +66,16 @@ class PreparedCredit(base.ReviewedCycle):
         self.status(self.peer,task['operation'],task['task'],'completed','passed')
         return completed
 
-    def begin_case(self, *, edited, generic=False):
+    def begin_case(self, *, edited, generic=False, legacy_daemon=False):
         self.prepared_handoffs = not generic
+        if legacy_daemon:
+            self.stop()
+            current = base.ipc.BINARY
+            try:
+                base.ipc.BINARY = args.daemon_legacy
+                self.start()
+            finally:
+                base.ipc.BINARY = current
         self.fixture_workspace_process = self.start_workspace()
         repo,head = self.prepare_repo()
         self.keep_live = True
@@ -82,7 +90,9 @@ class PreparedCredit(base.ReviewedCycle):
             saved = self.peer.until('plan_result');self.assertEqual(saved['status'],'plan_saved');plan=saved['plan_id']
             handoff = self.select_and_approve('build',None,plan)
         approved = handoff['goal']
-        saved_goal = 'Inspect a harmless alternate local goal without the approved plan role or description.' if edited else approved
+        saved_goal = approved.strip() if legacy_daemon else approved
+        if edited:
+            saved_goal = 'Inspect a harmless alternate local goal without the approved plan role or description.'
         # This set controls only local launcher payload auditing. Adding an
         # unprepared handoff here does not alter its coordinator marker.
         self.prepared_operations.add(handoff['operation_id'])
@@ -93,7 +103,10 @@ class PreparedCredit(base.ReviewedCycle):
         trace=json.loads((task['profile']/'invocations').read_text().splitlines()[0])
         self.assertEqual('sha256:'+trace['prepared_goal_sha256'],sha(saved_goal))
         self.assertEqual(self.operation(task['operation'])['op']['args_digest'],sha(approved))
-        self.assertEqual(self.operation(task['operation'])['binding'].get('prepared_goal_required',False),not generic)
+        self.assertEqual(
+            self.operation(task['operation'])['binding'].get('prepared_goal_required',False),
+            not (generic or legacy_daemon),
+        )
         return plan,task,approved,saved_goal
 
     def wait_digest(self, task, expected):
@@ -202,14 +215,58 @@ class PreparedCredit(base.ReviewedCycle):
         OBSERVATIONS.append(dict(case='ordinary-edited-goal',prepared_goal_required=False,
             verified_completion=True,edited_goal_preserved=True,real_provider_requests=0))
 
+    def verify_earlier_prepared_credit(self, *, edited):
+        if args.daemon_legacy is None:
+            self.skipTest('no pre-proof ec82fdcf coordinator binary supplied')
+        plan, task, approved, saved = self.begin_case(edited=edited, legacy_daemon=True)
+        self.assertNotEqual(approved, approved.strip(), 'the older preview includes raw trailing whitespace')
+        self.settle_validation(task)
+        previous = self.wait_op(task['operation'], 'succeeded')
+        self.assertTrue(previous['op']['receipt']['verified'])
+        self.assertEqual(self.plan_nodes(plan)['verify']['state'], 'ready')
+        self.restart_without_execution(task)
+        rechecked = self.wait_digest(task, sha(saved))
+        self.assertEqual(rechecked['op']['args_digest'], previous['op']['args_digest'])
+        self.assertEqual(rechecked['op']['receipt'], previous['op']['receipt'])
+        self.assertEqual(rechecked['binding']['legacy_prepared_goal_digest'], sha(approved.strip()))
+        self.peer.send(dict(type='plan_review', context=self.context, plan_id=plan))
+        review = self.peer.until('plan_view')
+        self.peer.send(dict(type='plan_proof_read', context=self.context, plan_id=plan,
+                            digest=review['evidence_digest'], offset=0))
+        page = self.peer.until('plan_proof_page')
+        self.assertEqual(page['digest'], review['evidence_digest'])
+        self.assertIsNone(page['next_offset'])
+        nodes = {node['node_id']: node for node in page['nodes']}
+        self.assertEqual(nodes['build']['state'], 'unknown' if edited else 'completed')
+        self.assertEqual(nodes['verify']['state'], 'blocked' if edited else 'ready')
+        self.assertEqual(nodes['build']['proof']['receipt']['verified'], not edited)
+        self.assertEqual(self.execution_counts()['provider_starts']['build'], 1)
+        OBSERVATIONS.append(dict(
+            case='earlier-prepared-edited' if edited else 'earlier-prepared-exact',
+            original_receipt_preserved=True,
+            saved_goal_digest=sha(saved),
+            expected_goal_digest=sha(approved.strip()),
+            verified_plan_credit=not edited,
+            dependent_state=nodes['verify']['state'],
+            native_provider_starts=1,
+        ))
+
+    def test_earlier_terminal_prepared_with_edited_goal_loses_plan_credit_not_its_receipt(self):
+        self.verify_earlier_prepared_credit(edited=True)
+
+    def test_earlier_terminal_prepared_with_normalized_goal_recovers_credit(self):
+        self.verify_earlier_prepared_credit(edited=False)
+
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('daemon','workspace','jsh','output'):p.add_argument('--'+name,type=Path,required=True)
     p.add_argument('--workspace-legacy',type=Path)
+    p.add_argument('--daemon-legacy', type=Path, help='pre-proof coordinator for historical credit recovery')
     args=p.parse_args()
     for name in ('daemon','workspace','jsh'):
         setattr(args,name,getattr(args,name).resolve(strict=True))
     if args.workspace_legacy:args.workspace_legacy=args.workspace_legacy.resolve(strict=True)
+    if args.daemon_legacy:args.daemon_legacy=args.daemon_legacy.resolve(strict=True)
     args.output.mkdir(mode=0o700,parents=True,exist_ok=False)
     flags={name:False for name in ('repair_git_refusal','repair_resolution','repair_resolution_applied','include_legacy_route',
         'recover_plan_control','retained_report_dialogue','release_retained_report','desktop_release_retained_report',
@@ -223,7 +280,7 @@ if __name__=='__main__':
         real_provider_requests=0,gui_processes=False,observations=OBSERVATIONS,
         skipped=[dict(test=str(test),reason=reason) for test,reason in result.skipped],
         binary_sha256={name:hashlib.sha256(getattr(args,name).read_bytes()).hexdigest()
-            for name in ('daemon','workspace','jsh','workspace_legacy') if getattr(args,name,None)},
+            for name in ('daemon','workspace','jsh','workspace_legacy','daemon_legacy') if getattr(args,name,None)},
         fixture_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         failures=[dict(test=str(test),traceback=trace) for test,trace in result.failures+result.errors]),indent=2)+'\n')
     raise SystemExit(not result.wasSuccessful())

@@ -1,7 +1,7 @@
 //! Explicitly reviewed plans projected over the existing durable operation log.
 //! Selecting a node never launches work. Only the existing handoff approval
 //! path may dispatch, and its node binding is persisted before delivery.
-use crate::operation_log::{Binding, Log};
+use crate::operation_log::{Binding, LegacyPreparedGoal, Log};
 use crate::shell_validation::FindingKind;
 use companion_protocol::{
     strict_json, ContextRef, PlanCatalogEntry, PlanNodeCounts, PlanNodeView, PlanOperationProof,
@@ -575,6 +575,77 @@ impl Store {
         Ok(())
     }
 
+    /// Identify only byte-exact historical private plan handoffs. Snapshot
+    /// every classification before the Log writes any migration metadata.
+    pub fn recover_legacy_prepared_goals(&mut self, log: &mut Log) -> Result<usize, &'static str> {
+        if log.failed() {
+            return Err("operation_log_unavailable");
+        }
+        let book = self.book.as_ref().ok_or("plan_store_unavailable")?;
+        let mut candidates = Vec::new();
+        for (id, saved) in &book.plans {
+            if book.retirements.contains_key(id) {
+                continue;
+            }
+            let plan = graph(&saved.plan_json)?;
+            // Unrelated malformed projections cannot invent prerequisite proof.
+            // A root with no dependencies can still be classified exactly.
+            let projection = self
+                .view(id, controller(saved), log)
+                .ok()
+                .map(|(_, nodes)| nodes);
+            for task in plan.tasks() {
+                let Some(node) = saved.bindings.get(task.id().as_str()) else {
+                    continue;
+                };
+                let (Some(op), Some(binding)) =
+                    (log.get(&node.operation_id), log.binding(&node.operation_id))
+                else {
+                    continue;
+                };
+                if binding.prepared_goal_required
+                    || op.tool != "agent.handoff"
+                    || binding.host_id != node.context.host_id
+                    || binding.project_id != node.context.project_id
+                    || binding.origin_revision != Some(node.context.revision)
+                {
+                    continue;
+                }
+                let nodes = match projection.as_deref() {
+                    Some(nodes) => nodes,
+                    None if task.dependencies().is_empty() => &[],
+                    None => continue,
+                };
+                let raw = node_handoff_body(task, None);
+                if raw.len() > MAX_HANDOFF_GOAL
+                    || raw.chars().any(|ch| ch.is_control() && ch != '\n')
+                {
+                    continue;
+                }
+                let Ok(raw) = with_prerequisites(raw, task, nodes) else {
+                    continue;
+                };
+                let args_digest = format!("sha256:{}", sha256(raw.as_bytes()));
+                if args_digest != op.args_digest {
+                    continue;
+                }
+                candidates.push(LegacyPreparedGoal {
+                    operation_id: node.operation_id.clone(),
+                    context: node.context.clone(),
+                    args_digest,
+                    // Old native TaskBrief::new normalized the ENTIRE delivered
+                    // body after the historical full/compact prefix choice.
+                    expected_goal_digest: format!("sha256:{}", sha256(raw.trim().as_bytes())),
+                });
+            }
+        }
+        let result = log.require_legacy_prepared_goals(&candidates);
+        if result.is_err() {
+            self.book = None;
+        }
+        result
+    }
+
     fn encode_book(mut next: Book) -> Result<(Book, Vec<u8>), &'static str> {
         let (grant_bytes, report_recovery_bytes) =
             retained_report_field_bytes(&next).ok_or("plan_report_access_full_or_invalid")?;
@@ -1005,6 +1076,7 @@ impl Store {
         let mut completed = BTreeSet::new();
         let mut bound = BTreeSet::new();
         let mut nodes = Vec::new();
+        let mut protected = BTreeSet::new();
         for task in plan.tasks() {
             let node_binding = saved.bindings.get(task.id().as_str());
             let op_id = node_binding.map(|binding| &binding.operation_id);
@@ -1021,6 +1093,12 @@ impl Store {
                         == node_binding.map(|node| node.context.revision);
                     if scoped && op.tool == "agent.handoff" {
                         let goal_satisfied = log.prepared_goal_satisfied(op_id);
+                        if binding.legacy_prepared_goal_digest.is_some()
+                            && op.state == companion_cognition::operation::State::Succeeded
+                            && !goal_satisfied
+                        {
+                            protected.insert(task.id().clone());
+                        }
                         proof = Some(PlanOperationProof {
                             origin: node_binding.expect("bound operation").context.clone(),
                             task_id: binding.created.clone(),
@@ -1066,14 +1144,50 @@ impl Store {
                 proof,
             });
         }
+        // Descendant receipts remain immutable in the operation audit, but
+        // cannot establish plan credit while an ancestor is unattested.
+        loop {
+            let before = protected.len();
+            for task in plan.tasks() {
+                if task
+                    .dependencies()
+                    .iter()
+                    .any(|dependency| protected.contains(dependency))
+                {
+                    protected.insert(task.id().clone());
+                }
+            }
+            if protected.len() == before {
+                break;
+            }
+        }
+        for node in &mut nodes {
+            if protected.iter().any(|id| id.as_str() == node.node_id) {
+                if node.operation_id.is_some() {
+                    node.state = "unknown".into();
+                }
+                if let Some(receipt) = node.proof.as_mut().and_then(|proof| proof.receipt.as_mut())
+                {
+                    receipt.verified = false;
+                }
+            }
+        }
+        completed.retain(|id| !protected.contains(id));
+        let original_bound = bound.clone();
         for id in &completed {
             bound.remove(id);
         }
+        // Only quarantine this dependency branch for the planner's invariant
+        // check. All original bindings still suppress new dispatch readiness.
+        // Unrelated ordinary contradictions keep their former rejection.
+        bound.retain(|id| !protected.contains(id));
         let ready = plan
             .ready_tasks(&completed, &bound)
             .map_err(|_| "invalid_plan_projection")?;
         for node in &mut nodes {
-            if ready.iter().any(|task| task.id().as_str() == node.node_id) {
+            if !original_bound.iter().any(|id| id.as_str() == node.node_id)
+                && ready.iter().any(|task| task.id().as_str() == node.node_id)
+            {
                 node.state = "ready".into();
             }
         }
@@ -1187,6 +1301,19 @@ impl Store {
         log: &Log,
     ) -> Result<RepairPreview, &'static str> {
         let (plan, nodes) = self.view(id, context, log)?;
+        let authored = graph(&plan)?;
+        let task = authored
+            .tasks()
+            .iter()
+            .find(|task| task.id().as_str() == node_id)
+            .ok_or("plan_repair_unavailable")?;
+        if task.dependencies().iter().any(|dependency| {
+            !nodes
+                .iter()
+                .any(|node| node.node_id == dependency.as_str() && node.state == "completed")
+        }) {
+            return Err("plan_repair_unavailable");
+        }
         let node = nodes
             .iter()
             .find(|node| node.node_id == node_id)
@@ -1842,6 +1969,23 @@ impl Store {
     }
 }
 
+fn node_handoff_body(task: &jagent::planning::PlanTask, proposal: Option<&str>) -> String {
+    let role = match task.role() {
+        AgentRole::Architect => "architect",
+        AgentRole::Research => "research",
+        AgentRole::Coding => "coding",
+        AgentRole::Testing => "testing",
+        AgentRole::Review => "review",
+        AgentRole::Optimization => "optimization",
+    };
+    let mut goal = format!("Plan role: {role}\nPlan task: {}", task.description());
+    if let Some(proposal) = proposal {
+        goal.push_str("\n\nReviewed proposal:\n");
+        goal.push_str(proposal);
+    }
+    goal
+}
+
 fn node_handoff_draft(
     plan_json: &str,
     nodes: &[PlanNodeView],
@@ -1854,20 +1998,9 @@ fn node_handoff_draft(
         .iter()
         .find(|task| task.id().as_str() == node_id)
         .ok_or("plan_node_not_ready")?;
-    let role = match task.role() {
-        AgentRole::Architect => "architect",
-        AgentRole::Research => "research",
-        AgentRole::Coding => "coding",
-        AgentRole::Testing => "testing",
-        AgentRole::Review => "review",
-        AgentRole::Optimization => "optimization",
-    };
     let description = task.description();
-    let mut goal = format!("Plan role: {role}\nPlan task: {description}");
-    if let Some(proposal) = proposal {
-        goal.push_str("\n\nReviewed proposal:\n");
-        goal.push_str(proposal);
-    } else {
+    let mut goal = node_handoff_body(task, proposal);
+    if proposal.is_none() {
         // Match the saved native task brief's outer whitespace normalization.
         goal.truncate(goal.trim_end().len());
     }
@@ -4150,6 +4283,291 @@ mod tests {
         .unwrap();
         let mut corrupt = Store::open(&path);
         assert!(corrupt.create(&context(), plan()).is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
+    fn legacy_attach(
+        store: &mut Store,
+        log: &mut Log,
+        plan_id: &str,
+        node: &str,
+        goal: &str,
+        succeeded: bool,
+    ) -> String {
+        let operation = log
+            .dispatch_bound("agent.handoff", goal, binding())
+            .unwrap();
+        let mut next = store.book.clone().unwrap();
+        next.plans.get_mut(plan_id).unwrap().bindings.insert(
+            node.into(),
+            NodeBinding {
+                operation_id: operation.clone(),
+                context: context(),
+            },
+        );
+        store.persist(next).unwrap();
+        log.retain_for_plan(&operation).unwrap();
+        if succeeded {
+            let task_id = format!("task-{node}");
+            log.report(
+                &operation,
+                "host-a",
+                State::Running,
+                None,
+                Some(&task_id),
+                None,
+            )
+            .unwrap();
+            log.report(
+                &operation,
+                "host-a",
+                State::Succeeded,
+                Some(Receipt {
+                    executor: "host-a".into(),
+                    reference: task_id,
+                    verified: true,
+                }),
+                None,
+                Some((AgentTaskState::Completed, AgentValidation::Passed)),
+            )
+            .unwrap();
+        }
+        operation
+    }
+    fn legacy_raw(store: &Store, log: &Log, id: &str, node: &str) -> String {
+        let (json, nodes) = store.view(id, &context(), log).unwrap();
+        let plan = graph(&json).unwrap();
+        let task = plan
+            .tasks()
+            .iter()
+            .find(|task| task.id().as_str() == node)
+            .unwrap();
+        with_prerequisites(node_handoff_body(task, None), task, &nodes).unwrap()
+    }
+    #[test]
+    fn legacy_prepared_exact_snapshot_marks_root_and_successor_then_masks_only_their_credit() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let json = r#"{"schema_version":1,"tasks":[{"id":"build","role":"coding","description":"Build","dependencies":[]},{"id":"test","role":"testing","description":"Test","dependencies":["build"]},{"id":"independent","role":"research","description":"Independent","dependencies":[]}]}"#;
+        let id = store.create(&context(), json).unwrap();
+        let first_goal = legacy_raw(&store, &log, &id, "build");
+        let first = legacy_attach(&mut store, &mut log, &id, "build", &first_goal, true);
+        let next_goal = legacy_raw(&store, &log, &id, "test");
+        let second = legacy_attach(&mut store, &mut log, &id, "test", &next_goal, true);
+        let audit = [
+            log.get(&first).unwrap().clone(),
+            log.get(&second).unwrap().clone(),
+        ];
+        let plan_bytes = fs::read(path.join("plans.json")).unwrap();
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 2);
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), plan_bytes);
+        assert_eq!(log.get(&first).unwrap(), &audit[0]);
+        assert_eq!(log.get(&second).unwrap(), &audit[1]);
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 0);
+        let (_, nodes) = store.view(&id, &context(), &log).unwrap();
+        for name in ["build", "test"] {
+            let node = nodes.iter().find(|node| node.node_id == name).unwrap();
+            assert_eq!(node.state, "unknown");
+            assert!(node.operation_id.is_some());
+            assert!(
+                !node
+                    .proof
+                    .as_ref()
+                    .unwrap()
+                    .receipt
+                    .as_ref()
+                    .unwrap()
+                    .verified
+            );
+        }
+        assert_eq!(
+            nodes
+                .iter()
+                .find(|node| node.node_id == "independent")
+                .unwrap()
+                .state,
+            "ready"
+        );
+        assert!(store.retirement_digest(&id, &context(), &log).is_err());
+        assert!(store.repair_preview(&id, "test", &context(), &log).is_err());
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn legacy_prepared_raw_whitespace_uses_whole_historical_prefix_before_normalization() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let header = "Plan role: testing\nPlan task: ";
+        let description =
+            "x".repeat(MAX_HANDOFF_GOAL - 130 - header.len() - 200) + &" ".repeat(199) + "\u{3000}";
+        // Full-width whitespace has three UTF-8 bytes; keep the same byte budget.
+        let description = description.replacen("xx", "", 1);
+        let json = serde_json::json!({"schema_version":1,"tasks":[
+            {"id":"build","role":"coding","description":"Build","dependencies":[]},
+            {"id":"test","role":"testing","description":description,"dependencies":["build"]}]})
+        .to_string();
+        let id = store.create(&context(), &json).unwrap();
+        let root_goal = legacy_raw(&store, &log, &id, "build");
+        let root_operation = legacy_attach(&mut store, &mut log, &id, "build", &root_goal, true);
+        let raw = legacy_raw(&store, &log, &id, "test");
+        assert!(raw.starts_with("Verified plan prerequisites\n{"));
+        let (plan_json, nodes) = store.view(&id, &context(), &log).unwrap();
+        let today = node_handoff_draft(&plan_json, &nodes, "test", None)
+            .unwrap()
+            .1;
+        assert!(today.starts_with("Verified plan prerequisites\n["));
+        assert_ne!(raw.trim(), today);
+        let operation = legacy_attach(&mut store, &mut log, &id, "test", &raw, false);
+        let args = log.get(&operation).unwrap().args_digest.clone();
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 2);
+        assert_eq!(log.get(&operation).unwrap().args_digest, args);
+        assert_eq!(
+            log.binding(&operation).unwrap().legacy_prepared_goal_digest,
+            Some(format!("sha256:{}", sha256(raw.trim().as_bytes())))
+        );
+        assert_eq!(
+            state(&store, &id, "test", &log),
+            "unknown",
+            "its historical parent is not yet attested"
+        );
+        let candidate = log
+            .inspection_candidates(|_| true)
+            .0
+            .into_iter()
+            .find(|candidate| candidate.operation_id == root_operation)
+            .unwrap();
+        assert!(
+            log.observe_prepared_goal(
+                &candidate,
+                "task-build",
+                &format!("sha256:{}", sha256(root_goal.trim().as_bytes()))
+            )
+            .unwrap()
+            .1
+        );
+        assert_eq!(
+            state(&store, &id, "test", &log),
+            "in_flight",
+            "a pending successor retains its live state once its parent is attested"
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn legacy_prepared_mismatch_and_ordinary_model_footer_do_not_become_private_preparations() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let id = store.create(&context(), plan()).unwrap();
+        let (json, nodes) = store.view(&id, &context(), &log).unwrap();
+        let ordinary = node_handoff_draft(
+            &json,
+            &nodes,
+            "build",
+            Some("Keep the editable reviewed model goal"),
+        )
+        .unwrap()
+        .1;
+        let operation = legacy_attach(&mut store, &mut log, &id, "build", &ordinary, true);
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 0);
+        assert!(!log.binding(&operation).unwrap().prepared_goal_required);
+        assert_eq!(state(&store, &id, "build", &log), "completed");
+        let modern_id = store.create(&context(), r#"{"schema_version":1,"tasks":[{"id":"strict","role":"coding","description":"Strict   ","dependencies":[]}]}"#).unwrap();
+        let mut modern = binding();
+        modern.prepared_goal_required = true;
+        let raw = "Plan role: coding\nPlan task: Strict   ";
+        let modern_op = log.dispatch_bound("agent.handoff", raw, modern).unwrap();
+        let mut next = store.book.clone().unwrap();
+        next.plans.get_mut(&modern_id).unwrap().bindings.insert(
+            "strict".into(),
+            NodeBinding {
+                operation_id: modern_op.clone(),
+                context: context(),
+            },
+        );
+        store.persist(next).unwrap();
+        log.retain_for_plan(&modern_op).unwrap();
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 0);
+        assert!(log
+            .binding(&modern_op)
+            .unwrap()
+            .legacy_prepared_goal_digest
+            .is_none());
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn legacy_prepared_changed_predecessor_revision_is_not_guessed_and_descendants_stay_bound() {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let id = store.create(&context(), plan()).unwrap();
+        let root_goal = legacy_raw(&store, &log, &id, "build");
+        let first = legacy_attach(&mut store, &mut log, &id, "build", &root_goal, true);
+        let child_goal = legacy_raw(&store, &log, &id, "test");
+        let second = legacy_attach(&mut store, &mut log, &id, "test", &child_goal, true);
+        let op_path = path.join("operations.json");
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&op_path).unwrap()).unwrap();
+        let row = stored["records"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["op"]["operation_id"] == first)
+            .unwrap();
+        let revision = row["binding"]["reports"].as_u64().unwrap();
+        row["binding"]["reports"] = (revision + 1).into();
+        fs::write(&op_path, serde_json::to_vec(&stored).unwrap()).unwrap();
+        let mut log = Log::open(&path);
+        assert!(!log.failed());
+        assert_eq!(store.recover_legacy_prepared_goals(&mut log).unwrap(), 1);
+        assert!(
+            !log.binding(&second).unwrap().prepared_goal_required,
+            "no brute-force historical report revisions"
+        );
+        let (_, nodes) = store.view(&id, &context(), &log).unwrap();
+        let child = nodes.iter().find(|node| node.node_id == "test").unwrap();
+        assert_eq!(child.state, "unknown");
+        assert_eq!(child.operation_id.as_deref(), Some(second.as_str()));
+        assert!(
+            !child
+                .proof
+                .as_ref()
+                .unwrap()
+                .receipt
+                .as_ref()
+                .unwrap()
+                .verified
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
+    fn legacy_prepared_transfer_preserves_origin_and_failed_atomic_upgrade_hides_available_credit()
+    {
+        let path = directory();
+        let mut store = Store::open(&path);
+        let mut log = Log::open(&path);
+        let id = store.create(&context(), plan()).unwrap();
+        let goal = legacy_raw(&store, &log, &id, "build");
+        let operation = legacy_attach(&mut store, &mut log, &id, "build", &goal, true);
+        let receiver = ContextRef {
+            host_id: "receiver".into(),
+            pane_id: "receiver-pane".into(),
+            ..context()
+        };
+        transfer_history_plan(&mut store, &id, &context(), &receiver, &log);
+        fs::rename(
+            path.join("operations.json"),
+            path.join("old-operations.json"),
+        )
+        .unwrap();
+        fs::create_dir(path.join("operations.json")).unwrap();
+        let before = fs::read(path.join("plans.json")).unwrap();
+        assert!(store.recover_legacy_prepared_goals(&mut log).is_err());
+        assert!(store.view(&id, &receiver, &log).is_err());
+        assert_eq!(fs::read(path.join("plans.json")).unwrap(), before);
+        assert_eq!(
+            log.get(&operation).unwrap().args_digest,
+            format!("sha256:{}", sha256(goal.as_bytes()))
+        );
         fs::remove_dir_all(path).unwrap();
     }
 }

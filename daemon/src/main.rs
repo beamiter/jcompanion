@@ -706,6 +706,16 @@ fn run() -> io::Result<()> {
     let plan_reports = plan_report::Archive::new(&dir);
     if let Err(reason) = plans.retain_existing_operations(&mut operations) {
         eprintln!("EVA plan evidence retention unavailable: {reason}");
+    } else {
+        match plans.recover_legacy_prepared_goals(&mut operations) {
+            Ok(recognized) if recognized > 0 => {
+                eprintln!(
+                    "EVA is verifying saved goals for {recognized} earlier prepared plan tasks"
+                );
+            }
+            Ok(_) => {}
+            Err(reason) => eprintln!("EVA earlier prepared goal recovery unavailable: {reason}"),
+        }
     }
     let _ = goals.update(|book| {
         handoff_recovery::reconcile_terminal_goals(book, &operations, unix_millis())

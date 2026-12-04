@@ -176,6 +176,14 @@ pub fn apply(
     executor_active: bool,
 ) -> Option<(crate::operation_log::Binding, TaskStatus, State)> {
     let prepared = candidate.binding.prepared_goal_required;
+    if prepared
+        && operations.inspection_current(candidate)
+        && operations
+            .get(&candidate.operation_id)
+            .is_some_and(|operation| operation.state.terminal())
+    {
+        return verify_terminal_prepared_goal(operations, candidate, evidence?);
+    }
     let associate_prepared = prepared && candidate.binding.created.is_none();
     let awaiting_association = associate_prepared
         && operations.inspection_current(candidate)
@@ -285,6 +293,36 @@ pub fn apply(
         )
         .ok()??;
     Some((binding, fact?, state))
+}
+
+fn verify_terminal_prepared_goal(
+    operations: &mut crate::operation_log::Log,
+    candidate: &RecoveryCandidate,
+    evidence: Evidence,
+) -> Option<(crate::operation_log::Binding, TaskStatus, State)> {
+    let operation = operations.get(&candidate.operation_id)?;
+    let succeeded = operation.state == State::Succeeded;
+    if succeeded
+        && (evidence.status != Some(AgentTaskState::Completed)
+            || evidence.validation != Some(AgentValidation::Passed))
+    {
+        return None;
+    }
+    let verified_receipt = operation.receipt.as_ref().is_some_and(|receipt| {
+        receipt.verified
+            && receipt.executor == candidate.binding.host_id
+            && receipt.reference == evidence.task_id
+    });
+    let digest = evidence.saved_goal_digest.as_deref()?;
+    let changed = candidate.binding.saved_goal_digest.as_deref() != Some(digest);
+    let (updated, matches) = operations
+        .observe_prepared_goal(candidate, &evidence.task_id, digest)
+        .ok()?;
+    (changed && succeeded && verified_receipt && matches).then_some((
+        updated.binding,
+        TaskStatus::Succeeded,
+        State::Succeeded,
+    ))
 }
 
 /// Retain provenance independently of the lifecycle owned by the reporting
@@ -832,6 +870,83 @@ mod tests {
         assert_eq!(fact, TaskStatus::Succeeded);
         assert_eq!(state, State::Succeeded);
         assert!(log.get(&id).unwrap().verified_success());
+    }
+
+    #[test]
+    fn legacy_terminal_receipt_needs_a_current_completed_workspace_goal_proof() {
+        use crate::operation_log::LegacyPreparedGoal;
+        use companion_protocol::ContextRef;
+        use sha2::{Digest, Sha256};
+
+        let context = ContextRef {
+            host_id: "fixture-origin".into(),
+            project_id: Some("project:alpha".into()),
+            revision: 7,
+            pane_id: "fixture-pane".into(),
+            task_id: None,
+        };
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "synthetic draft　",
+                Binding {
+                    host_id: context.host_id.clone(),
+                    project_id: context.project_id.clone(),
+                    origin_revision: Some(context.revision),
+                    ..Binding::default()
+                },
+            )
+            .unwrap();
+        log.report(
+            &id,
+            &context.host_id,
+            State::Running,
+            None,
+            Some(TASK),
+            None,
+        )
+        .unwrap();
+        log.report(
+            &id,
+            &context.host_id,
+            State::Succeeded,
+            Some(Receipt {
+                executor: context.host_id.clone(),
+                reference: TASK.into(),
+                verified: true,
+            }),
+            Some(TASK),
+            Some((AgentTaskState::Completed, AgentValidation::Passed)),
+        )
+        .unwrap();
+        log.retain_for_plan(&id).unwrap();
+        let args_digest = log.get(&id).unwrap().args_digest.clone();
+        let expected_goal_digest = format!("sha256:{:x}", Sha256::digest(b"synthetic draft"));
+        log.require_legacy_prepared_goals(&[LegacyPreparedGoal {
+            operation_id: id.clone(),
+            context,
+            args_digest,
+            expected_goal_digest: expected_goal_digest.clone(),
+        }])
+        .unwrap();
+        let (mut candidates, _) = log.inspection_candidates(|_| true);
+        let candidate = candidates
+            .pop()
+            .expect("earlier terminal handoff must be inspected");
+        let mut draft = created_proof();
+        draft.saved_goal_digest = Some(expected_goal_digest.clone());
+        assert!(apply(&mut log, &candidate, Some(draft), true).is_none());
+        assert!(apply(&mut log, &candidate, None, true).is_none());
+        assert!(!log.prepared_goal_satisfied(&id));
+        let mut proof = created_proof();
+        proof.saved_goal_digest = Some(expected_goal_digest);
+        proof.status = Some(AgentTaskState::Completed);
+        proof.validation = Some(AgentValidation::Passed);
+        let (_, fact, state) = apply(&mut log, &candidate, Some(proof), true).unwrap();
+        assert_eq!(fact, TaskStatus::Succeeded);
+        assert_eq!(state, State::Succeeded);
+        assert!(log.prepared_goal_satisfied(&id));
     }
 
     #[test]

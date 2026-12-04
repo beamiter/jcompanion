@@ -36,6 +36,10 @@ pub struct Binding {
     /// A mismatch is retained as provenance but never grants completion credit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) saved_goal_digest: Option<String>,
+    /// Normalized expected brief recognized from an exact pre-guard plan handoff.
+    /// The immutable original operation argument digest is never rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_prepared_goal_digest: Option<String>,
     /// The executor's own id for what it created (e.g. the agent task id).
     pub created: Option<String>,
     /// Monotonic counter of reported states, used as the world-fact revision.
@@ -75,6 +79,7 @@ impl Binding {
             && self.terminal_detail == other.terminal_detail
             && self.prepared_goal_required == other.prepared_goal_required
             && self.saved_goal_digest == other.saved_goal_digest
+            && self.legacy_prepared_goal_digest == other.legacy_prepared_goal_digest
     }
 }
 
@@ -82,6 +87,15 @@ impl Binding {
 pub struct RecoveryCandidate {
     pub operation_id: String,
     pub binding: Binding,
+}
+
+/// Exact recognition supplied by the plan store, not by a host report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyPreparedGoal {
+    pub operation_id: String,
+    pub context: ContextRef,
+    pub args_digest: String,
+    pub expected_goal_digest: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -201,9 +215,23 @@ impl Log {
                                 ..Default::default()
                             }
                         }
-                        Some(3..=9) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
+                        Some(3..=10) => serde_json::from_slice::<LedgerFile>(&b).map_err(|_| ())?,
                         _ => return Err(()),
                     };
+                    let has_legacy_prepared_goal = file
+                        .records
+                        .iter()
+                        .chain(file.retained.values())
+                        .any(|record| {
+                            record.binding.as_ref().is_some_and(|binding| {
+                                binding.legacy_prepared_goal_digest.is_some()
+                            })
+                        });
+                    if (file.schema < 10 && has_legacy_prepared_goal)
+                        || (file.schema == 10 && !has_legacy_prepared_goal)
+                    {
+                        return Err(());
+                    }
                     let has_prepared_goal =
                         file.records
                             .iter()
@@ -233,10 +261,16 @@ impl Log {
                     }
                     for record in file.records.iter().chain(file.retained.values()) {
                         if record.binding.as_ref().is_some_and(|binding| {
-                            (binding.prepared_goal_required
-                                && (record.op.tool != "agent.handoff"
-                                    || binding.origin_revision.is_none()
-                                    || !goal_digest_valid(&record.op.args_digest)))
+                            binding
+                                .legacy_prepared_goal_digest
+                                .as_ref()
+                                .is_some_and(|digest| {
+                                    !binding.prepared_goal_required || !goal_digest_valid(digest)
+                                })
+                                || (binding.prepared_goal_required
+                                    && (record.op.tool != "agent.handoff"
+                                        || binding.origin_revision.is_none()
+                                        || !goal_digest_valid(&record.op.args_digest)))
                                 || binding.saved_goal_digest.as_ref().is_some_and(|digest| {
                                     !binding.prepared_goal_required
                                         || binding.created.is_none()
@@ -472,6 +506,16 @@ impl Log {
             if !validation_history::valid(&self.validation_history) {
                 return Err(std::io::Error::other("validation_history_invalid"));
             }
+            let has_legacy_prepared_goal = self
+                .ops
+                .iter()
+                .filter_map(|operation| self.bindings.get(&operation.operation_id))
+                .chain(
+                    self.retained
+                        .values()
+                        .filter_map(|record| record.binding.as_ref()),
+                )
+                .any(|binding| binding.legacy_prepared_goal_digest.is_some());
             let has_prepared_goal = self
                 .ops
                 .iter()
@@ -484,7 +528,9 @@ impl Log {
                 .any(|binding| {
                     binding.prepared_goal_required || binding.saved_goal_digest.is_some()
                 });
-            let schema = if has_prepared_goal {
+            let schema = if has_legacy_prepared_goal {
+                10
+            } else if has_prepared_goal {
                 9
             } else if !self.repair_history.is_empty() {
                 8
@@ -591,6 +637,7 @@ impl Log {
             };
         if binding.as_ref().is_some_and(|binding| {
             binding.saved_goal_digest.is_some()
+                || binding.legacy_prepared_goal_digest.is_some()
                 || (binding.prepared_goal_required
                     && (tool != "agent.handoff" || binding.origin_revision.is_none()))
         }) {
@@ -1252,6 +1299,90 @@ impl Log {
         Ok(())
     }
 
+    /// Atomically require proof only for exact legacy operations recognized by
+    /// the plan store. Validate the entire batch before changing any record.
+    pub fn require_legacy_prepared_goals(
+        &mut self,
+        candidates: &[LegacyPreparedGoal],
+    ) -> Result<usize, &'static str> {
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        let mut unique = BTreeMap::new();
+        for candidate in candidates {
+            if !companion_protocol::identifier(&candidate.operation_id)
+                || !companion_protocol::valid_context(&candidate.context)
+                || !goal_digest_valid(&candidate.args_digest)
+                || !goal_digest_valid(&candidate.expected_goal_digest)
+                || !self.plan_pins.contains(&candidate.operation_id)
+            {
+                return Err("legacy_prepared_goal_invalid");
+            }
+            if let Some(previous) = unique.insert(candidate.operation_id.clone(), candidate) {
+                if previous != candidate {
+                    return Err("legacy_prepared_goal_conflict");
+                }
+            }
+            let operation = self
+                .get(&candidate.operation_id)
+                .ok_or("legacy_prepared_goal_invalid")?;
+            let binding = self
+                .bindings
+                .get(&candidate.operation_id)
+                .ok_or("legacy_prepared_goal_invalid")?;
+            if operation.tool != "agent.handoff"
+                || operation.args_digest != candidate.args_digest
+                || binding.host_id != candidate.context.host_id
+                || binding.project_id != candidate.context.project_id
+                || binding.origin_revision != Some(candidate.context.revision)
+            {
+                return Err("legacy_prepared_goal_binding_mismatch");
+            }
+            match binding.legacy_prepared_goal_digest.as_deref() {
+                Some(expected)
+                    if expected == candidate.expected_goal_digest
+                        && binding.prepared_goal_required => {}
+                Some(_) => return Err("legacy_prepared_goal_conflict"),
+                None if binding.prepared_goal_required => {
+                    return Err("legacy_prepared_goal_already_required")
+                }
+                None if binding.reports == u64::MAX => {
+                    return Err("legacy_prepared_goal_revision_exhausted")
+                }
+                None => {}
+            }
+        }
+        let changes: Vec<_> = unique
+            .into_values()
+            .filter(|candidate| {
+                self.bindings
+                    .get(&candidate.operation_id)
+                    .is_some_and(|binding| binding.legacy_prepared_goal_digest.is_none())
+            })
+            .collect();
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        for candidate in &changes {
+            let binding = self
+                .bindings
+                .get_mut(&candidate.operation_id)
+                .expect("validated operation");
+            binding.prepared_goal_required = true;
+            binding.legacy_prepared_goal_digest = Some(candidate.expected_goal_digest.clone());
+            binding.reports += 1;
+            if let Some(record) = self.retained.get_mut(&candidate.operation_id) {
+                record.binding = Some(binding.clone());
+            }
+            self.last_reports.remove(&candidate.operation_id);
+        }
+        self.persist();
+        if self.failed {
+            return Err("operation_log_unavailable");
+        }
+        Ok(changes.len())
+    }
+
     pub fn prepared_goal_satisfied(&self, id: &str) -> bool {
         if self.failed {
             return false;
@@ -1259,11 +1390,15 @@ impl Log {
         let (Some(operation), Some(binding)) = (self.get(id), self.bindings.get(id)) else {
             return false;
         };
+        let expected = binding
+            .legacy_prepared_goal_digest
+            .as_deref()
+            .unwrap_or(&operation.args_digest);
         !binding.prepared_goal_required
             || (operation.tool == "agent.handoff"
                 && binding.created.is_some()
-                && goal_digest_valid(&operation.args_digest)
-                && binding.saved_goal_digest.as_deref() == Some(operation.args_digest.as_str()))
+                && goal_digest_valid(expected)
+                && binding.saved_goal_digest.as_deref() == Some(expected))
     }
 
     /// Called only with an authenticated Workspace lookup for the exact binding.
@@ -1293,7 +1428,12 @@ impl Log {
         if operation.tool != "agent.handoff" || operation.state == State::Authorized {
             return Err("prepared_goal_binding_changed");
         }
-        let matches = operation.args_digest == digest;
+        let expected = candidate
+            .binding
+            .legacy_prepared_goal_digest
+            .as_deref()
+            .unwrap_or(&operation.args_digest);
+        let matches = expected == digest;
         if candidate.binding.saved_goal_digest.as_deref() == Some(digest) {
             return Ok((candidate.clone(), matches));
         }
@@ -3150,6 +3290,304 @@ mod tests {
                 <= 8
         );
         assert!(!Log::open(&path).failed());
+        fs::remove_dir_all(path).unwrap();
+    }
+    fn legacy_goal_fixture(
+        log: &mut Log,
+        raw_goal: &str,
+        completed: bool,
+    ) -> (LegacyPreparedGoal, Receipt) {
+        let context = ContextRef {
+            host_id: "legacy-host".into(),
+            pane_id: "legacy-pane".into(),
+            project_id: Some("legacy-project".into()),
+            task_id: None,
+            revision: 7,
+        };
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                raw_goal,
+                Binding {
+                    host_id: context.host_id.clone(),
+                    project_id: context.project_id.clone(),
+                    origin_revision: Some(context.revision),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let task = format!("task-{id}");
+        log.report(
+            &id,
+            &context.host_id,
+            State::Running,
+            None,
+            Some(&task),
+            None,
+        )
+        .unwrap();
+        let receipt = Receipt {
+            executor: context.host_id.clone(),
+            reference: task.clone(),
+            verified: true,
+        };
+        if completed {
+            log.report(
+                &id,
+                &context.host_id,
+                State::Succeeded,
+                Some(receipt.clone()),
+                Some(&task),
+                Some((AgentTaskState::Completed, AgentValidation::Passed)),
+            )
+            .unwrap();
+        }
+        log.retain_for_plan(&id).unwrap();
+        (
+            LegacyPreparedGoal {
+                operation_id: id.clone(),
+                context,
+                args_digest: log.get(&id).unwrap().args_digest.clone(),
+                expected_goal_digest: format!(
+                    "sha256:{:x}",
+                    Sha256::digest(raw_goal.trim_end().as_bytes())
+                ),
+            },
+            receipt,
+        )
+    }
+
+    #[test]
+    fn legacy_prepared_migration_validates_entire_batch_before_any_mutation() {
+        let mut log = Log::memory();
+        let (first, _) = legacy_goal_fixture(&mut log, "first approved task ", false);
+        let (second, _) = legacy_goal_fixture(&mut log, "second approved task ", false);
+        let first_before = log.binding(&first.operation_id).unwrap().clone();
+        let second_before = log.binding(&second.operation_id).unwrap().clone();
+        let cache_before = log.last_reports.clone();
+        let attempts = log.persistence_attempts;
+        for change in 0..7 {
+            let mut bad = second.clone();
+            match change {
+                0 => bad.args_digest = format!("sha256:{}", "0".repeat(64)),
+                1 => bad.context.host_id = "other-host".into(),
+                2 => bad.context.project_id = Some("other-project".into()),
+                3 => bad.context.revision += 1,
+                4 => bad.expected_goal_digest = "sha256:bad".into(),
+                5 => bad.context.pane_id = "bad pane".into(),
+                _ => bad.operation_id = "unknown-operation".into(),
+            }
+            assert!(log
+                .require_legacy_prepared_goals(&[first.clone(), bad])
+                .is_err());
+            assert_eq!(log.binding(&first.operation_id).unwrap(), &first_before);
+            assert_eq!(log.binding(&second.operation_id).unwrap(), &second_before);
+            assert!(log.last_reports == cache_before);
+            assert_eq!(log.persistence_attempts, attempts);
+        }
+        let mut conflict = first.clone();
+        conflict.expected_goal_digest = format!("sha256:{}", "f".repeat(64));
+        assert!(log
+            .require_legacy_prepared_goals(&[first.clone(), conflict])
+            .is_err());
+        assert!(
+            !log.binding(&first.operation_id)
+                .unwrap()
+                .prepared_goal_required
+        );
+        log.plan_pins.remove(&first.operation_id);
+        assert!(log.require_legacy_prepared_goals(&[first]).is_err());
+        assert_eq!(log.persistence_attempts, attempts);
+    }
+
+    #[test]
+    fn legacy_prepared_migration_is_atomic_idempotent_and_preserves_operations_and_unmarked_records(
+    ) {
+        let mut log = Log::memory();
+        let (first, _) = legacy_goal_fixture(&mut log, "first approved task ", true);
+        let (second, _) = legacy_goal_fixture(&mut log, "second approved task\n", false);
+        let (ordinary, _) = legacy_goal_fixture(&mut log, "ordinary reviewed handoff", true);
+        let ordinary_before = log.binding(&ordinary.operation_id).unwrap().clone();
+        let first_operation = log.get(&first.operation_id).unwrap().clone();
+        let second_operation = log.get(&second.operation_id).unwrap().clone();
+        let first_before = log.binding(&first.operation_id).unwrap().clone();
+        let attempts = log.persistence_attempts;
+        assert_eq!(
+            log.require_legacy_prepared_goals(&[first.clone(), first.clone(), second.clone()])
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            log.persistence_attempts,
+            attempts + 1,
+            "batch persists once"
+        );
+        assert_eq!(log.get(&first.operation_id).unwrap(), &first_operation);
+        assert_eq!(log.get(&second.operation_id).unwrap(), &second_operation);
+        assert_eq!(
+            log.binding(&ordinary.operation_id).unwrap(),
+            &ordinary_before
+        );
+        assert!(!log.prepared_goal_satisfied(&first.operation_id));
+        assert!(log.prepared_goal_satisfied(&ordinary.operation_id));
+        let binding = log.binding(&first.operation_id).unwrap();
+        assert!(binding.prepared_goal_required);
+        assert_eq!(
+            binding.legacy_prepared_goal_digest.as_deref(),
+            Some(first.expected_goal_digest.as_str())
+        );
+        assert_eq!(binding.reports, first_before.reports + 1);
+        assert!(!log.last_reports.contains_key(&first.operation_id));
+        let attempts = log.persistence_attempts;
+        let binding = binding.clone();
+        assert_eq!(
+            log.require_legacy_prepared_goals(&[first.clone(), second])
+                .unwrap(),
+            0
+        );
+        assert_eq!(log.binding(&first.operation_id).unwrap(), &binding);
+        assert_eq!(log.persistence_attempts, attempts);
+        let mut conflict = first.clone();
+        conflict.expected_goal_digest = format!("sha256:{}", "0".repeat(64));
+        assert!(log.require_legacy_prepared_goals(&[conflict]).is_err());
+        let (modern, _, _) = prepared_goal_fixture(&mut log);
+        log.retain_for_plan(&modern).unwrap();
+        let binding = log.binding(&modern).unwrap().clone();
+        let modern_candidate = LegacyPreparedGoal {
+            operation_id: modern.clone(),
+            context: ContextRef {
+                host_id: binding.host_id.clone(),
+                pane_id: "pane".into(),
+                project_id: binding.project_id.clone(),
+                task_id: None,
+                revision: binding.origin_revision.unwrap(),
+            },
+            args_digest: log.get(&modern).unwrap().args_digest.clone(),
+            expected_goal_digest: log.get(&modern).unwrap().args_digest.clone(),
+        };
+        assert_eq!(
+            log.require_legacy_prepared_goals(&[modern_candidate])
+                .unwrap_err(),
+            "legacy_prepared_goal_already_required"
+        );
+        assert_eq!(log.binding(&modern).unwrap(), &binding);
+    }
+
+    #[test]
+    fn retained_legacy_credit_uses_normalized_digest_without_rewriting_original_receipt() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (legacy, receipt) =
+            legacy_goal_fixture(&mut log, "Plan task: exact approved work \n", true);
+        let original = log.get(&legacy.operation_id).unwrap().clone();
+        for _ in 0..MAX_OPERATIONS {
+            let id = log.dispatch("fixture", "{}").unwrap();
+            log.settle(&id, true, "local");
+        }
+        assert!(log.retained.contains_key(&legacy.operation_id));
+        assert_eq!(
+            log.require_legacy_prepared_goals(std::slice::from_ref(&legacy))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            log.retained[&legacy.operation_id].binding.as_ref().unwrap(),
+            log.binding(&legacy.operation_id).unwrap()
+        );
+        let candidate = RecoveryCandidate {
+            operation_id: legacy.operation_id.clone(),
+            binding: log.binding(&legacy.operation_id).unwrap().clone(),
+        };
+        assert_eq!(
+            log.report(
+                &legacy.operation_id,
+                "legacy-host",
+                State::Succeeded,
+                Some(receipt.clone()),
+                Some(&receipt.reference),
+                Some((AgentTaskState::Completed, AgentValidation::Passed))
+            )
+            .unwrap_err(),
+            "handoff_prepared_goal_unverified"
+        );
+        let (candidate, matches) = log
+            .observe_prepared_goal(&candidate, &receipt.reference, &legacy.args_digest)
+            .unwrap();
+        assert!(
+            !matches,
+            "raw pre-normalization digest cannot satisfy the saved normalized goal"
+        );
+        assert!(!log.prepared_goal_satisfied(&legacy.operation_id));
+        let (_, matches) = log
+            .observe_prepared_goal(&candidate, &receipt.reference, &legacy.expected_goal_digest)
+            .unwrap();
+        assert!(matches && log.prepared_goal_satisfied(&legacy.operation_id));
+        assert_eq!(log.get(&legacy.operation_id).unwrap(), &original);
+        assert!(log
+            .report(
+                &legacy.operation_id,
+                "legacy-host",
+                State::Succeeded,
+                Some(receipt),
+                Some(&original.receipt.as_ref().unwrap().reference),
+                Some((AgentTaskState::Completed, AgentValidation::Passed))
+            )
+            .unwrap()
+            .is_none());
+        drop(log);
+        let reopened = Log::open(&path);
+        assert!(!reopened.failed() && reopened.prepared_goal_satisfied(&legacy.operation_id));
+        assert_eq!(reopened.get(&legacy.operation_id).unwrap(), &original);
+        assert_eq!(
+            reopened
+                .binding(&legacy.operation_id)
+                .unwrap()
+                .legacy_prepared_goal_digest
+                .as_deref(),
+            Some(legacy.expected_goal_digest.as_str())
+        );
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn legacy_prepared_schema_ten_is_required_only_for_migrated_fields() {
+        let path = dir();
+        let mut log = Log::open(&path);
+        let (legacy, _) = legacy_goal_fixture(&mut log, "legacy task ", false);
+        let before: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
+        assert!(before["schema"].as_u64().unwrap() <= 9);
+        assert!(!before.to_string().contains("legacy_prepared_goal_digest"));
+        log.require_legacy_prepared_goals(&[legacy]).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.join("operations.json")).unwrap()).unwrap();
+        assert_eq!(data["schema"], 10);
+        for change in 0..4 {
+            let mut bad = data.clone();
+            match change {
+                0 => bad["schema"] = serde_json::json!(9),
+                1 => {
+                    bad["records"][0]["binding"]["prepared_goal_required"] =
+                        serde_json::json!(false)
+                }
+                2 => {
+                    bad["records"][0]["binding"]["legacy_prepared_goal_digest"] =
+                        serde_json::json!("sha256:bad")
+                }
+                _ => {
+                    bad["records"][0]["binding"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("legacy_prepared_goal_digest");
+                }
+            }
+            fs::write(
+                path.join("operations.json"),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(Log::open(&path).failed());
+        }
         fs::remove_dir_all(path).unwrap();
     }
 }
