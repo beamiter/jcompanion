@@ -1,4 +1,5 @@
 use companion_core::State;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -19,6 +20,50 @@ pub fn random_id() -> io::Result<String> {
     let mut b = [0; 16];
     File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|v| format!("{v:02x}")).collect())
+}
+pub fn daemon_boot_id(companion_id: &str) -> io::Result<String> {
+    let instance = random_id()?;
+    let Some((machine_id, boot_id)) = kernel_identity() else {
+        return Ok(instance);
+    };
+    let tag = |domain: &str, value: &str| {
+        let digest = Sha256::digest(format!("jcompanion-kb1:{domain}:{companion_id}:{value}"));
+        format!("{digest:x}")[..32].to_owned()
+    };
+    let machine = tag("machine", &machine_id);
+    let kernel = tag("kernel", &boot_id);
+    // The existing boot ID field preserves this proof in the exact grant.
+    // Both tags are scoped to this profile and the instance still rotates.
+    Ok(format!("kb1:{machine}:{kernel}:{instance}"))
+}
+
+fn kernel_identity() -> Option<(String, String)> {
+    let machine_id = fs::read_to_string("/etc/machine-id").ok()?;
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let machine_id = machine_id.trim();
+    let boot_id = boot_id.trim();
+    if !valid_machine_id(machine_id)
+        || boot_id.len() != 36
+        || !boot_id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
+            }
+        })
+        || !boot_id.bytes().any(|byte| byte != b'0' && byte != b'-')
+    {
+        return None;
+    }
+    Some((machine_id.to_owned(), boot_id.to_owned()))
+}
+
+fn valid_machine_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        && value.bytes().any(|byte| byte != b'0')
 }
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {

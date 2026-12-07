@@ -3,6 +3,7 @@ use companion_protocol::*;
 use serde::{Deserialize, Serialize};
 pub mod behavior;
 pub mod geometry;
+mod kernel_boot;
 mod x11_loss;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -657,6 +658,71 @@ mod tests {
         assert!(e.is_empty());
         assert!(s.possible_body.is_none());
         assert!(s.request(host("b")).is_ok());
+    }
+    fn kernel_daemon(machine: u8, kernel: u8, generation: u8) -> String {
+        format!("kb1:{machine:032x}:{kernel:032x}:{generation:032x}")
+    }
+
+    fn kernel_bound_grant() -> State {
+        let state = initial().recover(kernel_daemon(1, 1, 1));
+        let (preparing, _) = state.request(host("a")).unwrap();
+        preparing.prepared(&host("a"), preparing.epoch).unwrap().0
+    }
+
+    #[test]
+    fn previous_kernel_grant_retires_and_waits_for_desktop_in_reused_session() {
+        let state = kernel_bound_grant();
+        let old = state.possible_body.clone().unwrap();
+        let (preparing, _) = state.request(host("stale-target")).unwrap();
+        let saved: State =
+            serde_json::from_slice(&serde_json::to_vec(&preparing).unwrap()).unwrap();
+        let boot = kernel_daemon(1, 2, 2);
+        let retired = saved.retire_previous_kernel_body(&boot).unwrap();
+        let recovered = retired.clone().recover(boot.clone());
+        assert_eq!(recovered.session_id, state.session_id);
+        assert_eq!(recovered.companion_id, state.companion_id);
+        assert_eq!(recovered.epoch, preparing.epoch);
+        assert_eq!(recovered.phase, Phase::Suppressed);
+        assert_eq!(recovered.retired_tokens, vec![old.clone()]);
+        assert!(recovered.possible_body.is_none());
+        assert!(recovered.target.is_none());
+        assert!(!recovered.revoke_intent);
+        recovered.validate().unwrap();
+        assert!(recovered.request(host("successor")).is_err());
+        assert!(recovered
+            .desktop_status(false, false)
+            .0
+            .request(host("successor"))
+            .is_err());
+        let (ready, _) = recovered.desktop_status(false, true);
+        let (preparing, _) = ready.request(host("successor")).unwrap();
+        let (next, _) = preparing
+            .prepared(&host("successor"), preparing.epoch)
+            .unwrap();
+        assert!(next.possible_body.unwrap().epoch > old.epoch);
+
+        let rebound = retired
+            .rebind_retired_session("fresh-session".into(), boot)
+            .unwrap();
+        assert_eq!(rebound.retired_tokens, vec![old]);
+        assert!(rebound.request(host("successor")).is_err());
+    }
+
+    #[test]
+    fn unmarked_same_kernel_and_other_machine_grants_remain_blocked() {
+        for (state, current) in [
+            (active(), kernel_daemon(1, 2, 2)),
+            (kernel_bound_grant(), kernel_daemon(1, 1, 2)),
+            (kernel_bound_grant(), kernel_daemon(2, 2, 2)),
+            (kernel_bound_grant(), "kb1:1:2:2".into()),
+        ] {
+            let phase = state.retire_previous_kernel_body(&current).unwrap();
+            let restarted = phase.recover(current);
+            assert_eq!(restarted.phase, Phase::RecoveryBlocked);
+            assert!(restarted.possible_body.is_some());
+            assert!(restarted.retired_tokens.is_empty());
+            assert!(restarted.request(host("successor")).is_err());
+        }
     }
     #[test]
     fn rebind_fences_the_new_desktop_and_preserves_durable_identity() {

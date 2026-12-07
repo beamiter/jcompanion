@@ -78,6 +78,52 @@ class NativeLossContracts(ipc.DaemonContracts):
         owner.send(dict(type='prepared', epoch=epoch))
         return owner, offer
 
+    def test_new_kernel_retires_exact_bound_grant_after_reused_login(self):
+        observer, generation, _ = self.observer()
+        owner, offer = self.prepare(observer)
+        observer.send(dict(type='x11_loss_enrollment', challenge=offer['challenge'],
+                           binding=self.binding(offer, generation)))
+        token = owner.until('grant')['token']
+        checkpoint = self.journal()
+        self.assertEqual(checkpoint['possible_body'], token)
+        self.assertEqual(checkpoint['x11_loss_binding']['token'], token)
+        version, machine, current_kernel, instance = token['boot_id'].split(':')
+        self.assertEqual(version, 'kb1')
+        self.assertTrue(all(len(tag) == 32 for tag in (machine, current_kernel, instance)))
+
+        self.stop()
+        observer.close()
+        owner.close()
+        previous_kernel = ('0' if current_kernel[0] != '0' else '1') + current_kernel[1:]
+        previous_boot = f'{version}:{machine}:{previous_kernel}:{instance}'
+        previous_token = dict(token, boot_id=previous_boot)
+        checkpoint['boot_id'] = previous_boot
+        checkpoint['possible_body'] = previous_token
+        checkpoint['x11_loss_binding']['token'] = previous_token
+        (self.profile / 'residence.json').write_text(json.dumps(checkpoint))
+        self.start()
+
+        recovered = self.journal()
+        self.assertEqual(recovered['phase'], 'suppressed')
+        self.assertEqual(recovered['session_id'], checkpoint['session_id'])
+        self.assertEqual(recovered['companion_id'], checkpoint['companion_id'])
+        self.assertEqual(recovered['retired_tokens'], [previous_token])
+        self.assertIsNone(recovered['possible_body'])
+        self.assertNotIn('x11_loss_binding', recovered)
+        self.assertFalse(recovered['desktop_known'])
+
+        observer, generation, _ = self.observer('b')
+        owner, offer = self.prepare(observer)
+        observer.send(dict(type='x11_loss_enrollment', challenge=offer['challenge'],
+                           binding=self.binding(offer, generation)))
+        replacement = owner.until('grant')['token']
+        self.assertGreater(replacement['epoch'], token['epoch'])
+        fresh = self.journal()
+        self.assertEqual(fresh['possible_body'], replacement)
+        parts = replacement['boot_id'].split(':')
+        self.assertEqual(parts[:3], [version, machine, current_kernel])
+        self.assertNotEqual(parts[3], instance)
+
     def binding(self, offer, generation):
         return dict(version='v1', token=offer['token'], session_id=ipc.SESSION,
                     binding_id='fixture-binding', observer_generation=generation,

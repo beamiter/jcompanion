@@ -591,19 +591,33 @@ fn run() -> io::Result<()> {
         desktop_exe.is_some() && env::var("EVA_COMPANION_X11_LOSS").as_deref() == Ok("1"),
     );
     let store = Store::open(&dir)?;
-    let boot = random_id()?;
     let mut state = match store.load()? {
-        Some(s) if s.session_id == session => s.recover(boot),
-        Some(s) => {
-            if !trusted_session_launcher(desktop_exe.as_deref(), &session) {
+        Some(mut saved) => {
+            let boot = storage::daemon_boot_id(&saved.companion_id)?;
+            let same_session = saved.session_id == session;
+            if !same_session && !trusted_session_launcher(desktop_exe.as_deref(), &session) {
                 return Err(io::Error::other(
                     "profile bound to another session; trusted desktop migration required",
                 ));
             }
-            s.rebind_retired_session(session.clone(), boot)
-                .map_err(io::Error::other)?
+            if desktop_exe.is_some() {
+                saved = saved
+                    .retire_previous_kernel_body(&boot)
+                    .map_err(io::Error::other)?;
+            }
+            if same_session {
+                saved.recover(boot)
+            } else {
+                saved
+                    .rebind_retired_session(session.clone(), boot)
+                    .map_err(io::Error::other)?
+            }
         }
-        None => State::new(random_id()?, boot, session.clone()),
+        None => {
+            let companion_id = random_id()?;
+            let boot = storage::daemon_boot_id(&companion_id)?;
+            State::new(companion_id, boot, session.clone())
+        }
     };
     if env::var("EVA_COMPANION_REQUIRE_COMPOSITOR").as_deref() == Ok("1") {
         state.require_compositor = true;
