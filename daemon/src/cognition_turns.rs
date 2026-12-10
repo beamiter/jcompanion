@@ -133,8 +133,10 @@ pub fn render(c: &Committed) -> String {
     } else {
         c.utterance.trim().to_owned()
     };
-    out.push_str("\n\n理由：");
-    out.push_str(c.explanation.trim());
+    if c.explanation.trim() != c.utterance.trim() {
+        out.push_str("\n\n理由：");
+        out.push_str(c.explanation.trim());
+    }
     if let Some(o) = &c.offer {
         out.push_str("\n\n建议（尚未执行，需要你确认）：");
         out.push_str(offer_label(o.kind));
@@ -218,6 +220,17 @@ mod tests {
         quiet.offer = None;
         quiet.memory_candidates.clear();
         assert!(render(&quiet).starts_with("（Eva 选择安静陪伴）"));
+    }
+
+    #[test]
+    fn identical_explanation_is_not_rendered_twice() {
+        let mut turn = committed();
+        turn.mode = Mode::Reply;
+        turn.explanation = format!(" {} ", turn.utterance);
+        turn.offer = None;
+        turn.evidence_refs.clear();
+        turn.memory_candidates.clear();
+        assert_eq!(render(&turn), turn.utterance);
     }
 
     #[test]

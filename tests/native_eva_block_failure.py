@@ -12,6 +12,7 @@ import sys
 import time
 from types import SimpleNamespace
 
+from cognition_contracts import envelope
 from native_eva_graphical_api import wire_frames
 from native_eva_work_card import configure_provider
 from native_windows import NativeSession, SESSION, sha
@@ -119,12 +120,12 @@ def assert_send_traffic(rows, socket, evidence, provider):
                  and frame.get("status") == "generated"]
     assert len(generated) == 1 and "Native keys received." in generated[0]["reply"]
     assert provider["store"] is False and provider["text"]["format"]["strict"] is True
+    assert provider["text"]["format"]["name"] == "eva_failed_command_review" and "tools" not in provider
     messages = provider["input"]
     assert [message["role"] for message in messages] == ["developer", "user", "user"]
     assert messages[1]["content"][0]["text"] == QUESTION
     assert evidence["text"] not in messages[0]["content"][0]["text"]
-    snapshot = json.loads(messages[2]["content"][0]["text"])["untrusted_world_snapshot"]
-    assert snapshot["untrusted_selected_text"] == {"evidence_id": f"sel:{evidence['source_event_id']}", "text": evidence["text"]}
+    assert json.loads(messages[2]["content"][0]["text"]) == {"reviewed_failed_command": evidence["text"]}
     return turn["turn_id"]
 
 
@@ -181,7 +182,14 @@ def run(args):
         # Even a production coordinator substituted by mistake cannot fall
         # back to credentials or send a request through curl.
         configured["credential"] = {"source": "file", "path": str(request_log.parent / "deliberately-absent-key")}
-        config.write_text(json.dumps(config))
+        config.write_text(json.dumps(configured))
+        (request_log.parent / "provider-fixture-responses.json").write_text(json.dumps([{
+            "status": 200, "delay_ms": 0, "body": envelope({
+                "diagnosis": "Native keys received.",
+                "quote": TAIL_OUTPUT,
+                "next_check": "Check the captured exit status.",
+            }),
+        }]))
         success = synthetic_command(session, SUCCESS, SUCCESS_MARKER + "\n", 0)
         failure = synthetic_command(session, FAILED, FAILURE_OUTPUT, 7)
         app_config = session.root / "config" / args.app / "config.toml"

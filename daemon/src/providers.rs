@@ -322,6 +322,7 @@ struct WorkerDone {
 enum Parser {
     V1(BTreeSet<String>),
     V2,
+    FailedCommand(adapter::SelectedEvidence),
     V2Tools,
 }
 /// A turn between tool rounds: the stateless conversation so far, the call
@@ -617,6 +618,17 @@ impl Service {
         history: &mut adapter::DialogueHistory,
     ) -> Result<(), Error> {
         self.admit(Lane::User)?;
+        if let Some(selection) = adapter::failure_review::selection(&turn) {
+            let body = adapter::failure_review::request(&config, &turn, identity)?;
+            return self.dispatch(
+                config,
+                turn.turn_id.clone(),
+                turn.context.clone(),
+                body,
+                Parser::FailedCommand(selection.clone()),
+                Some((&turn, publisher)),
+            );
+        }
         if config.tools {
             let (body, conversation) = bounded_request(history, |history| {
                 adapter::start_tools_with_history(&config, &turn, identity, snapshot, history)
@@ -862,6 +874,10 @@ impl Service {
                                 }
                                 Parser::V2 => {
                                     adapter::response_v2(status, &bytes).map(Parsed::Decision)
+                                }
+                                Parser::FailedCommand(selection) => {
+                                    adapter::failure_review::response(status, &bytes, selection)
+                                        .map(Parsed::Decision)
                                 }
                                 Parser::V2Tools => adapter::response_step(status, &bytes)
                                     .map(|(step, carried)| Parsed::Step(step, carried)),
@@ -1437,6 +1453,45 @@ mod v2_tests {
             &snap,
         );
         (env, snap)
+    }
+
+    #[test]
+    fn default_failed_block_review_commits_a_reply_even_with_tools_configured() {
+        let w = world();
+        let (mut env, snapshot) = envelope(&w);
+        let excerpt =
+            "Failed command (exit 7)\nfixture\n\nOutput:\nconfig/test.toml is missing (ENOENT)";
+        let snapshot = snapshot.with_selection("output", excerpt).unwrap();
+        env.evidence = snapshot.evidence.clone();
+        let mut input = turn();
+        input.text = companion_protocol::FAILED_COMMAND_QUESTION.into();
+        input.approved_selection = Some(adapter::SelectedEvidence {
+            context: input.context.clone(),
+            text: excerpt.into(),
+            consent_id: "consent".into(),
+            source_event_id: "output".into(),
+            captured_at_ms: 1,
+        });
+        let model = fixed(
+            json!({
+                "diagnosis":"The config is missing.",
+                "quote":"config/test.toml is missing",
+                "next_check":"Check whether config/test.toml exists."
+            }),
+            false,
+        );
+        let mut config = cfg();
+        config.tools = true;
+        let mut service = Service::with_transport(config, model.clone()).unwrap();
+        service
+            .start_decision(input, "Eva", &snapshot, None)
+            .unwrap();
+        let Ok(Outcome::Decision(result)) = run(&mut service, &w, &env).result else {
+            panic!("expected the reviewed failure to produce a committed reply");
+        };
+        assert_eq!(result.explanation, "config/test.toml is missing");
+        assert!(result.offer.is_none() && result.behavior.is_none());
+        assert_eq!(model.calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -86,6 +86,7 @@ pub struct Scheduler {
     movement: Option<u64>,
     peek_until: u64,
     directed: Option<Directed>,
+    milestones: crate::milestones::Milestones,
 }
 impl Scheduler {
     pub fn new(seed: u64) -> Self {
@@ -100,6 +101,7 @@ impl Scheduler {
             movement: None,
             peek_until: 0,
             directed: None,
+            milestones: crate::milestones::Milestones::default(),
         }
     }
     pub fn direct(&mut self, d: Directed) {
@@ -107,6 +109,15 @@ impl Scheduler {
     }
     pub fn directed(&self) -> Option<&Directed> {
         self.directed.as_ref()
+    }
+    pub fn take_milestone(&mut self) -> Option<crate::milestones::Milestone> {
+        self.milestones.take_milestone()
+    }
+    pub fn take_milestone_for(&mut self, identity: &str) -> Option<crate::milestones::Milestone> {
+        self.milestones.take_milestone_for(identity)
+    }
+    pub fn success_count(&self) -> usize {
+        self.milestones.success_count()
     }
     pub fn transfer_started(&mut self, now: u64) {
         self.movement = Some(now);
@@ -133,7 +144,15 @@ impl Scheduler {
             self.work_event = f.work_event.clone();
             self.work = f.work;
             if f.work == Work::Succeeded {
-                self.celebrate_until = now.saturating_add(1200)
+                let first_observation = f
+                    .work_event
+                    .as_deref()
+                    .map_or(true, |identity| self.milestones.observe_success(identity));
+                self.celebrate_until = if first_observation {
+                    now.saturating_add(1200)
+                } else {
+                    0
+                };
             }
             if self.directed.as_ref().is_some_and(|d| d.end_on_work_change) {
                 self.directed = None;
@@ -366,6 +385,32 @@ mod activity_tests {
             s.tick(3001, &f, Motion::Static),
             Some(Pose::CelebrateBriefly)
         );
+    }
+    #[test]
+    fn returning_to_the_same_success_does_not_celebrate_or_award_twice() {
+        let mut scheduler = Scheduler::new(1);
+        let succeeded = Facts {
+            work: Work::Succeeded,
+            work_event: Some("forge:build:3".into()),
+            ..Facts::default()
+        };
+        assert_eq!(
+            scheduler.tick(10, &succeeded, Motion::Static),
+            Some(Pose::CelebrateBriefly)
+        );
+        assert!(scheduler.take_milestone().is_some());
+        scheduler.tick(20, &Facts::default(), Motion::Static);
+        assert_eq!(
+            scheduler.tick(30, &succeeded, Motion::Static),
+            Some(Pose::Sit)
+        );
+        assert_eq!(scheduler.success_count(), 1);
+        assert_eq!(scheduler.take_milestone(), None);
+        scheduler.resume(100);
+        scheduler.tick(101, &Facts::default(), Motion::Static);
+        scheduler.tick(102, &succeeded, Motion::Static);
+        assert_eq!(scheduler.success_count(), 1);
+        assert_eq!(scheduler.take_milestone(), None);
     }
     #[test]
     fn recent_activity_does_not_curl_after_daemon_uptime() {

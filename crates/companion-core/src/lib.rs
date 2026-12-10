@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 pub mod behavior;
 pub mod geometry;
 mod kernel_boot;
+pub mod milestones;
 mod x11_loss;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

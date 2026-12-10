@@ -48,6 +48,8 @@ Optional fields preserve the v1 decision contract for existing files.
 
 `decision: "v2"` sends a scoped world snapshot and requests the strict decision schema. It requires `structured_outputs: true` and a known price. The daemon validates evidence, targets and task claims against current facts.
 
+For the default **Analyze failure with Eva** question, the coordinator sends the reviewed failure excerpt after **Send and analyze once**. The reply contains a diagnosis, a quote checked against that excerpt, and a suggested read-only next check. This request uses one model call even when the profile enables tools.
+
 The daemon requires a built-in Standard short-context price or a `price_usd_per_mtok` override whenever network access is enabled. Overrides can supply a `cache` object with `read_usd_per_mtok`, `write_30m_usd_per_mtok` and `write_12h_usd_per_mtok`. The local ledger reserves for the most expensive configured input category and all allowed output before dispatch. Settlement uses the disjoint ordinary input, cache read, 30-minute write, 12-hour write and output counts. Missing or unusable usage retains the full reservation. The ledger supports UTC daily and monthly limits. Monthly accounting starts with the spend available in the existing ledger. The default daily cap is USD 2.
 
 Use `stream: true` for bounded Responses SSE. Eva uses the final event and validates the complete result before displaying it or offering actions. `disable_prompt_cache: true` requests explicit caching mode without breakpoints on supported models. Both settings default off for compatibility.
@@ -67,6 +69,20 @@ The optional `roles` object sets per-turn model choices. Apply it alongside the 
 ```
 
 Each role may override streaming, structured responses, read-only tools, timeout, and its own price. The endpoint, Standard processing and shared budget come from the profile. Work is the default on each turn. Quick and Deep require a choice for that turn. A limited proactive turn uses Quick when provisioned. GPT-6.2 Sol and GPT-6.2 Astra require a supported nonempty reasoning effort when you explicitly supply one. [Reasoning model capabilities](https://developers.openai.com/api/docs/guides/reasoning)
+
+Set `"personality": "quiet"`, `"talkative"`, or `"dry_humor"` in `provider.json`
+to choose Eva's shared voice. Quiet is the default, Talkative explains more
+context, and Dry humor allows one brief friendly joke. The preset applies to
+every model role and connected terminal after the coordinator restarts.
+Explicit requests for a shorter or longer answer still take precedence.
+
+Eva also earns local milestones during each coordinator run after 1, 5 and 20
+distinct accepted successful task events. A short celebration and a notice
+name that milestone. Window switching and repeated observations of the same
+host/task/revision earn no additional progress. Counters keep at most 256
+success identities until the coordinator exits. Quiet mode, hidden windows,
+typing and selection suppress milestone notices. These milestones use local
+task facts and spend no API tokens.
 
 The work card offers Local companion, Cloud on demand, and Limited proactive suggestions according to the profile configuration. The saved mode applies to all connected hosts. Pausing stops newly admitted cloud work and cancels pending text requests. Local credential checks inspect only the configured reference. A live test sends a fixed short fixture with a USD 0.01 reservation cap and shows the local estimate or unknown usage.
 

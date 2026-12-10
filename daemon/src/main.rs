@@ -707,6 +707,7 @@ fn run() -> io::Result<()> {
     let mut wakes = std::collections::VecDeque::<Wakeup>::new();
     let mut background_turns = HashMap::<String, BackgroundTurn>::new();
     let mut delivered = HashMap::<String, Delivered>::new();
+    let mut goal_deliveries = HashMap::<String, (u64, ContextRef)>::new();
     let mut feedback = Feedback::start(&dir);
     let mut background_seq = 0u64;
     let mut notice_seq = 0u64;
@@ -5412,6 +5413,10 @@ fn run() -> io::Result<()> {
                                     delivered.get_mut(&notice_id).filter(|d| d.peer == id)
                                 {
                                     d.displayed = true;
+                                    if let Some(goal_id) = d.cause.strip_prefix("goal:") {
+                                        let _ = goals.update(|book| book.mark_delivered(goal_id));
+                                        goal_deliveries.remove(&notice_id);
+                                    }
                                 }
                                 None
                             }
@@ -5423,6 +5428,11 @@ fn run() -> io::Result<()> {
                                     })?;
                                 } else if delivered.get(&notice_id).is_some_and(|d| d.peer == id) {
                                     if let Some(d) = delivered.remove(&notice_id) {
+                                        if let Some(goal_id) = d.cause.strip_prefix("goal:") {
+                                            let _ =
+                                                goals.update(|book| book.mark_delivered(goal_id));
+                                            goal_deliveries.remove(&notice_id);
+                                        }
                                         feedback.record(
                                             FeedbackEvent::ReminderDismissed,
                                             Instant::now(),
@@ -6195,6 +6205,28 @@ fn run() -> io::Result<()> {
             }
         }
         let desktop_usable = !(state.locked || (state.desktop_observed && !state.desktop_known));
+        // A queued watch notice is still pending until its host confirms
+        // display. A context or body change can otherwise clear it unseen.
+        goal_deliveries.retain(|notice_id, (peer_id, context)| {
+            let current = desktop_usable
+                && delivered.contains_key(notice_id)
+                && state.possible_body.as_ref().is_some_and(|token| {
+                    peers.get(peer_id).is_some_and(|peer| {
+                        peer.notices
+                            && peer.admission.admitted
+                            && !peer.withdrawing
+                            && !peer.delivery_failed
+                            && peer.context.as_ref() == Some(context)
+                            && peer.host.as_ref().is_some_and(|host| {
+                                token.host_id == host.id && token.incarnation == host.incarnation
+                            })
+                    })
+                });
+            if !current {
+                delivered.remove(notice_id);
+            }
+            current
+        });
         if desktop_usable {
             let waiting: Vec<Goal> = goals
                 .book()
@@ -6204,6 +6236,9 @@ fn run() -> io::Result<()> {
                 let body = state.possible_body.as_ref().map(|t| t.host_id.clone());
                 if let Some((peer_id, p)) = peers.iter_mut().find(|(_, p)| {
                     p.notices
+                        && p.admission.admitted
+                        && !p.withdrawing
+                        && !p.delivery_failed
                         && p.context.is_some()
                         && p.host.as_ref().map(|h| &h.id) == body.as_ref()
                 }) {
@@ -6215,10 +6250,14 @@ fn run() -> io::Result<()> {
                         ) else {
                             continue;
                         };
-                        if goals.update(|b| b.mark_delivered(&g.goal_id)) == Ok(true) {
+                        if !goal_deliveries.contains_key(&notice.notice_id) {
                             if delivered.len() >= 64 {
                                 delivered.clear();
                             }
+                            goal_deliveries.insert(
+                                notice.notice_id.clone(),
+                                (*peer_id, notice.context.clone()),
+                            );
                             delivered.insert(
                                 notice.notice_id.clone(),
                                 Delivered {
@@ -6819,6 +6858,12 @@ fn run() -> io::Result<()> {
                     .values()
                     .find(|p| p.host.as_ref().is_some_and(|h| h.id == t.host_id))
             });
+            let milestone_subject = owner.and_then(|peer| {
+                let context = peer.context.as_ref()?;
+                let (task, fact) = peer.tasks.current(Some(context))?;
+                (peer.notices && fact.status == TaskStatus::Succeeded)
+                    .then(|| (context.clone(), task.to_owned(), fact.revision))
+            });
             let facts = Facts {
                 quiet: state.quiet,
                 idle_since: owner.map(|p| p.last_activity).unwrap_or(now),
@@ -6862,6 +6907,50 @@ fn run() -> io::Result<()> {
                 )
                 .map(|p| p.as_str())
                 .unwrap_or("hidden");
+            if let Some((context, task, revision)) =
+                milestone_subject.filter(|(_, task, revision)| {
+                    !facts.quiet
+                        && !facts.hidden
+                        && !facts.locked
+                        && !facts.input
+                        && !facts.selecting
+                        && world.is_current(task, *revision, TaskStatus::Succeeded)
+                })
+            {
+                if let Some(milestone) = facts
+                    .work_event
+                    .as_deref()
+                    .and_then(|identity| scheduler.take_milestone_for(identity))
+                {
+                    notice_seq += 1;
+                    let notice = Notice {
+                        notice_id: format!("milestone-{notice_seq}"),
+                        context: context.clone(),
+                        task_ref: task_ref(&task),
+                        mode: "report_status".into(),
+                        text: milestone.text().into(),
+                        explanation: format!(
+                            "来自本轮 {} 个不同成功回执；切换窗口和重复回复不会增加次数。",
+                            scheduler.success_count()
+                        ),
+                        evidence_refs: vec![task_evidence_id(
+                            &task,
+                            revision,
+                            TaskStatus::Succeeded,
+                        )],
+                        offer: None,
+                    };
+                    if valid_notice(&notice) {
+                        if let Some(peer) = peers.values_mut().find(|peer| {
+                            peer.host
+                                .as_ref()
+                                .is_some_and(|host| host.id == context.host_id)
+                        }) {
+                            peer.queue(&Reply::CognitionNotice { notice })?;
+                        }
+                    }
+                }
+            }
             if pose != next {
                 pose = next.into();
                 for p in peers.values_mut() {
@@ -7635,6 +7724,21 @@ fn goal_notice(g: &Goal, context: &ContextRef, handoff: Option<&str>) -> Option<
                 handoff.unwrap_or("Eva 建议的任务")
             ),
             "这是你批准的 Agent 交接；状态来自终端的任务面板，接受或合并仍在那里由你决定。",
+        )
+    } else if g.task_id.starts_with("gtk-shell:")
+        || g.task_id.starts_with("ember-")
+        || g.task_id.starts_with("aether-")
+        || (g.task_id.starts_with("frost-")
+            && g.task_id.contains(":pane-")
+            && g.task_id.contains(":task-"))
+    {
+        (
+            format!("你让我盯着的终端命令{what}。"),
+            if o.status == TaskStatus::Failed {
+                "我收到来源终端的失败状态回执。回到来源终端，打开失败命令的 Eva 分析入口，确认输出后再继续排查。"
+            } else {
+                "我收到来源终端的命令状态回执，完成提醒已经送到你当前使用的窗口。"
+            },
         )
     } else {
         (

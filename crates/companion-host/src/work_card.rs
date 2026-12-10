@@ -289,8 +289,7 @@ pub fn memory_review_text(review: &MemoryReview) -> String {
     text
 }
 
-pub const FAILED_COMMAND_QUESTION: &str =
-    "Explain why this command failed. Cite the reviewed output, say what is uncertain, and suggest the next step.";
+pub use companion_protocol::FAILED_COMMAND_QUESTION;
 
 /// Format the exact text that the user will review before sharing a failure.
 pub fn failed_command_excerpt(command: &str, exit: i32, output: &str) -> String {

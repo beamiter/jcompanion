@@ -57,6 +57,10 @@ class GoalMemoryContracts(cog.CognitionContracts):
         return peer.until("cognition_proposal_result",
                           lambda r: r["proposal_id"] == proposal_id, timeout=5)["status"]
 
+    def goal_notice(self, peer):
+        return peer.until("cognition_notice", lambda row: row["notice"]["notice_id"].startswith("notice-goal-"),
+                          timeout=5)["notice"]
+
     def proposals(self, peer, n):
         return [peer.until("cognition_proposal", timeout=5)["proposal"] for _ in range(n)]
 
@@ -89,10 +93,11 @@ class GoalMemoryContracts(cog.CognitionContracts):
         ember.acquire()
         notes = ember.context(None, None, pane="notes")
         frost.task("build", 3, "failed")
-        notice = ember.until("cognition_notice", timeout=5)["notice"]
+        notice = self.goal_notice(ember)
         self.assertEqual(notice["context"], notes)
         self.assertIn("task:build 失败了", notice["text"])
         self.assertEqual(notice["evidence_refs"], ["evt:task:build:3:failed"])
+        ember.send(dict(type="cognition_notice_displayed", notice_id=notice["notice_id"]))
         self.none_within(frost, "cognition_notice", 0.5)
         [goal] = self.goals_file()["goals"]
         self.assertEqual((goal["status"], goal["delivered"]), ("fulfilled", True))
@@ -100,6 +105,56 @@ class GoalMemoryContracts(cog.CognitionContracts):
         frost.task("build", 4, "failed")
         self.none_within(ember, "cognition_notice", 0.5)
         OBSERVATIONS.append(dict(test="watch_restart", notice=notice["notice_id"]))
+
+    def test_watch_notice_retries_a_cleared_context_until_the_native_host_confirms_display(self):
+        frost = self.host("frost")
+        ctx = frost.context("build", "alpha")
+        frost.task("build", 3, "running")
+        frost.send(dict(type="watch_task", context=ctx))
+        self.assertEqual(self.result(frost), "goal_active")
+        frost.until("goals", lambda row: row["goals"])
+        ember = self.host("ember")
+        ember.acquire()
+        first_context = ember.context(None, None, pane="notes")
+        frost.task("build", 3, "succeeded")
+        first = self.goal_notice(ember)
+        self.assertEqual(first["context"], first_context)
+        self.none_within(ember, "cognition_notice", 0.3)
+        self.assertFalse(self.goals_file()["goals"][0]["delivered"])
+
+        # The card was cleared by a context switch before it was drawn.
+        second_context = ember.context(None, None, pane="other-notes")
+        retry = self.goal_notice(ember)
+        self.assertEqual(retry["context"], second_context)
+        self.assertEqual(retry["evidence_refs"], first["evidence_refs"])
+        frost.send(dict(type="cognition_notice_displayed", notice_id=retry["notice_id"]))
+        self.none_within(ember, "cognition_notice", 0.3)
+        self.assertFalse(self.goals_file()["goals"][0]["delivered"])
+        ember.send(dict(type="cognition_notice_displayed", notice_id=retry["notice_id"]))
+        self.none_within(ember, "cognition_notice", 0.3)
+        self.assertTrue(self.goals_file()["goals"][0]["delivered"])
+        ember.context(None, None, pane="final-notes")
+        self.none_within(ember, "cognition_notice", 0.3)
+
+    def test_terminal_command_watch_notice_uses_a_readable_result_and_exact_evidence(self):
+        frost = self.host("frost")
+        ember = self.host("ember")
+        ember.acquire()
+        ember.context(None, None, pane="notes")
+        for revision, status, expected in [(1, "succeeded", "成功了"), (2, "failed", "失败了")]:
+            task = f"gtk-shell:forge-window:pane:{revision}"
+            ctx = frost.context(task, None, revision=revision)
+            frost.task(task, revision, "running")
+            frost.send(dict(type="watch_task", context=ctx))
+            self.assertEqual(self.result(frost), "goal_active")
+            frost.task(task, revision, status)
+            notice = self.goal_notice(ember)
+            self.assertEqual(notice["text"], f"你让我盯着的终端命令{expected}。")
+            self.assertEqual(notice["task_ref"], f"task:{task}")
+            self.assertEqual(notice["evidence_refs"], [f"evt:task:{task}:{revision}:{status}"])
+            if status == "failed":
+                self.assertIn("确认输出", notice["explanation"])
+            ember.send(dict(type="cognition_notice_displayed", notice_id=notice["notice_id"]))
 
     def test_goal_notice_waits_for_the_body_host_instead_of_another_terminal(self):
         frost = self.host("frost")
@@ -174,7 +229,7 @@ class GoalMemoryContracts(cog.CognitionContracts):
         self.assertEqual(goal["baseline_revision"], 3)
         self.assertEqual(goal["origin"]["kind"], "approved_suggestion")
         frost.task("build", 3, "succeeded")
-        notice = frost.until("cognition_notice", timeout=5)["notice"]
+        notice = self.goal_notice(frost)
         self.assertIn("成功了（第 3 次运行）", notice["text"])
         self.assertEqual(len(self.requests()), 1, "the outcome needed no model call")
 

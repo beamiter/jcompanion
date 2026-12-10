@@ -641,6 +641,10 @@ pub struct SelectionEvidence {
     pub source_event_id: String,
     pub captured_at_ms: u64,
 }
+
+/// Default prompt submitted by the native failed-command review action.
+pub const FAILED_COMMAND_QUESTION: &str =
+    "Explain why this command failed. Cite the reviewed output, say what is uncertain, and suggest the next step.";
 pub fn valid_context(c: &ContextRef) -> bool {
     identifier(&c.host_id)
         && identifier(&c.pane_id)
