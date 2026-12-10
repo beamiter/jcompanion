@@ -60,9 +60,14 @@ pub enum Gesture {
     Retreat,
     CelebrateBriefly,
     Rest,
+    Dance,
+    Wave,
+    Bow,
+    Hop,
+    Cheer,
 }
 impl Gesture {
-    pub const ALL: [Gesture; 8] = [
+    pub const ALL: [Gesture; 13] = [
         Gesture::SitAtAnchor,
         Gesture::LookAtRef,
         Gesture::GuardTask,
@@ -71,6 +76,11 @@ impl Gesture {
         Gesture::Retreat,
         Gesture::CelebrateBriefly,
         Gesture::Rest,
+        Gesture::Dance,
+        Gesture::Wave,
+        Gesture::Bow,
+        Gesture::Hop,
+        Gesture::Cheer,
     ];
     pub fn as_str(self) -> &'static str {
         match self {
@@ -82,6 +92,22 @@ impl Gesture {
             Gesture::Retreat => "retreat",
             Gesture::CelebrateBriefly => "celebrate_briefly",
             Gesture::Rest => "rest",
+            Gesture::Dance => "dance",
+            Gesture::Wave => "wave",
+            Gesture::Bow => "bow",
+            Gesture::Hop => "hop",
+            Gesture::Cheer => "cheer",
+        }
+    }
+    pub fn play_action(self) -> Option<companion_core::behavior::PlayAction> {
+        use companion_core::behavior::PlayAction;
+        match self {
+            Self::Dance => Some(PlayAction::Dance),
+            Self::Wave => Some(PlayAction::Wave),
+            Self::Bow => Some(PlayAction::Bow),
+            Self::Hop => Some(PlayAction::Hop),
+            Self::Cheer => Some(PlayAction::Cheer),
+            _ => None,
         }
     }
     /// Gestures that point at something need an attention target.
@@ -349,6 +375,15 @@ impl DecisionProposal {
         {
             return Err(Inconsistent);
         }
+        if self.gesture.and_then(Gesture::play_action).is_some()
+            && (self.mode != Mode::Reply
+                || self.attention_ref.is_some()
+                || !self.evidence_refs.is_empty()
+                || self.proposal.is_some()
+                || !self.memory_candidates.is_empty())
+        {
+            return Err(Inconsistent);
+        }
         match self.mode {
             // Quiet means quiet: no text, no offer, no new memory.
             Mode::Silence => {
@@ -383,6 +418,45 @@ impl DecisionProposal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playful_visual_gestures_are_plain_replies_without_task_or_memory_claims() {
+        for gesture in [
+            Gesture::Dance,
+            Gesture::Wave,
+            Gesture::Bow,
+            Gesture::Hop,
+            Gesture::Cheer,
+        ] {
+            let valid = json!({
+                "mode": "reply", "utterance": "好，给你表演一下。", "gesture": gesture.as_str(),
+                "attention_ref": null, "evidence_refs": [], "proposal": null,
+                "memory_candidates": [], "explanation": "按当前请求做一个短动作。"
+            });
+            assert_eq!(parse(&valid.to_string()).unwrap().gesture, Some(gesture));
+            for (field, value) in [
+                ("mode", json!("report_status")),
+                ("attention_ref", json!("task:build")),
+                ("evidence_refs", json!(["evt:task:build:1:succeeded"])),
+                (
+                    "proposal",
+                    json!({"kind":"watch_task", "target_ref":"task:build", "summary":"watch"}),
+                ),
+                (
+                    "memory_candidates",
+                    json!([{"scope":"global", "kind":"preference", "content":"always dance", "evidence_refs":[], "supersedes":null}]),
+                ),
+            ] {
+                let mut invalid = valid.clone();
+                invalid[field] = value;
+                assert_eq!(
+                    parse(&invalid.to_string()),
+                    Err(ContractError::Inconsistent),
+                    "{field}"
+                );
+            }
+        }
+    }
 
     fn base() -> Value {
         json!({

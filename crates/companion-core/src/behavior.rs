@@ -40,6 +40,68 @@ pub enum Motion {
     Calm,
     Static,
 }
+
+/// Explicit playful gestures rendered as short timelines of existing poses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayAction {
+    Dance,
+    Wave,
+    Bow,
+    Hop,
+    Cheer,
+}
+
+impl PlayAction {
+    fn poses(self) -> &'static [Pose] {
+        use Pose::*;
+        match self {
+            Self::Dance => &[
+                Sit,
+                Walk,
+                Stretch,
+                Walk,
+                Peek,
+                Walk,
+                Stretch,
+                CelebrateBriefly,
+                Walk,
+                Sit,
+            ],
+            Self::Wave => &[LookAt, Peek, LookAt, Peek, Blink, Sit],
+            Self::Bow => &[Sit, CurlUp, CurlUp, Stretch, Sit],
+            Self::Hop => &[Sit, Stretch, CelebrateBriefly, Stretch, Sit],
+            Self::Cheer => &[
+                LookAt,
+                CelebrateBriefly,
+                Stretch,
+                CelebrateBriefly,
+                Stretch,
+                Blink,
+                Sit,
+            ],
+        }
+    }
+}
+
+const PLAY_STEP_MS: u64 = 200;
+const PLAY_WAIT_MS: u64 = 20_000;
+
+#[derive(Clone, Debug)]
+struct PlayingAction {
+    action: PlayAction,
+    requested: u64,
+    started: Option<u64>,
+}
+
+impl PlayingAction {
+    fn pose_at(&self, now: u64) -> Option<Pose> {
+        let step = now.checked_sub(self.started?)? / PLAY_STEP_MS;
+        self.action
+            .poses()
+            .get(usize::try_from(step).ok()?)
+            .copied()
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Work {
     #[default]
@@ -86,6 +148,7 @@ pub struct Scheduler {
     movement: Option<u64>,
     peek_until: u64,
     directed: Option<Directed>,
+    play: Option<PlayingAction>,
     milestones: crate::milestones::Milestones,
 }
 impl Scheduler {
@@ -101,11 +164,36 @@ impl Scheduler {
             movement: None,
             peek_until: 0,
             directed: None,
+            play: None,
             milestones: crate::milestones::Milestones::default(),
         }
     }
     pub fn direct(&mut self, d: Directed) {
+        self.play = None;
         self.directed = Some(d);
+    }
+    /// Start one bounded action. Another action or validated direction replaces it.
+    pub fn play_action(&mut self, action: PlayAction, now_ms: u64) {
+        if now_ms < self.last_now || now_ms.saturating_sub(self.last_now) > 10000 {
+            self.resume(now_ms);
+        }
+        self.directed = None;
+        self.play = Some(PlayingAction {
+            action,
+            requested: now_ms,
+            started: Some(now_ms),
+        });
+        self.next = now_ms
+            .saturating_add(action.poses().len() as u64 * PLAY_STEP_MS)
+            .saturating_add(1000);
+    }
+    /// Queue the explicit action while a native host is obscuring the body
+    /// for input. The animation clock starts only once the host is ready.
+    pub fn play_action_after_input(&mut self, action: PlayAction, now_ms: u64) {
+        self.play_action(action, now_ms);
+        if let Some(play) = &mut self.play {
+            play.started = None;
+        }
     }
     pub fn directed(&self) -> Option<&Directed> {
         self.directed.as_ref()
@@ -122,6 +210,7 @@ impl Scheduler {
     pub fn transfer_started(&mut self, now: u64) {
         self.movement = Some(now);
         self.directed = None;
+        self.play = None;
     }
     pub fn content_entered_view(&mut self, now: u64) {
         self.peek_until = now.saturating_add(700);
@@ -133,6 +222,7 @@ impl Scheduler {
         self.last_now = now;
         self.celebrate_until = 0;
         self.directed = None;
+        self.play = None;
         self.pose = Pose::Idle;
     }
     pub fn tick(&mut self, now: u64, f: &Facts, m: Motion) -> Option<Pose> {
@@ -161,12 +251,33 @@ impl Scheduler {
         if self.directed.as_ref().is_some_and(|d| now >= d.until) {
             self.directed = None;
         }
+        if m == Motion::Static
+            || f.selecting
+            || self.play.as_ref().is_some_and(|play| {
+                if play.started.is_some() {
+                    f.input || play.pose_at(now).is_none()
+                } else {
+                    now.saturating_sub(play.requested) >= PLAY_WAIT_MS
+                }
+            })
+        {
+            self.play = None;
+        }
         if f.locked || f.hidden {
             self.directed = None;
+            self.play = None;
             return None;
         }
         if (f.input || f.selecting) && self.directed.as_ref().is_some_and(|d| d.end_on_input) {
             self.directed = None;
+        }
+        if !f.input && f.work != Work::NeedsReview && !f.listening && !f.playing && !f.text_output {
+            if let Some(play) = self.play.as_mut().filter(|play| play.started.is_none()) {
+                play.started = Some(now);
+                self.next = now
+                    .saturating_add(play.action.poses().len() as u64 * PLAY_STEP_MS)
+                    .saturating_add(1000);
+            }
         }
         let p = if f.input || f.selecting {
             Pose::Retreat
@@ -176,6 +287,8 @@ impl Scheduler {
             Pose::Listen
         } else if f.playing || f.text_output {
             Pose::Speak
+        } else if let Some(pose) = self.play.as_ref().and_then(|play| play.pose_at(now)) {
+            pose
         } else if let Some(d) = &self.directed {
             d.pose
         } else if f.work == Work::Failed {
@@ -240,6 +353,229 @@ impl Scheduler {
         Some(p)
     }
 }
+
+#[cfg(test)]
+mod play_tests {
+    use super::*;
+
+    #[test]
+    fn playful_actions_have_distinct_bounded_timelines_and_resume_idle() {
+        let actions = [
+            PlayAction::Dance,
+            PlayAction::Wave,
+            PlayAction::Bow,
+            PlayAction::Hop,
+            PlayAction::Cheer,
+        ];
+        let mut timelines = Vec::new();
+        for action in actions {
+            let mut scheduler = Scheduler::new(1);
+            scheduler.play_action(action, 20_000);
+            let duration = action.poses().len() as u64 * PLAY_STEP_MS;
+            assert!((900..=2600).contains(&duration));
+            let timeline: Vec<_> = (0..duration)
+                .step_by(PLAY_STEP_MS as usize)
+                .map(|elapsed| scheduler.tick(20_000 + elapsed, &Facts::default(), Motion::Calm))
+                .collect();
+            assert_eq!(
+                timeline,
+                action.poses().iter().copied().map(Some).collect::<Vec<_>>()
+            );
+            assert!(!timelines.contains(&timeline));
+            timelines.push(timeline);
+            assert_eq!(
+                scheduler.tick(20_000 + duration, &Facts::default(), Motion::Calm),
+                Some(Pose::Idle)
+            );
+            assert!(scheduler.play.is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_play_works_in_quiet_but_static_discards_it() {
+        let quiet = Facts {
+            quiet: true,
+            ..Facts::default()
+        };
+        let mut scheduler = Scheduler::new(1);
+        scheduler.play_action(PlayAction::Wave, 100);
+        assert_eq!(scheduler.tick(300, &quiet, Motion::Calm), Some(Pose::Peek));
+        assert_eq!(scheduler.tick(400, &quiet, Motion::Static), Some(Pose::Sit));
+        assert!(scheduler.play.is_none());
+        assert_eq!(scheduler.tick(500, &quiet, Motion::Calm), Some(Pose::Sit));
+    }
+
+    #[test]
+    fn input_selection_lock_and_hide_cancel_without_later_replay() {
+        let interruptions = [
+            Facts {
+                input: true,
+                ..Facts::default()
+            },
+            Facts {
+                selecting: true,
+                ..Facts::default()
+            },
+            Facts {
+                hidden: true,
+                ..Facts::default()
+            },
+            Facts {
+                locked: true,
+                ..Facts::default()
+            },
+        ];
+        for facts in interruptions {
+            let mut scheduler = Scheduler::new(1);
+            scheduler.play_action(PlayAction::Dance, 100);
+            scheduler.tick(100, &Facts::default(), Motion::Full);
+            scheduler.tick(300, &facts, Motion::Full);
+            assert!(scheduler.play.is_none());
+            assert_eq!(
+                scheduler.tick(500, &Facts::default(), Motion::Full),
+                Some(Pose::Idle)
+            );
+        }
+    }
+
+    #[test]
+    fn observed_review_listening_and_speech_outrank_the_timeline() {
+        let mut scheduler = Scheduler::new(1);
+        scheduler.play_action(PlayAction::Dance, 100);
+        assert_eq!(
+            scheduler.tick(
+                100,
+                &Facts {
+                    work: Work::NeedsReview,
+                    ..Facts::default()
+                },
+                Motion::Full
+            ),
+            Some(Pose::LookAt)
+        );
+        assert_eq!(
+            scheduler.tick(
+                300,
+                &Facts {
+                    listening: true,
+                    ..Facts::default()
+                },
+                Motion::Full
+            ),
+            Some(Pose::Listen)
+        );
+        assert_eq!(
+            scheduler.tick(
+                500,
+                &Facts {
+                    playing: true,
+                    ..Facts::default()
+                },
+                Motion::Full
+            ),
+            Some(Pose::Speak)
+        );
+        assert_eq!(
+            scheduler.tick(
+                700,
+                &Facts {
+                    text_output: true,
+                    ..Facts::default()
+                },
+                Motion::Full
+            ),
+            Some(Pose::Speak)
+        );
+        assert_eq!(
+            scheduler.tick(900, &Facts::default(), Motion::Full),
+            Some(Pose::Peek)
+        );
+    }
+
+    #[test]
+    fn directions_actions_transfer_and_resume_replace_or_cancel_play() {
+        let mut scheduler = Scheduler::new(1);
+        scheduler.play_action(PlayAction::Dance, 100);
+        scheduler.direct(Directed {
+            pose: Pose::GuardFailure,
+            until: 4000,
+            end_on_input: true,
+            end_on_work_change: true,
+        });
+        assert!(scheduler.play.is_none());
+        assert_eq!(
+            scheduler.tick(100, &Facts::default(), Motion::Full),
+            Some(Pose::GuardFailure)
+        );
+        scheduler.play_action(PlayAction::Wave, 200);
+        assert!(scheduler.directed().is_none());
+        assert_eq!(
+            scheduler.tick(400, &Facts::default(), Motion::Full),
+            Some(Pose::Peek)
+        );
+        scheduler.play_action(PlayAction::Bow, 500);
+        assert_eq!(
+            scheduler.tick(700, &Facts::default(), Motion::Full),
+            Some(Pose::CurlUp)
+        );
+        scheduler.transfer_started(800);
+        assert!(scheduler.play.is_none());
+        scheduler.play_action(PlayAction::Cheer, 900);
+        scheduler.resume(1000);
+        assert!(scheduler.play.is_none());
+        assert_eq!(
+            scheduler.tick(1000, &Facts::default(), Motion::Full),
+            Some(Pose::Idle)
+        );
+    }
+
+    #[test]
+    fn queued_action_waits_for_the_work_card_to_unblock_the_body() {
+        let mut scheduler = Scheduler::new(1);
+        let editing = Facts {
+            input: true,
+            ..Facts::default()
+        };
+        scheduler.tick(100, &editing, Motion::Calm);
+        scheduler.play_action_after_input(PlayAction::Hop, 100);
+        assert_eq!(
+            scheduler.tick(3_000, &editing, Motion::Calm),
+            Some(Pose::Retreat)
+        );
+        assert_eq!(
+            scheduler.tick(3_200, &Facts::default(), Motion::Calm),
+            Some(Pose::Sit)
+        );
+        assert_eq!(
+            scheduler.tick(3_400, &Facts::default(), Motion::Calm),
+            Some(Pose::Stretch)
+        );
+        assert_eq!(
+            scheduler.tick(3_500, &editing, Motion::Calm),
+            Some(Pose::Retreat)
+        );
+        assert!(scheduler.play.is_none());
+    }
+
+    #[test]
+    fn queued_actions_expire_while_blocked() {
+        let mut scheduler = Scheduler::new(1);
+        let editing = Facts {
+            input: true,
+            ..Facts::default()
+        };
+        scheduler.tick(100, &editing, Motion::Full);
+        scheduler.play_action_after_input(PlayAction::Dance, 100);
+        for now in (1_100..=20_100).step_by(1_000) {
+            assert_eq!(
+                scheduler.tick(now, &editing, Motion::Full),
+                Some(Pose::Retreat)
+            );
+        }
+        assert!(scheduler.play.is_none());
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FocusPolicy {
     pub stable_ms: u64,

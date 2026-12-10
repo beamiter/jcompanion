@@ -48,6 +48,8 @@ Optional fields preserve the v1 decision contract for existing files.
 
 `decision: "v2"` sends a scoped world snapshot and requests the strict decision schema. It requires `structured_outputs: true` and a known price. The daemon validates evidence, targets and task claims against current facts.
 
+Ask Eva for one visual action in the current message, for example `跳个舞`, `挥挥手`, `鞠个躬`, `蹦一下`, or `欢呼一下`. The model selects the matching action, and the local coordinator plays a short sequence of poses. When the work card covers the body, close it to see the queued animation. Static motion mode keeps the body still.
+
 For the default **Analyze failure with Eva** question, the coordinator sends the reviewed failure excerpt after **Send and analyze once**. The reply contains a diagnosis, a quote checked against that excerpt, and a suggested read-only next check. This request uses one model call even when the profile enables tools.
 
 The daemon requires a built-in Standard short-context price or a `price_usd_per_mtok` override whenever network access is enabled. Overrides can supply a `cache` object with `read_usd_per_mtok`, `write_30m_usd_per_mtok` and `write_12h_usd_per_mtok`. The local ledger reserves for the most expensive configured input category and all allowed output before dispatch. Settlement uses the disjoint ordinary input, cache read, 30-minute write, 12-hour write and output counts. Missing or unusable usage retains the full reservation. The ledger supports UTC daily and monthly limits. Monthly accounting starts with the spend available in the existing ledger. The default daily cap is USD 2.

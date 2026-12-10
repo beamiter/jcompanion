@@ -8,6 +8,7 @@ use companion_cognition::{
     budget::{self, Lane},
     world::Snapshot,
 };
+use companion_core::behavior::PlayAction;
 use companion_protocol::ContextRef;
 use std::collections::HashMap;
 
@@ -37,12 +38,13 @@ impl Turns {
         now_ms: u64,
         timeout_ms: u64,
         snapshot: &Snapshot,
+        requested_action: Option<PlayAction>,
     ) -> RuntimeEnvelope {
         if self.pending.len() >= MAX_PENDING {
             self.pending.clear();
         }
         self.decisions += 1;
-        let env = RuntimeEnvelope::new(
+        let mut env = RuntimeEnvelope::new(
             EnvelopeHeader {
                 decision_id: format!("dec-{}", self.decisions),
                 interaction_id: turn_id.into(),
@@ -56,6 +58,7 @@ impl Turns {
             },
             snapshot,
         );
+        env.requested_action = requested_action;
         self.pending.insert(turn_id.into(), env.clone());
         env
     }
@@ -133,7 +136,16 @@ pub fn render(c: &Committed) -> String {
     } else {
         c.utterance.trim().to_owned()
     };
-    if c.explanation.trim() != c.utterance.trim() {
+    // Plain replies can repeat the same sentence with different wrapping.
+    // Keep evidence quotes and review explanations in their original form.
+    let repeated_plain_reply = c.mode == Mode::Reply
+        && c.evidence_refs.is_empty()
+        && c.offer.is_none()
+        && c.memory_candidates.is_empty()
+        && c.explanation
+            .split_whitespace()
+            .eq(c.utterance.split_whitespace());
+    if c.explanation.trim() != c.utterance.trim() && !repeated_plain_reply {
         out.push_str("\n\n理由：");
         out.push_str(c.explanation.trim());
     }
@@ -161,6 +173,12 @@ pub fn render(c: &Committed) -> String {
     if !c.evidence_refs.is_empty() {
         out.push_str("\n依据：");
         out.push_str(&c.evidence_refs.join(", "));
+    }
+    if c.behavior
+        .as_ref()
+        .is_some_and(|plan| plan.action.is_some())
+    {
+        out.push_str("\n\n如果 Eva 被工作卡挡住，收起卡片就能看到动作。");
     }
     out
 }
@@ -234,6 +252,39 @@ mod tests {
     }
 
     #[test]
+    fn plain_reply_repeated_with_different_wrapping_is_shown_once() {
+        let mut turn = committed();
+        turn.mode = Mode::Reply;
+        turn.utterance = "命令退出码 127\n通常表示找不到命令。".into();
+        turn.explanation = "  命令退出码\t127 通常表示找不到命令。\n".into();
+        turn.offer = None;
+        turn.evidence_refs.clear();
+        turn.memory_candidates.clear();
+        assert_eq!(render(&turn), turn.utterance);
+
+        turn.explanation = "这只是通常含义。实际原因还需要错误输出。".into();
+        let text = render(&turn);
+        assert!(text.starts_with(&turn.utterance));
+        assert!(text.contains(&format!("\n\n理由：{}", turn.explanation)));
+    }
+
+    #[test]
+    fn reply_dedup_preserves_review_quotes_offers_memories_and_tool_receipts() {
+        let mut turn = committed();
+        turn.mode = Mode::Reply;
+        turn.utterance = "config/test.toml\nis missing".into();
+        turn.explanation = "config/test.toml is missing".into();
+        turn.evidence_refs = vec!["sel:approved-output".into()];
+        let text = render_with_tools(&turn, &["search_memory(project)".into()]);
+        assert!(text.starts_with(&turn.utterance));
+        assert!(text.contains("\n\n理由：config/test.toml is missing"));
+        assert!(text.contains("\n依据：sel:approved-output"));
+        assert!(text.contains("建议（尚未执行，需要你确认）：交给 Agent 检查 · task:b"));
+        assert!(text.contains("待审阅的记忆建议（尚未保存）：[项目] 此项目构建入口是 make verify"));
+        assert!(text.ends_with("\n使用的工具：search_memory(project)"));
+    }
+
+    #[test]
     fn worst_case_render_fits_the_reply_limit() {
         use companion_cognition::decision::*;
         let mut c = committed();
@@ -271,9 +322,14 @@ mod tests {
             100,
             1000,
             &Snapshot::default(),
+            Some(PlayAction::Dance),
         );
         assert_eq!((env.goal_generation, env.policy_revision), (1, 1));
         assert_eq!(env.deadline_ms, 6100);
+        assert_eq!(
+            t.envelope_mut("t1", 100).unwrap().requested_action,
+            Some(PlayAction::Dance)
+        );
         t.cancel_all();
         assert_eq!(t.take("t1").unwrap().goal_generation, 1);
         assert!(t.take("t1").is_none());

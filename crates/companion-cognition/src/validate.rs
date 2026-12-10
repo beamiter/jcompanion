@@ -9,6 +9,7 @@ use crate::decision::{
     DecisionProposal, Gesture, MemoryCandidate, MemoryScopeHint, Mode, Proposal,
 };
 use crate::world::{task_ref, Evidence, Snapshot, World};
+use companion_core::behavior::PlayAction;
 use companion_protocol::{ContextRef, MemoryScope, TaskStatus};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,8 @@ pub struct RuntimeEnvelope {
     pub deadline_ms: u64,
     pub evidence: BTreeMap<String, Evidence>,
     pub targets: BTreeSet<String>,
+    /// Set locally from this turn's current explicit user request only.
+    pub requested_action: Option<PlayAction>,
 }
 
 pub struct EnvelopeHeader {
@@ -51,6 +54,7 @@ impl RuntimeEnvelope {
             deadline_ms: h.deadline_ms,
             evidence: snapshot.evidence.clone(),
             targets: snapshot.targets.clone(),
+            requested_action: None,
         }
     }
 }
@@ -113,6 +117,7 @@ pub enum Reject {
     UnsupportedClaim,
     /// The cited fact was true at request time but has since been superseded.
     StaleEvidence,
+    ActionNotRequested,
 }
 impl Reject {
     pub fn as_str(self) -> &'static str {
@@ -126,6 +131,7 @@ impl Reject {
             Reject::ScopeNotAllowed => "scope_not_allowed",
             Reject::UnsupportedClaim => "unsupported_claim",
             Reject::StaleEvidence => "stale_evidence",
+            Reject::ActionNotRequested => "action_not_requested",
         }
     }
 }
@@ -179,6 +185,11 @@ pub fn commit(
         return Err(Reject::Expired);
     }
     d.check().map_err(|_| Reject::Contract)?;
+    if let Some(action) = d.gesture.and_then(Gesture::play_action) {
+        if env.requested_action != Some(action) {
+            return Err(Reject::ActionNotRequested);
+        }
+    }
     let cited = d
         .evidence_refs
         .iter()
@@ -374,8 +385,56 @@ mod tests {
         let plan = got.behavior.unwrap();
         assert_eq!(plan.directed.pose, Pose::GuardFailure);
         assert_eq!(plan.directed.until, 1000 + 8000);
+        assert_eq!(plan.action, None);
         assert_eq!(got.offer.unwrap().kind, ProposalKind::OfferAgentTask);
         assert!(!got.for_previous_context);
+    }
+
+    #[test]
+    fn playful_action_needs_the_current_turn_allowlist_and_an_available_body() {
+        let w = world(TaskStatus::Running);
+        let c = context();
+        for gesture in [
+            Gesture::Dance,
+            Gesture::Wave,
+            Gesture::Bow,
+            Gesture::Hop,
+            Gesture::Cheer,
+        ] {
+            let proposal = decision(json!({
+                "mode":"reply", "utterance":"好的。", "gesture":gesture.as_str(),
+                "attention_ref":null, "evidence_refs":[], "proposal":null,
+                "memory_candidates":[], "explanation":"回应这次明确请求。"
+            }));
+            let mut env = envelope(&w);
+            assert_eq!(
+                commit(&env, &proposal, &view(&w, &c)),
+                Err(Reject::ActionNotRequested)
+            );
+            env.requested_action = gesture.play_action();
+            let committed = commit(&env, &proposal, &view(&w, &c)).unwrap();
+            let plan = committed.behavior.unwrap();
+            assert_eq!(plan.action, gesture.play_action());
+            assert_eq!(plan.target_ref, None);
+
+            let mut hidden = view(&w, &c);
+            hidden.body_available = false;
+            assert!(commit(&env, &proposal, &hidden).unwrap().behavior.is_none());
+            let mut other = c.clone();
+            other.pane_id = "another-pane".into();
+            let moved = commit(&env, &proposal, &view(&w, &other)).unwrap();
+            assert!(moved.for_previous_context && moved.behavior.is_none());
+        }
+        let mut env = envelope(&w);
+        env.requested_action = Some(PlayAction::Wave);
+        let dance = decision(json!({
+            "mode":"reply", "utterance":"好的。", "gesture":"dance", "attention_ref":null,
+            "evidence_refs":[], "proposal":null,"memory_candidates":[],"explanation":"跳舞。"
+        }));
+        assert_eq!(
+            commit(&env, &dance, &view(&w, &c)),
+            Err(Reject::ActionNotRequested)
+        );
     }
 
     /// A04: well-formed JSON citing evidence that was never supplied.

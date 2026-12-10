@@ -3071,6 +3071,9 @@ fn run() -> io::Result<()> {
                                                                 &profile,
                                                             ),
                                                             &snapshot,
+                                                            companion_openai::requested_play_action(
+                                                                &turn,
+                                                            ),
                                                         );
                                                         let r = provider
                                                             .start_decision_with_context(
@@ -6022,7 +6025,7 @@ fn run() -> io::Result<()> {
                 if !desktop_usable || proactivity.suppresses(&bg.task_id, proactivity_now(start)) {
                     continue;
                 }
-                if let Some(plan) = &c.behavior {
+                if let Some(plan) = c.behavior.as_ref().filter(|plan| plan.action.is_none()) {
                     scheduler.direct(plan.directed.clone());
                 }
                 // A notice must cite the very fact that started its turn.
@@ -6079,7 +6082,27 @@ fn run() -> io::Result<()> {
                         match completion.result {
                             Ok(providers::Outcome::Decision(c)) => {
                                 if let Some(plan) = &c.behavior {
-                                    scheduler.direct(plan.directed.clone());
+                                    if let Some(action) = plan.action {
+                                        // A playful reply only animates its current visible native body.
+                                        let owns_body = state.phase == Phase::Active
+                                            && !state.revoke_intent
+                                            && state.possible_body.as_ref().is_some_and(|token| {
+                                                p.host.as_ref().is_some_and(|host| {
+                                                    token.host_id == host.id
+                                                        && token.incarnation == host.incarnation
+                                                })
+                                            });
+                                        if owns_body && !p.selecting {
+                                            let now = start.elapsed().as_millis() as u64;
+                                            if p.input {
+                                                scheduler.play_action_after_input(action, now);
+                                            } else {
+                                                scheduler.play_action(action, now);
+                                            }
+                                        }
+                                    } else {
+                                        scheduler.direct(plan.directed.clone());
+                                    }
                                 }
                                 if p.proposals && !c.for_previous_context {
                                     for proposal in decision_proposals(
@@ -6357,6 +6380,7 @@ fn run() -> io::Result<()> {
                             now,
                             profile.timeout_ms,
                             &snapshot,
+                            None,
                         );
                         match provider.start_background(
                             &turn_id,
