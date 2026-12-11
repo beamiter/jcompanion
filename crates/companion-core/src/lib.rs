@@ -725,6 +725,74 @@ mod tests {
             assert!(restarted.request(host("successor")).is_err());
         }
     }
+
+    #[test]
+    fn legacy_recovery_requires_the_current_grant_and_keeps_desktop_fenced() {
+        let legacy_boot = "01".repeat(16);
+        let state = initial().recover(legacy_boot.clone());
+        let (preparing, _) = state.request(host("a")).unwrap();
+        let (granted, _) = preparing.prepared(&host("a"), preparing.epoch).unwrap();
+        let token = granted.possible_body.clone().unwrap();
+        let (recalling, _) = granted.recall(host("stale-recall"));
+        let (handoff, _) = recalling.request(host("stale-target")).unwrap();
+        let (handoff, _) = handoff
+            .prepared(&host("stale-target"), handoff.epoch)
+            .unwrap();
+        let boot = kernel_daemon(1, 2, 2);
+        let saved = handoff.clone().recover(boot.clone());
+        let session = &saved.session_id;
+        for (session, supplied_boot, epoch) in [
+            ("different-session", legacy_boot.as_str(), token.epoch),
+            (session.as_str(), legacy_boot.as_str(), saved.epoch),
+            (session.as_str(), boot.as_str(), token.epoch),
+        ] {
+            assert!(saved
+                .clone()
+                .retire_legacy_body(session, supplied_boot, epoch)
+                .is_err());
+        }
+        let marked = kernel_bound_grant();
+        let marked_token = marked.possible_body.as_ref().unwrap();
+        assert!(marked
+            .clone()
+            .retire_legacy_body(
+                &marked.session_id,
+                &marked_token.boot_id,
+                marked_token.epoch
+            )
+            .is_err());
+
+        for state in [&handoff, &saved] {
+            let retired = state
+                .clone()
+                .retire_legacy_body(session, &legacy_boot, token.epoch)
+                .unwrap();
+            retired.validate().unwrap();
+            assert_eq!(retired.companion_id, state.companion_id);
+            assert_eq!(retired.session_id, *session);
+            assert_eq!(retired.epoch, state.epoch);
+            assert_eq!(retired.phase, Phase::Suppressed);
+            assert_eq!(retired.retired_tokens, vec![token.clone()]);
+            assert!(retired.possible_body.is_none());
+            assert!(retired.target.is_none() && retired.pending_recall.is_none());
+            assert!(!retired.revoke_intent);
+            assert!(retired.request(host("successor")).is_err());
+            let rebound = retired
+                .clone()
+                .rebind_retired_session("next-session".into(), boot.clone())
+                .unwrap();
+            assert!(rebound.request(host("successor")).is_err());
+            let ready = retired.desktop_status(false, true).0;
+            let successor = host("successor");
+            let (preparing, _) = ready.request(successor.clone()).unwrap();
+            let (replacement, _) = preparing.prepared(&successor, preparing.epoch).unwrap();
+            assert!(replacement.possible_body.as_ref().unwrap().epoch > token.epoch);
+            assert!(replacement
+                .retire_legacy_body(session, &legacy_boot, token.epoch)
+                .is_err());
+        }
+    }
+
     #[test]
     fn rebind_fences_the_new_desktop_and_preserves_durable_identity() {
         let old = active();

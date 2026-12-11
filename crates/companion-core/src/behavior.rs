@@ -237,7 +237,7 @@ impl Scheduler {
                 let first_observation = f
                     .work_event
                     .as_deref()
-                    .map_or(true, |identity| self.milestones.observe_success(identity));
+                    .is_none_or(|identity| self.milestones.observe_success(identity));
                 self.celebrate_until = if first_observation {
                     now.saturating_add(1200)
                 } else {

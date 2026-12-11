@@ -544,6 +544,36 @@ fn snapshot(s: &State, pose: &str) -> Reply {
         recovery_blocked: s.phase == Phase::RecoveryBlocked,
     }
 }
+fn retire_legacy_body(mut arguments: impl Iterator<Item = std::ffi::OsString>) -> io::Result<()> {
+    let usage = || {
+        io::Error::other("usage: jcompaniond --retire-legacy-body PRIVATE_PROFILE_DIRECTORY OLD_SESSION OLD_BODY_BOOT_ID OLD_BODY_EPOCH --confirm-old-body-gone")
+    };
+    let dir = arguments.next().map(PathBuf::from).ok_or_else(usage)?;
+    let mut values = arguments.map(|value| value.into_string().map_err(|_| usage()));
+    let session = values.next().ok_or_else(usage)??;
+    let boot = values.next().ok_or_else(usage)??;
+    let epoch = values
+        .next()
+        .ok_or_else(usage)??
+        .parse()
+        .map_err(|_| usage())?;
+    if values.next().transpose()?.as_deref() != Some("--confirm-old-body-gone")
+        || values.next().is_some()
+    {
+        return Err(usage());
+    }
+    // Store::open can create a profile, which this offline command cannot use.
+    fs::symlink_metadata(&dir)?;
+    let store = Store::open(&dir)?;
+    let saved = store
+        .load()?
+        .ok_or_else(|| io::Error::other("no residence journal"))?;
+    let retired = saved
+        .retire_legacy_body(&session, &boot, epoch)
+        .map_err(io::Error::other)?;
+    store.commit(&retired)
+}
+
 fn main() {
     let mut arguments = env::args_os().skip(1);
     let result = match arguments
@@ -559,6 +589,7 @@ fn main() {
         Some("--plan-report-list") => plan_operator::run_report_catalog(arguments),
         Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
+        Some("--retire-legacy-body") => retire_legacy_body(arguments),
         _ => run(),
     };
     if let Err(e) = result {
@@ -7948,6 +7979,63 @@ fn trace_voice(enabled: bool, record: Option<serde_json::Value>) {
         }
     }
 }
+#[cfg(test)]
+mod legacy_body_operator_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn legacy_body_retirement_requires_confirmation_and_an_offline_profile() {
+        let dir = env::temp_dir().join(format!("eva-retire-{}", random_id().unwrap()));
+        let boot = "01".repeat(16);
+        let session = "old-session";
+        let arguments = || {
+            [
+                dir.as_os_str().to_owned(),
+                session.into(),
+                boot.as_str().into(),
+                "1".into(),
+                "--confirm-old-body-gone".into(),
+            ]
+            .into_iter()
+        };
+        assert_eq!(
+            retire_legacy_body(arguments()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!dir.exists());
+
+        let store = Store::open(&dir).unwrap();
+        let host = Host {
+            id: "old-host".into(),
+            incarnation: 1,
+            surface_id: "old-surface".into(),
+            retirement: RetirementCapability::NativePresented,
+        };
+        let state = State::new("eva".into(), boot.clone(), session.into());
+        let (state, _) = state.request(host.clone()).unwrap();
+        let (state, _) = state.prepared(&host, 1).unwrap();
+        let token = state.possible_body.clone().unwrap();
+        store.commit(&state).unwrap();
+        assert_eq!(
+            retire_legacy_body(arguments()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(store);
+
+        let journal = dir.join("residence.json");
+        let original = fs::read(&journal).unwrap();
+        assert!(retire_legacy_body(arguments().take(4)).is_err());
+        assert!(retire_legacy_body(arguments().chain([OsString::from("extra")])).is_err());
+        assert_eq!(fs::read(&journal).unwrap(), original);
+        retire_legacy_body(arguments()).unwrap();
+        let retired = Store::open(&dir).unwrap().load().unwrap().unwrap();
+        assert!(retired.possible_body.is_none());
+        assert_eq!(retired.retired_tokens, vec![token]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod peer_backpressure_tests {
     use super::*;
