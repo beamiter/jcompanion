@@ -1,0 +1,228 @@
+[
+  {
+    "id": "anvil-deferred-focus-owner",
+    "question": "In Anvil, review which widget regains keyboard focus when a terminal menu closes just as the user selects another pane or a Find input. Compare persistent and transient popovers with terminal remapping. Cite the native and in-process proof and design a repeatable keyboard-input assertion for a close during reparenting.",
+    "sources": {
+      "anvil": ["src/block_view/focus_restore.rs", "scripts/test-workspace-focus-native.py"]
+    },
+    "checks": [
+      "Focus return belongs to the widget and window captured before popup; a popover opened over the terminal can have captured a different original owner.",
+      "Temporary loss to no owner can be allowed. A newer owner, different window, hidden target, or disposed widget must prevent the deferred return.",
+      "The owner observer spans the idle callback, including the GTK fallback during close. A successful focus grab alone is weaker evidence than which widget actually receives the next key."
+    ]
+  },
+  {
+    "id": "ember-frost-ime-retired-commit",
+    "question": "Compare the Ember and Frost IME ownership state machines when composition starts in one pane, focus switches, and the old commit and Return arrive while the new pane is active. Trace the late-commit guard and claim of a candidate Return in each frontend and specify one shared event sequence that proves the same terminal bytes and fresh-Return behavior.",
+    "sources": {
+      "ember": ["src/terminal_ime.rs", "scripts/test-native-ime-live-switch.py"],
+      "frost": ["src/terminal_ime.rs"]
+    },
+    "checks": [
+      "Reusing a session index or returning to a pane cannot give the new ownership interval the old composition's commit.",
+      "An empty preedit, a late commit, and a fresh Return are distinct events; a cancelled cycle can claim one candidate key without permanently intercepting Return.",
+      "Compare behavior and input bytes. Different toolkit event adapters or native reset mechanisms need not implement the same transition names."
+    ]
+  },
+  {
+    "id": "aether-ime-caret-layout-replies",
+    "question": "Review Aether's WebKit IME caret measurement when a composing pane is resized, switched, or remapped while the native callback is outstanding. Trace owner, request, layout, and coordinate conversion checks and give a focused regression test for an old callback racing a fresh two-times-scale caret.",
+    "sources": {
+      "aether": [
+        "web/ime-geometry.js",
+        "src-tauri/src/native_ime.rs",
+        "tests/ime-geometry.test.js"
+      ]
+    },
+    "checks": [
+      "The browser reports geometry only for a focused, visible, connected, composing owner. It measures a synthetic line caret without copying or changing its input text.",
+      "Native application requires current owner, request, and layout. Renderer retirement invalidates old asynchronous work, and unchanged geometry avoids a duplicate write.",
+      "The CSS viewport is converted into GTK widget logical coordinates; multiplying by the device scale a second time would displace the caret."
+    ]
+  },
+  {
+    "id": "frost-find-caret-and-candidate-keys",
+    "question": "Review Frost's Find control clicks and keyboard reveal when the query contains multi-codepoint graphemes and has a backward selection. Explain how directed selection is preserved and which operations must still act like an ordinary outside click. Propose one GTK-independent widget event test that checks both the editable query and the routing of an in-flight IME key.",
+    "sources": {
+      "frost": ["src/find_focus.rs", "src/find_reveal_tests.rs"]
+    },
+    "checks": [
+      "Focus preservation is requested for specific Find controls and keyboard reveal, and it preserves anchor direction and the Unicode caret position.",
+      "The focus operation alone should not commit an IME composition or change the query. Ordinary outside clicks retain their normal behavior.",
+      "A visual text match is insufficient evidence if the restored caret or focus owner is wrong."
+    ]
+  },
+  {
+    "id": "anvil-keyed-task-row-callbacks",
+    "question": "Review Anvil's task list when a selected active row is reordered and a neighboring task is archived during synchronous GTK callbacks. Explain how state and widget identity persist across refreshes, and design a regression test that proves the next keyboard action still targets the selected task.",
+    "sources": {
+      "anvil": ["src/dialogs/tasks_panel.rs", "src/dialogs/tasks_panel_keyed_tests.rs"]
+    },
+    "checks": [
+      "The list updates rows keyed by task identity, keeping stable widgets for unchanged rows and pruning archived rows.",
+      "Selection survives move, hide and reveal where appropriate, and refresh-triggered callbacks must not overwrite user selection with a transient list state.",
+      "GTK focus and action target need separate assertions; a selected row label by itself cannot establish where the next key is sent."
+    ]
+  },
+  {
+    "id": "ember-resize-oracle-prompt-origin",
+    "question": "Review the Ember resize parity test for shrinking a terminal while a saved prompt origin is in the live grid. Connect the prompt-repaint assertion to the shared engine's primary reflow and determine which claims the old production snapshot oracle actually supports. Propose one extra case combining a changed wrap length and a saved-origin restore.",
+    "sources": {
+      "ember": ["src/terminal/resize_parity_tests.rs", "tests/fixtures/RESIZE-ORACLE.md"],
+      "jterm_core": ["crates/jterm_engine/src/terminal/primary_reflow.rs"]
+    },
+    "checks": [
+      "The saved prompt origin, active cursor, visible rows, and archived content can change differently during reflow; preserve the prompt's intended live row when feasible.",
+      "The existing replay oracle checks the captured case and lane keys plus exact values. Its result is limited to the exercised terminal state, not native rendering or untested input sequences.",
+      "Restoring the saved cursor and erasing from it is a stronger assertion than inspecting only its coordinate immediately after resize."
+    ]
+  },
+  {
+    "id": "frost-cursor-only-frame-allocation",
+    "question": "Review whether Frost's frame adapter can change the cursor shape, visibility, or position with no replacement cell rows. Explain how a held snapshot and compatibility row view behave after further PTY output. Cite the tests and propose a focused allocation or identity assertion that distinguishes row cloning from rebuilding frame metadata.",
+    "sources": {
+      "frost": ["src/terminal/frame_adapter_tests.rs"],
+      "jterm_core": ["crates/jterm_engine/src/frame.rs"]
+    },
+    "checks": [
+      "Cursor-only updates and host cursor preferences can change the cursor metadata without allocating replacement cell rows or introducing a PTY/grid change.",
+      "A retained snapshot is immutable while later changed rows can differ and unchanged rows can retain the same Arc. Accessing the native row view is distinct from explicitly materializing compatibility cells.",
+      "Test the exceptional out-of-range paint coordinate and visibility separately from the historical host cursor state."
+    ]
+  },
+  {
+    "id": "aether-cursor-overlay-paint-fallback",
+    "question": "Review when Aether's active terminal cursor can be painted as a separate DOM layer rather than in the canvas, especially during a DPI transition or Canvas context loss. Explain which setup preserves row-move caching and propose a renderer test that protects cursor pixels and baked fallback across a scale change.",
+    "sources": {
+      "aether": ["web/terminal-cursor.js", "tests/terminal-cursor.test.js"]
+    },
+    "checks": [
+      "Separate-layer eligibility depends on owned aligned canvas and layer state, compatible geometry and exact current scale, available fonts, and a valid drawing context.",
+      "The cursor module passes the original frame to the renderer so the existing row-move identity survives. Failed eligibility hides the layer and permits baked painting.",
+      "Supported eligible cursor-only updates can avoid canvas changes; partial scale, font loading, or lost context must still preserve the fallback and recover correctly."
+    ]
+  },
+  {
+    "id": "anvil-native-latency-stage-evidence",
+    "question": "Review how Anvil's work-card latency trace correlates a durable task fact or widget update to an actual native presentation. Identify the failure modes for hidden widgets, stale frames, and absent compositor timestamps. Propose a narrowly scoped timing test that reports an unsupported sample rather than using paint submission as its end time.",
+    "sources": {
+      "anvil": ["src/gtk_latency_trace.rs", "src/gtk_presentation.rs"],
+      "jcompanion": ["tests/native_eva_latency.py", "tests/test_native_eva_latency.py"]
+    },
+    "checks": [
+      "The mark belongs to the exact updated widget state and expected native surface. A matching after-paint stages observation but does not establish presentation.",
+      "Completion evidence requires a complete frame timing with a positive presentation time at or after the mark; timing data and polling have bounded lifetimes.",
+      "Fact-availability latency must bind the expected durable commit to the corresponding visible state. A later unrelated paint and a dropped sample are distinct outcomes."
+    ]
+  },
+  {
+    "id": "eva-voice-generated-versus-audible-latency",
+    "question": "Review whether Eva's dialogue journal and synthetic voice pipeline test can measure time from input commit until the user first hears a reply. Identify which stage timestamps and positive playback evidence are available. Propose an offline test that distinguishes a reply generated successfully from silence, without capturing raw audio or sending a live request.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-voice/src/dialogue.rs",
+        "daemon/src/dialogue.rs",
+        "daemon/src/dialogue_events.rs",
+        "tests/voice_dialogue_pipeline.py"
+      ]
+    },
+    "checks": [
+      "The journal binds input, response, and generated reply observations to a voice session and a turn. Recorded metadata and digests do not constitute raw audio.",
+      "Generated, finished, displayed, and confirmed-played states differ. In the offline pipeline witness a reply finishes with zero confirmed played samples.",
+      "A generated timestamp can be used for pipeline stage timing under its clock assumptions, but audible onset needs separate playback evidence. An offline wait timeout is not a latency measurement."
+    ]
+  },
+  {
+    "id": "ember-task-registration-restart",
+    "question": "Review an Ember task creation interrupted after its worktree is prepared but before durable registration is confirmed. Trace recovery states and distinguish retrying registration from creating another worktree or starting the agent. Cite the existing I/O fault tests and design one restart assertion that preserves task identity and avoids persisting the authored goal in recovery metadata.",
+    "sources": {
+      "ember": ["src/agent/recovery.rs"]
+    },
+    "checks": [
+      "Requested, prepared, and registered states represent different durable recovery points. A valid prepared worktree is not evidence that the task was registered or started.",
+      "Recovery verifies the saved identity and reuses the prepared resource when allowed. Post-publish uncertainty should be resolved by reading the actual durable stage.",
+      "Authored goal text is handled in live registration without journaling it in creation-recovery metadata. Keep faults and test inputs synthetic."
+    ]
+  },
+  {
+    "id": "anvil-ember-repair-consent-parity",
+    "question": "Compare Anvil and Ember when a user reviews repair evidence, another native task replaces the target, and the old Apply or recovery control event is delivered. Trace which fields invalidate the visible checks and which fields are left for host authority. Propose a cross-frontend stale-action regression with separate apply and recovery assertions.",
+    "sources": {
+      "anvil": ["src/dialogs/tasks_panel_repair.rs"],
+      "ember": ["src/app/hosted_repair.rs", "src/app/repair_consent.rs"]
+    },
+    "checks": [
+      "A visible repair candidate alone does not constitute user choice or consent, including when there is only one candidate.",
+      "Apply consent is tied to the reviewed evidence digest, while recovery consent needs the pending operation and recovery digest. Switching targets or removing evidence must retire affected state.",
+      "Frontend presentation guards are separate from the host's authoritative validation. A checked control is not proof a repair was committed."
+    ]
+  },
+  {
+    "id": "frost-handoff-visible-draft-abandonment",
+    "question": "Review Frost's Eva handoff when the task inspector is already busy or contains an edited draft, and when a newly opened handoff draft is closed while task saving is pending. Explain when the coordinator may observe opening or abandonment, and propose a native test that detects duplicate notifications without starting an agent.",
+    "sources": {
+      "frost": ["src/agent_task_workspace.rs", "src/eva_handoff_tests.rs"]
+    },
+    "checks": [
+      "An accepted handoff opens the ordinary visible task composer and leaves project, agent, and validation under user control. Opening it neither registers the task nor starts an agent.",
+      "Disabled tasks, pending creation, and a draft that refuses replacement are distinct refusal paths; existing draft content should remain intact.",
+      "Closing emits the handoff's abandonment once. With recovery enabled, a pending save suppresses that close-time abandonment check."
+    ]
+  },
+  {
+    "id": "aether-command-batch-review-stale-source",
+    "question": "Review Aether's command-batch dialog when retained command records change while copy verification is pending, or when the prompt admits only the first command. Trace what text can reach the clipboard or prompt, and design an asynchronous regression test proving an outdated review cannot act on a replacement selection.",
+    "sources": {
+      "aether": [
+        "web/command-block-batch-review.js",
+        "web/command-blocks.js",
+        "tests/command-block-batch-review.test.js"
+      ]
+    },
+    "checks": [
+      "Review binds the exact owner and chronological revision-stamped records. Clipboard delivery uses the complete frozen text only after revalidation of the selected evidence.",
+      "Explicit insert is separate from copy and from executing a command. The first-command fallback is disclosed before insertion, and ordinary Enter in the dialog cannot activate it.",
+      "In-flight copy or insert excludes a second operation. A result from a stale, closed, or replaced modal must not update the new review."
+    ]
+  },
+  {
+    "id": "aether-mixed-close-preparation",
+    "question": "Review Aether's mixed local and SSH workspace close when one attachment changes after the user reviews running work, or one remote target becomes unavailable. Trace frontend and backend close preparation and the one-use commit, then propose a test for a stale receipt that distinguishes successful closure, cleanup pending, and refusal.",
+    "sources": {
+      "aether": [
+        "web/terminal-close-review.js",
+        "src-tauri/src/workspace_close.rs",
+        "tests/terminal-close-review.test.js"
+      ]
+    },
+    "checks": [
+      "A close target includes its kind and view plus the exact attachment session, epoch and generation. A local and SSH row with the same coordinates still differ.",
+      "Running-work review favors cancellation, and replacement or Escape retires confirmation. A backend preparation token is one-use, so replay cannot close a successor.",
+      "Cleanup pending is a subset of targets already reported closed and does not imply every requested target succeeded."
+    ]
+  },
+  {
+    "id": "jagent-redacted-reviewed-evidence",
+    "question": "Review jagent's default request redaction on structured, previously reviewed terminal evidence. Determine how it preserves a parseable selected block, source metadata, and the latest user phrase when rewriting recognized synthetic placeholders grows the serialized request. Make the proof offline and propose one regression that checks both bounded output and intact evidence framing.",
+    "sources": {
+      "jagent": ["src/redact.rs", "src/prompt.rs", "tests/lifecycle.rs"]
+    },
+    "checks": [
+      "The default transformation can redact textual fields while keeping the selected-block/environment frames parseable and preserving their non-secret typed fields.",
+      "Budgeting is applied to the transformed prompt; when history is trimmed, the latest user turn and framed JSON integrity matter more than preserving every old byte.",
+      "Pattern-based redaction and explicit user review are distinct controls. A fixture that hides one recognized value cannot establish complete removal of every kind of sensitive data."
+    ]
+  },
+  {
+    "id": "jagent-ready-task-recovery-projection",
+    "question": "Review jagent's ready-task projection for a fan-out/fan-in plan when one predecessor failed and a recovered snapshot says a dependent is already in flight. Show how dependency completion and contradictions are checked, and propose a deterministic test in which one branch is retried without scheduling a premature join task.",
+    "sources": {
+      "jagent": ["src/planning.rs", "tests/planning.rs"]
+    },
+    "checks": [
+      "A failed task may become ready again once it leaves in-flight state; it remains uncompleted and cannot unlock a dependent.",
+      "A task cannot be both completed and in flight, and a completed or in-flight dependent with an unverified prerequisite causes a projection error rather than silently changing status.",
+      "Parallel ready results retain the documented plan order. Readiness is a calculation, separate from creating or starting an execution."
+    ]
+  }
+]

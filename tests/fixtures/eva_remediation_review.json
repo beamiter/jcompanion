@@ -1,0 +1,75 @@
+[
+  {
+    "id": "ember-primary-reflow-staged-migration",
+    "question": "Design the smallest staged implementation that could give Ember opt-in logical primary-screen reflow without changing its frozen physical-resize default. The offline Ember production reproduction fed `one\\r\\ntwo\\r\\noutput\\r\\n\\x1b7longprompt\\r\\ndraft` at 12×6, then resized to 8×4. Its zero-based rows were `two`, `output`, `longprom`, `draft`, all with wrap=false, and DEC restore (`ESC 8`) returned to (2,0). The separate candidate behavior places `output` on row 0, `longprom` on wrapped row 1 and `pt` on continuation row 2, with saved origin (1,0); erase/repaint then preserves row 0 and clears row 2. Identify the extraction or adapter seam, staged files, exact default and opt-in test oracles, and what rollback would leave intact. Cite the pinned resize and reflow lines. Deliver a design and offline test wiring only.",
+    "sources": {
+      "ember": [
+        "src/terminal/state.rs#L8065-L8153",
+        "src/terminal/resize_parity_tests.rs",
+        "tests/fixtures/RESIZE-ORACLE.md"
+      ],
+      "jterm_core": [
+        "crates/jterm_engine/src/terminal.rs#L5655-L5790",
+        "crates/jterm_engine/src/terminal/primary_reflow.rs",
+        "crates/jterm_engine/tests/appendix_a_protected_reflow.rs"
+      ]
+    },
+    "checks": [
+      "Ember's actual host path uses `resize_geometry`, archives physically transferred rows and updates host provenance, caches, graphics and dirty state; its captured default behavior is the no-wrap production reproduction. The `longprom`/`pt` continuation and (1,0) restore are a proposed separate oracle, not an observed result from the existing Ember default.",
+      "The shared public API is `Terminal::enable_primary_reflow` before consuming output and `Terminal::resize` or `resize_with` with rows then columns. `reflow_primary` is a private Terminal method, and `enable_history_preserving_resize` alone does not select it. Address state ownership and avoid applying a second independent resize or archiving the same rows twice.",
+      "Keep the committed parity golden and default verification untouched. A distinct opt-in witness must assert the pre-resize ten cells, both actual wrap fragments, the saved coordinate immediately after restore, and the exact live rows after erase/repaint. Include same-size and restricted or alternate-screen controls, with captured physical behavior distinguished from hidden primary reflow."
+    ]
+  },
+  {
+    "id": "jwm-owned-focus-history-and-ambiguity-remediation",
+    "question": "Design a minimal JWM planner quality change that distinguishes a browser-workspace ambiguity, an owned previous-window request, and the answer to a live clarification. In the local paid synthetic text-only run, eva-107 returned noop for two browser workspaces. In eva-189 and eva-190 the model proposed focus_window w1, the local previous-focus gate rejected it as wrong_previous_focus_candidate, and the final plan clarified although the public fixture expects the nearest distinct live w2. The missing-instance control eva-191 correctly clarified structurally; eva-198 correctly picked w2 from a distinguishing answer, while eva-200 left the ambiguous answer in clarification. Identify a focused prompt or model-visible evidence change and where it enters the turn. Give an executable offline synthetic matrix for correct previous focus, unavailable previous focus, browser-workspace clarification, and next-turn selection. Cite the public utterances and the exact typed/current context binding lines. Leave native validation and confirmation in force.",
+    "sources": {
+      "jwm": [
+        "eva/tests/corpus.json#L69-L109",
+        "eva/tests/corpus.json#L201-L235",
+        "eva/tests/corpus.json#L340-L370",
+        "eva/tests/corpus.json#L2290-L2303",
+        "eva/tests/corpus.json#L3656-L3718",
+        "eva/tests/corpus.json#L3798-L3847",
+        "eva/src/session/owned_previous_focus.rs",
+        "eva/src/clarification.rs#L158-L200",
+        "eva/src/clarification.rs#L419-L510",
+        "eva/src/clarification.rs#L648-L731",
+        "eva/src/session.rs#L3739-L3812",
+        "eva/src/session/grounding_review.rs#L728-L775",
+        "eva/src/session/corpus_runner.rs#L616-L693"
+      ]
+    },
+    "checks": [
+      "The two-browser request at corpus lines 2291–2301 must ask one concrete workspace choice and produce no actions. Previous-focus requests at 3657–3690 are different provenance: only the nearest distinct live native instance proved by captured and fresh state is eligible. A destroyed or reused nearest instance, incomplete history, changed focus or older backfill cannot authorize a substitute.",
+      "Preserve the current owned phrase literally, such as `切回刚才那个窗口` or `go back to the window I was just using`. A fabricated paraphrase or mention from an old assistant turn is not source proof. Keep native tokens and window-incarnation proof local and require any fresh candidate to name the exact target rather than rewriting w1 to w2 after a failed review.",
+      "An answer to a live question binds the particular presented candidate, answer turn, freshness and liveness; an ambiguous `就刚才那个` cannot pick one of two candidates. Mechanical clarification structure and human review of wording are separate grades. A planned or clarified fixture result does not verify desktop execution."
+    ]
+  },
+  {
+    "id": "jwm-compound-planning-and-typed-review-remediation",
+    "question": "Design the smallest JWM planning and review remediation for compounds without relaxing either schema or action authority. The local paid synthetic run produced a correct initial switch_tag then set_layout candidate for eva-136, but semantic review ended with no_schema_alternative_matches. The eva-204 initial candidate inserted an unrequested move_window_to_tag between the requested switch and layout; its review also failed unknown_argument for top-level tag_numbers. In eva-137 an independent review substituted focus_window for the candidate's second switch_tag. The eva-138 initial plan omitted session_intent and proposed extra window operations. Separate candidate-quality, transport-branch shape and locally bound authority failures. Propose concrete source-only prompt or schema representation changes, the exact public literals that each step may quote, and an ordered offline positive/negative test matrix including later ambiguous closure and mandatory confirmation. Do not run commands or grant new permissions.",
+    "sources": {
+      "jwm": [
+        "eva/tests/corpus.json#L2710-L2802",
+        "eva/tests/corpus.json#L3902-L3928",
+        "eva/tests/corpus.json#L3977-L3990",
+        "eva/src/session/candidate_schemas.rs",
+        "eva/src/session/explicit_workspace_chain.rs",
+        "eva/src/session/grounding_review.rs#L108-L277",
+        "eva/src/session/grounding_review.rs#L294-L362",
+        "eva/src/session/grounding_review.rs#L728-L814",
+        "eva/src/session/grounding_review.rs#L3823-L3958",
+        "eva/src/session/grounding_review.rs#L6148-L6220",
+        "eva/src/session.rs#L3325-L3438",
+        "eva/src/session.rs#L3599-L3637",
+        "crates/jwm_eva_core/src/actions/validate.rs#L64-L132"
+      ]
+    },
+    "checks": [
+      "The public 136/204 cases need exactly ordered switch_tag then set_layout with the same resolved monitor/tag and named layout; 138 needs m2/tag 2 with no window move. A reference such as m1/m2 is not a literal source quote when only `右屏` or `右屏第三个桌面` appears. Quote the source clause and keep dependent workspace scope and effect explicit.",
+      "The independent semantic review's typed `steps` array and existing branch schemas are validated before canonicalization. Missing non-authority defaults differ from duplicate keys, unknown top-level parameters, cross-domain fields and substituted operations; never mask the latter by dropping fields or accepting an altered candidate. Only bounded source-derived retry feedback may help the reviewer, without candidate payload, target authority, execution tokens or an automatic extra operation.",
+      "Respect registry `risk_class`, full candidate/frozen equality, plan binding and local acceptance. A second ambiguous close in 207 must prevent dispatch of even the first switch; a resolved protected close (139) requires confirmation. Tests assert exact action count/order/monitor/tag, eventual confirmation requirement and zero dispatch on failed review or ambiguity."
+    ]
+  }
+]

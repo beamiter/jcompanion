@@ -1,0 +1,241 @@
+[
+  {
+    "id": "five-host-compatible-negotiation-receipt",
+    "question": "Design a single release-evidence check for capability downgrade across Aether, Anvil, Ember, Forge, and Frost. Each exact host binary must connect to a current coordinator and then reconnect to an older-capability fixture, while a previously available Workspace materials or Provider controls action remains visible long enough to receive a delayed callback. Propose the smallest common host observation and fixture extension that proves what actually happened on the wire and in each native host.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-client/src/lib.rs",
+        "crates/companion-host/src/lib.rs#L490-L680",
+        "crates/companion-host/src/lib.rs#L980-L1185",
+        "daemon/src/main.rs#L1125-L1320",
+        "docs/protocol-v1.md"
+      ],
+      "jterm_core": [
+        "docs/architecture/family-eva-published.json#L1-L49",
+        "docs/architecture/family-eva-published.json#L1657-L1819",
+        "docs/architecture/family-eva-readiness-2026-11-30.md"
+      ],
+      "aether": ["src-tauri/src/companion.rs#L175-L247"],
+      "anvil": ["src/eva_companion.rs#L645-L695"],
+      "ember": ["src/eva_companion.rs#L680-L746"],
+      "forge": ["src/eva_companion.rs#L645-L693"],
+      "frost": ["src/eva_companion.rs#L445-L500"]
+    },
+    "checks": [
+      "Name the requested, accepted, and actually transmitted capability sets and the native surface or connection identity that should correlate each observation. Derive capability support from the observed negotiation rather than a version string or compile flag.",
+      "Propose one repeatable downgrade sequence with an old delayed callback, one ordinary action that remains usable, and a positive control on the full capability connection. Specify why unsupported frames and stale callbacks cannot count as accepted use.",
+      "Specify a compact release receipt for each of the five binaries plus one offline validator test for an accepted capability outside the request or a mixed connection generation. Only label exercised native behavior as native evidence."
+    ]
+  },
+  {
+    "id": "native-paid-text-cancellation-timeline",
+    "question": "Design the first correlated native receipt for one explicitly charged synthetic text answer and a separate deterministic cancellation control on the same production host build. Existing connection timing and local compositor timing are different observations. Propose the minimal new event and correlation field so the user can distinguish waiting for the model, waiting for native presentation, and a canceled turn that never becomes visible.",
+    "sources": {
+      "jcompanion": [
+        "tests/native_eva_graphical_api.py",
+        "tests/native_eva_latency.py#L18-L124",
+        "tests/native_eva_latency.py#L260-L302",
+        "tests/native_eva_latency.py#L420-L532",
+        "tests/live_model_timing.py",
+        "daemon/src/provider_check.rs#L140-L257",
+        "daemon/src/providers.rs#L840-L1035",
+        "adapters/gtk_latency_trace.rs"
+      ],
+      "jterm_core": ["scripts/terminal-family-eva-candidate.py#L592-L692", "scripts/terminal-family-eva-candidate.py#L1190-L1315"]
+    },
+    "checks": [
+      "Show where to capture user activation, transport start and first text, validated final response, accepted native presentation, and usage settlement. State which clock and correlation fields are needed, and distinguish a compositor or pixel witness from physical scanout.",
+      "Specify a fixture-only cancellation sequence that gates the late response, measures immediate native feedback, observes no subsequent committed reply, and keeps the provider attempt in accounting. Cite how it differs from the charged successful arm.",
+      "Define one sanitized candidate report and a validator mutation that rejects mixed turn, host or frame identity. The report carries timings and accounting identifiers without storing a prompt, reply body, or credential."
+    ]
+  },
+  {
+    "id": "workspace-exact-wire-size-and-model-role",
+    "question": "Propose an exact-boundary Workspace materials acceptance for an explicitly selected model role. It should drive a native host from reviewed material to one provider request, observe UTF-8 and JSON wire accounting independently, and specify how to add or verify an explicitly chosen role while preserving the behavior of older workspace submitters. Limit the change to that one review-to-turn path.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-protocol/src/workspace.rs",
+        "crates/companion-host/src/workspace_review.rs",
+        "crates/companion-openai/src/lib.rs#L1095-L1189",
+        "daemon/src/workspace_context.rs",
+        "daemon/src/main.rs#L1970-L2215",
+        "tests/workspace_context_contracts.py",
+        "tests/provider_controls.py",
+        "docs/workspace-context.md"
+      ],
+      "forge": ["src/gtk_work_materials.rs"]
+    },
+    "checks": [
+      "Identify the actual visible-text, encoded packet, chunk and provider body bounds and where they are enforced. Design exact-limit, one-byte-over and escape-heavy multibyte fixtures that distinguish each limit and reveal no extra source material.",
+      "Trace the existing model role selected for a Workspace turn and name the smallest compatibility path for an explicit role. Show a supported role, a denied role before dispatch, and an older submitter with a preserved default. Separate renderer Preview, reviewed consent and paid provider admission.",
+      "Describe one end-to-end receipt that records the acknowledged packet digest, accepted role/model, one admitted request and actual wire counts. Include no material bodies in the receipt and ensure the fixture captures zero provider requests while previewing."
+    ]
+  },
+  {
+    "id": "voice-readiness-accessible-presentation-status",
+    "question": "Design one read-only native accessibility diagnostic for Eva voice that distinguishes protocol support, missing audio readiness, and presentation blocked by the current desktop state. The user should be able to understand the status from a keyboard and screen reader without starting capture, uploading audio, opening a provider session, changing settings, or moving focus. Propose the smallest local observation-to-view path for a reference GTK host.",
+    "sources": {
+      "jwm": [
+        "eva/src/diagnostics.rs",
+        "eva/src/main.rs#L201-L299",
+        "src/jwm/eva.rs#L792-L884",
+        "docs/eva-language-ux.md"
+      ],
+      "jcompanion": ["crates/companion-host/src/voice_text.rs", "crates/companion-voice/src/dialogue.rs", "tests/native_voice_text.py", "tests/voice_dialogue_pipeline.py#L1-L170"],
+      "forge": ["src/gtk_work_controls.rs#L1-L305"]
+    },
+    "checks": [
+      "Name the existing read-only signals and describe which ones establish local presentation readiness versus audio availability or support. Choose an explicit unavailable state for an older peer or absent device observation.",
+      "Specify the accessible role, name, status changes and native focus observation on one existing card. Design a fixture that toggles readiness and desktop blocking locally, observes one announcement for one real change, and leaves focus and drafts intact.",
+      "Define a zero-activation receipt including no capture, no provider calls and no settings writes. Include one test that the diagnostic is honest when the backend cannot provide physical audio evidence."
+    ]
+  },
+  {
+    "id": "single-native-body-after-coordinator-restart",
+    "question": "Design the release test that proves a single shared native Eva body during a coordinator restart while its old host remains visible. Reuse the existing native withdrawal and observation protocols, and propose one exact test where a replacement host is present but the previous owner's frame or retirement proof arrives late. Focus on body ownership, recovery fencing and visible handoff.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-core/src/lib.rs#L205-L371",
+        "crates/companion-core/src/lib.rs#L382-L608",
+        "daemon/src/storage.rs",
+        "daemon/src/host_admission.rs",
+        "tests/native_withdrawal_resume.py",
+        "tests/native_retirement_compaction.py#L65-L230",
+        "docs/recovery.md"
+      ],
+      "jwm": ["src/backend/compositor_common/companion_scene.rs#L235-L416"],
+      "jterm_core": ["docs/architecture/family-eva-readiness-2026-11-30.md"]
+    },
+    "checks": [
+      "Trace the pre-crash token, recovered residence, reconnect capability, host incarnation and current native frame identity through actual named code paths. Distinguish an owner granted by the daemon from one visibly presenting a body.",
+      "Give one native restart cut with a deliberately delayed old frame or receipt and a positive retirement control, together with the refusal case for insufficient proof. Name observable events or captures that prove one body across the transition.",
+      "Specify an evidence record with exact binaries, host IDs, boot and surface identities and native timing. Provide an offline validation mutation that cannot pass on a stale frame or by omitting the interval between owners."
+    ]
+  },
+  {
+    "id": "aggregate-role-spend-cap-release-receipt",
+    "question": "Design an operator-visible release check that reconciles one shared text budget across Quick, Work, Deep and a permitted proactive turn when requests are pending at the same time. Use the existing reservation and settlement paths. Propose the smallest read-only receipt that lets the UI state whether a new turn is admitted, blocked by the daily or monthly limit, or held because usage is unknown.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-cognition/src/budget.rs",
+        "daemon/src/usage_ledger.rs",
+        "daemon/src/provider_controls.rs",
+        "daemon/src/providers.rs#L375-L542",
+        "daemon/src/providers.rs#L677-L842",
+        "crates/companion-host/src/provider_card.rs",
+        "tests/provider_controls.py",
+        "docs/responses-acceptance.md#L145-L188"
+      ]
+    },
+    "checks": [
+      "Use exact accounting terms for available spend, reserved amounts, settled usage and retained unknown exposure. Tie each value to the production role and lane selection and configured daily/monthly limit. Preserve integer accounting and label estimates separately from external account billing.",
+      "Design one deterministic multi-role fixture with independently held turns at the limit and a refused third path. State how UTC rollover, a successful settlement, and uncertain usage change the visible result without funding an extra dispatch.",
+      "Specify the one read-only status receipt and an offline mutation that would catch a per-role double allocation or an unknown reservation counted as free. Trace which runtime owner and native card consume it."
+    ]
+  },
+  {
+    "id": "transient-responses-receipt-reconciliation",
+    "question": "Design a bounded production reconciliation layer for an already admitted text response whose completion or usage receipt was interrupted. Cover only read-only lookup of a recorded provider response ID using the fixed endpoint. Propose an append-only local transition with explicit restart behavior, so a usable late receipt can be associated with the original reservation without submitting another request or replaying an old reply into the UI.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/providers.rs#L19-L218",
+        "daemon/src/providers.rs#L835-L1025",
+        "daemon/src/usage_ledger.rs",
+        "crates/companion-openai/src/lib.rs#L1510-L1640",
+        "tests/production_provider_contracts.py",
+        "tests/live_provider_acceptance.py#L93-L260",
+        "docs/responses-acceptance.md"
+      ]
+    },
+    "checks": [
+      "Define exactly when a provider-issued response ID becomes a durable part of an attempt and which request, model, tier and reservation must match. Exclude provider keys, prompts, response bodies and user material from the durable record.",
+      "Design an offline fault sequence for a temporary retrieval error, delayed valid usage, duplicate receipt and mismatched response ID. Define one active paid submission in the evidence, bounded lookup of only its ID, and conservative treatment when usage is absent or untrustworthy.",
+      "Specify an atomic accounting transition across process restart that associates billing with the original attempt and leaves a canceled or no-longer-current UI turn closed. Propose one fixture receipt that proves the non-replay property."
+    ]
+  },
+  {
+    "id": "multi-turn-evidence-sources-after-compaction",
+    "question": "Design one replayable multi-turn grounding acceptance that forces recent context into compaction while keeping the active project and task visible. An explicitly shared source is revoked and a newer authenticated task fact arrives before a follow-up. Propose the smallest evidence receipt showing which prior sources and fresh facts entered the real structured request and which accepted claims the user can re-open.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/conversation_context.rs",
+        "daemon/src/dialogue_store.rs#L110-L281",
+        "daemon/src/cognition_turns.rs#L1-L143",
+        "crates/companion-cognition/src/validate.rs#L145-L294",
+        "crates/companion-openai/src/lib.rs#L1020-L1194",
+        "tests/cognition_contracts.py#L130-L557",
+        "docs/cards-and-consent.md"
+      ]
+    },
+    "checks": [
+      "Follow the actual eligibility and compaction decisions for prior exchanges and fresh facts. Explain how a good quote or matching identifier still fails when its source has been revoked, expired, superseded, or transferred without the grant.",
+      "Design a deterministic fixed dialogue with enough clean exchanges to cross the recent-window boundary and a synthetic stale marker. Compare both the provider request and committed citations. Define the independent counterexample when the project or task changes.",
+      "Describe a user-visible read-only source receipt and an offline stored-identity assertion that separates session text reuse from durable metadata after restart. Include a test that would catch preserving source text after its authority expires."
+    ]
+  },
+  {
+    "id": "verified-task-context-after-host-replacement",
+    "question": "Design a status-only native case in which a task restores on a replacement host and the old host submits a delayed completion at the same time. The existing operation remains linked to its authorized task. Propose one implementation change or observation that makes the Work card and a read-only task question agree about which provenance is known, which result remains unknown, and which terminal the user may open.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/task_authority.rs",
+        "daemon/src/task_facts.rs",
+        "daemon/src/handoff_recovery.rs",
+        "daemon/src/agent_progress.rs",
+        "crates/companion-cognition/src/tools.rs#L346-L451",
+        "crates/companion-cognition/src/world.rs#L162-L401",
+        "tests/handoff_workspace_recovery.py"
+      ],
+      "jterm_core": ["src/agent_task/runtime.rs#L388-L540"],
+      "forge": ["src/eva_task_attention.rs"]
+    },
+    "checks": [
+      "Identify the authoritative binding and the state of a restored report before it is reverified. Specify which host, task, scope and revision must agree before promoting an unknown status or pointing the UI at a terminal.",
+      "Design one offline IPC sequence with a stale completion and a new authenticated status, and a native read-only observation in which view navigation follows the exact current authorized task. Keep validation success and explicit human acceptance separate.",
+      "Describe a single release receipt keyed to the task, operation and observed state revision. Confirm that the verification creates zero task starts and that duplicate or unauthorized status messages cannot add evidence."
+    ]
+  },
+  {
+    "id": "native-release-evidence-provenance-gate",
+    "question": "Propose one extension of the five-host release gate that requires exact native process and window provenance before accepting a measured frame, accessibility action or keyboard outcome. Start with an existing case where the observer must match a selected process and a backend. Design a small verifier rule plus one synthetic negative fixture so skipped or unfaithful evidence cannot become a release pass.",
+    "sources": {
+      "jterm_core": [
+        "scripts/terminal-family-eva-candidate.py#L427-L462",
+        "scripts/terminal-family-eva-candidate.py#L693-L744",
+        "scripts/terminal-family-eva-candidate.py#L1010-L1192",
+        "scripts/terminal-family-eva-candidate.py#L1801-L1999",
+        "scripts/terminal-family-product-evidence.py#L45-L165",
+        "tests/terminal-family/differential/test_native_receipts.py",
+        "docs/architecture/family-eva-draft-acceptance-2026-12-01.md"
+      ],
+      "jcompanion": ["tests/test_native_eva_latency.py", "tests/x11_region_witness.py"]
+    },
+    "checks": [
+      "Identify one existing event or proof that the native measurement already establishes and name the specific provenance gap your proposed verifier would close. Keep software displays and physical presentation explicitly distinguishable.",
+      "Define the exact candidate-binary hash, process startup identity, display backend, surface or window, observation sequence and observation result required in one record. Give separate status requirements for measured failure, unsupported backend and skipped execution.",
+      "Propose one existing verification test extension with a positive receipt and two minimal mutations: an observation from another process and a skipped or unsupported run that reports a success field. Both mutations must fail release admission."
+    ]
+  },
+  {
+    "id": "quiet-mode-native-idle-zero-provider-dispatch",
+    "question": "Design a short release soak for the quiet and limited activity modes, on one native host plus an isolated coordinator. The goal is to prove that an unchanged task, a muted project and passive native activity never trigger a paid request, and that an explicitly eligible changed task still can trigger precisely one bounded local-fixture response. Propose one test and minimal monotonic runtime evidence.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/proactivity_policy.rs",
+        "daemon/src/providers.rs#L403-L550",
+        "daemon/src/providers.rs#L735-L837",
+        "crates/companion-cognition/src/trigger.rs",
+        "tests/proactivity_contracts.py",
+        "tests/eva_daemon_soak.py",
+        "docs/cognition-v2.md#L80-L118"
+      ],
+      "jterm_core": ["scripts/terminal-family-eva-candidate.py#L501-L591"],
+      "forge": ["src/gtk_work_controls.rs#L660-L790"]
+    },
+    "checks": [
+      "Name the exact policy transition and authenticated task change that allows one proactive turn. Keep idle/presentation activity, a duplicate task update, and an explicitly blocked scope distinct.",
+      "Describe one fast fixture with controlled time, native focus activity and a verifier of provider request count. Include a positive control and one restart observation that detects duplicate background treatment without sending a live request.",
+      "Define the minimal report with process identity, duration, task-change identity, mode and the request-count proof. Name which existing idle or daemon soak observation is reusable and which new data field proves the request stayed local."
+    ]
+  }
+]

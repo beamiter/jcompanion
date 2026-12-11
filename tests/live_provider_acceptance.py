@@ -128,7 +128,7 @@ def checked_attempts(events, expected_stream):
         usage = event.get("usage")
         mode = row["accounting"]
         if mode == "provider_usage":
-            if not isinstance(usage, dict) or usage.get("service_tier", "default") != "default":
+            if not isinstance(usage, dict) or usage.get("service_tier") != "default":
                 raise ValueError("provider usage lacked the expected Standard tier")
             tokens = {field: usage[field] for field in USAGE_FIELDS}
             if (not all(map(nonnegative, tokens.values()))

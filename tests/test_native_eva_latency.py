@@ -39,6 +39,34 @@ class NativeLatencyCollection(unittest.TestCase):
         self.assertEqual(sample["frame"]["presented_ns"], 150)
         self.assertIsNone(match_frame(rows, "local_fact", 2, 100, "second", {("test", 1)}))
 
+    def test_compositor_submission_without_matching_presentation_does_not_pass_latency_gate(self):
+        gate = runpy.run_path(str(CORE / "scripts/terminal-family-eva-candidate.py"))
+        scenario = "click_local_feedback_p95_at_most_100ms"
+        prefix = "DEBUG [jwm::backend::x11::compositor::frame_sync] frame feedback "
+        report = {"clock": "CLOCK_MONOTONIC", "event_kind": "click", "workload": {"kind": "idle"},
+                  "native_samples": []}
+        trace, presented = [], []
+        for serial in (1, 2):
+            began = serial * 1_000_000
+            frame = f"Frame {{ window: 12, generation: 2, counter_id: 19, counter: {serial} }}"
+            mark_us = began // 1000 + 16
+            trace.extend((prefix + f"stage=published monotonic_us={mark_us + 1} revision=7 frames={{12: {frame}}}",
+                          prefix + f"stage=sampled monotonic_us={mark_us + 2} revision=7 frames={{12: {frame}}}",
+                          prefix + f"submitted {frame} drawn={mark_us + 3} swapped={mark_us + 4}"))
+            marker = {"kind": "presentation", "metric": "click", "value": 1,
+                      "marked_ns": mark_us * 1000, "presented_ns": (mark_us + 4) * 1000,
+                      "serial": serial, "surface_id": "native"}
+            stale = dict(marker, marked_ns=began - 1)
+            unrelated = dict(marker, value=2)
+            self.assertIsNone(match_frame([stale, unrelated], "click", 1, began, f"click-{serial}", set()))
+            presented.append(match_frame([marker], "click", 1, began, f"click-{serial}", set()))
+
+        self.assertEqual(compositor_timing(trace, 12, report["native_samples"]), [])
+        self.assertIsNone(gate["native_latency_result"](scenario, report))
+        report["native_samples"] = presented
+        self.assertEqual(len(compositor_timing(trace, 12, presented)), 2)
+        self.assertEqual(gate["native_latency_result"](scenario, report), "passed")
+
     def test_an_interrupted_motion_mode_cannot_cover_the_requested_interval(self):
         rows = [dict(kind="motion", previous=None, mode="static", at_ns=1, submissions=0),
                 dict(kind="motion", previous="static", mode="hidden", at_ns=2, submissions=0),

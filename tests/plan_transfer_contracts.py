@@ -227,9 +227,12 @@ class TransferContracts(selection.SelectionContracts):
         self.assertEqual(self.ops(), [])
 
     def test_return_to_original_owner_keeps_a_new_control_epoch(self):
-        source, context, _, plan_id = self.prepare()
+        source, context, proposal, plan_id = self.prepare()
         receiver, destination = self.receiver()
         old_review = self.reviewed(source, context, plan_id)
+        old_request = self.typed_request(context, plan_id, proposal, old_review)
+        selected = self.bind(source, old_request)
+        self.assertEqual(selected["status"], "plan_node_selected")
         outward = self.export(source, context, plan_id, destination, old_review["evidence_digest"])
         self.assertEqual(self.claim(receiver, destination, outward["code"])["status"], "plan_transfer_claimed")
         returned = self.export(receiver, destination, plan_id, context)
@@ -240,7 +243,20 @@ class TransferContracts(selection.SelectionContracts):
         self.assertEqual(stored["origin"], context)
         self.assertEqual(stored["control"], context)
         self.assertEqual(stored["control_revision"], 2)
+        self.assertEqual(self.approve_selection(source, context, selected["selection_id"])["status"], "plan_selection_stale")
+        self.assertEqual(self.approve(source, context, proposal), "plan_selection_requires_receipt")
+        self.assertIsNone(self.bind(source, old_request)["selection_id"])
         self.assertEqual(self.ops(), [])
+
+        current_review = self.reviewed(source, context, plan_id)
+        self.assertNotEqual(current_review["evidence_digest"], old_review["evidence_digest"])
+        current = self.bind(source, self.typed_request(context, plan_id, proposal, current_review))
+        self.assertEqual(current["status"], "plan_node_selected")
+        self.assertEqual(self.approve_selection(source, context, current["selection_id"])["status"], "handoff_sent")
+        operation = source.until("agent_handoff")["handoff"]["operation_id"]
+        self.assertEqual(len(self.ops()), 1)
+        binding = self.record(operation)["binding"]
+        self.assertEqual((binding["host_id"], binding["project_id"]), (context["host_id"], context["project_id"]))
 
     def test_unused_offer_does_not_survive_coordinator_restart(self):
         source, context, _, plan_id = self.prepare()

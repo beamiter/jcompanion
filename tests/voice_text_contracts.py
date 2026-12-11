@@ -170,6 +170,52 @@ class VoiceTextContracts(HistoryContracts):
         self.assertTrue(eva.until('voice_text_retention')['enabled'])
         self.record('retention', paused=False, locked=False)
 
+    def test_withdrawal_cancels_a_pending_review_before_retention_resumes(self):
+        eva = self.voice()
+        self.assertTrue(eva.until('voice_text_retention')['enabled'])
+        reply = 'Reply retained before the withdrawal.'
+        eva.spoken_turn('activation-1', 'turn-1', reply)
+        host = self.text_host('voice-review-host')
+        context = host.context(project='p')
+        settings = self.text_host('voice-settings-host')
+        desktop = DesktopPeer(self.path, 'desktop')
+        self.peers.append(desktop)
+        self.assertFalse(eva.until('voice_text_retention')['enabled'])
+        desktop.lock(False)
+        self.assertTrue(eva.until('voice_text_retention')['enabled'])
+
+        def set_withheld(reason, withheld):
+            if reason == 'memory_paused':
+                settings.send(dict(type='memory_pause', paused=withheld))
+                self.assertEqual(settings.until('memory_result')['status'],
+                                 'paused' if withheld else 'resumed')
+            else:
+                desktop.lock(withheld)
+            self.assertEqual(eva.until('voice_text_retention')['enabled'], not withheld)
+
+        for reason in ('memory_paused', 'desktop_locked_or_unknown'):
+            with self.subTest(reason=reason):
+                request_id = self.request(host, context)
+                requested = eva.until('voice_text_request')
+                set_withheld(reason, True)
+                self.assertEqual(self.status(host, request_id), reason)
+                set_withheld(reason, False)
+
+                forget_id = self.request(host, context, kind='voice_text_forget')
+                forget = eva.until('voice_text_forget')
+                eva.answer(dict(type='voice_text_offer', request_id=requested['request_id'],
+                                voice_session_id='activation-1', turn_id='turn-1', reply=reply,
+                                caption=None))
+                self.assertEqual(eva.until('operation_error')['reason'], 'voice_text_not_requested')
+                set_withheld(reason, True)
+                eva.answer(dict(type='voice_text_forgotten', request_id=forget['request_id'], count=0))
+                self.assertEqual(self.status(host, forget_id), 'voice_text_forgotten')
+                self.assertFalse(any(row['type'] == 'memory_review' for row in host.pending))
+                self.assertEqual(self.entries(), [])
+                set_withheld(reason, False)
+
+        self.record('withdrawn_review', paused=True, locked=True, forget_preserved=True)
+
     def test_forget_unavailable_and_timeout_are_relayed_truthfully(self):
         eva = self.voice()
         eva.until('voice_text_retention')

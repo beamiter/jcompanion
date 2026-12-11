@@ -1,0 +1,213 @@
+[
+  {
+    "id": "failed-command-review-evidence",
+    "question": "Review Eva's fixed Ask Eva action for a failed command. Trace when the daemon chooses the specialized request and how a cited model response becomes a local reply. Which properties does the adapter actually enforce for a silent failure or a diagnosis unsupported by a valid quote? Propose one offline test or narrowly scoped repair that distinguishes grounding from formatting.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-openai/src/failure_review.rs",
+        "daemon/src/providers.rs",
+        "tests/native_eva_block_failure.py"
+      ]
+    },
+    "checks": [
+      "The exact fixed question, a recognizable failed-command selection and absence of approved workspace material are part of the specialized route. A custom question takes the general dialogue route.",
+      "With an output section the quote must occur in one output line. With no output section only the status line is eligible. Separate these rules from validating a diagnosis or the semantics of next_check.",
+      "The fixed review has no tools or action fields and returns one selection evidence reference. A read-only check is prompt guidance, so the adapter cannot establish from string validation alone that a suggestion is read-only."
+    ]
+  },
+  {
+    "id": "text-request-budget-recovery",
+    "question": "Trace one companion text request across durable reservation, worker dispatch, a lost usage receipt, and restart. Can a failed reservation write reach transport, and how does a restart account for a persisted in-flight request? Identify which boundaries the existing tests cover and specify a deterministic offline test for a remaining gap.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-cognition/src/budget.rs",
+        "daemon/src/usage_ledger.rs",
+        "daemon/src/providers.rs",
+        "tests/production_provider_contracts.py"
+      ]
+    },
+    "checks": [
+      "Before transport, reserve an upper bound and persist it. An admission write failure closes the budget and refuses dispatch.",
+      "Missing usage after possible dispatch settles conservatively. Unsent work and possible dispatch are distinct, and recovering an in-flight reservation charges it once.",
+      "Daily and monthly limits include outstanding commitments. A malformed persisted ledger closes admission instead of making earlier spend disappear."
+    ]
+  },
+  {
+    "id": "realtime-receipt-compaction",
+    "question": "Review realtime Eva accounting when an incomplete receipt arrives, later becomes complete, and its settled record is subsequently archived under capacity pressure. Trace what the day budget and cost report include at each stage. Describe the replay boundary and propose a deterministic fixture for a duplicate or incomplete receipt around compaction.",
+    "sources": {
+      "jwm": [
+        "crates/jwm_eva_core/src/usage.rs",
+        "eva/src/store.rs",
+        "eva/src/cost_report.rs"
+      ]
+    },
+    "checks": [
+      "The live budget includes compacted settled summaries as well as active records; unsettled and unknown records retain estimates and stay out of compaction.",
+      "Separate audio/text cache categories and the duration-based transcription item path when explaining settlement. Duplicate and archived receipts do not settle an amount twice while their IDs are retained.",
+      "Archived ID retention is bounded. A local cost report is a view of these records and summaries, so it cannot prove the external account's invoice total."
+    ]
+  },
+  {
+    "id": "plan-control-execution-ownership",
+    "question": "A receiver claims control of a plan while the original terminal still runs a node, then the plan is returned to the original terminal. Trace the evidence and control revisions that distinguish a new approval from an old one, and explain which peer can report the old operation. Cite the existing transfer and return cases and give a negative regression test for a delayed approval or status receipt.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/plan_runtime.rs",
+        "tests/plan_transfer_contracts.py"
+      ]
+    },
+    "checks": [
+      "A transfer changes current plan control and advances the control revision. Origin and the bound executor of an existing operation are preserved.",
+      "A transfer offer is recipient-scoped, short-lived and one-use. The control revision and evidence digest must still match at claim.",
+      "Returning control to the original host produces a fresh control epoch. A receiver can execute a later ready node without inheriting the predecessor's execution identity."
+    ]
+  },
+  {
+    "id": "workspace-material-review-lifetime",
+    "question": "Trace a Forge workspace-material selection from review through daemon consumption. Under what conditions can a reviewed packet be reused after a context revision, timeout, ordinary chat turn, or tool continuation? Separate the tests that prove provider request provenance from the tests that prove review lifetime, and give one test at an untested boundary.",
+    "sources": {
+      "jcompanion": [
+        "crates/companion-host/src/workspace_review.rs",
+        "crates/companion-protocol/src/workspace.rs",
+        "daemon/src/workspace_context.rs",
+        "tests/workspace_context_contracts.py"
+      ],
+      "forge": [
+        "src/gtk_work_materials.rs"
+      ]
+    },
+    "checks": [
+      "The reviewed packet binds full context, packet ID, ordered upload data, byte size, digest, project, conversation and packet revision. Matching the project name alone is insufficient.",
+      "The matching review is one-use and bounded by an idle expiration enforced even with no new requests. The review summary precedes provider dispatch.",
+      "Continuation of the same approved turn can retain its workspace packet. An unrelated legacy turn cannot reuse it and approved workspace evidence enters the user role."
+    ]
+  },
+  {
+    "id": "forge-attention-row-refresh",
+    "question": "Review how Forge's Eva dock decides whether an attention row is visible, deduplicates replicas, and decides when its buttons need to be rebuilt. Explain the behavior when a task's timestamp advances without changing its destination and when its state or project scope changes. Propose an offline test for a stale or reordered button using the traced sources.",
+    "sources": {
+      "forge": [
+        "src/eva_task_attention.rs",
+        "src/gtk_work_controls.rs"
+      ],
+      "jterm_core": [
+        "src/agent_workspace/projection.rs"
+      ],
+      "jcompanion": [
+        "tests/native_eva_attention.py"
+      ]
+    },
+    "checks": [
+      "Archived, accepted and terminal task rows are filtered; a project-scoped candidate needs a verified project link or the exact active task.",
+      "The local helper keeps one destination per task using update time before reason ordering. The helper's comment makes hosted replica replacement a caller responsibility; it does not prove the caller merged rows correctly.",
+      "The render cache includes attention revision and full context. Timestamp changes can affect list order, but timestamp alone is excluded from same_destination."
+    ]
+  },
+  {
+    "id": "forge-reconnect-and-memory-review",
+    "question": "In Forge, a retained Eva pane reconnects as the user focuses another pane and a delayed typed memory review arrives. Explain what the pure scope checks allow when the window is active or inactive, and which receipt comparisons must fail on the new context. Propose an offline regression test that separately exercises reconnect restoration and receipt presentation.",
+    "sources": {
+      "forge": [
+        "src/eva_companion_scope.rs"
+      ],
+      "jcompanion": [
+        "daemon/src/memory_operator.rs",
+        "tests/goal_memory_contracts.py",
+        "tests/procedure_memory_contracts.py"
+      ]
+    },
+    "checks": [
+      "An active window with a different focused pane blocks restoring the retained pane; background windows and absence of a focused pane are different cases.",
+      "same_origin intentionally compares identity fields without revision. Receipt acceptance uses full context equality and compares request kind plus exact memory change for typed review.",
+      "Managing an archived target does not require adopting its scope. A reviewed memory change and an applied memory change are separate states."
+    ]
+  },
+  {
+    "id": "terminal-watch-clock-and-identity",
+    "question": "Trace the Forge watch adapter and shared terminal watch clock when a pane is reset, a renderer samples a future timestamp, and a queued batch from the previous identity arrives. Explain what can change observable rhythm or schedule another wake. Give a deterministic sequence to test the first valid pulse and stale deadline after replacement.",
+    "sources": {
+      "forge": [
+        "src/ui/organism/watch_adapter.rs",
+        "src/block_view/watch_batch.rs",
+        "src/block_view/watch_reader.rs"
+      ],
+      "jterm_core": [
+        "src/organism_watch.rs",
+        "src/organism_watch/tests.rs"
+      ]
+    },
+    "checks": [
+      "A stale observation identity must fail before it can rebind the watch or advance its mutable clock. A repeated output batch is not a second counted pulse.",
+      "Read-only sampling can report a due wake without advancing mutable time or consuming the current deadline. Reset retires the prior identity and its active deadline.",
+      "Attach or recovery baseline suppression differs from a fresh trusted start. The busy boundary is inclusive and deadline replacement invalidates the previous revision."
+    ]
+  },
+  {
+    "id": "compositor-retirement-after-topology-change",
+    "question": "An Eva overlay is retired while JWM changes its output topology and old frame notifications are queued. Trace what the compositor accepts as proof that retirement is visible and identify where the supplied unit and native tests stop short of proving behavior for a real backend. Design one synthetic two-output sequence with a topology change and a stale completion.",
+    "sources": {
+      "jwm": [
+        "src/backend/compositor_common/companion_scene.rs"
+      ],
+      "jcompanion": [
+        "tests/native_retirement_compaction.py",
+        "tests/verify_native_retirement_compaction.py"
+      ]
+    },
+    "checks": [
+      "Output identities come from the backend and are tracked with a route generation. A stale route or zero completion serial cannot count.",
+      "Retirement proof requires a frame captured at or after the retirement boundary with no bound token on every current route output. A token-bearing frame with no body drawn cannot substitute for it.",
+      "Unsupported routes and frame submission alone do not establish native presentation. Offline state-machine observations have a narrower claim than a real compositor completion."
+    ]
+  },
+  {
+    "id": "voice-text-memory-provenance",
+    "question": "Review how JWM Eva's live spoken reply becomes a possible companion memory entry. Trace explicit retention, a request for the exact recorded turn, and later user approval. Explain the expected result for a late response after pause or lock and give one offline assertion that prevents a transcript or a different turn from becoming the reply evidence.",
+    "sources": {
+      "jwm": [
+        "eva/src/companion/voice_text.rs"
+      ],
+      "jcompanion": [
+        "daemon/src/voice_text.rs",
+        "crates/companion-host/src/voice_text.rs",
+        "tests/voice_text_contracts.py"
+      ]
+    },
+    "checks": [
+      "Voice text is retained only with the relevant coordinator control enabled, in a bounded volatile cache scoped to the exact session and turn.",
+      "A transcript or caption is a distinct field. The returned reply must match its recorded turn and digest to become a review proposal, and storage requires explicit approval.",
+      "Pause, forget and disconnect clear retained text. Timeouts or unavailable text need truthful status, and the older peer capability path stays functional."
+    ]
+  },
+  {
+    "id": "verified-workspace-followup",
+    "question": "Review JWM Eva's handling of an immediate layout follow-up after a successful prepared switch_tag action, when another monitor is currently selected. Which execution receipt and fresh view bind the follow-up to the switched workspace, and what can the pure verifier prove about preparation? Specify one offline counterexample that changes just the prepared receipt or the post-switch view.",
+    "sources": {
+      "jwm": [
+        "eva/src/session/verified_workspace.rs"
+      ]
+    },
+    "checks": [
+      "Only an exact successful, dispatched, single switch_tag with matching operation ID and verified monitor/single-tag mask can create history.",
+      "The prepare stage keeps the canonical payload while changing the plan hash. The helper checks the operation ID's binding to the actual prepared hash, without authenticating an arbitrary caller-provided nonce hash.",
+      "A follow-up has a finite layout grammar and is bound to the remembered workspace plus fresh matching post-state. Current monitor selection alone cannot retarget it."
+    ]
+  },
+  {
+    "id": "terminal-frame-resize-recovery",
+    "question": "Review the shared terminal engine's publication protocol when one subscriber has a frame in flight, the terminal resizes, and the receiver rejects a delta. Trace the next delivery and establish which ACK identities may advance the subscriber. Provide a deterministic two-subscriber test that combines coalescence, resize and a delayed acknowledgement.",
+    "sources": {
+      "jterm_core": [
+        "crates/jterm_engine/src/publication.rs",
+        "crates/jterm_engine/src/frame.rs",
+        "crates/jterm_engine/tests/publication.rs"
+      ]
+    },
+    "checks": [
+      "A stalled subscriber holds bounded state and coalesces to the latest pending item. Subscribers can advance independently.",
+      "An ACK or rejection must match the full in-flight envelope identity, including layout and screen even at the same revision. A wrong acknowledgement cannot mutate pending or in-flight state.",
+      "Resize requires a layout change, and recovery after a rejected delta must send a fresh full frame without the old base. Publication delivery and actual native presentation are separate."
+    ]
+  }
+]

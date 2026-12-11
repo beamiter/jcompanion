@@ -5,8 +5,18 @@ use std::time::{Duration, Instant};
 
 const LIFETIME: Duration = Duration::from_secs(60);
 
-/// Release expired packet bytes even when the peer sends no further requests.
-pub(crate) fn expire(upload: &mut Option<Upload>, now: Instant) {
+/// Release each expired review independently, including while the peer is idle.
+pub(crate) fn expire_pending_reviews(
+    selection: &mut Option<(SelectionEvidence, bool, Instant)>,
+    upload: &mut Option<Upload>,
+    now: Instant,
+) {
+    if selection
+        .as_ref()
+        .is_some_and(|(_, _, created)| now.saturating_duration_since(*created) >= LIFETIME)
+    {
+        *selection = None;
+    }
     if upload
         .as_ref()
         .is_some_and(|upload| now.saturating_duration_since(upload.created) >= LIFETIME)
@@ -185,19 +195,67 @@ mod tests {
             }
             let created = upload.created;
             let mut pending = Some(upload);
-            expire(&mut pending, created + LIFETIME - Duration::from_nanos(1));
+            expire_pending_reviews(
+                &mut None,
+                &mut pending,
+                created + LIFETIME - Duration::from_nanos(1),
+            );
             let retained = pending
                 .as_ref()
                 .expect("the unexpired packet remains available");
             assert_eq!(retained.text, text);
             assert_eq!(retained.reviewed.is_some(), reviewed);
-            expire(&mut pending, created + LIFETIME);
+            expire_pending_reviews(&mut None, &mut pending, created + LIFETIME);
             assert!(
                 pending.is_none(),
                 "expiry must release all retained packet storage"
             );
-            expire(&mut pending, created + LIFETIME + Duration::from_secs(1));
+            expire_pending_reviews(
+                &mut None,
+                &mut pending,
+                created + LIFETIME + Duration::from_secs(1),
+            );
             assert!(pending.is_none());
         }
+    }
+
+    #[test]
+    fn an_expiring_selection_preserves_a_newer_workspace_upload() {
+        let context = ContextRef {
+            host_id: "host".into(),
+            pane_id: "pane".into(),
+            task_id: None,
+            project_id: Some("project".into()),
+            revision: 1,
+        };
+        let started = Instant::now();
+        let evidence = SelectionEvidence {
+            context: context.clone(),
+            text: "selected evidence".into(),
+            source_event_id: "selection".into(),
+            captured_at_ms: 0,
+            consent_id: "consent".into(),
+        };
+        let mut selection = Some((evidence, false, started));
+        let mut workspace = Upload::begin(
+            context,
+            "packet".into(),
+            "conversation".into(),
+            1,
+            1,
+            "digest".into(),
+        );
+        workspace.created = started + Duration::from_secs(1);
+        let mut workspace = Some(workspace);
+
+        expire_pending_reviews(&mut selection, &mut workspace, started + LIFETIME);
+        assert!(selection.is_none());
+        assert!(workspace.is_some());
+        expire_pending_reviews(
+            &mut selection,
+            &mut workspace,
+            started + Duration::from_secs(1) + LIFETIME,
+        );
+        assert!(workspace.is_none());
     }
 }

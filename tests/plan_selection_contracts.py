@@ -154,6 +154,32 @@ class SelectionContracts(runtime.PlanContracts):
         self.assertIsNone(self.bind(host, request)["selection_id"])
         self.assertEqual(len(self.ops()), 1)
 
+    def test_consumed_typed_selection_replay_after_restart_stays_stale(self):
+        host, context, proposal, plan_id = self.prepare()
+        review = self.reviewed(host, context, plan_id)
+        selected = self.bind(host, self.typed_request(context, plan_id, proposal, review))
+        self.assertEqual(selected["status"], "plan_node_selected")
+        selection_id = selected["selection_id"]
+        approved = self.approve_selection(host, context, selection_id)
+        self.assertEqual(approved["status"], "handoff_sent")
+        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        self.wait_op(operation, "dispatched")
+        self.assertEqual([row["op"]["operation_id"] for row in self.ops()], [operation])
+
+        for peer in self.peers:
+            peer.close()
+        self.peers.clear()
+        self.stop()
+        self.start()
+
+        host = self.host(context["host_id"])
+        current = host.context(context["task_id"], context["project_id"],
+                               revision=context["revision"], pane=context["pane_id"])
+        self.assertEqual(current, context)
+        self.assertEqual(self.view(host, current, plan_id)["fix"]["operation_id"], operation)
+        self.assertEqual(self.approve_selection(host, current, selection_id)["status"], "plan_selection_stale")
+        self.assertEqual([row["op"]["operation_id"] for row in self.ops()], [operation])
+
     def test_unrelated_generic_approval_stays_unbound_and_preserves_selection(self):
         host, context, original, plan_id = self.prepare()
         unrelated = self.another(host, context)

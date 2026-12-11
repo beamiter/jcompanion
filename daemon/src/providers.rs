@@ -1236,6 +1236,50 @@ mod tests {
         std::fs::remove_dir_all(path).unwrap();
     }
     #[test]
+    fn failed_budget_write_never_dispatches_a_priced_request() {
+        use std::os::unix::fs::DirBuilderExt;
+        let path = std::env::temp_dir().join(format!(
+            "eva-provider-budget-{}",
+            crate::storage::random_id().unwrap()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        let transport = Arc::new(Mock {
+            calls: AtomicUsize::new(0),
+            wait_cancel: false,
+            status: 200,
+        });
+        let config = Config {
+            model: "gpt-6-luna".into(),
+            ..cfg()
+        };
+        let mut service = Service::with_transport(config, transport.clone()).unwrap();
+        service.budget = usage_ledger::Book::open(&path);
+        assert!(!service.budget.failed());
+        let obstruction = path.join("usage-ledger.next");
+        std::fs::create_dir(&obstruction).unwrap();
+
+        assert_eq!(
+            service.start(turn("1"), "Eva", &[], BTreeSet::new()),
+            Err(Error::Budget)
+        );
+        std::fs::remove_dir(&obstruction).unwrap();
+        assert_eq!(
+            service.start(turn("2"), "Eva", &[], BTreeSet::new()),
+            Err(Error::Budget)
+        );
+        assert!(service.budget.failed());
+        assert!(service.budget.ledger().reserved.is_empty());
+        assert!(service.active_turn().is_none());
+        assert!(service.ledger.entry("1").is_none());
+        assert!(service.ledger.entry("2").is_none());
+        assert_eq!(service.requests, 0);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+    #[test]
     fn mock_only_timeout_rate_limit_budget() {
         let m = Arc::new(Mock {
             calls: AtomicUsize::new(0),

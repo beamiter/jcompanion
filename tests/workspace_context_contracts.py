@@ -165,6 +165,38 @@ class WorkspaceContext(cog.CognitionContracts):
         )
         self.assertEqual(len(self.requests()), 1)
 
+    def test_superseded_packet_submit_preserves_the_newer_review(self):
+        self.setup_provider()
+        host = self.host("forge", FEATURES)
+        context = host.context(project="alpha")
+        older = self.upload(host, context, packet("Superseded materials"), packet_id="older")
+        data = packet("Current materials", revision=4)
+        newer = self.upload(host, context, data, packet_id="newer")
+
+        self.assertEqual(
+            self.submit(host, context, older, "superseded-turn")["status"],
+            "workspace_context_stale_review",
+        )
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(
+            self.submit(host, context, newer, "current-turn")["status"], "generating"
+        )
+        completed = host.until(
+            "dialogue",
+            lambda r: r["turn_id"] == "current-turn" and r["status"] != "generating",
+            timeout=8,
+        )
+        self.assertEqual(completed["status"], "generated")
+        [request] = self.requests()
+        [visible] = [
+            json.loads(message["content"][0]["text"])["untrusted_workspace_context"]
+            for message in request["input"]
+            if message["role"] == "user" and "untrusted_workspace_context" in json.dumps(message)
+        ]
+        self.assertEqual(visible["packet"], data)
+        self.assertEqual(visible["digest"], newer["digest"])
+        self.assertNotIn("Superseded materials", json.dumps(request))
+
     def test_source_qualified_workspace_identity_reaches_provider_without_rewriting(self):
         self.setup_provider()
         host = self.host("aether", FEATURES)
@@ -272,10 +304,13 @@ class WorkspaceContext(cog.CognitionContracts):
             host.until("operation_error")["reason"], "workspace_context_invalid"
         )
         review = self.upload(host, context)
-        review["digest"] = "0" * 64
         self.assertEqual(
-            self.submit(host, context, review)["status"],
+            self.submit(host, context, dict(review, digest="0" * 64))["status"],
             "workspace_context_stale_review",
+        )
+        self.assertEqual(
+            self.submit(host, context, review, "retry-wrong-digest")["status"],
+            "workspace_context_missing",
         )
         self.assertEqual(self.requests(), [])
 

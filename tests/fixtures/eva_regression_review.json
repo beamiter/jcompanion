@@ -1,0 +1,152 @@
+[
+  {
+    "id": "anvil-popup-reparent-two-pty-receipts",
+    "question": "Design the smallest executable Anvil native GTK regression that proves which pane receives a physical key after a popover close races with both reparenting and a two-pane focus takeover. Start at `popover_focus_return_retires_on_newer_owner` or its fixture. Give the Rust test location, the exact event ordering before the main-loop drain, and dual PTY byte assertions. Include a positive control that fails if deferred restore is disabled entirely. Use nonexecuting PTYs and fixed native key actions.",
+    "sources": {
+      "anvil": [
+        "src/block_view/focus_restore.rs",
+        "src/block_view/ime_tests.rs",
+        "scripts/qa-native-ime-keyboard.py"
+      ]
+    },
+    "checks": [
+      "The existing focus fixture's peer VTE alone is not a second PTY witness. Use two real `TermView::new_with_spawner` instances with `OwnedPty::from_live_openpty`, and drain each slave before and after the key.",
+      "Arm `FocusRestore::popover` before the popup, leave the `close_popover` idle pending while the original target changes root and pane B takes focus, then drain. The key bytes occur exactly once on B and A stays empty. The positive same-root/unsuperseded path must separately demonstrate A receives input and B does not.",
+      "The real key helper must preserve actual current focus, using `--require-focus` or an equivalent nonrepairing injection. GTK focus and an exact PTY input receipt are different assertions."
+    ]
+  },
+  {
+    "id": "ember-frost-matched-stale-ime-byte-challenge",
+    "question": "Specify matching executable regressions for Ember and Frost that compare exact raw input bytes across an owner-retirement IME cycle. Begin with a visible synthetic preedit on pane A, change input owner through each product's native control, challenge the old cycle, then complete a new composition on pane B and send a fresh Return. Pick concrete hooks from the provided tests and scripts. Explain how to exercise the delivered-late branch if the native compositor abandons the old context, and give byte-by-byte oracles with no real shell.",
+    "sources": {
+      "ember": [
+        "src/terminal_ime.rs",
+        "scripts/native-ime-preedit-switch.py",
+        "scripts/native-ime-preedit-switch.c"
+      ],
+      "frost": [
+        "src/terminal_ime.rs",
+        "scripts/native-ime-smoke.py",
+        "scripts/native-ime-client.c"
+      ]
+    },
+    "checks": [
+      "Distinguish an observed late commit actually delivered to the app from native `context-abandoned`. Ember already publishes distinct challenge markers. Frost's current native IME helper is a normal commit path, so propose extending it or exercising stale delivery at the toolkit event seam rather than claiming the existing smoke test does it.",
+      "Neither sink may receive bytes from preedit, the stale commit, nor a consumed candidate-confirmation Return. The fresh B commit emits exactly the fixed UTF-8 payload once and fresh Return emits exactly one separately measured PTY Return. State the actual raw CR or normalized LF layer before comparing apps.",
+      "Bind owner incarnations, preserve the sink identity across each stage, and take the final byte read after queued callbacks drain. Assert normal new input also works so an implementation that discards all input cannot pass."
+    ]
+  },
+  {
+    "id": "aether-held-ime-callback-fresh-2x-notify",
+    "question": "Design one Aether native or seam-level executable test that deliberately holds A's `evaluate_javascript` completion, changes owner and allocation, applies B's fresh 2× logical caret snapshot, then delivers A's old completion last. Specify where to insert a completion queue and spy on the existing `notify_cursor_area` sink, the exact expected rectangle and count, and a retry that proves the stale callback did not overwrite the applied geometry cache. Use fixed DOM geometry with no PTY commands.",
+    "sources": {
+      "aether": [
+        "src-tauri/src/native_ime.rs",
+        "web/ime-geometry.js",
+        "tests/ime-geometry.test.js"
+      ]
+    },
+    "checks": [
+      "Compose `Requests` and `Snapshot::native_rect` through the actual callback acceptance path, including attachment, serial/request, input layout, map/focus and unchanged native IM context. Calling only `apply_if_current` with an already-admitted rectangle cannot prove conversion reached the native sink.",
+      "The supplied snapshot rectangle and 2× allocation yield `[138, 647, 2, 42]`, once. GTK device scale is not an extra multiplier. Completing A last must emit no notification and an unchanged fresh B rectangle must still deduplicate.",
+      "The deferred completion must release its IPC guard on both rejected and applied branches, and the DOM geometry read must leave composing text untouched."
+    ]
+  },
+  {
+    "id": "forge-reconnect-delayed-review-receipt-order",
+    "question": "Design a Forge work-card regression around typed memory review. Stage a review on pane A, disconnect, focus pane B in the active window and wait until B is readmitted. Stage B's exact typed change, then release delayed A, a same-context B lookalike with the wrong kind or change, exact B, and duplicate A. Name the existing pure scope gate, suggest the minimum controllable readback seam, and specify approve-button state, shown digest and outgoing approval identity after each delivery. No memory write should be required.",
+    "sources": {
+      "forge": ["src/eva_companion_scope.rs", "src/gtk_work_dock.rs"],
+      "jcompanion": [
+        "crates/companion-host/src/work_card.rs",
+        "tests/native_eva_work_card.py",
+        "tests/procedure_memory_contracts.py"
+      ]
+    },
+    "checks": [
+      "Drive readmission and the receipt delivery with explicit barriers. A retained pane is not reselected over a different active focus. The same-origin helper omits revision, but typed memory acceptance must compare the full current and requested contexts.",
+      "Use a distinct synthetic digest and review ID for A and B, including a B-shaped negative. `accepts_typed_memory_review` binds the request kind and exact change; only exact B may expose an enabled Approve and become the outgoing context/review ID/digest tuple.",
+      "Rejecting a late response cannot clear or replace already displayed B. A fake peer can retain the outgoing packet before any write. A pure boolean scope test alone cannot prove work-card state or approval wiring."
+    ]
+  },
+  {
+    "id": "plan-return-stale-epoch-selection-then-fresh-handoff",
+    "question": "Design a minimal `TransferContracts` regression that obtains a typed epoch-0 approval receipt on A without using it, transfers A to B and back to the identical A context, then tries the old receipt and a fresh exact receipt. Name the existing setup, exact review, transfer, approve and receipt helpers. State the response kinds/statuses and ledger invariants before and after each approval, with no agent or shell execution.",
+    "sources": {
+      "jcompanion": [
+        "daemon/src/plan_selection.rs",
+        "daemon/src/plan_transfer.rs",
+        "tests/plan_transfer_contracts.py",
+        "tests/plan_selection_contracts.py"
+      ]
+    },
+    "checks": [
+      "Combine `test_return_to_original_owner_keeps_a_new_control_epoch` with the existing typed `reviewed`, `typed_request`, `bind` and `approve_selection` contracts. Keep A's exact context unchanged across the round trip and show stored control revision 2, so a context mismatch cannot explain stale rejection.",
+      "The original approval returns `plan_selection_stale`; old proposal approval cannot fall back to an unbound handoff. Assert no operation, ownership change or dispatch from negative attempts. Use a fresh proposal and full evidence review before binding the new receipt.",
+      "A fresh approval yields exactly one `agent_handoff` and a matching operation bound to the selected node and A. Replaying that approved receipt cannot append a second operation. An offer code and a typed approval receipt are independent one-use artifacts."
+    ]
+  },
+  {
+    "id": "frame-two-readers-held-delta-double-resize",
+    "question": "Design one precise `jterm_engine` test in `tests/publication.rs` joining the existing two-subscriber, stamp-identity and resize cases. Both readers acknowledge a shared full frame. Hold a later delta for the slow reader while the fast reader applies two consecutive layout changes. Try a forged layout and screen stamp at the held revision, then reject the exact slow flight. Give concrete stamps, dimensions, update variants, and ACK order, including the next delta base after recovery, using only in-memory fixtures.",
+    "sources": {
+      "jterm_core": [
+        "crates/jterm_engine/src/publication.rs",
+        "crates/jterm_engine/src/frame.rs",
+        "crates/jterm_engine/tests/publication.rs"
+      ]
+    },
+    "checks": [
+      "Use the real `Subscriber` API and clone each offered frame to the two subscribers. Establish a shared acknowledged base, then demonstrate the slow flight truly is an `Update::Delta` with the old exact base while the fast reader advances independently.",
+      "For wrong layout and screen at the same revision, both ACK and rejection must return `Error::Ack` without consuming the held flight or its latest desired state. Compare full stamps, not revision alone, and preserve the retained-frame bound.",
+      "Exact rejection drops the slow base. The next update is one full frame for the latest layout and dimensions, skipping the superseded resize. ACK that exact frame and keep layout stable for a final delta whose base is the recovered frame."
+    ]
+  },
+  {
+    "id": "forge-hosted-completed-attention-and-callback-reorder",
+    "question": "Design one Forge GTK integration regression spanning its task projection and Eva attention list. Stage local running/approval rows X and Y, replace X with an authoritative hosted completed row that has an older updated timestamp, and separately produce an unchanged Y refresh followed by a sort-changing update with a third visible task. Name where to inject the hosted projection and where to spy on GTK button and navigation callbacks. Give exact count, order, stable refresh and stale-click assertions; no actual agent action is needed.",
+    "sources": {
+      "forge": [
+        "src/ui/agent_workspace_ui.rs",
+        "src/eva_task_attention.rs",
+        "src/gtk_work_controls.rs"
+      ],
+      "jterm_core": ["src/agent_workspace/projection.rs"],
+      "jcompanion": ["tests/native_eva_attention.py"]
+    },
+    "checks": [
+      "Select the hosted projection before `for_row` filters completed state. Concatenating duplicate rows then using the newest timestamp can resurrect X's local approval row. Observe `sync_workspace_navigation` and `set_attention_rows` rather than testing only `ordered`.",
+      "`AttentionControls::refresh` can skip an identical projected destination list even if revision changes. A true reorder should be visible; the current implementation rebuilds the list on changed destinations, so do not require widget identity across the actual reorder.",
+      "Old captured X clicks must not navigate after X is completed; clicking the surviving visible destination should reach its exact original task ID and conversation at most once. A displayed label or row count alone is insufficient."
+    ]
+  },
+  {
+    "id": "anvil-nested-keyed-row-shift-real-down",
+    "question": "Design a single Anvil executable GTK regression that combines the synchronous `row_selected` guard callback with real Down routing. Use three or more rows of duplicate titles. Move the focused TaskId to emit a guarded callback which queues a different `Sync` and changes its successor again. After both updates settle, send one actual Down key and assert exactly one selection notification for the final successor. Name the existing fixture and callback hooks, and make the expected TaskIds independent of titles and random ID order.",
+    "sources": {
+      "anvil": ["src/dialogs/tasks_panel_keyed_tests.rs"],
+      "jterm_core": ["src/agent_task/dashboard.rs"]
+    },
+    "checks": [
+      "Extend the `panel`, `fixture`, `restamp_order`, `set_sync` and `x11_input` scaffolding from the tests. Explicit timestamps are needed since vector order alone can be reordered by dashboard projection.",
+      "Inside the synchronous callback the selection guard is true and `selection_ids` can be mutably borrowed. Queue the nested sync exactly once and observe zero user actions until the real key. Preserve the same focused widget for the surviving selected TaskId across both reorders.",
+      "Use distinct initial, interim and final successor TaskIds with the same titles. After exact focus and final list assertions, inject one real Down and require precisely `[TaskPanelAction::Select(final_successor)]`. Programmatic select or direct callback invocation cannot establish keyboard routing."
+    ]
+  },
+  {
+    "id": "ember-wrapped-prompt-saved-origin-repaint",
+    "question": "Design a focused executable regression next to Ember's existing `height_shrink_keeps_the_saved_prompt_origin_on_its_live_row`. Use a 12×6 terminal whose saved prompt origin precedes a distinctive 10-cell prompt and resize to 8×4 so the prompt actually wraps. Give literal input bytes and before/after cell assertions proving the wrapping precondition and that cursor restore, erase and repaint preserve preceding output, target the intended live row, and clear the next line. Keep the frozen parity oracle and fixtures unchanged.",
+    "sources": {
+      "ember": [
+        "src/terminal/resize_parity_tests.rs",
+        "tests/fixtures/RESIZE-ORACLE.md"
+      ],
+      "jterm_core": ["crates/jterm_engine/src/terminal/primary_reflow.rs"]
+    },
+    "checks": [
+      "Use the real `TerminalState::process_input` and `on_resize` wiring. Choose ten single-width distinguishable cells that fit before resize and straddle a fresh 8-column boundary after resize. Assert both observed fragments or equivalent wrap metadata before restoring the cursor.",
+      "After restoring the saved cursor, erase and repaint should leave the preserved output marker untouched, write the repaint marker at the prior prompt origin, and clear the next line's old continuation. Checking only cursor bounds or scrollback length cannot prove this.",
+      "Add the independent regression alongside the existing one. Do not regenerate the pre-extraction oracle or replace an actual wrap witness with a larger terminal or shorter input."
+    ]
+  }
+]

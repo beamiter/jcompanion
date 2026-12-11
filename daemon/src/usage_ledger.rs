@@ -225,13 +225,22 @@ mod tests {
     #[test]
     fn corrupt_ledger_fails_closed_instead_of_resetting() {
         let d = dir();
-        fs::write(d.join("usage-ledger.json"), b"{\"schema\":1,\"schema\":1}").unwrap();
+        let path = d.join("usage-ledger.json");
+        let mut ledger = budget::Ledger::new(today());
+        ledger.spent_micro_usd = 37;
+        let valid = serde_json::to_string(&ledger).unwrap();
+        let duplicate = format!("{{\"schema\":1,{}", valid.strip_prefix('{').unwrap());
+        fs::write(&path, &valid).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(Book::open(&d).ledger().spent_micro_usd, 37);
+        fs::write(&path, &duplicate).unwrap();
         let mut b = Book::open(&d);
         assert!(b.failed());
         assert_eq!(
             b.reserve("t", Lane::User, "m", price(), 1, 1, &Limits::default()),
             Err(BudgetError::Exhausted)
         );
+        assert_eq!(fs::read_to_string(path).unwrap(), duplicate);
         fs::remove_dir_all(d).unwrap();
     }
 

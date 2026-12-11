@@ -84,6 +84,16 @@ class CancelOnlyTests(unittest.TestCase):
         self.assertEqual(self.report["ledger"]["spent_micro_usd"], 23)
         self.assertEqual(self.report["observations"]["api.cancel"]["attempts"][0]["usage"]["total_tokens"], 118)
 
+    def test_provider_usage_requires_explicit_standard_tier(self):
+        receipt = dict(
+            check="live", attempt=1, stream=True, elapsed_ms=104, first_output_text_ms=80,
+            http=200, reserved_micro_usd=1016, estimated_micro_usd=23, accounting="provider_usage",
+            usage=dict(input_tokens=90, output_tokens=28, total_tokens=118, cache_read_tokens=0,
+                       cache_write_30m_tokens=0, cache_write_12h_tokens=0),
+        )
+        with self.assertRaisesRegex(ValueError, "provider usage lacked the expected Standard tier"):
+            acceptance.checked_attempts([receipt], True)
+
 
 if __name__ == "__main__":
     unittest.main()

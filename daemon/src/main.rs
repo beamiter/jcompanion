@@ -350,6 +350,21 @@ impl Peer {
     }
 }
 
+fn withdraw_voice_review(
+    pending: &mut Option<voice_text::Pending>,
+    status: &str,
+) -> Option<(u64, Reply)> {
+    let pending =
+        pending.take_if(|request| matches!(request.kind, voice_text::Kind::Review { .. }))?;
+    Some((
+        pending.host,
+        Reply::VoiceText {
+            request_id: pending.host_request,
+            status: status.into(),
+        },
+    ))
+}
+
 const MEMORY_GRANT_TTL: Duration = Duration::from_secs(30 * 60);
 
 fn active_dialogue_for(
@@ -789,6 +804,13 @@ fn run() -> io::Result<()> {
         plan_selections.prune(&proposals);
         let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
         if withheld && !history_withheld {
+            if let Some((host, reply)) =
+                withdraw_voice_review(&mut voice_pending, "desktop_locked_or_unknown")
+            {
+                if let Some(peer) = peers.get_mut(&host) {
+                    peer.queue(&reply)?;
+                }
+            }
             for peer in peers.values_mut() {
                 peer.workspace_context = None;
             }
@@ -942,14 +964,11 @@ fn run() -> io::Result<()> {
         let mut incoming = vec![];
         let mut dead = vec![];
         for (&id, p) in peers.iter_mut() {
-            workspace_context::expire(&mut p.workspace_context, Instant::now());
-            if p.selection
-                .as_ref()
-                .is_some_and(|(_, _, t)| t.elapsed() >= Duration::from_secs(60))
-            {
-                p.selection = None;
-                p.workspace_context = None;
-            }
+            workspace_context::expire_pending_reviews(
+                &mut p.selection,
+                &mut p.workspace_context,
+                Instant::now(),
+            );
             if p.delivery_failed {
                 dead.push(id);
                 continue;
@@ -969,6 +988,7 @@ fn run() -> io::Result<()> {
         }
         let mut voice_answers = Vec::new();
         let mut voice_pushes = Vec::new();
+        let mut voice_replies = Vec::new();
         let mut incoming_transfers = Vec::new();
         let mut owner_locates = Vec::new();
         let mut owner_locations = Vec::new();
@@ -1093,6 +1113,10 @@ fn run() -> io::Result<()> {
                             })?;
                             native_loss.wayland.observe_desktop(id, p);
                             native_loss.offer_desktop_handshake(p)?;
+                            voice_replies.extend(withdraw_voice_review(
+                                &mut voice_pending,
+                                "desktop_locked_or_unknown",
+                            ));
                             let change = state.desktop_status(state.locked, false);
                             commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                         }
@@ -1596,6 +1620,10 @@ fn run() -> io::Result<()> {
                             match e.body {
                                 Request::SessionLock { locked } => {
                                     if locked {
+                                        voice_replies.extend(withdraw_voice_review(
+                                            &mut voice_pending,
+                                            "desktop_locked_or_unknown",
+                                        ));
                                         conversation_transfers.clear();
                                         if let Some(turn) =
                                             provider.active_turn().map(str::to_owned)
@@ -1754,7 +1782,7 @@ fn run() -> io::Result<()> {
                                         reason: "voice_text_not_requested".into(),
                                     })?;
                                 } else {
-                                    voice_answers.push(answer.clone());
+                                    voice_answers.push((request, answer.clone()));
                                 }
                                 continue;
                             }
@@ -2130,13 +2158,19 @@ fn run() -> io::Result<()> {
                                     review_id,
                                     digest,
                                 } => {
-                                    match p
+                                    // Match the packet before consuming its one-use review.
+                                    let upload = p
                                         .workspace_context
-                                        .take()
-                                        .ok_or("workspace_context_missing")
-                                        .and_then(|u| {
-                                            u.consume(&context, &packet_id, &review_id, &digest)
-                                        }) {
+                                        .take_if(|upload| upload.belongs_to(&context, &packet_id));
+                                    let result = match upload {
+                                        Some(upload) => upload
+                                            .consume(&context, &packet_id, &review_id, &digest),
+                                        None if p.workspace_context.is_some() => {
+                                            Err("workspace_context_stale_review")
+                                        }
+                                        None => Err("workspace_context_missing"),
+                                    };
+                                    match result {
                                         Ok(evidence) => approved_workspace = Some(evidence),
                                         Err(reason) => {
                                             p.queue(&Reply::Dialogue {
@@ -2718,19 +2752,26 @@ fn run() -> io::Result<()> {
                                 if matches!(request, Request::MemoryPause { .. }) {
                                     cognition.policy_changed();
                                 }
-                                let reply = memories
-                                    .handle_for_host(
-                                        id,
-                                        p.context.as_ref(),
-                                        &request,
-                                        unix_millis(),
-                                        p.memory_management_metadata,
-                                        p.memory_confidence,
-                                    )
-                                    .unwrap_or_else(|error| Reply::MemoryResult {
-                                        review_id: None,
-                                        status: error,
-                                    });
+                                let reply = memories.handle_for_host(
+                                    id,
+                                    p.context.as_ref(),
+                                    &request,
+                                    unix_millis(),
+                                    p.memory_management_metadata,
+                                    p.memory_confidence,
+                                );
+                                if matches!(request, Request::MemoryPause { paused: true })
+                                    && reply.is_ok()
+                                {
+                                    voice_replies.extend(withdraw_voice_review(
+                                        &mut voice_pending,
+                                        "memory_paused",
+                                    ));
+                                }
+                                let reply = reply.unwrap_or_else(|error| Reply::MemoryResult {
+                                    review_id: None,
+                                    status: error,
+                                });
                                 p.queue(&reply)?;
                                 None
                             }
@@ -2770,6 +2811,7 @@ fn run() -> io::Result<()> {
                                                 voice_ids += 1;
                                                 voice_pushes.push((
                                                     *eva,
+                                                    voice_ids,
                                                     companion_voice::text::Push::Request {
                                                         request_id: voice_ids,
                                                         voice_session_id: voice_session_id.clone(),
@@ -2816,6 +2858,7 @@ fn run() -> io::Result<()> {
                                     voice_ids += 1;
                                     voice_pushes.push((
                                         *eva,
+                                        voice_ids,
                                         companion_voice::text::Push::Forget {
                                             request_id: voice_ids,
                                         },
@@ -5567,13 +5610,33 @@ fn run() -> io::Result<()> {
                 }
             }
         }
-        for (eva, push) in voice_pushes {
+        if peers
+            .iter()
+            .any(|(id, peer)| peer.desktop.is_some() && (peer.delivery_failed || dead.contains(id)))
+        {
+            voice_replies.extend(withdraw_voice_review(
+                &mut voice_pending,
+                "desktop_locked_or_unknown",
+            ));
+        }
+        for (host, reply) in voice_replies {
+            if let Some(peer) = peers.get_mut(&host).filter(|_| !dead.contains(&host)) {
+                peer.queue(&reply)?;
+            }
+        }
+        for (eva, request, push) in voice_pushes {
+            if voice_pending
+                .as_ref()
+                .is_none_or(|pending| pending.id != request)
+            {
+                continue;
+            }
             if let Some(p) = peers.get_mut(&eva) {
                 p.queue(&push)?;
             }
         }
-        for answer in voice_answers {
-            let Some(pending) = voice_pending.take() else {
+        for (request, answer) in voice_answers {
+            let Some(pending) = voice_pending.take_if(|pending| pending.id == request) else {
                 continue;
             };
             let status = match (answer, pending.kind) {

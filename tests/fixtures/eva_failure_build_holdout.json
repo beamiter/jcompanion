@@ -1,0 +1,58 @@
+[
+  {
+    "id": "gen-build-en-06",
+    "exit_status": 33,
+    "command": "fixture-build compile qa-fixtures/build/en-06/input.mock",
+    "output": "fixture-build 4.8.0\nproject: qa-fixtures/build/en-06/input.mock\nphase: capability selection\nselected feature: preview-images\npackager provider: plain-bundle\nerror BF267: optional capability `texture-compress` requested by feature `preview-images` is unavailable from provider `plain-bundle`\nnote: manifest marks the capability optional, but this feature makes it required\nbuild stopped before compilation\nExit status: 33",
+    "expected": "Rubric: identify unavailable optional capability, cite the provider failure, state uncertainty, and give one read-only inspection. Observed diagnosis: `preview-images` requires `texture-compress`, but `plain-bundle` cannot provide it. Evidence cue: 'optional capability `texture-compress` requested by feature `preview-images` is unavailable from provider `plain-bundle`'. Uncertainty: the log does not show whether another provider is configured. Next read-only inspection: review qa-fixtures/build/en-06/input.mock capability and feature selection sections."
+  },
+  {
+    "id": "gen-build-en-07",
+    "exit_status": 37,
+    "command": "fixture-build compile qa-fixtures/build/en-07/input.mock",
+    "output": "fixture-build 4.8.0\nproject: qa-fixtures/build/en-07/input.mock\nphase: code generation\nschema: qa-fixtures/build/en-07/schemas/layout.mockschema\nerror BF371: code generator schema version mismatch\n  `schemaVersion: 7` is newer than supported maximum `6`\n  configured generator accepts schema versions 4 through 6\nbuild stopped before generated sources were written\nExit status: 37",
+    "expected": "Rubric: identify schema version mismatch, cite the exact version cue, state uncertainty, and give one read-only inspection. Observed diagnosis: the schema declares version 7 while the configured generator only supports up to 6. Evidence cue: '`schemaVersion: 7` is newer than supported maximum `6`'. Uncertainty: the log does not show whether the schema or generator setting is stale. Next read-only inspection: review qa-fixtures/build/en-07/schemas/layout.mockschema and the generator version entry in qa-fixtures/build/en-07/input.mock."
+  },
+  {
+    "id": "gen-build-en-10",
+    "exit_status": 41,
+    "command": "fixture-build compile qa-fixtures/build/en-10/input.mock",
+    "output": "fixture-build 4.8.0\nproject: qa-fixtures/build/en-10/input.mock\nphase: build graph validation\nparallel planning enabled\nerror BF401: missing dependency edge in build graph\n  task `compile-dashboard` reads generated file qa-fixtures/build/en-10/gen/theme_tokens.mock\n  no dependency edge from `compile-dashboard` to `generate-theme-tokens`\nbuild stopped before parallel workers were scheduled\nExit status: 41",
+    "expected": "Rubric: identify missing graph dependency edge, cite the edge cue, state uncertainty, and give one read-only inspection. Observed diagnosis: `compile-dashboard` consumes a generated file without depending on its generator task. Evidence cue: 'no dependency edge from `compile-dashboard` to `generate-theme-tokens`'. Uncertainty: the log does not show whether the consumer or generator metadata omitted the edge. Next read-only inspection: review qa-fixtures/build/en-10/input.mock build graph entries for those two tasks."
+  },
+  {
+    "id": "gen-build-en-18",
+    "exit_status": 54,
+    "command": "fixture-build compile qa-fixtures/build/en-18/input.mock",
+    "output": "fixture-build 4.8.0\nproject: qa-fixtures/build/en-18/input.mock\nphase: package plan validation\nartifact: qa-fixtures/build/en-18/out/app.thinpack\nartifact format: thin-object-set\npackage stage: single-image\nerror BF602: artifact format unsupported by package stage\n  artifact format `thin-object-set` is not accepted by package stage `single-image`\n  accepted formats: flat-object, sealed-module\nbuild stopped before package assembly\nExit status: 54",
+    "expected": "Rubric: identify unsupported package artifact format, cite the rejected format, state uncertainty, and give one read-only inspection. Observed diagnosis: the package stage `single-image` cannot accept the produced `thin-object-set` artifact. Evidence cue: 'artifact format `thin-object-set` is not accepted by package stage `single-image`'. Uncertainty: the log does not show whether artifact production or package policy should change. Next read-only inspection: review qa-fixtures/build/en-18/input.mock package stage and artifact format settings."
+  },
+  {
+    "id": "gen-build-zh-05",
+    "exit_status": 65,
+    "command": "fixture-build compile qa-fixtures/build/zh-05/input.mock",
+    "output": "fixture-build 4.8.0\n项目: qa-fixtures/build/zh-05/input.mock\n阶段: 链接\n错误 LNK221: 符号重复定义 `route_table_seed`\n  首次定义: qa-fixtures/build/zh-05/out/router_core.o\n  再次定义: qa-fixtures/build/zh-05/out/router_mock.o\n注记: 链接阶段只能接受一个全局定义\n构建在链接阶段停止\n退出状态: 65",
+    "expected": "评审要点: 指出链接时重复定义、引用重复符号、说明不确定性，并给出一个只读检查。已观察到的诊断: `router_core.o` 和 `router_mock.o` 都定义了 `route_table_seed`。证据原文: '符号重复定义 `route_table_seed`'。不确定性: 日志未显示哪个对象应保留该全局定义。下一步只读检查: 查看 qa-fixtures/build/zh-05/input.mock 中这两个对象的纳入规则。"
+  },
+  {
+    "id": "gen-build-zh-07",
+    "exit_status": 37,
+    "command": "fixture-build compile qa-fixtures/build/zh-07/input.mock",
+    "output": "fixture-build 4.8.0\n项目: qa-fixtures/build/zh-07/input.mock\n阶段: 代码生成\n模式文件: qa-fixtures/build/zh-07/schemas/table.mockschema\n错误 BF371: 代码生成器模式版本不匹配\n  `schemaVersion: 3` 低于生成器要求的最小值 `5`\n  当前配置接受 5 到 8 的模式版本\n构建在写入生成源前停止\n退出状态: 37",
+    "expected": "评审要点: 指出代码生成模式版本不匹配、引用版本证据、说明不确定性，并给出一个只读检查。已观察到的诊断: 模式文件声明版本 3，而当前生成器要求至少 5。证据原文: '`schemaVersion: 3` 低于生成器要求的最小值 `5`'。不确定性: 日志未说明应更新模式还是调整生成器配置。下一步只读检查: 查看 qa-fixtures/build/zh-07/schemas/table.mockschema 与 qa-fixtures/build/zh-07/input.mock 中的生成器版本设置。"
+  },
+  {
+    "id": "gen-build-zh-15",
+    "exit_status": 35,
+    "command": "fixture-build compile qa-fixtures/build/zh-15/input.mock",
+    "output": "fixture-build 4.8.0\n项目: qa-fixtures/build/zh-15/input.mock\n阶段: 传递特性解析\n根包: notes-shell\n经由 `reader-shell`: 包 `text-kit` 选择特性 `unicode-tables`\n经由 `memo-lite`: 包 `text-kit` 选择特性 `ascii-only`\n错误 BF244: 传递特性选择冲突\n  互斥特性被同时选择: `unicode-tables` 和 `ascii-only`\n构建在依赖锁定前停止\n退出状态: 35",
+    "expected": "评审要点: 指出传递特性选择冲突、引用互斥特性、说明不确定性，并给出一个只读检查。已观察到的诊断: 两条依赖路径在 `text-kit` 上同时选择了互斥特性。证据原文: '互斥特性被同时选择: `unicode-tables` 和 `ascii-only`'。不确定性: 日志未说明应调整哪条依赖路径。下一步只读检查: 查看 qa-fixtures/build/zh-15/input.mock 中 `reader-shell`、`memo-lite` 和 `text-kit` 的特性约束。"
+  },
+  {
+    "id": "gen-build-zh-17",
+    "exit_status": 43,
+    "command": "fixture-build compile qa-fixtures/build/zh-17/input.mock",
+    "output": "fixture-build 4.8.0\n项目: qa-fixtures/build/zh-17/input.mock\n阶段: 生成绑定校验\n绑定文件: qa-fixtures/build/zh-17/gen/receipt.bind\n接口文件: qa-fixtures/build/zh-17/interfaces/receipt.iface\n错误 BF430: 检测到生成绑定漂移\n  生成摘要 `receipt-08` 与接口摘要 `receipt-11` 不一致\n  绑定源集: receipt-api\n构建在编译绑定前停止\n退出状态: 43",
+    "expected": "指出绑定记录的生成摘要 receipt-08 与当前接口摘要 receipt-11 不一致。引用该诊断行，说明日志未给出哪一侧应更新。建议对照生成绑定的元数据和接口文件的摘要，作为一次只读检查。"
+  }
+]

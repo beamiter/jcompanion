@@ -1,0 +1,155 @@
+[
+  {
+    "id": "draft-frost-cursor-row-table-identity",
+    "question": "Draft a small test-only patch in Frost's frame-adapter tests that distinguishes reuse of each cell-row Arc from reuse of the complete shared row table when only cursor metadata changes. Put exactly one plain unified diff in assessments[0].suggested_test, leave the other suggested_test fields empty, and cite the test seam and expected current failure separately. Do not apply or run the patch.",
+    "sources": {
+      "frost": ["src/terminal/frame_adapter_tests.rs", "src/terminal.rs#L10556-L10663"],
+      "jterm_core": ["crates/jterm_engine/src/frame.rs#L590-L616"]
+    },
+    "checks": [
+      "Extend or neighbor `frame_adapter_retained_copy_control`; hold both snapshots, use `Arc::ptr_eq` on `CellFrame::shared_rows()`, and prove that the cursor really changed. Add a cell-edit negative control that must not retain the same whole row table.",
+      "The existing helper compares only each row's `cells` Arc. The pinned production path assembles a new Vec of Row records on a cursor-triggered cache miss, so the row-table assertion is a deliberately failing witness pending production work. Do not add a production accessor, change the allocation path, or claim the test passed."
+    ]
+  },
+  {
+    "id": "draft-aether-cursor-fallback-pixel-transitions",
+    "question": "Draft a test-only patch for Aether that uses the real terminal cursor wrapper and deterministic pixel comparison through an eligible 1× overlay, a stale reported scale after the actual device changes to 2×, and a fresh eligible 2× overlay. Put exactly one plain unified diff in assessments[0].suggested_test and leave the other suggested_test fields empty. Cite the renderer and test-harness prerequisites, then stop at the draft without running it.",
+    "sources": {
+      "aether": [
+        "web/terminal-cursor.js",
+        "web/frames.js#L670-L704",
+        "web/frames.js#L868-L883",
+        "tests/terminal-cursor.test.js",
+        "tests/frames-v4.test.js#L1398-L1451"
+      ]
+    },
+    "checks": [
+      "The current cursor tests count paint activity and inspect layer visibility. Use a deterministic in-memory pixel spy or buffer in test code and a beam cursor with distinctive old and new cells. Compare the ineligible canvas against a freshly baked frame at the same effective paint scale, with a cursor-free control that proves the test can see the beam pixels.",
+      "On re-admission compare 2× backing pixels with a fresh cursor-free frame, verify only the overlay shows the cursor, and check the old baked location is clear. Keep the original frame and cursor visibility unchanged. Avoid equating a hidden layer, a draw count, or a comparison between differently sized buffers with pixel parity."
+    ]
+  },
+  {
+    "id": "draft-anvil-missing-presentation-outcome",
+    "question": "Draft a minimal test-only regression for the Anvil native timing collector that separates an unknown presentation outcome from an observed paint or compositor submission. Put exactly one plain unified diff in assessments[0].suggested_test and leave the other suggested_test fields empty. Cite the current collector/report seam and identify any prerequisite for a future explicit per-sample unknown label. Do not execute the test or change collector production code.",
+    "sources": {
+      "anvil": ["src/gtk_latency_trace.rs"],
+      "jcompanion": ["tests/native_eva_latency.py", "tests/test_native_eva_latency.py"],
+      "jterm_core": ["scripts/terminal-family-eva-candidate.py#L630-L690"]
+    },
+    "checks": [
+      "Exercise the real `match_frame` or existing collector seam with only a submission, a stale or unrelated timing, and no valid presentation. Assert the attempt contributes no presentation timestamp and cannot make the latency gate pass. Include a matching positive control with an exact real timing record.",
+      "The pinned collector appends only valid samples and can report a collection error; it does not currently emit a per-sample unknown label. If a direct label assertion needs a new reporting seam, identify it as a prerequisite and keep the executable draft on the existing observable behavior. Do not inject `unknown` into a fake report and treat it as producer evidence."
+    ]
+  },
+  {
+    "id": "draft-ember-reflow-candidate-geometry-oracle",
+    "question": "Draft a test-only unified diff that measures the shared engine's opt-in candidate for Ember's 12×6 to 8×4 `longprompt` resize before any Ember integration. Use the same byte stream as the captured reproduction and put exactly one plain unified diff in assessments[0].suggested_test. Leave the other suggested_test fields empty. Cite the intentional candidate-vs-default distinction and its remaining integration prerequisite. Do not execute or change the frozen Ember oracle.",
+    "sources": {
+      "ember": ["src/terminal/state.rs#L8065-L8153", "src/terminal/resize_parity_tests.rs#L387-L435"],
+      "jterm_core": [
+        "crates/jterm_engine/src/terminal.rs#L5655-L5772",
+        "crates/jterm_engine/src/terminal/primary_reflow.rs",
+        "crates/jterm_engine/tests/appendix_a_protected_reflow.rs",
+        "crates/jterm_engine/src/frame.rs#L590-L651"
+      ]
+    },
+    "checks": [
+      "The Ember reproduction fed `one\\r\\ntwo\\r\\noutput\\r\\n\\x1b7longprompt\\r\\ndraft`. Its physical default yielded `two`, `output`, `longprom`, `draft` with no wrap and restored (2,0). Draft the isolated candidate witness in a jterm_engine test using `Terminal::enable_primary_reflow` before input and rows/columns resize order, leaving Ember's default and stored output fixtures untouched.",
+      "Assert ten cells before resize, both expected destination fragments (`longprom` then `pt`), the wrap flag, and the candidate's saved origin and erase/repaint cells. Expected candidate coordinates (row 1, column 0) are a testable proposed oracle, not a previously accepted Ember result. No skips, shortened prompt, or output-golden rewrite should conceal disagreement."
+    ]
+  },
+  {
+    "id": "draft-forge-attention-duplicate-callback-identity",
+    "question": "Draft one test-only patch for Forge's Eva attention destination identity when duplicate projected items share a task ID but differ in reason and timestamp. Exercise the newest winner and a delayed action from the superseded destination without requiring a real agent action. Put exactly one unified diff in assessments[0].suggested_test and leave the others empty. Cite whether your draft reaches the actual GTK callback or only the pure projection and what real callback seam is still needed. Do not run the patch.",
+    "sources": {
+      "forge": [
+        "src/eva_task_attention.rs",
+        "src/gtk_work_controls.rs#L477-L569",
+        "src/eva_companion.rs#L2977-L3030",
+        "src/ui/agent_workspace_ui.rs#L295-L399"
+      ],
+      "jcompanion": ["tests/native_eva_attention.py"]
+    },
+    "checks": [
+      "Use duplicate TaskId with different reason but equal title and independent timestamps. The `ordered` result retains exactly the newest eligible destination, and the cached identity test excludes timestamps but includes reason and conversation. Preserve a positive current destination assertion.",
+      "The real button closure checks `attention_current` before invoking the sink. A pure `ordered`/`same_destination` draft cannot prove the callback was guarded if both raw data rows still exist; describe this seam or caller uniqueness prerequisite in reasoning. Do not claim a native duplicate dispatch was observed, or change projection/GTK state outside test code."
+    ]
+  },
+  {
+    "id": "draft-jwm-browser-workspace-clarification-replay",
+    "question": "Draft a test-only scripted replay that covers JWM Eva's browser-workspace ambiguity and a fresh answer grounded as a window choice. In the paid synthetic corpus, eva-107 returned a noop and no action for two browser workspaces, while eva-198 distinguished the document browser and eva-200 stayed ambiguous. Put exactly one unified diff in assessments[0].suggested_test and leave the other suggested_test fields empty. Cite which production guard the patch exercises. No network, desktop dispatch, or production prompt edits.",
+    "sources": {
+      "jwm": [
+        "eva/tests/corpus.json#L2290-L2303",
+        "eva/tests/corpus.json#L3798-L3847",
+        "eva/src/session.rs#L5958-L6024",
+        "eva/src/session.rs#L6092-L6180",
+        "eva/src/session.rs#L6278-L6333",
+        "eva/src/session.rs#L7140-L7223",
+        "eva/src/clarification.rs#L158-L200",
+        "eva/src/clarification.rs#L867-L955"
+      ]
+    },
+    "checks": [
+      "Use a local scripted planner reply or existing clarification test fixture, byte-exact owned text, and two distinguishable browser choices with workspace context. Assert a clarification on ambiguity yields no guarded action, while a distinct, current presented choice can select only its authentic live window identity. Preserve a negative for an implicit previous-object answer that did not select either browser.",
+      "`SelectionProof` binds the presented question and exact focus-window reference; it cannot authorize switch_tag or an arbitrary desktop effect. A scripted clarify response and visible question establish local behavior, not that a live model will newly choose clarify. Keep the ledger empty and avoid duplicating the existing TTL or stale-predecessor tests."
+    ]
+  },
+  {
+    "id": "draft-consumed-plan-selection-restart-replay",
+    "question": "Draft one jcompanion IPC contract test that proves a consumed typed plan selection can never cause a second dispatch after coordinator restart. Obtain and use one fresh selection, observe the handoff registration, restart with the same profile, then replay the consumed approval through the correct currently admitted peer. Put exactly one plain unified diff in assessments[0].suggested_test and leave the remaining suggested_test fields empty. Cite existing boot and ledger readers and do not run the patch.",
+    "sources": {
+      "jcompanion": [
+        "tests/plan_selection_contracts.py",
+        "tests/plan_transfer_contracts.py#L245-L274",
+        "tests/plan_recovery_contracts.py#L49-L117",
+        "daemon/src/plan_selection.rs"
+      ]
+    },
+    "checks": [
+      "Use `reviewed`, `typed_request`, `bind`, `approve_selection`, exact handoff receipt, and the existing restart pattern. Preserve the same authenticated context or deliberately use its current revision on restart so a stale context error alone cannot be the proof. Record the durable operation identity before restart.",
+      "Replay the exact consumed selection once through IPC and assert the correct stale status and no new dispatch or operation ID. Restart may legitimately change the original operation status, so compare identities and count before/after replay rather than exact whole-ledger bytes. This draft concerns restart replay, not another A→B→A transfer-roundtrip check."
+    ]
+  },
+  {
+    "id": "draft-aether-retired-composition-callback-isolation",
+    "question": "Draft a small Node unit-test patch for Aether's input IME adapter where A's scheduled compositionend callback is held, A resets, B starts and finishes a new composition, and then A's stale callback is invoked while B's valid callback is still pending. Put exactly one plain unified diff in assessments[0].suggested_test and leave the others empty. Cite the pending-identity guard and send sink. Do not run a browser, PTY, or commands.",
+    "sources": {
+      "aether": ["web/ime.js", "tests/ime.test.js"]
+    },
+    "checks": [
+      "Use the actual `installIme` callbacks and an `afterEnd` queue in the test. Invoke the captured A callback before B's and assert it produces no send and does not drain B. Invoking B then emits exactly its Unicode payload with its exact owner once, and a repeated final input event cannot duplicate it.",
+      "This tests deferred input commitment, separate from caret geometry or pixels. Avoid replacing the callback with a test reimplementation or relying on the app to execute a shell command. If testing ordinary fresh typing too, show it reaches B through the correct typed path."
+    ]
+  },
+  {
+    "id": "draft-ember-ime-last-drain-catches-late-bytes",
+    "question": "Draft one test-only patch for Ember's existing fake native preedit-switch harness that catches a retired IME payload arriving during the observer's final wait, after the immediate zero-byte check. Put exactly one plain unified diff in assessments[0].suggested_test, leave other suggested_test fields empty, and cite the finalization and raw recorder seams. No display, shell, or commands should run.",
+    "sources": {
+      "ember": [
+        "scripts/native-ime-preedit-switch.py#L140-L216",
+        "scripts/test-native-ime-preedit-switch.py#L1-L142",
+        "scripts/native-desktop-smoke.py#L809-L864"
+      ]
+    },
+    "checks": [
+      "Extend the existing fake process or recorder only in the test. Inject exact UTF-8 stale bytes when the fake observer is reaped, after earlier `zero` checks. Wire the production transition through that failing final drain and assert the persisted report is failure with no accepted final visual result.",
+      "Existing tests inject bytes during `challenge` and assert wait precedes finish; this test should detect moving or dropping the final drain. A late-commit marker or fake error independent of actual captured bytes is not the requested byte witness."
+    ]
+  },
+  {
+    "id": "draft-anvil-popup-strict-two-sink-key-witness",
+    "question": "Draft one Anvil native test-only patch checking real key routing after a popup close races with a different focused terminal, without adding production focus hooks. Put exactly one plain unified diff in assessments[0].suggested_test and leave other suggested_test fields empty. Cite the provided nonexecuting PTY and no-focus-repair keyboard primitives. Do not run commands or start a shell.",
+    "sources": {
+      "anvil": [
+        "src/block_view/focus_restore.rs",
+        "src/block_view/ime_tests.rs",
+        "scripts/qa-native-ime-keyboard.py"
+      ]
+    },
+    "checks": [
+      "Build two real `TermView` instances using nonexecuting `OwnedPty::from_live_openpty`, not one terminal plus an unfed peer widget. In the popup-close idle interval move focus to B and ensure it remains the focused widget before strict physical key injection.",
+      "Drain exact bytes from both independent slave PTYs, with a same-root no-takeover positive control for A and a one-byte B receipt after takeover. The native helper's `--require-focus` path must not repair focus. A screenshot, GTK focus state, direct delivery to the PTY, or a mock key call does not establish the end-to-end routing witness."
+    ]
+  }
+]
