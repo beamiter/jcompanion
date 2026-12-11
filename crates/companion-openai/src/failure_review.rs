@@ -1,9 +1,9 @@
 //! The default failed-block action produces a cited explanation and a suggested check.
-use crate::{assistant_text, Config, Error, SelectedEvidence, UserTurn, MAX_V2_REQUEST};
+use crate::{Config, Error, MAX_V2_REQUEST, SelectedEvidence, UserTurn, assistant_text};
 use companion_cognition::decision::{DecisionProposal, Mode};
 use companion_protocol::FAILED_COMMAND_QUESTION;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const PREFIX: &str = "Failed command (exit ";
 const OUTPUT_HEADER: &str = "\n\nOutput:\n";
