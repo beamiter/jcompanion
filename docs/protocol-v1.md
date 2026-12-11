@@ -10,7 +10,7 @@ Both client and server verify same-UID peer credentials. Server additionally com
 Roles are explicit Hello (native), CompositorHello (scene, only in persisted scene mode), EvaHello (one observation-only audio owner). Eva cannot request a body. Native hosts cannot acquire a body in compositor-only mode. The role is bound at registration, not inferred from a host-name prefix.
 
 ## Render handoff
-1. Request target after stable focus (200ms, minimum dwell2s) or explicit Recall (bypasses cooldown). StayHere disables automatic focus migration.
+1. Request a target after stable focus (200 ms, minimum dwell 2 s) or explicit Recall (bypasses cooldown). Stay Here pins the current body. After its retirement is confirmed, a focused eligible host can place it again in Stay Here mode.
 2. Prepare carries next epoch; Prepared means readiness only, **never permission to draw**.
 3. State persists old possible body + revoke intent, fsync file, rename, fsync directory before Revoke is enqueued.
 4. Host synchronously suppresses drawing/interaction/callbacks, then reports Retired with exact companion/host/incarnation/boot/epoch/surface token and nonzero native presentation serial **only after a body-free frame was genuinely submitted/presented according to its capability**.

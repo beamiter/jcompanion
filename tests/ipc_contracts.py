@@ -410,6 +410,37 @@ class DaemonContracts(unittest.TestCase):
         self.assertEqual((a["project_id"], a["revision"], a["status"]),
                          ("project-a", 11, "failed"))
 
+    def test_stay_here_rehomes_only_after_the_previous_body_retires(self):
+        old = self.peer("pinned-body")
+        token = old.acquire()
+        old.send(dict(type="presented", token=token))
+        old.send(dict(type="presence", mode="stay_here"))
+        old.until("snapshot", lambda reply: reply["mode"] == "stay_here")
+
+        target = self.peer("focused-replacement")
+        target.geometry()
+        target.send(dict(type="focus", focused=True))
+        with self.assertRaises(TimeoutError):
+            target.until("prepare", timeout=2.3)
+
+        old.send(dict(type="withdraw"))
+        self.assertEqual(old.until("revoke")["token"], token)
+        with self.assertRaises(TimeoutError):
+            target.until("prepare", timeout=0.3)
+
+        # The daemon may rehome only once the original host proves retirement.
+        old.send(dict(type="retired", token=token, presentation_serial=1))
+        old.until("retirement_accepted")
+        prepare = target.until("prepare")
+        target.send(dict(type="prepared", epoch=prepare["epoch"]))
+        replacement = target.until("grant")["token"]
+        self.assertEqual(replacement["host_id"], target.name)
+        self.assertGreater(replacement["epoch"], token["epoch"])
+        state = json.loads((self.profile / "residence.json").read_text())
+        self.assertEqual(state["mode"], "stay_here")
+        self.assertEqual(state["possible_body"], replacement)
+        self.assertIn(token, state["retired_tokens"])
+
     def test_delayed_presented_preserves_preparing_and_exact_retirement(self):
         old = self.peer("old-body")
         token = old.acquire()

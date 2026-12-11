@@ -6197,7 +6197,11 @@ fn run() -> io::Result<()> {
                 }
             }
         }
-        if state.mode == Presence::FollowMe && state.pending_recall.is_none() {
+        // Stay Here pins an existing body. Once it has retired, allow a
+        // focused host to place it again without changing the user's mode.
+        let place_from_focus = state.mode == Presence::FollowMe
+            || (state.mode == Presence::StayHere && state.possible_body.is_none());
+        if place_from_focus && state.pending_recall.is_none() {
             if let Some(id) = focus.eligible(now) {
                 if let Some(h) = peers
                     .values()
