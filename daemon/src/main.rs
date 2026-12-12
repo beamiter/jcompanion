@@ -81,6 +81,8 @@ struct Peer {
     desktop_authorized: bool,
     native_owner: Option<x11_loss::Owner>,
     terminal_process: Option<terminal_process::ProcessProbe>,
+    work_pose_supported: bool,
+    local_calm_idle: bool,
     native_x11_loss: bool,
     native_xid: Option<u32>,
     owner_diagnostics: x11_loss::DiagnosticPeer,
@@ -550,8 +552,57 @@ fn commit(
     }
     Ok(())
 }
-fn snapshot(s: &State, pose: &str) -> Reply {
+fn work_owner<'a>(s: &'a State, peer: &Peer) -> Option<&'a Token> {
+    let host = peer.host.as_ref()?;
+    s.possible_body.as_ref().filter(|token| {
+        peer.work_pose_supported
+            && peer.admission.admitted
+            && !peer.withdrawing
+            && !s.revoke_intent
+            && !s.locked
+            && s.mode != Presence::Hidden
+            && (!s.desktop_observed || s.desktop_known)
+            && matches!(s.phase, Phase::Granted | Phase::Active)
+            && token.host_id == host.id
+            && token.incarnation == host.incarnation
+            && token.surface_id == host.surface_id
+    })
+}
+
+fn task_pose<'a>(
+    s: &'a State,
+    peer: &'a Peer,
+    source: Option<Work>,
+) -> Option<(&'a Token, &'a ContextRef, TaskStatus)> {
+    let token = work_owner(s, peer)?;
+    let context = peer.context.as_ref()?;
+    let status = match source? {
+        Work::Running => TaskStatus::Running,
+        Work::NeedsReview => TaskStatus::NeedsReview,
+        Work::Failed => TaskStatus::Failed,
+        Work::Succeeded => TaskStatus::Succeeded,
+        Work::Unknown => return None,
+    };
+    Some((token, context, status))
+}
+
+fn snapshot(s: &State, pose: &str, hint: Option<&(Token, WorkPose)>, peer: &Peer) -> Reply {
+    // A resync may arrive between a pane switch and the next scheduler
+    // tick. Never replay the previous observation to a different surface.
+    let work_pose = hint.and_then(|(token, hint)| {
+        (work_owner(s, peer) == Some(token)
+            && !peer.input
+            && !peer.selecting
+            && peer.context.as_ref() == Some(&hint.context)
+            && peer
+                .tasks
+                .current(peer.context.as_ref())
+                .is_some_and(|(_, fact)| fact.status == hint.status)
+            && hint.status.matches_pose(pose))
+        .then(|| hint.clone())
+    });
     Reply::Snapshot {
+        work_pose,
         revision: s.revision,
         token: s.possible_body.clone().filter(|_| !s.revoke_intent),
         pose: pose.into(),
@@ -722,6 +773,7 @@ fn run() -> io::Result<()> {
     let mut scheduler = Scheduler::new(1);
     let mut last_tick = 0;
     let mut pose = "idle".to_owned();
+    let mut work_pose: Option<(Token, WorkPose)> = None;
     let debug_voice = env::var("EVA_COMPANION_DEBUG_VOICE").as_deref() == Ok("1");
     let mut memories = memory_gateway::Gateway::open(&dir.join("memory.sqlite"));
     let mut task_authority = task_authority::Authority::open(&dir);
@@ -894,6 +946,8 @@ fn run() -> io::Result<()> {
                                 pid,
                                 &executable,
                             ),
+                            work_pose_supported: false,
+                            local_calm_idle: false,
                             native_x11_loss: false,
                             native_xid: None,
                             owner_diagnostics: Default::default(),
@@ -1205,6 +1259,8 @@ fn run() -> io::Result<()> {
                             if let Request::HelloWithFeatures { features, .. } = &e.body {
                                 // decode() admits only supported ordered sets;
                                 // accept exactly what this host requested.
+                                p.work_pose_supported = features.contains(&HostFeature::WorkPoseV1);
+                                p.local_calm_idle = features.contains(&HostFeature::LocalCalmIdleV1);
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
                                 p.conversation_context =
                                     features.contains(&HostFeature::ConversationContextV1);
@@ -1301,7 +1357,7 @@ fn run() -> io::Result<()> {
                                     session_id: session.clone(),
                                 })?;
                             }
-                            p.queue(&snapshot(&state, &pose))?;
+                            p.queue(&snapshot(&state, &pose, work_pose.as_ref(), p))?;
                             p.queue(&Reply::Appearance {
                                 skin: if state.night {
                                     "night".into()
@@ -5532,7 +5588,7 @@ fn run() -> io::Result<()> {
                                 None
                             }
                             Request::Resync => {
-                                p.queue(&snapshot(&state, &pose))?;
+                                p.queue(&snapshot(&state, &pose, work_pose.as_ref(), p))?;
                                 None
                             }
                             Request::Hello { .. }
@@ -6987,6 +7043,7 @@ fn run() -> io::Result<()> {
                     .then(|| (context.clone(), task.to_owned(), fact.revision))
             });
             let facts = Facts {
+                local_calm_idle: owner.is_some_and(|peer| peer.local_calm_idle),
                 quiet: state.quiet,
                 idle_since: owner.map(|p| p.last_activity).unwrap_or(now),
                 work_event: owner.and_then(|p| {
@@ -7017,18 +7074,34 @@ fn run() -> io::Result<()> {
                 selecting: owner.is_some_and(|p| p.selecting),
                 ..Facts::default()
             };
-            let next = scheduler
-                .tick(
-                    now,
-                    &facts,
-                    match state.motion.as_str() {
-                        "full" => Motion::Full,
-                        "static" => Motion::Static,
-                        _ => Motion::Calm,
-                    },
-                )
-                .map(|p| p.as_str())
-                .unwrap_or("hidden");
+            let (selected, source) = scheduler.tick_with_work(
+                now,
+                &facts,
+                match state.motion.as_str() {
+                    "full" => Motion::Full,
+                    "static" => Motion::Static,
+                    _ => Motion::Calm,
+                },
+            );
+            let next = selected.map(|p| p.as_str()).unwrap_or("hidden");
+            let next_work = owner.and_then(|peer| task_pose(&state, peer, source));
+            // Compare by reference at the 100 ms scheduler cadence. Only
+            // retain a new token and context when the visible binding changes.
+            let work_changed = next_work
+                != work_pose
+                    .as_ref()
+                    .map(|(token, hint)| (token, &hint.context, hint.status));
+            if work_changed {
+                work_pose = next_work.map(|(token, context, status)| {
+                    (
+                        token.clone(),
+                        WorkPose {
+                            context: context.clone(),
+                            status,
+                        },
+                    )
+                });
+            }
             if let Some((context, task, revision)) =
                 milestone_subject.filter(|(_, task, revision)| {
                     !facts.quiet
@@ -7073,11 +7146,14 @@ fn run() -> io::Result<()> {
                     }
                 }
             }
-            if pose != next {
+            let pose_changed = pose != next;
+            // Running and waiting for review share LookAt. Publish a new
+            // owner snapshot for that transition even when the pose is held.
+            if pose_changed || work_changed {
                 pose = next.into();
                 for p in peers.values_mut() {
-                    if p.host.is_some() {
-                        p.queue(&snapshot(&state, &pose))?
+                    if p.host.is_some() && (pose_changed || work_owner(&state, p).is_some()) {
+                        p.queue(&snapshot(&state, &pose, work_pose.as_ref(), p))?
                     }
                 }
             }

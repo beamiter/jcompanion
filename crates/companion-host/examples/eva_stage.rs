@@ -1,0 +1,314 @@
+//! Write a self-contained, offline preview of both native grids to stdout.
+//! Repeated colors and rows are interned across all skins and motion modes.
+use companion_core::behavior::{Facts, Motion as SchedulerMotion, Scheduler, Work};
+use companion_host::{
+    atlas::{self, Motion, Pose, Skin},
+    expressions::{sample_body, work_label, Expression, Playback, StageFrame},
+    TaskStatus,
+};
+use serde_json::json;
+use std::{collections::HashMap, time::Duration};
+
+type Row = Vec<(String, usize)>;
+
+#[derive(Default)]
+struct Atlas {
+    rows: Vec<Row>,
+    indices: HashMap<Row, usize>,
+    colors: Vec<([u8; 3], [u8; 3])>,
+}
+
+impl Atlas {
+    fn line<'a>(&mut self, runs: impl Iterator<Item = (&'a str, [u8; 3], [u8; 3])>) -> usize {
+        let runs: Row = runs
+            .map(|(text, color, contrast)| {
+                let color = (color, contrast);
+                let id = self
+                    .colors
+                    .iter()
+                    .position(|c| *c == color)
+                    .unwrap_or_else(|| {
+                        self.colors.push(color);
+                        self.colors.len() - 1
+                    });
+                (text.to_owned(), id)
+            })
+            .collect();
+        if let Some(&index) = self.indices.get(&runs) {
+            return index;
+        }
+        let index = self.rows.len();
+        self.rows.push(runs.clone());
+        self.indices.insert(runs, index);
+        index
+    }
+
+    fn lines(&mut self, frame: &StageFrame) -> Vec<usize> {
+        frame
+            .rows()
+            .map(|row| self.line(row.map(|(text, color)| (text, color, [255; 3]))))
+            .collect()
+    }
+
+    fn resident_lines(&mut self, frame: &atlas::Frame, skin: Skin) -> Vec<usize> {
+        let palette = skin.palette(false);
+        let contrast = skin.palette(true);
+        frame
+            .cells
+            .chunks_exact(frame.width)
+            .map(|row| {
+                let text: String = row.iter().map(|cell| cell.glyph).collect();
+                let mut col = 0;
+                self.line(row.chunk_by(|a, b| a.ink == b.ink).map(|run| {
+                    let start = col;
+                    col += run.len();
+                    (
+                        &text[start..col],
+                        palette.color(run[0].ink),
+                        contrast.color(run[0].ink),
+                    )
+                }))
+            })
+            .collect()
+    }
+}
+
+type Frames = Vec<(u64, Vec<usize>, Vec<usize>)>;
+
+fn add_clip(
+    atlas: &mut Atlas,
+    frames: &mut Frames,
+    skin: Skin,
+    motion: Motion,
+    pose: Pose,
+    status: Option<TaskStatus>,
+    duration: u64,
+) {
+    let start = frames.last().map_or(0, |frame| frame.0);
+    let mut request = atlas::Request::new(skin, pose);
+    request.motion = motion;
+    while request.elapsed_ms < duration {
+        let frame = sample_body(request, status, false, true).unwrap();
+        let compact = sample_body(request, status, true, true).unwrap();
+        let delay = frame
+            .next_frame_in_ms
+            .into_iter()
+            .chain(compact.next_frame_in_ms)
+            .min()
+            .unwrap_or(duration);
+        request.elapsed_ms = (request.elapsed_ms + delay).min(duration);
+        let wide = atlas.resident_lines(&frame, skin);
+        let narrow = atlas.resident_lines(&compact, skin);
+        if let Some((end, _, _)) = frames
+            .last_mut()
+            .filter(|(_, w, n)| *w == wide && *n == narrow)
+        {
+            *end = start + request.elapsed_ms;
+        } else {
+            frames.push((start + request.elapsed_ms, wide, narrow));
+        }
+    }
+}
+
+// Only scripted facts are synthetic. The real scheduler chooses every
+// pose and attribution on the coordinator's regular 100 ms cadence.
+fn stories(atlas: &mut Atlas, skin: Skin, motion: Motion) -> Vec<serde_json::Value> {
+    use Work::{Failed, NeedsReview, Running, Succeeded, Unknown};
+    let policy = match motion {
+        Motion::Static => SchedulerMotion::Static,
+        Motion::Calm => SchedulerMotion::Calm,
+        Motion::Full => SchedulerMotion::Full,
+    };
+    let mut shows = Vec::new();
+    for (key, title) in [
+        ("approval", "等待审阅"),
+        ("retry", "失败重试"),
+        ("missing", "结果未知"),
+        ("voice", "语音插话"),
+    ] {
+        let mut scheduler = Scheduler::new(7);
+        let mut clips = Vec::new();
+        let mut previous = None;
+        let duration = if key == "missing" { 5_200 } else { 9_000 };
+        for now in (0..duration).step_by(100) {
+            let work = match (key, now) {
+                ("approval", 2400..4400) => NeedsReview,
+                ("retry", 1900..4000) => Failed,
+                ("missing", 2600..) => Unknown,
+                (_, 6000..) => Succeeded,
+                _ => Running,
+            };
+            let facts = Facts {
+                local_calm_idle: true,
+                work,
+                work_event: (work != Unknown).then(|| {
+                    if key == "retry" && now >= 4000 {
+                        "second"
+                    } else {
+                        "first"
+                    }
+                    .to_owned()
+                }),
+                listening: key == "voice" && (1400..3000).contains(&now),
+                playing: key == "voice" && (3000..4600).contains(&now),
+                ..Facts::default()
+            };
+            let (pose, source) = scheduler.tick_with_work(now, &facts, policy);
+            let pose = Pose::from_key(pose.unwrap().as_str()).unwrap();
+            let status = source.and_then(|s| match s {
+                Running => Some(TaskStatus::Running),
+                Failed => Some(TaskStatus::Failed),
+                Succeeded => Some(TaskStatus::Succeeded),
+                NeedsReview => Some(TaskStatus::NeedsReview),
+                Unknown => None,
+            });
+            if previous != Some((pose, status)) {
+                clips.push((now, pose, status));
+                previous = Some((pose, status));
+            }
+        }
+        let mut steps = Vec::new();
+        let mut frames = Vec::new();
+        for (i, &(start, pose, status)) in clips.iter().enumerate() {
+            let end = clips.get(i + 1).map_or(duration, |c| c.0);
+            let caption = match (key, start, status) {
+                ("retry", 4000, _) => "重新运行",
+                ("missing", 2600, _) => "未收到结果",
+                _ => status.map(work_label).unwrap_or(pose.label()),
+            };
+            steps.push((start, caption));
+            add_clip(atlas, &mut frames, skin, motion, pose, status, end - start);
+        }
+        shows.push(json!({
+            "skin":skin.name(), "key":key, "label":title, "mode":format!("{motion:?}"),
+            "bg":[13,20,31], "fg":skin.palette(false).color(atlas::Ink::Face),
+            "frames":frames,"steps":steps,
+        }));
+    }
+    shows
+}
+
+// Local examples of accepted scheduler outputs. These never connect to a host.
+fn resident_examples(atlas: &mut Atlas, skin: Skin, motion: Motion) -> Vec<serde_json::Value> {
+    use TaskStatus::*;
+    let slow = if skin == Skin::Night { 2 } else { 1 };
+    let calm = if motion == Motion::Calm { 2 } else { 1 };
+    let mut examples = Vec::new();
+    for (key, pose, status, duration) in [
+        ("idle", Pose::Idle, None, 16_000 * slow),
+        ("running", Pose::LookAt, Some(Running), 3_600 * slow),
+        ("review", Pose::LookAt, Some(NeedsReview), 3_600),
+        (
+            "failed",
+            Pose::GuardFailure,
+            Some(Failed),
+            3_600 * slow * calm,
+        ),
+        ("success", Pose::CelebrateBriefly, Some(Succeeded), 1_200),
+        ("rest", Pose::CurlUp, None, 3_600 * slow),
+        ("blink", Pose::Blink, None, 800 * slow * calm),
+        ("peek", Pose::Peek, None, 1_250 * slow * calm),
+        ("sit", Pose::Sit, None, 1_420 * slow * calm),
+        ("stretch", Pose::Stretch, None, 1_200 * slow * calm),
+        ("retreat", Pose::Retreat, None, 420 * slow * calm),
+        ("walk", Pose::Walk, None, 1_020 * slow * calm),
+        ("listen", Pose::Listen, None, 1_800 * slow * calm),
+        ("speak", Pose::Speak, None, 1_120 * slow * calm),
+    ] {
+        let mut frames = Vec::new();
+        add_clip(atlas, &mut frames, skin, motion, pose, status, duration);
+        examples.push(json!({
+            "skin": skin.name(), "key": key, "label": status.map(work_label).unwrap_or(pose.label()),
+            "mode": format!("{motion:?}"), "bg": [13,20,31], "fg": skin.palette(false).color(atlas::Ink::Face),
+            "frames": frames,
+        }));
+    }
+    examples
+}
+
+fn main() {
+    let mut atlas = Atlas::default();
+    let mut tracks = Vec::new();
+    let mut residents = Vec::new();
+    let mut sequences = Vec::new();
+    for skin in Skin::ALL {
+        for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+            residents.extend(resident_examples(&mut atlas, skin, motion));
+            sequences.extend(stories(&mut atlas, skin, motion));
+        }
+        for expression in Expression::ALL {
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                let show = Playback::new(expression, skin, motion, false);
+                let first = show.frame_for(Duration::ZERO, 800., 500.).unwrap();
+                let mut elapsed = Duration::ZERO;
+                let mut frames = Vec::new();
+                while let Some(delay) = show.next_wake(elapsed) {
+                    let wide = atlas.lines(&show.frame_for(elapsed, 800., 500.).unwrap());
+                    let compact = atlas.lines(&show.frame_for(elapsed, 320., 240.).unwrap());
+                    elapsed += delay;
+                    frames.push((elapsed.as_millis(), wide, compact));
+                }
+                tracks.push(json!({
+                    "skin": skin.name(), "key": expression.key(), "label": expression.label(),
+                    "mode": format!("{motion:?}"), "bg": first.background, "fg": first.foreground,
+                    "frames": frames,
+                }));
+            }
+        }
+    }
+    let data = json!({ "tracks": tracks, "residents": residents, "sequences":sequences, "rows": atlas.rows, "colors": atlas.colors })
+        .to_string()
+        .replace('<', "\\u003c");
+    print!(
+        "{}",
+        include_str!("eva_stage.html").replace("/*FRAMES*/", &data)
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scheduled_clips_show_only_the_current_fact_on_both_grids() {
+        for skin in Skin::ALL {
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                let mut atlas = Atlas::default();
+                let scripts = stories(&mut atlas, skin, motion);
+                assert_eq!(scripts.len(), 4);
+                for script in scripts {
+                    let story = script["key"].as_str().unwrap();
+                    let mut start = 0;
+                    for frame in script["frames"].as_array().unwrap() {
+                        let end = frame[0].as_u64().unwrap();
+                        assert!(end > start);
+                        for at in [start, end - 1] {
+                            let marker = match (story, at) {
+                                ("approval", 2400..4400) => Some("[REVIEW?]"),
+                                ("retry", 1900..4000) => Some("[FAIL !]"),
+                                ("missing", 2600..) | ("voice", 1400..4600) => None,
+                                (_, 6000..7200) => Some("[OK +]"),
+                                (_, 7200..) => None,
+                                _ => Some("[RUN "),
+                            };
+                            for (grid, line) in [(1, 1), (2, 0)] {
+                                let row = frame[grid][line].as_u64().unwrap() as usize;
+                                let text: String = atlas.rows[row]
+                                    .iter()
+                                    .map(|(text, _)| text.as_str())
+                                    .collect();
+                                if let Some(tag) = marker {
+                                    assert!(text.contains(tag), "{story} {at} {text}");
+                                } else {
+                                    assert!(!text.contains('['), "{story} {at} {text}");
+                                }
+                            }
+                        }
+                        start = end;
+                    }
+                    assert_eq!(start, if story == "missing" { 5200 } else { 9000 });
+                }
+            }
+        }
+    }
+}

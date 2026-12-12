@@ -121,7 +121,13 @@ def edit_setting(text, section, key, value):
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # Debug hosts can approach a GiB. Bound scratch space while preserving
+    # exact executable and PNG hashes across a multi-host run.
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def private_shell_ttys(shell, runtime, terminal_programs=()):
@@ -180,6 +186,7 @@ class NativeSession:
         self.processes, self.logs, self.windows, self.samples = [], [], {}, []
         self.host_processes = {}
         self.window_pids = {}
+        self.fixed_windows = {}
         self.aether_driver = None
         self.aether_runtime = None
         self.task_canvas_completed = False
@@ -349,10 +356,8 @@ class NativeSession:
         if place_window:
             place_window(index, name, window)
         elif getattr(self.args, "family", False):
-            self.focus(name)
-            self.jwm_command("toggle_floating")
-            self.command("xdotool", "windowsize", window, "1250", "820")
-            self.command("xdotool", "windowmove", window, str(20 + (index % 3) * 1300), str(25 + (index // 3) * 880))
+            self.place_fixed(name, window, 20 + (index % 3) * 1300,
+                             25 + (index // 3) * 880, 1250, 820)
         else:
             self.command("xdotool", "windowsize", window, "1400", "1000")
             self.command("xdotool", "windowmove", window, str(index * 1450), "0")
@@ -443,8 +448,18 @@ class NativeSession:
                     raise RuntimeError(f"JWM declined {command}")
 
     def focus(self, name):
+        # A previous click can leave the pointer on another terminal after
+        # JWM moves the new window. Match pointer and keyboard focus on the
+        # actual destination, away from ongoing commands and input controls.
+        if name in self.fixed_windows:
+            width = self.fixed_windows[name][2]
+            self.command("xdotool", "mousemove", "--window", self.windows[name], str(width // 2), "20")
         self.command("xdotool", "windowactivate", "--sync", self.windows[name])
         self.command("xdotool", "windowfocus", "--sync", self.windows[name])
+        if name in self.fixed_windows:
+            active = self.command("xdotool", "getactivewindow").stdout.strip()
+            if int(active, 0) != int(self.windows[name], 0):
+                raise AssertionError(f"private desktop did not focus {name}")
 
     def journal(self):
         try:
@@ -453,16 +468,28 @@ class NativeSession:
         except FileNotFoundError:
             return None
 
+    def window_geometry(self, window):
+        geometry = self.command("xdotool", "getwindowgeometry", "--shell", window)
+        info = dict(line.split("=", 1) for line in geometry.stdout.splitlines() if "=" in line)
+        return tuple(int(info[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+
     def capture(self, label):
+        # The compositor can retain the previous scene while a new window
+        # is mapped. Reject mixed geometry instead of attributing the old
+        # owner's pixels to a newly tiled target.
+        fixed = self.fixed_windows
+        for name, expected in fixed.items():
+            if self.window_geometry(self.windows[name]) != expected:
+                raise AssertionError(f"{name} moved before the joint screenshot")
         path = self.root / f"{len(self.samples):03}-{label}.png"
         self.command("import", "-window", "root", str(path))
         with Image.open(path) as source:
             pixels = source.convert("RGB")
             counts, components, geometries = {}, {}, {}
             for name, window in self.windows.items():
-                geometry = self.command("xdotool", "getwindowgeometry", "--shell", window)
-                info = dict(line.split("=", 1) for line in geometry.stdout.splitlines() if "=" in line)
-                x, y, w, h = (int(info[key]) for key in ("X", "Y", "WIDTH", "HEIGHT"))
+                x, y, w, h = self.window_geometry(window)
+                if name in fixed and fixed[name] != (x, y, w, h):
+                    raise AssertionError(f"{name} moved during the joint screenshot")
                 geometries[name] = dict(x=x, y=y, width=w, height=h)
                 area = pixels.crop((x, y, x + w, y + h))
                 classifier = cat_ink
@@ -516,12 +543,23 @@ class NativeSession:
             token = state and state["possible_body"]
             if (token and state["phase"] == "active" and token["host_id"].startswith(name + "-")
                     and sample["visible_body_windows"] == [name]):
-                if previous is not None and (previous not in state["retired_tokens"]
-                        or token["companion_id"] != previous["companion_id"] or token == previous):
-                    raise AssertionError(f"{name} acquired Eva without the exact prior retirement and shared identity")
+                if previous is not None:
+                    self.verify_transfer(state, previous)
                 return token
             time.sleep(.15)
         raise AssertionError(f"{name} did not acquire and visibly present the native body")
+
+    @staticmethod
+    def verify_transfer(state, previous, *, restarted=False):
+        current = state["possible_body"]
+        if previous not in state["retired_tokens"]:
+            raise AssertionError("the previous owner has no matching retirement")
+        if current["companion_id"] != previous["companion_id"]:
+            raise AssertionError("the companion identity changed on transfer")
+        if current["epoch"] <= previous["epoch"]:
+            raise AssertionError("the residence epoch did not advance")
+        if (current["boot_id"] != previous["boot_id"]) != restarted:
+            raise AssertionError("the boot identity did not match the restart history")
 
     def run_family(self):
         self.start_display()
@@ -578,9 +616,31 @@ class NativeSession:
             time.sleep(0.15)
         return False
 
+    def place_pair(self, index, name, window):
+        self.place_fixed(name, window, 20 + index * 1450, 40, 1400, 1000)
+
+    def place_fixed(self, name, window, x, y, width, height):
+        # Keep the first owner fixed before suspending it. It cannot repaint
+        # in response to the second window changing JWM's tile arrangement.
+        self.focus(name)
+        self.jwm_command("toggle_floating")
+        self.command("xdotool", "windowsize", window, str(width), str(height))
+        self.command("xdotool", "windowmove", window, str(x), str(y))
+        deadline = time.monotonic() + 5
+        while True:
+            observed = self.window_geometry(window)
+            if all(abs(a - b) <= 12 for a, b in zip(observed, (x, y, width, height))):
+                self.fixed_windows[name] = observed
+                self.focus(name)
+                return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"{name} failed to settle in its reserved area: {observed}")
+            time.sleep(.04)
+
     def run(self):
         self.start_display()
-        self.launch_host(0)
+        placement = self.place_pair if self.args.wm else None
+        self.launch_host(0, place_window=placement)
         time.sleep(0.3)
         if self.capture("daemon-absent")["visible_body_windows"]:
             raise AssertionError("body appeared before coordinator authority")
@@ -603,7 +663,7 @@ class NativeSession:
                 time.sleep(.01)
         # Capture the second real frontend even if the first's native presentation
         # acknowledgement is unavailable; that failure must not be hidden.
-        self.launch_host(1)
+        self.launch_host(1, place_window=placement)
         second = self.args.host[1][0]
         freeze_blocked = False
         if frozen:
@@ -622,10 +682,15 @@ class NativeSession:
                 raise AssertionError('target never requested retirement of the stopped owner')
             self.focus(second)
         transferred = self.wait_for(second)
+        if transferred and frozen:
+            self.verify_transfer(self.samples[-1]["journal"], frozen)
         returned = False
         if transferred:
+            previous = self.samples[-1]["journal"]["possible_body"]
             self.focus(first)
             returned = self.wait_for(first)
+            if returned:
+                self.verify_transfer(self.samples[-1]["journal"], previous)
         recovered = False
         if returned and self.args.restart_daemon:
             old_token = self.journal()['possible_body']
@@ -635,9 +700,7 @@ class NativeSession:
             self.daemon = self.launch('daemon-restarted', [str(self.binaries['jcompaniond']), str(self.root / 'profile')])
             recovered = self.wait_for(second, 10)
             if recovered:
-                token = self.journal()['possible_body']
-                if token['boot_id'] == old_token['boot_id'] or token['companion_id'] != old_token['companion_id']:
-                    raise AssertionError('restart did not preserve identity and change boot')
+                self.verify_transfer(self.samples[-1]["journal"], old_token, restarted=True)
         return dict(initial_presented=ready, transferred=transferred, returned=returned,
                     freeze_blocked=freeze_blocked, recovered=recovered,
                     passed=ready and transferred and returned and

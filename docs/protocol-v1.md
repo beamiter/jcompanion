@@ -65,3 +65,42 @@ The user can send `LocatePreviousOwner` with the current revision. A successful 
 The X11 locator uses the registered JWM x11rb observer on the existing authenticated desktop connection. JWM opts in through the v2 desktop source marker. A v1 observer uses the original clearance protocol. A verified location requires the current window lifetime, the same display server and process generation, and a live retained binding. Backends without a verified surface binding provide the wait diagnostics.
 
 On JWM's native Wayland backend, `wayland_owner_location_v1` pairs the coordinator's two-second challenge with the terminal's mapped `wl_surface` on its toolkit display connection. The authenticated desktop checks the surface's client, process generation and native window lifetime before reporting a binding or location. The Wayland association expires on desktop replacement or a change of owner. Other Wayland backends show the wait diagnostics when native identity is unavailable.
+
+## Resident task hints
+
+A terminal can append `work_pose_v1` to its ordered host feature list. When
+accepted, the coordinator can include an optional `work_pose` object on a
+`snapshot`. The object carries the owner's exact `ContextRef` and observed
+`TaskStatus`. It carries no command text, output, title or instructions.
+The original `pose` field stays unchanged. Older clients receive the
+original snapshot shape. If an older daemon rejects the feature list before
+admission, the existing worker retries the shorter prefix.
+
+The coordinator includes this object only for the admitted, matching
+host, incarnation, surface and token while that task actually determines
+the selected pose. Both `running` and `needs_review` use `look_at`.
+A transition between them produces a new owner snapshot even at the
+same residence revision. `failed` requires `guard_failure` and
+`succeeded` requires `celebrate_briefly`. All other combinations omit the
+hint. A resync rechecks the current context and fact.
+
+The receiving gate requires the negotiated capability, the current grant,
+an exact match to the locally observed context including pane and revision,
+and the expected pose. It clears the hint on loss of the binding. A hint
+does not authorize a grant, an approval, a handoff, or a task state update.
+
+
+## Local Calm idle
+
+A host can append `local_calm_idle_v1` to the ordered optional features
+after `work_pose_v1` when both are requested. These two features can be
+negotiated independently. Only the current owner's accepted capability
+selects the neutral Calm idle policy. The coordinator holds `idle` between
+authoritative poses. The host schedules the visible closing and reopening
+of the eyes on its local monotonic clock. No new message, pose key or
+receipt type is introduced.
+
+Task, input, voice, movement, quiet, lock and sleep decisions stay with
+the coordinator. Explicit blinks are still separate poses. Disconnect
+clears the capability. A client or coordinator that does not negotiate
+it uses the original coordinator-driven Calm gesture cadence.

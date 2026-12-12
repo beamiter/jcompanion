@@ -22,6 +22,21 @@ Before compositor-only launch, retire all native bodies with actual presentation
 
 `jcompaniond PROFILE --compositor-only` (or `EVA_COMPANION_COMPOSITOR_ONLY=1`) persists scene-only grants. Native hosts become anchor-only. A scene registering retirement `none` may acquire a first body only from an empty recovered journal; it cannot provide retirement evidence afterward. This restricted bootstrap is not proof that a compositor renderer has implemented presentation fences. Mode entry retains/reconciles every previously possible body; it never clears the journal to force progress.
 
+## ASCII Organism
+
+Anvil, Forge, Ember, Frost and Aether share the [resident body and eight ASCII
+performances](docs/ascii-organism.md). With a matching coordinator, the
+resident body distinguishes running, awaiting review, failed and successful
+tasks. Full and compact resident bodies retain the same clock across a
+resize. In Calm, a paired terminal handles idle blinks locally and respects
+reduced motion. Select an expression on the Eva work card
+to play it once. Press **Esc** to return early. Generate a standalone preview
+of all eight skins and three motion settings with this command.
+
+```sh
+cargo run --locked -p companion-host --example eva_stage > eva-stage.html
+```
+
 ## Packages
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.

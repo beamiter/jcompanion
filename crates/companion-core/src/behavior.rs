@@ -124,6 +124,9 @@ pub struct Facts {
     pub work_event: Option<String>,
     pub quiet: bool,
     pub idle_since: u64,
+    /// The resident host animates neutral Calm idle locally.
+    /// Explicit actions, observed work and other poses keep their own policy.
+    pub local_calm_idle: bool,
 }
 /// A bounded behaviour chosen by validated cognition and executed locally.
 /// It never outranks input avoidance, review attention, listening or speech,
@@ -226,6 +229,17 @@ impl Scheduler {
         self.pose = Pose::Idle;
     }
     pub fn tick(&mut self, now: u64, f: &Facts, m: Motion) -> Option<Pose> {
+        self.tick_with_work(now, f, m).0
+    }
+
+    /// Identify the branch that actually chose the pose. A directed glance
+    /// or a playful cheer must not acquire credit for a concurrent task.
+    pub fn tick_with_work(
+        &mut self,
+        now: u64,
+        f: &Facts,
+        m: Motion,
+    ) -> (Option<Pose>, Option<Work>) {
         if now < self.last_now || now.saturating_sub(self.last_now) > 10000 {
             self.resume(now)
         }
@@ -266,7 +280,7 @@ impl Scheduler {
         if f.locked || f.hidden {
             self.directed = None;
             self.play = None;
-            return None;
+            return (None, None);
         }
         if (f.input || f.selecting) && self.directed.as_ref().is_some_and(|d| d.end_on_input) {
             self.directed = None;
@@ -279,9 +293,11 @@ impl Scheduler {
                     .saturating_add(1000);
             }
         }
+        let mut source = None;
         let p = if f.input || f.selecting {
             Pose::Retreat
         } else if f.work == Work::NeedsReview {
+            source = Some(f.work);
             Pose::LookAt
         } else if f.listening {
             Pose::Listen
@@ -292,8 +308,10 @@ impl Scheduler {
         } else if let Some(d) = &self.directed {
             d.pose
         } else if f.work == Work::Failed {
+            source = Some(f.work);
             Pose::GuardFailure
         } else if f.work == Work::Succeeded && now < self.celebrate_until {
+            source = Some(f.work);
             Pose::CelebrateBriefly
         } else if f.work == Work::Succeeded
             && self.celebrate_until > 0
@@ -301,6 +319,7 @@ impl Scheduler {
         {
             Pose::Stretch
         } else if f.work == Work::Running {
+            source = Some(f.work);
             Pose::LookAt
         } else if m != Motion::Static && self.movement.is_some_and(|t| now.saturating_sub(t) < 900)
         {
@@ -316,11 +335,15 @@ impl Scheduler {
             Pose::CurlUp
         } else if m == Motion::Static || f.quiet {
             Pose::Sit
+        } else if m == Motion::Full || f.local_calm_idle {
+            // Full, and Calm on capable hosts, have a continuous idle clip.
+            // Repeated pose broadcasts would reset the local clock.
+            Pose::Idle
         } else if now >= self.next {
             self.seed ^= self.seed << 13;
             self.seed ^= self.seed >> 7;
             self.seed ^= self.seed << 17;
-            self.next = now.saturating_add(if m == Motion::Calm { 8000 } else { 4000 });
+            self.next = now.saturating_add(8000);
             let candidates = [
                 Candidate {
                     pose: Pose::Blink,
@@ -342,15 +365,17 @@ impl Scheduler {
                 },
             ];
             select_candidate(&candidates, self.seed).unwrap_or(Pose::Idle)
-        } else if self.pose == Pose::Blink
-            && self.next.saturating_sub(now) > if m == Motion::Calm { 7800 } else { 3800 }
+        } else if matches!(self.pose, Pose::Blink | Pose::Sit)
+            && self.next.saturating_sub(now) > 7000
         {
-            Pose::Blink
+            // In Calm the first closed-eye frame begins at 300 ms (600 ms
+            // for Night). Hold the chosen gesture long enough to be visible.
+            self.pose
         } else {
             Pose::Idle
         };
         self.pose = p;
-        Some(p)
+        (Some(p), source)
     }
 }
 
@@ -679,6 +704,180 @@ mod tests {
         f.locked = true;
         assert_eq!(s.tick(2, &f, Motion::Full), None);
     }
+    #[test]
+    fn idle_clip_is_continuous_until_an_authoritative_pose_takes_over() {
+        let mut scheduler = Scheduler::new(4);
+        let mut facts = Facts::default();
+        for now in (0..=120_000).step_by(100) {
+            assert_eq!(scheduler.tick(now, &facts, Motion::Full), Some(Pose::Idle));
+        }
+        assert_eq!(
+            scheduler.tick(120_001, &facts, Motion::Full),
+            Some(Pose::CurlUp)
+        );
+        for (work, expected) in [
+            (Work::Running, Pose::LookAt),
+            (Work::Failed, Pose::GuardFailure),
+            (Work::NeedsReview, Pose::LookAt),
+            (Work::Succeeded, Pose::CelebrateBriefly),
+        ] {
+            facts.work = work;
+            assert_eq!(
+                scheduler.tick(120_002, &facts, Motion::Full),
+                Some(expected)
+            );
+        }
+        facts.input = true;
+        assert_eq!(
+            scheduler.tick(120_003, &facts, Motion::Full),
+            Some(Pose::Retreat)
+        );
+    }
+
+    #[test]
+    fn local_calm_idle_holds_until_authoritative_sleep_and_preserves_legacy_default() {
+        assert!(!Facts::default().local_calm_idle);
+        let facts = Facts {
+            local_calm_idle: true,
+            ..Facts::default()
+        };
+        let mut scheduler = Scheduler::new(1);
+        for now in (0..=120_000).step_by(1000) {
+            assert_eq!(
+                scheduler.tick_with_work(now, &facts, Motion::Calm),
+                (Some(Pose::Idle), None)
+            );
+        }
+        assert_eq!(
+            scheduler.tick(120_001, &facts, Motion::Calm),
+            Some(Pose::CurlUp)
+        );
+        let mut old = Scheduler::new(1);
+        assert!(matches!(
+            old.tick(0, &Facts::default(), Motion::Calm),
+            Some(Pose::Blink | Pose::Sit)
+        ));
+    }
+
+    #[test]
+    fn local_calm_idle_does_not_change_work_input_voice_quiet_or_explicit_actions() {
+        for facts in [
+            Facts {
+                work: Work::Running,
+                ..Facts::default()
+            },
+            Facts {
+                work: Work::NeedsReview,
+                ..Facts::default()
+            },
+            Facts {
+                work: Work::Failed,
+                ..Facts::default()
+            },
+            Facts {
+                work: Work::Succeeded,
+                ..Facts::default()
+            },
+            Facts {
+                input: true,
+                ..Facts::default()
+            },
+            Facts {
+                selecting: true,
+                ..Facts::default()
+            },
+            Facts {
+                listening: true,
+                ..Facts::default()
+            },
+            Facts {
+                playing: true,
+                ..Facts::default()
+            },
+            Facts {
+                text_output: true,
+                ..Facts::default()
+            },
+            Facts {
+                quiet: true,
+                ..Facts::default()
+            },
+            Facts {
+                locked: true,
+                ..Facts::default()
+            },
+            Facts {
+                hidden: true,
+                ..Facts::default()
+            },
+        ] {
+            let mut old = Scheduler::new(1);
+            let mut local = old.clone();
+            assert_eq!(
+                local.tick_with_work(
+                    0,
+                    &Facts {
+                        local_calm_idle: true,
+                        ..facts.clone()
+                    },
+                    Motion::Calm
+                ),
+                old.tick_with_work(0, &facts, Motion::Calm)
+            );
+        }
+        for motion in [Motion::Full, Motion::Static] {
+            let mut old = Scheduler::new(1);
+            let mut local = old.clone();
+            assert_eq!(
+                local.tick(
+                    0,
+                    &Facts {
+                        local_calm_idle: true,
+                        ..Facts::default()
+                    },
+                    motion
+                ),
+                old.tick(0, &Facts::default(), motion)
+            );
+        }
+        let mut old = Scheduler::new(1);
+        old.play_action(PlayAction::Wave, 0);
+        let mut local = old.clone();
+        for now in (0..1000).step_by(100) {
+            assert_eq!(
+                local.tick(
+                    now,
+                    &Facts {
+                        local_calm_idle: true,
+                        ..Facts::default()
+                    },
+                    Motion::Calm
+                ),
+                old.tick(now, &Facts::default(), Motion::Calm)
+            );
+        }
+    }
+
+    #[test]
+    fn calm_holds_one_bounded_gesture_then_rests() {
+        let mut scheduler = Scheduler::new(1);
+        let facts = Facts::default();
+        let initial = scheduler.tick(0, &facts, Motion::Calm);
+        assert!(matches!(initial, Some(Pose::Blink | Pose::Sit)));
+        assert_eq!(scheduler.tick(900, &facts, Motion::Calm), initial);
+        assert_eq!(scheduler.tick(1000, &facts, Motion::Calm), Some(Pose::Idle));
+        assert_eq!(scheduler.tick(7999, &facts, Motion::Calm), Some(Pose::Idle));
+        assert!(matches!(
+            scheduler.tick(8000, &facts, Motion::Calm),
+            Some(Pose::Blink | Pose::Sit)
+        ));
+        assert_eq!(scheduler.tick(8100, &facts, Motion::Full), Some(Pose::Idle));
+        assert_eq!(
+            scheduler.tick(8200, &facts, Motion::Static),
+            Some(Pose::Sit)
+        );
+    }
+
     #[test]
     fn deterministic_trace() {
         let mut a = Scheduler::new(4);

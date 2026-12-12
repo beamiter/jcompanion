@@ -20,18 +20,26 @@ import ipc_contracts as legacy
 OBSERVATIONS=[]
 
 class ModernPeer(legacy.Peer):
-    def __init__(self,path,name):
+    def __init__(self,path,name,*,work_pose=False,local_calm_idle=False):
         self.socket=socket.socket(socket.AF_UNIX);self.socket.settimeout(3);self.socket.connect(str(path))
         self.name,self.boot,self.seq=name,'',0;self.pending=deque();self.epoch=0;self.geometry_revision=0;self.clocked=False
+        features = ['withdrawal_resume_v1']
+        if work_pose or local_calm_idle:
+            features.extend(['dialogue_history_v1', 'voice_text_v1', 'cognition_notice_v1',
+                             'cognition_proposal_v1'])
+        if work_pose:
+            features.append('work_pose_v1')
+        if local_calm_idle:
+            features.append('local_calm_idle_v1')
         try:
-            self.send(dict(type='hello_with_features',host=dict(id=name,incarnation=1,surface_id='test-surface',retirement='native_presented'),features=['withdrawal_resume_v1']))
+            self.send(dict(type='hello_with_features',host=dict(id=name,incarnation=1,surface_id='test-surface',retirement='native_presented'),features=features))
             deadline=time.monotonic()+3
             while True:
                 reply=self.read(deadline)
                 if reply['type']=='rejected':raise legacy.PeerRejected(reply['reason'])
                 if reply['type']=='host_accepted':break
                 self.pending.append(reply)
-            assert reply['features']==['withdrawal_resume_v1']
+            assert reply['features']==features
             self.boot=reply['boot_id'];self.nonce=reply['connection_nonce']
         except Exception:
             self.socket.close();raise
@@ -59,8 +67,131 @@ class ModernPeer(legacy.Peer):
         return self.until('retirement_accepted',lambda r:r['token']==token)
 
 class WithdrawalContracts(legacy.DaemonContracts):
-    def modern(self,name):
-        peer=ModernPeer(self.path,name);self.peers.append(peer);return peer
+    def modern(self,name,*,work_pose=False,local_calm_idle=False):
+        peer=ModernPeer(self.path,name,work_pose=work_pose,local_calm_idle=local_calm_idle);self.peers.append(peer);return peer
+
+    def test_local_calm_idle_requires_negotiated_current_owner_and_keeps_work_and_input(self):
+        owner = self.modern("local-owner", work_pose=True, local_calm_idle=True)
+        owner.activate()
+        token = owner.acquire()
+        owner.send(dict(type="presented", token=token))
+        owner.send(dict(type="appearance", skin="cat", motion="calm"))
+        # A newly granted body plays its 900 ms transfer (LookAt, Sit,
+        # Walk, Sit). A queued pre-grant Idle is not the settled pose.
+        time.sleep(1)
+        self.assertEqual(owner.reply_pose(), "idle")
+        # The scheduler's ordinary Calm candidate interval is eight seconds.
+        # Neither closing nor reopening ambient eyes should arrive over IPC.
+        owner.pending.clear()
+        deadline = time.monotonic() + 8.3
+        while time.monotonic() < deadline:
+            try:
+                reply = owner.read(deadline)
+            except socket.timeout:
+                break
+            self.assertNotIn(reply["type"], ("error", "rejected"))
+            if reply["type"] == "snapshot":
+                self.assertEqual(reply["pose"], "idle")
+                self.assertEqual(reply["token"], token)
+        owner.metadata(dict(type="input", active=True, selecting=False))
+        owner.pose("retreat")
+        owner.metadata(dict(type="input", active=False, selecting=False))
+        owner.pose("idle")
+        context = dict(host_id="local-owner", pane_id="p", project_id=None, task_id="work", revision=1)
+        owner.metadata(dict(type="context_observed", context=context))
+        for revision, status, pose in [(1, "running", "look_at"), (2, "failed", "guard_failure")]:
+            owner.task("work", revision, status)
+            reply = owner.pose(pose)
+            self.assertEqual(reply["work_pose"], dict(context=context, status=status))
+
+        # A capable spectator cannot enable local idle for an older resident.
+        older = self.modern("older-owner")
+        older.activate()
+        owner.withdraw(1, token)
+        owner.until("revoke")
+        owner.retire(token)
+        owner.ready(1)
+        old_token = older.acquire()
+        older.send(dict(type="presented", token=old_token))
+        older.send(dict(type="appearance", skin="cat", motion="calm"))
+        # Exclude the Sit at the end of the transfer itself. The next
+        # gesture must arrive with the legacy owner's own active token.
+        time.sleep(1)
+        older.reply_pose()
+        older.until("snapshot", lambda r: r["token"] == old_token
+                    and r["pose"] in ("blink", "sit"), timeout=10)
+
+    def test_work_pose_is_scoped_and_refreshes_when_the_pose_key_stays_the_same(self):
+        owner = self.modern("owner", work_pose=True)
+        owner.activate()
+        token = owner.acquire()
+        owner.send(dict(type="presented", token=token))
+        spectator = self.modern("spectator", work_pose=True)
+        spectator.activate()
+        legacy_window = self.peer("older")
+        context = dict(host_id="owner", pane_id="pane-a", project_id="p",
+                       task_id="build-a", revision=1)
+        owner.metadata(dict(type="context_observed", context=context))
+
+        def expect(status, pose, current):
+            reply = owner.until("snapshot", lambda r: r.get("work_pose") == {
+                "status": status, "context": current,
+            })
+            self.assertEqual(reply["token"], token)
+            self.assertEqual(reply["pose"], pose)
+
+        owner.task("build-a", 1, "running")
+        expect("running", "look_at", context)
+        for peer in (spectator, legacy_window):
+            peer.send(dict(type="resync"))
+            snapshot = peer.pose("look_at")
+            self.assertNotIn("work_pose", snapshot)
+            self.assertNotIn("build-a", json.dumps(snapshot))
+        owner.task("build-a", 2, "needs_review")
+        expect("needs_review", "look_at", context)
+        owner.task("build-a", 1, "succeeded")
+        self.error(owner, "stale_task")
+        owner.metadata(dict(type="input", active=True, selecting=False))
+        self.assertNotIn("work_pose", owner.pose("retreat"))
+        owner.metadata(dict(type="input", active=False, selecting=False))
+        expect("needs_review", "look_at", context)
+        owner.task("build-a", 3, "failed")
+        expect("failed", "guard_failure", context)
+
+        # Same numeric revision in a different pane is still a new scope.
+        other = dict(context, pane_id="pane-b", task_id="build-b")
+        owner.pending.clear()
+        owner.metadata(dict(type="context_observed", context=other))
+        owner.send(dict(type="resync"))
+        self.assertNotIn("work_pose", owner.until("snapshot"))
+        owner.task("build-b", 1, "failed")
+        expect("failed", "guard_failure", other)
+        owner.task("build-a", 4, "succeeded")
+        owner.send(dict(type="resync"))
+        expect("failed", "guard_failure", other)
+        owner.task("build-b", 2, "succeeded")
+        expect("succeeded", "celebrate_briefly", other)
+        owner.pending.clear()
+        owner.task("build-b", 3, "unknown")
+        self.assertNotIn("work_pose", owner.until("snapshot"))
+        owner.withdraw(1, token)
+        owner.until("revoke")
+        owner.retire(token)
+        owner.ready(1)
+        replacement = spectator.acquire()
+        spectator.send(dict(type="resync"))
+        self.assertNotIn("work_pose", spectator.until("snapshot", lambda r: r["token"] == replacement))
+
+    def test_unnegotiated_owner_gets_the_original_snapshot_even_for_review(self):
+        host = self.modern("older")
+        host.activate()
+        host.acquire()
+        ctx = dict(host_id="older", pane_id="p", project_id=None, task_id="build", revision=1)
+        host.metadata(dict(type="context_observed", context=ctx))
+        host.task("build", 1, "needs_review")
+        reply = host.pose("look_at")
+        self.assertNotIn("work_pose", reply)
+
     def reconnect(self,name):
         deadline=time.monotonic()+3
         while True:
