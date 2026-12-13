@@ -1260,7 +1260,8 @@ fn run() -> io::Result<()> {
                                 // decode() admits only supported ordered sets;
                                 // accept exactly what this host requested.
                                 p.work_pose_supported = features.contains(&HostFeature::WorkPoseV1);
-                                p.local_calm_idle = features.contains(&HostFeature::LocalCalmIdleV1);
+                                p.local_calm_idle =
+                                    features.contains(&HostFeature::LocalCalmIdleV1);
                                 p.history = features.contains(&HostFeature::DialogueHistoryV1);
                                 p.conversation_context =
                                     features.contains(&HostFeature::ConversationContextV1);

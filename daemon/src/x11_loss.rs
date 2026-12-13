@@ -175,32 +175,40 @@ impl Authority {
     fn waiting_owner(&self, state: &State, peers: &HashMap<u64, Peer>) -> Option<OwnerWait> {
         if state.locked
             || (state.desktop_observed && !state.desktop_known)
-            || !matches!(state.phase, Phase::AwaitingRemovalProof | Phase::RecoveryBlocked)
+            || !matches!(
+                state.phase,
+                Phase::AwaitingRemovalProof | Phase::RecoveryBlocked
+            )
         {
             return None;
         }
         let token = state.possible_body.as_ref()?;
-        let connected = peers.values().any(|peer| {
-            !peer.delivery_failed && owns_waiting_body(peer, token)
-        });
-        let wayland = self.wayland.binding(token, peers).map(|(peer, binding_id)| LocateObserver {
-            backend: LocateBackend::Wayland,
-            peer,
-            binding_id: binding_id.to_owned(),
-        });
-        let observer = wayland.or_else(|| self.observer.as_ref().and_then(|(id, generation)| {
-            let binding = state.x11_loss_binding.as_ref().filter(|binding| {
-                binding.session_id == state.session_id
-                    && &binding.token == token
-                    && &binding.observer_generation == generation
-            })?;
-            let desktop = peers.get(id)?;
-            (self.desktop_version(desktop) == Some(2)).then(|| LocateObserver {
-                backend: LocateBackend::X11,
-                peer: *id,
-                binding_id: binding.binding_id.clone(),
+        let connected = peers
+            .values()
+            .any(|peer| !peer.delivery_failed && owns_waiting_body(peer, token));
+        let wayland = self
+            .wayland
+            .binding(token, peers)
+            .map(|(peer, binding_id)| LocateObserver {
+                backend: LocateBackend::Wayland,
+                peer,
+                binding_id: binding_id.to_owned(),
+            });
+        let observer = wayland.or_else(|| {
+            self.observer.as_ref().and_then(|(id, generation)| {
+                let binding = state.x11_loss_binding.as_ref().filter(|binding| {
+                    binding.session_id == state.session_id
+                        && &binding.token == token
+                        && &binding.observer_generation == generation
+                })?;
+                let desktop = peers.get(id)?;
+                (self.desktop_version(desktop) == Some(2)).then(|| LocateObserver {
+                    backend: LocateBackend::X11,
+                    peer: *id,
+                    binding_id: binding.binding_id.clone(),
+                })
             })
-        }));
+        });
         Some(OwnerWait {
             token: token.clone(),
             reason: if connected {
@@ -227,11 +235,15 @@ impl Authority {
             self.wait_revision = self.wait_revision.saturating_add(1);
             self.owner_wait = wait;
         }
-        for peer in peers.values_mut().filter(|peer| peer.owner_diagnostics.negotiated) {
+        for peer in peers
+            .values_mut()
+            .filter(|peer| peer.owner_diagnostics.negotiated)
+        {
             let admitted = diagnostics_admitted(peer, state);
-            let shown = self.owner_wait.as_ref().filter(|wait| {
-                admitted && !owns_waiting_body(peer, &wait.token)
-            });
+            let shown = self
+                .owner_wait
+                .as_ref()
+                .filter(|wait| admitted && !owns_waiting_body(peer, &wait.token));
             let wait_revision = shown.map(|_| self.wait_revision);
             let view = &mut peer.owner_diagnostics;
             if view.wait_revision == wait_revision {
@@ -270,7 +282,10 @@ impl Authority {
         peers: &mut HashMap<u64, Peer>,
         now: Instant,
     ) -> io::Result<()> {
-        let Some(host) = peers.get(&host_peer).filter(|peer| diagnostics_admitted(peer, state)) else {
+        let Some(host) = peers
+            .get(&host_peer)
+            .filter(|peer| diagnostics_admitted(peer, state))
+        else {
             return Ok(());
         };
         if self.locate.as_ref().is_some_and(|pending| {
@@ -278,7 +293,10 @@ impl Authority {
         }) {
             return Ok(());
         }
-        let observer = self.owner_wait.as_ref().and_then(|wait| wait.observer.clone());
+        let observer = self
+            .owner_wait
+            .as_ref()
+            .and_then(|wait| wait.observer.clone());
         let Some(observer) = observer.filter(|_| {
             self.locate.is_none()
                 && host.owner_diagnostics.revision == revision
@@ -286,10 +304,13 @@ impl Authority {
         }) else {
             return Self::send_location(peers, host_peer, revision, None);
         };
-        let Some(desktop) = peers.get_mut(&observer.peer).filter(|peer| match observer.backend {
-            LocateBackend::X11 => self.desktop_version(peer) == Some(2),
-            LocateBackend::Wayland => super::wayland_owner::trusted_desktop(peer),
-        }) else {
+        let Some(desktop) = peers
+            .get_mut(&observer.peer)
+            .filter(|peer| match observer.backend {
+                LocateBackend::X11 => self.desktop_version(peer) == Some(2),
+                LocateBackend::Wayland => super::wayland_owner::trusted_desktop(peer),
+            })
+        else {
             return Self::send_location(peers, host_peer, revision, None);
         };
         let Ok(request_id) = super::random_id() else {
