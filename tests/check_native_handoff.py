@@ -142,6 +142,20 @@ def check(path):
     for sample in report["samples"]:
         check_png(path.parent, sample, layout)
     require(set(layout) == FAMILY, "missing window")
+    if "appearance_report" in report:
+        from native_eva_appearance import validate
+
+        extra = path.parent / "appearance.json"
+        require(
+            report["appearance_report"] == extra.name and not extra.is_symlink(),
+            "invalid appearance report path",
+        )
+        trip = json.loads(extra.read_text())
+        require(trip["passed"], "appearance trip failed")
+        validate(path.parent, report, trip)
+        timeline["appearance_epochs"] = [
+            event["appearance"]["epoch"] for event in trip["events"]
+        ]
     return timeline
 
 

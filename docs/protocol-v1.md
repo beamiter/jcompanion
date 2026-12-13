@@ -86,8 +86,14 @@ hint. A resync rechecks the current context and fact.
 
 The receiving gate requires the negotiated capability, the current grant,
 an exact match to the locally observed context including pane and revision,
-and the expected pose. It clears the hint on loss of the binding. A hint
-does not authorize a grant, an approval, a handoff, or a task state update.
+and the expected pose. It clears the hint on loss of the binding. For the
+bound task, a conflicting local observation at the same or a newer local
+revision clears the displayed hint immediately, including for an unknown
+result. Older local observations are ignored. A delayed snapshot with a
+conflicting hint cannot restore that marker. Only an accepted coordinator
+snapshot can supply the replacement. A host may retain a safe layout anchor
+while waiting. This local check adds no wire fields. A hint does not
+authorize a grant, an approval, a handoff, or a task state update.
 
 
 ## Local Calm idle

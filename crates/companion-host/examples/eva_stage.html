@@ -15,10 +15,11 @@
   section{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:24px;margin:22px 0}
   article{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#181a21;align-self:start}
   #screen{container-type:size;aspect-ratio:1.5;display:grid;place-items:center;overflow:hidden}
-  pre{margin:0;font: min(2.18cqw,3cqh)/1.15 "DejaVu Sans Mono",Consolas,monospace;font-variant-ligatures:none}
-  #screen.compact pre{font-size:min(3.52cqw,4.02cqh)}
-  #screen.resident pre{font-size:min(3.9cqw,3.7cqh)}
-  #screen.resident.compact pre{font-size:min(9cqw,12.7cqh,45px)}
+  pre,.drawing{margin:0;white-space:pre;font:min(2.18cqw,3cqh)/1.15 "DejaVu Sans Mono",Consolas,monospace;font-variant-ligatures:none}
+  .compact :is(pre,.drawing){font-size:min(3.52cqw,4.02cqh)}
+  .resident :is(pre,.drawing){font-size:min(3.9cqw,3.7cqh)}
+  .resident.compact :is(pre,.drawing){font-size:min(9cqw,12.7cqh,45px)}
+  .resident.mini :is(pre,.drawing){font-size:min(15cqw,18cqh,65px)}
   #actions{display:flex;align-items:center;gap:8px;justify-content:space-between}
   #actions button{font-size:13px;padding:7px 11px}
   #contrast::before{content:'○ ';font-weight:700}
@@ -28,6 +29,7 @@
   #layout,#tabs{display:flex;gap:6px}
   #tabs button,#layout button{flex:1;font-size:14px;padding:7px 4px}
   #tabs button{font-size:13px;white-space:nowrap}
+  #layout button[hidden]{display:none}
   #steps{border-top:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:6px}
   #steps[hidden]{display:none}
   #steps button{font-size:13px;padding:5px 8px}
@@ -37,14 +39,33 @@
   #hint{font-size:13px;margin:10px 0 0;color:var(--muted)}
   @media(max-width:340px){#tabs{display:grid;grid-template-columns:1fr 1fr}}
   .bar{padding:14px 18px;gap:12px;border-top:1px solid var(--line)}
-  #scrub{flex:1;min-width:36px;accent-color:var(--fg)}
+  #scrub,#compare-scrub{flex:1;min-width:36px;accent-color:var(--fg)}
   button,select{color:inherit;font:inherit;border-radius:9px;padding:10px 12px;border:1px solid var(--line);background:#191c23;cursor:pointer}
   button:hover,select:hover{border-color:var(--fg)}
   :focus-visible{outline:2px solid var(--fg);outline-offset:3px}
   button[aria-pressed=true],#play{background:var(--fg);color:#17191d;border-color:transparent;font-weight:650}
   #play{min-width:5em;padding:7px}
-  #play:disabled{opacity:.6;cursor:default}
-  aside{display:flex;flex-direction:column;gap:18px}
+  #play:disabled,#compare-play:disabled{opacity:.6;cursor:default}
+  #compare{color:var(--fg);font-size:14px;padding:8px}
+  #lineup{color:inherit;background:#15171e;border:1px solid var(--line);border-radius:16px;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh}
+  #lineup::backdrop{background:#070b10de}
+  #lineup header{padding:12px 16px}
+  #lineup h2{font-size:18px;margin:0}
+  #lineup p{color:var(--muted);font-size:13px;margin:3px 0 0}
+  #lineup .bar{position:sticky;bottom:0;background:#191c23}
+  #lineup .bar button,#dismiss{font-size:14px;padding:7px 12px;white-space:nowrap}
+  #portraits{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:0 15px 15px}
+  #portraits button{min-width:0;padding:0;overflow:hidden;font-size:14px}
+  #portraits button[aria-pressed=true]{border-color:var(--fg)}
+  .tile{container-type:size;display:grid;place-items:center;aspect-ratio:1.5;overflow:hidden}
+  .skin-name{display:block;padding:6px}
+  @media(max-width:760px){
+    #portraits{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:0 9px 10px}
+    #lineup header{padding:10px}
+    #lineup h2{font-size:16px}
+    .skin-name{font-size:12px;padding:4px}
+  }
+  aside{display:flex;flex-direction:column;gap:15px}
   label{display:block;font-size:14px;color:var(--muted)}
   #choices,#moves,#states,#stories{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
   select{display:block;color:#f0f2f5;width:100%;margin-top:6px}
@@ -82,26 +103,39 @@
       <div id="stage-choices"><label id="title">表情</label><div id="choices" role="group" aria-labelledby="title"></div></div>
       <div id="stage-layout"><label id="layout-title">舞台大小</label>
         <div id="layout" role="group" aria-labelledby="layout-title">
-          <button value="auto">自动</button><button value="wide">宽屏</button><button value="compact">紧凑</button>
+          <button value="auto">自动</button><button value="wide">宽屏</button><button value="compact">紧凑</button><button id="tiny" value="mini">迷你</button>
         </div>
       </div>
       <div class="options">
         <label>角色<select id="skin"></select></label>
         <label>动效<select id="mode"><option value="Full">完整</option><option value="Calm">轻柔</option><option value="Static">静态</option></select></label>
       </div>
+      <button id="compare" aria-haspopup="dialog" aria-controls="lineup">同时看 8 套皮肤</button>
       <div id="actions">
         <button id="contrast" aria-pressed="false">高对比度</button>
         <button id="save" title="保留空格和换行，导出纯文本">保存当前帧 .txt</button>
       </div>
     </aside>
   </section>
-  <footer><span id="caption" class="accent"></span><span id="help">选中表情即可重播</span></footer>
+  <footer><span id="caption" class="accent"></span><span id="help">选中表情重播 · 焦点在画面时按左右键切帧</span></footer>
 </main>
+<dialog id="lineup" aria-labelledby="compare-title" aria-describedby="compare-help">
+  <header>
+    <div><h2 id="compare-title"></h2><p id="compare-help">同一时刻对照 · 夜猫的常驻动作较慢 · 选中角色回到主画面</p></div>
+    <button id="dismiss" autofocus>关闭</button>
+  </header>
+  <div id="portraits" role="group" aria-label="切换到此皮肤"></div>
+  <div class="bar">
+    <button id="compare-play"></button>
+    <input id="compare-scrub" type="range" min="0" step="1" aria-label="对照播放位置">
+    <output id="compare-time" aria-live="off"></output>
+  </div>
+</dialog>
 <script>
 'use strict';
 const {tracks, residents, sequences, rows, colors} = /*FRAMES*/;
 const el = id => document.getElementById(id);
-const names = {happy:'开心跳舞',angry:'生气跺脚',quiet:'静坐',sleepy:'入睡',curious:'追萤火虫',affectionate:'送爱心',surprised:'星雨',shy:'躲猫猫'};
+const names = {happy:'开心跳舞',angry:'生气跺脚',quiet:'静坐',sleepy:'入睡',curious:'追萤火虫',affectionate:'送爱心',surprised:'星雨',shy:'躲猫猫',paper_plane:'纸飞机',rain_shelter:'雨中撑伞'};
 const skin = el('skin'), mode = el('mode'), play = el('play'), scrub = el('scrub');
 const rgb = c => 'rgb(' + c.join(',') + ')';
 const stateNames = {idle:'空闲',running:'运行中',review:'待审阅',failed:'失败',success:'成功',rest:'休息'};
@@ -114,8 +148,10 @@ const hints = {
 };
 const motionNames = {blink:'眨眼',peek:'探头',sit:'坐下',stretch:'伸懒腰',retreat:'让路',walk:'走动',listen:'倾听',speak:'说话'};
 let daily = true, key = 'running', group = 'states', track, duration, elapsed, start, timer, playing;
-let layout = 'auto', compact = false;
+let layout = 'auto', compact = false, mini = false;
 const stage = el('screen'), art = el('art');
+const lineup = el('lineup'), portraits = el('portraits'), comparison = el('compare-scrub');
+let tiles = [];
 const contrast = el('contrast'), systemContrast = matchMedia('(prefers-contrast: more)');
 const palettes = [0,1].map(i => colors.map(pair => rgb(pair[i])));
 let high = systemContrast.matches;
@@ -125,7 +161,6 @@ function applyContrast(value) {
   if (!track) return;
   stage.style.background = high ? '#000' : rgb(track.bg);
   document.documentElement.style.setProperty('--fg', high ? '#fff' : rgb(track.fg));
-  for (const row of painted) row.id = -1;
   draw();
 }
 contrast.onclick = () => applyContrast(!high);
@@ -133,7 +168,7 @@ systemContrast.addEventListener('change', e => applyContrast(e.matches));
 el('save').onclick = () => {
   const url = URL.createObjectURL(new Blob([art.textContent+'\n'], {type:'text/plain;charset=utf-8'}));
   const file = document.createElement('a');
-  file.download = ['eva',track.skin,key,compact?'compact':'wide',Math.floor(elapsed)+'ms'].join('-')+'.txt';
+  file.download = ['eva',track.skin,key,mini?'mini':compact?'compact':'wide',Math.floor(elapsed)+'ms'].join('-')+'.txt';
   file.href = url;
   file.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
@@ -142,17 +177,21 @@ const painted = [];
 function fit() {
   const small = daily ? stage.clientWidth < 264 || stage.clientHeight < 242
     : stage.clientWidth < 72 * .62 * 11 || stage.clientHeight < 27 * 1.2 * 11;
-  compact = layout === 'compact' || (layout === 'auto' && small);
+  mini = daily && (layout === 'mini' || (layout === 'auto' && (stage.clientWidth < 106 || stage.clientHeight < 66)));
+  compact = mini || layout === 'compact' || (layout === 'auto' && small);
+  stage.classList.toggle('mini', mini);
   stage.classList.toggle('compact', compact);
   stage.classList.toggle('resident', daily);
-  el('grid').textContent = daily ? (compact ? '16 × 6' : '40 × 22') : (compact ? '44 × 20' : '72 × 27');
+  el('grid').textContent = daily ? (mini ? '9 × 4' : compact ? '16 × 6' : '40 × 22') : (compact ? '44 × 20' : '72 × 27');
+  portraits.className = stage.className;
   for (const b of el('layout').children) b.setAttribute('aria-pressed', b.value === layout);
   if (track) draw();
 }
 for (const b of el('layout').children) {
   b.onclick = () => { layout = b.value; fit(); };
 }
-for (const name of new Set(tracks.map(t => t.skin))) skin.add(new Option(name, name));
+const skins = [...new Set(tracks.map(t => t.skin))];
+for (const name of skins) skin.add(new Option(name, name));
 for (const [group, entries] of [['choices', names], ['states', stateNames], ['moves', motionNames], ['stories', storyNames]]) {
   for (const [id, label] of Object.entries(entries)) {
     const button = document.createElement('button');
@@ -165,13 +204,15 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
 function selectGroup(next) {
   group = next;
   daily = group !== 'choices';
-  key = {states:'running', moves:'walk', choices:'curious', stories:'approval'}[group];
+  el('tiny').hidden = !daily;
+  if (!daily && layout === 'mini') layout = 'compact';
+  key = {states:'running', moves:'walk', choices:'paper_plane', stories:'approval'}[group];
   for (const [name,tab,panel] of [['states','daily','residents'],['moves','motion','gestures'],['stories','story','sequences'],['choices','show','stage-choices']]) {
     el(tab).setAttribute('aria-pressed', name === group);
     el(panel).hidden = name !== group;
   }
   el('layout-title').textContent = daily ? '角色大小' : '舞台大小';
-  el('help').textContent = daily ? '示例不执行任务' : '选中表情即可重播';
+  el('help').textContent = daily ? '示例不执行任务' : '选中表情重播 · 焦点在画面时按左右键切帧';
   track = null;
   fit();
   load();
@@ -180,21 +221,21 @@ el('daily').onclick = () => selectGroup('states');
 el('story').onclick = () => selectGroup('stories');
 el('motion').onclick = () => selectGroup('moves');
 el('show').onclick = () => selectGroup('choices');
-function draw() {
-  const [end, wide, narrow] = track.frames.find(([t]) => t > elapsed) || track.frames.at(-1);
-  const indices = compact ? narrow : wide;
-  if (painted.length !== indices.length) {
-    painted.length = 0;
-    art.replaceChildren();
+function paint(clip, target, cache) {
+  const [end, wide, narrow, tiny] = clip.frames.find(([t]) => t > elapsed) || clip.frames.at(-1);
+  const indices = mini ? tiny : compact ? narrow : wide;
+  if (cache.length !== indices.length) {
+    cache.length = 0;
+    target.replaceChildren();
     for (let i = 0; i < indices.length; i++) {
-      if (i) art.append('\n');
+      if (i) target.append('\n');
       const line = document.createElement('span');
-      art.append(line);
-      painted.push({node: line, id: -1});
+      target.append(line);
+      cache.push({node: line, id: -1});
     }
   }
   for (const [i, index] of indices.entries()) {
-    if (painted[i].id === index) continue;
+    if (cache[i].id === index && cache[i].high === high) continue;
     const fragment = document.createDocumentFragment();
     for (const [text, color] of rows[index]) {
       const span = document.createElement('span');
@@ -202,10 +243,52 @@ function draw() {
       span.style.color = palettes[Number(high)][color];
       fragment.append(span);
     }
-    painted[i].node.replaceChildren(fragment);
-    painted[i].id = index;
+    cache[i].node.replaceChildren(fragment);
+    cache[i].id = index;
+    cache[i].high = high;
   }
   return end;
+}
+function clips() {
+  return group === 'stories' ? sequences : daily ? residents : tracks;
+}
+function buildLineup() {
+  portraits.replaceChildren();
+  el('compare-title').textContent = track.label + ' · ' + el('grid').textContent;
+  tiles = skins.map(name => {
+    const clip = clips().find(t => t.key === key && t.skin === name && t.mode === track.mode);
+    const button = document.createElement('button');
+    button.setAttribute('aria-pressed', name === skin.value);
+    const tile = document.createElement('span');
+    tile.className = 'tile';
+    tile.setAttribute('aria-hidden', 'true');
+    const drawing = document.createElement('span');
+    drawing.className = 'drawing';
+    tile.append(drawing);
+    const label = document.createElement('span');
+    label.className = 'skin-name';
+    label.textContent = name;
+    button.append(tile, label);
+    button.onclick = () => {
+      lineup.close();
+      skin.value = name;
+      skin.onchange();
+    };
+    portraits.append(button);
+    return {clip, tile, drawing, cache: []};
+  });
+}
+function draw() {
+  let next = paint(track, art, painted);
+  if (lineup.open) {
+    for (const {clip, tile, drawing, cache} of tiles) {
+      tile.style.background = high ? '#000' : rgb(clip.bg);
+      const end = paint(clip, drawing, cache);
+      // A shorter clip holds its last frame while Night finishes.
+      if (end > elapsed) next = Math.min(next, end);
+    }
+  }
+  return next;
 }
 function render() {
   let end = draw();
@@ -224,6 +307,15 @@ function render() {
   scrub.setAttribute('aria-valuetext', (elapsed/1000).toFixed(2)+' 秒，共 '+(duration/1000).toFixed(2)+' 秒');
   el('time').textContent = play.disabled && daily && !track.steps ? '保持当前姿势' : (elapsed/1000).toFixed(2) + ' / ' + (duration/1000).toFixed(2) + 's';
   play.textContent = play.disabled ? '静态' : playing ? '暂停' : elapsed >= duration ? '重播' : '播放';
+  if (lineup.open) {
+    comparison.max = duration;
+    comparison.value = elapsed;
+    comparison.disabled = scrub.disabled;
+    comparison.setAttribute('aria-valuetext', scrub.getAttribute('aria-valuetext'));
+    el('compare-time').textContent = el('time').textContent;
+    el('compare-play').textContent = play.textContent;
+    el('compare-play').disabled = play.disabled;
+  }
   if (playing) timer = setTimeout(tick, Math.max(1, Math.ceil(start + end - performance.now())));
 }
 function tick() {
@@ -231,9 +323,9 @@ function tick() {
   playing = elapsed < duration;
   render();
 }
-function load() {
+function load(at = 0, resume = true) {
   clearTimeout(timer);
-  track = (group === 'stories' ? sequences : daily ? residents : tracks).find(t => t.key === key && t.skin === skin.value && t.mode === mode.value);
+  track = clips().find(t => t.key === key && t.skin === skin.value && t.mode === mode.value);
   duration = track.frames.at(-1)[0];
   scrub.max = duration;
   el('steps').hidden = !track.steps;
@@ -252,17 +344,36 @@ function load() {
   }
   scrub.disabled = track.frames.length === 1 && !track.steps;
   play.disabled = scrub.disabled || mode.value === 'Static';
-  playing = !play.disabled;
+  elapsed = Math.min(at, duration);
+  playing = resume && !play.disabled && elapsed < duration;
   for (const b of el(group).children) b.setAttribute('aria-pressed', b.value === key);
   contrast.setAttribute('aria-pressed',high);
   document.documentElement.style.setProperty('--fg',high ? '#fff' : rgb(track.fg));
   stage.style.background = high ? '#000' : rgb(track.bg);
   el('art').setAttribute('aria-label', track.skin + ' · ' + track.label);
   el('caption').textContent = track.skin + ' · ' + track.label;
-  start = performance.now();
-  elapsed = 0;
+  start = performance.now() - elapsed;
+  if (lineup.open) buildLineup();
   render();
 }
+el('compare').onclick = () => {
+  clearTimeout(timer);
+  buildLineup();
+  lineup.showModal();
+  if (playing) tick();
+  else render();
+};
+el('dismiss').onclick = () => lineup.close();
+lineup.onclose = () => {
+  if (lineup.open) return;
+  clearTimeout(timer);
+  portraits.replaceChildren();
+  tiles = [];
+  if (playing) tick();
+  else render();
+};
+comparison.oninput = () => { scrub.value = comparison.value; scrub.oninput(); };
+el('compare-play').onclick = () => play.click();
 play.onclick = () => {
   clearTimeout(timer);
   if (playing) elapsed = Math.min(duration, performance.now() - start);
@@ -281,14 +392,20 @@ stage.onkeydown = e => {
   }
   if (scrub.disabled || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
   e.preventDefault();
-  const points = [0,...track.frames.slice(0,-1).map(frame => frame[0])];
+  const active = lineup.open ? tiles.map(t => t.clip) : [track];
+  const points = [0, ...active.flatMap(t => t.frames.map(frame => frame[0]))
+    .filter(t => t < duration).sort((a,b) => a-b)];
   const next = e.key === 'Home' ? 0 : e.key === 'End' ? duration :
     e.key === 'ArrowRight' ? points.find(t=>t>elapsed) ?? duration :
     points.findLast(t=>t<elapsed) ?? 0;
   scrub.value = next;
   scrub.oninput();
 };
-skin.onchange = mode.onchange = load;
+lineup.onkeydown = e => {
+  if (e.target !== comparison && e.key !== ' ') stage.onkeydown(e);
+};
+skin.onchange = () => load(playing ? performance.now() - start : elapsed, playing);
+mode.onchange = () => load();
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 // Preserve the current image if the OS reduces motion mid-scene.
 // Subsequent selections use the still version until the restriction clears.
@@ -311,6 +428,6 @@ reduced.addEventListener('change', e => {
   }
 });
 new ResizeObserver(fit).observe(stage);
-selectGroup('states');
+selectGroup('choices');
 </script>
 </html>

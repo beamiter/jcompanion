@@ -215,7 +215,12 @@ class NativeSession:
             self.env = {k: v for k, v in self.env.items() if not k.startswith("AETHER_")}
             self.env.pop("TAURI_CONFIG", None)
             self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
-            self.env["TAURI_WEBVIEW_AUTOMATION"] = "true"
+            if getattr(args, "direct_aether", False):
+                self.env.pop("TAURI_WEBVIEW_AUTOMATION", None)
+            else:
+                self.env["TAURI_WEBVIEW_AUTOMATION"] = "true"
+            if getattr(args, "aether_welcome", False):
+                self.env["AETHER_STARTUP"] = "welcome"
         self.env["JTERM_WORKSPACE_STATE_DIR"] = str(self.root / "workspace-state")
         self.env.pop('JSH_REAL_HOME', None)
         for name, _ in args.host:
@@ -326,7 +331,7 @@ class NativeSession:
         if frontend in ("forge", "anvil"):
             argv += ["--no-restore", "--mode", "block"]
         aether = frontend == "aether"
-        if aether:
+        if aether and not getattr(self.args, "direct_aether", False):
             process, pid = self.open_aether()
         else:
             process = self.launch(name, argv)
@@ -418,8 +423,15 @@ class NativeSession:
 
         fixtures["wait_for"](ready, "the private WebKitWebDriver did not listen")
         self.aether_driver = driver
-        driver.open(self.binaries["aether"])
-        driver.click("#open-integrated")
+        # New Aether opens jsh directly in a fresh profile. The welcome
+        # control is then hidden. Do not open a second session or click a
+        # disabled element while the automatic pane is being attached.
+        welcome = getattr(self.args, "aether_welcome", False)
+        if welcome:
+            driver.open(self.binaries["aether"])
+            driver.click("#open-integrated")
+        else:
+            driver.open(self.binaries["aether"], automatic=True)
         def local_channel():
             terminal = driver.execute(fixtures["READ"])
             return terminal["writable"] and terminal["transport"] == "channel"
@@ -432,6 +444,7 @@ class NativeSession:
             };
         """)
         self.aether_runtime["local_shell_transport"] = "channel"
+        self.aether_runtime["startup"] = "welcome" if welcome else "automatic"
         window = self.command("xdotool", "getactivewindow").stdout.strip()
         pid = int(self.command("xdotool", "getwindowpid", window).stdout)
         if Path(f"/proc/{pid}/exe").resolve() != self.binaries["aether"].resolve():
@@ -778,9 +791,15 @@ if __name__ == "__main__":
     parser.add_argument("--shell", type=Path, help="Snapshot this real jsh for Ember/Frost; Ember task-canvas requires it")
     parser.add_argument("--task-canvas", action="store_true", help="Run and verify a local printf task in the isolated Ember window")
     parser.add_argument("--family", action="store_true", help="run a five-host native round trip with a stopped owner")
+    parser.add_argument("--appearance-trip", action="store_true",
+                        help="after --family, change the skin in Aether and check a second five-host tour")
+    parser.add_argument("--aether-welcome", action="store_true",
+                        help="open jsh from Aether's welcome page instead of its automatic prompt")
     parser.add_argument("--aether-fixtures", type=Path, default=Path(__file__).resolve().parents[2] / "aether/scripts/test-two-local-webkit.py")
     args = parser.parse_args()
     names = {name for name, _ in args.host}
+    if args.appearance_trip and not args.family:
+        parser.error("--appearance-trip requires --family")
     if args.family:
         if names != FAMILY or len(args.host) != len(FAMILY) or not (args.wm and args.frame_sync and args.shell):
             parser.error("--family requires all five hosts, JWM with --frame-sync, and a real jsh --shell")
@@ -803,9 +822,16 @@ if __name__ == "__main__":
         parser.error('--frame-sync requires --wm')
     session = NativeSession(args)
     result = {"passed": False}
+    family_samples = None
     try:
         result = session.run_family() if args.family else session.run()
+        if args.appearance_trip:
+            import native_eva_appearance
+            family_samples = session.samples.copy()
+            native_eva_appearance.run(session, {**result, "samples": family_samples})
+            result["appearance_report"] = "appearance.json"
     except Exception as error:
+        result["passed"] = False
         result["error"] = str(error)
     finally:
         session.close()
@@ -814,7 +840,7 @@ if __name__ == "__main__":
                       window_manager='jwm' if args.wm else 'metacity', frame_sync=args.frame_sync,
                       task_canvas_fixture=args.task_canvas,
                       task_canvas_completed=session.task_canvas_completed,
-                      binary_sha256=session.binary_hashes, samples=session.samples)
+                      binary_sha256=session.binary_hashes, samples=family_samples if family_samples is not None else session.samples)
         if args.family:
             result.update(schema="eva-candidate-probe/v1", scope="native_desktop",
                           aether_runtime=session.aether_runtime,

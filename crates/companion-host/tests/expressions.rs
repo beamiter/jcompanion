@@ -751,3 +751,353 @@ fn changing_local_policy_invalidates_holds_and_leaves_every_explicit_pose_alone(
         }
     }
 }
+
+#[test]
+fn settled_failure_retains_the_fact_without_unbounded_frame_wakes() {
+    use companion_host::{
+        expressions::{sample_body, LiveBody},
+        TaskStatus,
+    };
+    for skin in Skin::ALL {
+        for compact in [false, true] {
+            let scale = if skin == Skin::Night { 2 } else { 1 };
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                let mut r = Request::new(skin, Pose::GuardFailure);
+                r.motion = motion;
+                for work in [None, Some(TaskStatus::Failed)] {
+                    let mut body = LiveBody::default();
+                    let mut samples = vec![];
+                    r.elapsed_ms = 0;
+                    loop {
+                        assert!(body.update_body(r, work, compact, true));
+                        let frame = body.frame().unwrap();
+                        assert_eq!(
+                            frame.lines()[usize::from(!compact)].contains("[FAIL !]"),
+                            work.is_some()
+                        );
+                        assert_eq!(frame.accessible_label.contains("任务失败"), work.is_some());
+                        let Some(delay) = frame.next_frame_in_ms else {
+                            break;
+                        };
+                        assert!(delay > 0);
+                        samples.push(delay);
+                        assert!(samples.len() <= 4);
+                        r.elapsed_ms += delay;
+                    }
+                    assert_eq!(
+                        samples,
+                        match motion {
+                            Motion::Full =>
+                                vec![1400 * scale, 400 * scale, 1400 * scale, 400 * scale],
+                            Motion::Calm => vec![2800 * scale, 800 * scale],
+                            Motion::Static => vec![],
+                        }
+                    );
+                    let saved = body.frame().unwrap().clone();
+                    let rev = body.glyph_revision();
+                    for t in [10_000, 600_000, u64::MAX] {
+                        r.elapsed_ms = t;
+                        assert!(!body.update_body(r, work, compact, true));
+                        assert_eq!(body.glyph_revision(), rev);
+                        assert_eq!(sample_body(r, work, compact, true), Some(saved.clone()));
+                    }
+                    r.pose = Pose::LookAt;
+                    r.elapsed_ms = 0;
+                    assert!(body.update_body(r, Some(TaskStatus::Running), compact, true));
+                    assert!(body.frame().unwrap().lines()[usize::from(!compact)].contains("[RUN "));
+                    r.pose = Pose::GuardFailure;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_looks_up_in_both_sizes_without_inventing_a_task_on_a_glance() {
+    use companion_host::{expressions::sample_body, TaskStatus};
+    for skin in Skin::ALL {
+        for compact in [false, true] {
+            let mut r = Request::new(skin, Pose::LookAt);
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                r.motion = motion;
+                for direction in [atlas::Direction::Left, atlas::Direction::Right] {
+                    r.direction = direction;
+                    let review =
+                        sample_body(r, Some(TaskStatus::NeedsReview), compact, true).unwrap();
+                    assert_eq!(
+                        review
+                            .cells
+                            .iter()
+                            .filter(|c| c.layer == Layer::Face && c.glyph == 'O')
+                            .count(),
+                        2
+                    );
+                    assert_eq!(review.next_frame_in_ms, None);
+                    assert!(review.lines()[usize::from(!compact)].contains("[REVIEW?]"));
+                    assert!(review.cells.iter().filter(|c| c.glyph == '?').count() >= 2);
+                    for status in [
+                        None,
+                        Some(TaskStatus::Running),
+                        Some(TaskStatus::Failed),
+                        Some(TaskStatus::Unknown),
+                    ] {
+                        let other = sample_body(r, status, compact, true).unwrap();
+                        assert!(!other.cells.iter().any(|c| c.glyph == '?'));
+                        assert!(!other.accessible_label.contains("审阅"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_mouth_survives_blinks_glances_and_sleep_and_each_gait_has_its_own_feet() {
+    use companion_host::expressions::sample_compact;
+    let mut feet = std::collections::HashSet::new();
+    for skin in Skin::ALL {
+        let scale = if skin == Skin::Night { 2 } else { 1 };
+        let mut r = Request::new(skin, Pose::Idle);
+        r.motion = Motion::Full;
+        let mouth = |f: &atlas::Frame| {
+            f.cells
+                .iter()
+                .filter(|c| c.layer == Layer::Face)
+                .nth(2)
+                .unwrap()
+                .glyph
+        };
+        let original = mouth(&sample_compact(r, None).unwrap());
+        for (pose, ms) in [
+            (Pose::Idle, 4400),
+            (Pose::Idle, 8000),
+            (Pose::Idle, 9000),
+            (Pose::Blink, 150),
+            (Pose::LookAt, 0),
+            (Pose::Peek, 400),
+            (Pose::CurlUp, 670),
+        ] {
+            r.pose = pose;
+            r.elapsed_ms = ms * scale;
+            assert_eq!(mouth(&sample_compact(r, None).unwrap()), original);
+        }
+        let mut poses = Vec::new();
+        for (pose, ms) in [
+            (Pose::Sit, 300),
+            (Pose::Walk, 210),
+            (Pose::Walk, 560),
+            (Pose::Stretch, 225),
+            (Pose::Stretch, 600),
+        ] {
+            r.pose = pose;
+            r.elapsed_ms = ms * scale;
+            poses.push(
+                sample_compact(r, None).unwrap().lines()[5]
+                    .trim()
+                    .to_owned(),
+            );
+        }
+        assert_eq!(
+            poses.iter().collect::<std::collections::HashSet<_>>().len(),
+            poses.len()
+        );
+        assert!(feet.insert(poses));
+    }
+}
+
+#[test]
+fn miniatures_keep_the_exact_receipt_and_only_wake_for_visible_changes() {
+    use companion_host::{
+        expressions::{sample_grid, BodyGrid, MINI_COLS, MINI_ROWS},
+        TaskStatus::*,
+    };
+    let mut portraits = std::collections::HashSet::new();
+    for skin in Skin::ALL {
+        let idle = Request::new(skin, Pose::Idle);
+        assert!(portraits.insert(
+            sample_grid(idle, None, BodyGrid::Mini, true)
+                .unwrap()
+                .lines()
+        ));
+        for pose in Pose::ALL {
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                for direction in [atlas::Direction::Left, atlas::Direction::Right] {
+                    for work in [
+                        None,
+                        Some(Running),
+                        Some(Failed),
+                        Some(Succeeded),
+                        Some(NeedsReview),
+                        Some(Unknown),
+                    ] {
+                        let mut r = Request::new(skin, pose);
+                        r.motion = motion;
+                        r.direction = direction;
+                        let mut before = None;
+                        let valid = work.filter(|status| status.matches_pose(pose.key()));
+                        let label = sample_grid(r, work, BodyGrid::Full, true)
+                            .unwrap()
+                            .accessible_label;
+                        for _ in 0..16 {
+                            let f = sample_grid(r, work, BodyGrid::Mini, true).unwrap();
+                            assert_eq!((f.width, f.height), (MINI_COLS, MINI_ROWS));
+                            assert_eq!(f.cells.len(), 36);
+                            assert_eq!(
+                                f.cells.iter().filter(|c| c.layer == Layer::Face).count(),
+                                3
+                            );
+                            assert_eq!(f.accessible_label, label);
+                            let badge = f.lines()[0].to_owned();
+                            match valid {
+                                Some(Running) => {
+                                    assert!(badge.contains("[RUN ") && badge.contains(']'))
+                                }
+                                Some(NeedsReview) => assert_eq!(badge, "[REVIEW?]"),
+                                Some(Succeeded) => assert_eq!(badge.trim(), "[OK +]"),
+                                Some(Failed) => assert_eq!(badge.trim(), "[FAIL !]"),
+                                _ => assert!(!badge.contains('[')),
+                            }
+                            if let Some(old) = before {
+                                assert_ne!(
+                                    f.cells, old,
+                                    "unchanged {skin:?}/{pose:?}/{motion:?} at {}",
+                                    r.elapsed_ms
+                                );
+                            }
+                            let Some(ms) = f.next_frame_in_ms else {
+                                r.elapsed_ms = u64::MAX;
+                                assert_eq!(
+                                    f.cells,
+                                    sample_grid(r, work, BodyGrid::Mini, true).unwrap().cells
+                                );
+                                break;
+                            };
+                            assert!(ms > 0 && motion != Motion::Static);
+                            r.elapsed_ms += ms - 1;
+                            let held = sample_grid(r, work, BodyGrid::Mini, true).unwrap();
+                            assert_eq!(held.cells, f.cells);
+                            assert_eq!(held.next_frame_in_ms, Some(1));
+                            r.elapsed_ms += 1;
+                            before = Some(f.cells);
+                        }
+                        r.reduced_motion = true;
+                        assert!(sample_grid(r, work, BodyGrid::Mini, true)
+                            .unwrap()
+                            .next_frame_in_ms
+                            .is_none());
+                        r.visible = false;
+                        assert!(sample_grid(r, work, BodyGrid::Mini, true).is_none());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(portraits.len(), Skin::ALL.len());
+}
+
+#[test]
+fn three_grid_cache_switches_preserve_the_current_beat_and_remaining_hold() {
+    use companion_host::{
+        expressions::{sample_grid, BodyGrid, LiveBody},
+        TaskStatus,
+    };
+    for skin in Skin::ALL {
+        for (pose, work) in [
+            (Pose::Idle, None),
+            (Pose::LookAt, Some(TaskStatus::Running)),
+            (Pose::GuardFailure, Some(TaskStatus::Failed)),
+        ] {
+            let mut r = Request::new(skin, pose);
+            let mut body = LiveBody::default();
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                r.motion = motion;
+                for now in [0, 150, 4400, 5220, 5440, 8123, u64::MAX] {
+                    r.elapsed_ms = now;
+                    let wide = sample_grid(r, work, BodyGrid::Full, true).unwrap();
+                    for grid in BodyGrid::ALL.into_iter().chain([BodyGrid::Compact]) {
+                        assert!(body.update_grid(r, work, grid, true));
+                        let frame = body.frame().unwrap();
+                        assert_eq!((frame.width, frame.height), grid.dimensions());
+                        assert_eq!(frame.next_frame_in_ms, wide.next_frame_in_ms);
+                        assert_eq!(frame.accessible_label, wide.accessible_label);
+                        assert_eq!(frame, sample_grid(r, work, grid, true).as_ref().unwrap());
+                        assert!(!body.update_grid(r, work, grid, true));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sky_scenes_cross_the_stage_and_keep_their_margins() {
+    use companion_host::expressions::Playback;
+    let mut keys = std::collections::HashSet::new();
+    for expression in Expression::ALL {
+        assert!(keys.insert(expression.key()));
+        assert_eq!(Expression::from_key(expression.key()), Some(expression));
+    }
+    for skin in Skin::ALL {
+        let plane = Playback::new(Expression::PaperPlane, skin, Motion::Full, false);
+        let rain = Playback::new(Expression::RainShelter, skin, Motion::Full, false);
+        for (w, h) in [(820., 440.), (320., 200.)] {
+            let mut route = Vec::new();
+            for idx in 0..50 {
+                let f = plane
+                    .frame_for(Duration::from_millis(idx * 120), w, h)
+                    .unwrap();
+                let nose = if idx < 25 { ">---->" } else { "<----<" };
+                let at = f.art.find(nose).expect("visible folded plane");
+                route.push((at % (f.cols() + 1), at / (f.cols() + 1)));
+                assert!(!f.art.contains("[RUN ") && !f.art.contains("[FAIL "));
+            }
+            assert!(route[..25].windows(2).all(|s| s[0].0 < s[1].0));
+            assert!(route[25..].windows(2).all(|s| s[0].0 > s[1].0));
+            assert!(route[0].1 > route[12].1 && route[12].1 < route[24].1);
+            let open = rain.frame_for(Duration::from_millis(960), w, h).unwrap();
+            assert!(open.art.contains(".-^-") || open.art.contains(".^."));
+            assert!(open.art.contains("~~~"));
+            assert_ne!(open.art, rain.frame_for(Duration::ZERO, w, h).unwrap().art);
+        }
+    }
+}
+
+#[test]
+fn native_readouts_do_not_spell_out_internal_mood_keys_or_art() {
+    use companion_host::{
+        expressions::{display_label, sample_grid, BodyGrid},
+        TaskStatus,
+    };
+    for skin in Skin::ALL {
+        for grid in BodyGrid::ALL {
+            for pose in Pose::ALL {
+                for status in [
+                    None,
+                    Some(TaskStatus::Running),
+                    Some(TaskStatus::NeedsReview),
+                    Some(TaskStatus::Failed),
+                    Some(TaskStatus::Succeeded),
+                ] {
+                    let r = Request::new(skin, pose);
+                    let f = sample_grid(r, status, grid, true).unwrap();
+                    let text = display_label(&f);
+                    assert!(
+                        !text.contains("neutral")
+                            && !text.contains('\n')
+                            && text.contains(skin.name())
+                    );
+                    if let Some(status) = status.filter(|s| s.matches_pose(pose.key())) {
+                        assert_eq!(
+                            text,
+                            format!(
+                                "Eva · {} · {}",
+                                skin.name(),
+                                companion_host::expressions::work_label(status)
+                            )
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from native_windows import SESSION, NativeSession
+from native_windows import FAMILY, SESSION, NativeSession, private_shell_ttys
 
 
 def counters(process):
@@ -60,6 +60,11 @@ def checked_owner(session, app, expected_token=None):
     return dict(token)
 
 
+def cpu_set(process):
+    """Record the controller thread's allowed logical CPUs without changing them."""
+    return sorted(os.sched_getaffinity(process.pid))
+
+
 def process_executable(process):
     return Path(f"/proc/{process.pid}/exe").resolve(strict=True)
 
@@ -74,6 +79,8 @@ def checked_sample(processes, identities, expected_executables):
             raise RuntimeError("a measured process changed during the idle sample")
         if process_executable(process) != expected_executables[name]:
             raise RuntimeError("the measured process is not the archived executable")
+        if cpu_set(process) != identities[name]["allowed_cpus"]:
+            raise RuntimeError("the controller CPU affinity changed during the sample")
         values[name] = value
     return values
 
@@ -107,12 +114,28 @@ def idle_config(text, enabled):
     return text if enabled else text.replace("eva_companion_enabled = true", "eva_companion_enabled = false")
 
 
+def check_aether(session, *, starting):
+    """Measure the GTK host that owns Eva, without a WebDriver intermediary."""
+    process = session.host_processes["aether"]
+    owner = session.command("xdotool", "getwindowpid", session.windows["aether"])
+    if int(owner.stdout.strip()) != process.pid or session.aether_driver is not None:
+        raise RuntimeError("the measured Aether process must own the window directly")
+    deadline = time.monotonic() + 20
+    while not any(private_shell_ttys(session.binaries["jsh"], session.root)):
+        if not starting or process.poll() is not None or time.monotonic() >= deadline:
+            raise RuntimeError("missing Aether private shell")
+        time.sleep(.1)
+
+
 def measure(args):
     sessions = {}
+    aether = args.app == "aether"
+    if aether and not args.shell:
+        raise ValueError("Aether needs --shell pointing to jsh for automatic startup")
     sessions_args = SimpleNamespace(
         host=[(args.app, args.binary)], daemon=args.daemon, wm=args.wm, shell=args.shell,
         renderer="cairo", compositor="glx", screen="1600x1200",
-        frame_sync=True, task_canvas=False, performance_run=True,
+        frame_sync=True, task_canvas=False, performance_run=True, direct_aether=aether,
     )
     # Launch order can change how independent display sessions share resources.
     # Keep output keys and the CPU subtraction direction fixed in both orders.
@@ -123,8 +146,9 @@ def measure(args):
             sessions[enabled] = session
             if len(sessions) == 2 and sessions[True].binary_hashes != sessions[False].binary_hashes:
                 raise RuntimeError("the private test sessions captured different builds")
-            config = session.root / "config" / args.app / "config.toml"
-            config.write_text(idle_config(config.read_text(), enabled))
+            if not aether:
+                config = session.root / "config" / args.app / "config.toml"
+                config.write_text(idle_config(config.read_text(), enabled))
             if not enabled:
                 session.env.pop("EVA_COMPANION_MODE", None)
             session.start_display()
@@ -133,6 +157,8 @@ def measure(args):
                     str(session.binaries["jcompaniond"]), str(session.root / "profile"),
                 ])
             session.launch_host(0)
+            if aether:
+                check_aether(session, starting=True)
             if enabled:
                 deadline = time.monotonic() + 20
                 while time.monotonic() < deadline:
@@ -158,8 +184,13 @@ def measure(args):
             "disabled": sessions[False].binaries[args.app],
             "daemon": sessions[True].binaries["jcompaniond"],
         }
-        identities = {name: {"pid": proc.pid, "start_ticks": counters(proc)["start_ticks"]}
-                      for name, proc in processes.items()}
+        identities = {
+            name: {"pid": proc.pid, "start_ticks": counters(proc)["start_ticks"],
+                   "allowed_cpus": cpu_set(proc)}
+            for name, proc in processes.items()
+        }
+        if identities["enabled"]["allowed_cpus"] != identities["disabled"]["allowed_cpus"]:
+            raise RuntimeError("the paired frontend controllers have different CPU affinities")
         before_threads = {name: thread_snapshot(proc) for name, proc in processes.items()} if args.thread_diagnostics else None
         before = checked_sample(processes, identities, expected_executables)
         load_before = os.getloadavg()
@@ -225,6 +256,7 @@ def measure(args):
                 "cpu_ticks_before": before[name]["ticks"],
                 "cpu_ticks_after": after[name]["ticks"],
                 "measured_process_pid": process.pid,
+                "controller_allowed_cpus": identities[name]["allowed_cpus"],
                 "measured_process_start_ticks": after[name]["start_ticks"],
                 "measured_executable_sha256": session.binary_hashes[args.app],
                 "binary_sha256": session.binary_hashes,
@@ -234,6 +266,7 @@ def measure(args):
             "scope": "paired independent Xvfb sessions with the same JWM/GLX and host binary",
             "desktop_bar": "disabled in private measurement sessions",
             "legacy_organism_enabled": False,
+            "controller_allowed_cpus": {name: v["allowed_cpus"] for name, v in identities.items()},
             "launch_order": ["enabled" if flag else "disabled" for flag in sessions],
             "load_before": load_before, "load_after": os.getloadavg(),
             "binary_sha256": sessions[True].binary_hashes,
@@ -247,6 +280,14 @@ def measure(args):
                           "check_period_seconds": 1, "sampled_verification": True},
             "intervals": intervals,
         }
+        if aether:
+            for session in sessions.values():
+                check_aether(session, starting=False)
+            report["aether"] = {
+                "scope": "native host process only, excluding WebKit children and jsh",
+                "direct_window_owner": True,
+                "private_shell_at_start_and_end": True,
+            }
         if before_threads is not None:
             report["thread_diagnostics"] = {"before": before_threads, "after": after_threads}
         return report
@@ -257,7 +298,7 @@ def measure(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", choices=("anvil", "forge", "ember", "frost"), required=True)
+    parser.add_argument("--app", choices=sorted(FAMILY), required=True)
     for field in ("binary", "wm", "daemon", "report"):
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--shell", type=Path)
@@ -266,6 +307,8 @@ if __name__ == "__main__":
                         help="launch the resident session first for a second, reverse-order control")
     parser.add_argument("--thread-diagnostics", action="store_true", help="record Linux thread counters outside the timed window")
     args = parser.parse_args()
+    if args.app == "aether" and not args.shell:
+        parser.error("Aether requires --shell with a real jsh binary")
     if not 5 <= args.seconds <= 1200 or os.environ.get("XDG_SESSION_ID") != SESSION:
         parser.error("set XDG_SESSION_ID=" + SESSION + " and a window of 5–1200 seconds")
     result = measure(args)

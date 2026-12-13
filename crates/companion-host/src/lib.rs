@@ -142,6 +142,8 @@ pub struct HostGate {
     work_pose_supported: bool,
     local_calm_idle: bool,
     work_context: Option<ContextRef>,
+    local_work: Option<(u64, TaskStatus)>,
+    pending_work_position: bool,
     work_pose: Option<TaskStatus>,
     skin: String,
     motion: String,
@@ -212,6 +214,8 @@ impl HostGate {
             work_pose_supported: false,
             local_calm_idle: false,
             work_context: None,
+            local_work: None,
+            pending_work_position: false,
             work_pose: None,
             skin: "cat".into(),
             motion: "calm".into(),
@@ -482,9 +486,39 @@ impl HostGate {
         self.local_calm_idle
     }
 
+    /// Geometry may retain a still-safe task position for an intermediate
+    /// marker-free paint. This is not authority to show a task result.
+    pub fn holds_work_position(&self) -> bool {
+        self.token().is_some() && (self.work_pose.is_some() || self.pending_work_position)
+    }
+
+    /// A newer local fact can invalidate the previous badge immediately.
+    /// Only a matching coordinator snapshot can publish its replacement.
+    fn observe_local_work(&mut self, task: &str, revision: u64, status: TaskStatus) {
+        if !self.work_pose_supported
+            || !self.admits_work_card()
+            || self
+                .work_context
+                .as_ref()
+                .and_then(|c| c.task_id.as_deref())
+                != Some(task)
+            || self.local_work.is_some_and(|(last, _)| revision < last)
+        {
+            return;
+        }
+        self.local_work = Some((revision, status));
+        if self.work_pose.is_some_and(|old| old != status) {
+            self.work_pose = None;
+            self.pending_work_position = true;
+            self.pose = "idle".into();
+        }
+    }
+
     fn bind_work_context(&mut self, context: Option<&ContextRef>) {
         if self.work_context.as_ref() != context {
             self.work_context = context.cloned();
+            self.local_work = None;
+            self.pending_work_position = false;
             if self.work_pose.take().is_some() {
                 self.pose = "idle".into();
             }
@@ -851,6 +885,7 @@ impl HostGate {
                     self.retirement_submitted = false;
                     if self.token.as_ref() != Some(&token) {
                         self.work_pose = None;
+                        self.pending_work_position = false;
                         if self.work_pose_supported {
                             self.pose = "idle".into();
                         }
@@ -875,6 +910,7 @@ impl HostGate {
                     }
                     self.token = None;
                     self.work_pose = None;
+                    self.pending_work_position = false;
                     self.drawn = None;
                     self.presented = None;
                     self.retired = Some((token, self.frame));
@@ -895,7 +931,7 @@ impl HostGate {
                 ..
             } if revision >= self.revision => {
                 self.revision = revision;
-                self.work_pose = work_pose.as_ref().and_then(|hint| {
+                let bound = work_pose.as_ref().and_then(|hint| {
                     (self.work_pose_supported
                         && !recovery_blocked
                         && self.token().is_some()
@@ -905,6 +941,16 @@ impl HostGate {
                         && hint.status.matches_pose(&pose))
                     .then_some(hint.status)
                 });
+                // Several snapshots can share a residence revision. An
+                // in-flight old marker for this exact token and context
+                // must not undo a newer observation, including Unknown.
+                if let (Some((_, local)), Some(remote)) = (self.local_work, bound) {
+                    if local != remote {
+                        return self.next_control();
+                    }
+                }
+                self.work_pose = bound;
+                self.pending_work_position = false;
                 self.pose = if work_pose.is_some() && self.work_pose.is_none() {
                     "idle".into()
                 } else {
@@ -2198,6 +2244,15 @@ impl SharedHost {
         if !self.gate.modern {
             self.send_control(request);
             return;
+        }
+        if let Request::TaskObservation {
+            task_id,
+            context_revision,
+            status,
+        } = &request
+        {
+            self.gate
+                .observe_local_work(task_id, *context_revision, *status);
         }
         match request {
             Request::Withdraw => {
@@ -3885,6 +3940,55 @@ mod modern_admission_tests {
         ));
         gate.receive(Reply::RetirementAccepted { token: token(1) });
     }
+    #[test]
+    fn local_work_can_only_remove_a_badge_until_the_matching_acknowledgment() {
+        let ctx = ContextRef {
+            host_id: "h".into(),
+            pane_id: "pane".into(),
+            project_id: None,
+            task_id: Some("build".into()),
+            revision: 1,
+        };
+        let snapshot = |pose: &str, status| Reply::Snapshot {
+            revision: 2,
+            token: Some(token(1)),
+            pose: pose.into(),
+            work_pose: Some(WorkPose {
+                context: ctx.clone(),
+                status,
+            }),
+            mode: Presence::FollowMe,
+            recovery_blocked: false,
+        };
+        let mut gate = active();
+        gate.work_pose_supported = true;
+        gate.bind_work_context(Some(&ctx));
+        gate.observe_local_work("build", 3, TaskStatus::Running);
+        assert_eq!(gate.work_pose(), None);
+        gate.receive(snapshot("look_at", TaskStatus::Running));
+        assert_eq!(gate.work_pose(), Some(TaskStatus::Running));
+        gate.observe_local_work("other", 4, TaskStatus::Failed);
+        gate.observe_local_work("build", 2, TaskStatus::Failed);
+        assert_eq!(gate.work_pose(), Some(TaskStatus::Running));
+        // A shell uses the same sequence for start and completion.
+        gate.observe_local_work("build", 3, TaskStatus::Failed);
+        assert_eq!(gate.pose(), "idle");
+        assert!(gate.holds_work_position());
+        assert_eq!(gate.work_pose(), None);
+        gate.receive(snapshot("look_at", TaskStatus::Running));
+        assert_eq!(gate.work_pose(), None);
+        gate.receive(snapshot("guard_failure", TaskStatus::Failed));
+        assert_eq!(gate.work_pose(), Some(TaskStatus::Failed));
+        gate.receive(snapshot("look_at", TaskStatus::Running));
+        assert_eq!(gate.work_pose(), Some(TaskStatus::Failed));
+        gate.observe_local_work("build", 4, TaskStatus::Unknown);
+        gate.receive(snapshot("guard_failure", TaskStatus::Failed));
+        assert_eq!(gate.work_pose(), None);
+        gate.bind_work_context(None);
+        assert!(!gate.holds_work_position());
+        assert_eq!(gate.local_work, None);
+    }
+
     #[test]
     fn work_hint_requires_negotiation_exact_context_and_a_live_matching_grant() {
         let ctx = ContextRef {

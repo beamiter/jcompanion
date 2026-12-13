@@ -1,0 +1,105 @@
+// Loaded after the Rust example's script by check_eva_stage.py.
+try {
+  const check = (ok, message) => { if (!ok) throw Error(message); };
+  const press = (target, key) => target.dispatchEvent(
+    new KeyboardEvent('keydown', {key, cancelable: true, bubbles: true})
+  );
+  const fitInside = (node, box) => {
+    const a = node.getBoundingClientRect(), b = box.getBoundingClientRect();
+    check(a.width > 0 && a.height > 0 && a.left >= b.left - 1 && a.top >= b.top - 1 &&
+      a.right <= b.right + 1 && a.bottom <= b.bottom + 1, 'clipped ' + key + ' / ' + layout);
+  };
+  const seek = ms => { scrub.value = ms; scrub.oninput(); };
+  const marker = {running:'[RUN ', review:'[REVIEW?]', success:'[OK +]', failed:'[FAIL !]'};
+  check(skins.length === 8 && tracks.length === 240 && sequences.length === 96 &&
+    residents.length === 336 && key === 'paper_plane', 'content inventory');
+  let count = 0;
+  for (const [tab, items] of [['show','choices'], ['daily','states'], ['motion','moves'], ['story','stories']]) {
+    el(tab).click();
+    check(el('tiny').hidden === (tab === 'show'), 'miniature availability');
+    for (const name of skins) for (const speed of ['Static','Calm','Full']) {
+      skin.value = name;
+      mode.value = speed;
+      for (const option of el(items).children) {
+        option.click();
+        check(track.key === option.value && track.mode === speed && track.skin === name, 'selection');
+        if (playing) play.click();
+        if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
+        if (!scrub.disabled) seek(duration * .4);
+        const at = elapsed;
+        for (const button of el('layout').children) {
+          if (button.hidden) continue;
+          button.click();
+          check(at === elapsed, 'resize restarted the clock');
+          const [w,h] = daily ? mini ? [9,4] : compact ? [16,6] : [40,22]
+                              : compact ? [44,20] : [72,27];
+          const lines = art.textContent.split('\n');
+          check(lines.length === h && lines.every(row => row.length === w), 'grid');
+          fitInside(art, stage);
+          if (marker[key]) check(lines[compact ? 0 : 1].includes(marker[key]), 'receipt');
+          const first = art.firstElementChild.firstElementChild;
+          draw();
+          check(art.firstElementChild.firstElementChild === first, 'line reuse');
+          if (track.steps) {
+            for (const step of el('steps').children) {
+              step.click();
+              check(!playing && step.getAttribute('aria-current') === 'step', 'story step');
+            }
+            seek(at);
+          }
+          // Each lineup covers every skin. Inspect it once per grid for
+          // every scene and speed, including a paused frame and a hold.
+          if (name !== skins[0]) continue;
+          el('compare').click();
+          check(lineup.open && portraits.children.length === 8, 'lineup');
+          check(lineup.scrollWidth <= lineup.clientWidth + 1, 'lineup overflow');
+          check(elapsed === at && !playing && comparison.disabled === scrub.disabled, 'shared clock');
+          for (const {clip, tile, drawing} of tiles) {
+            fitInside(drawing, tile);
+            const frame = clip.frames.find(f => f[0] > at) || clip.frames.at(-1);
+            const expected = frame[mini ? 3 : compact ? 2 : 1]
+              .map(index => rows[index].map(run => run[0]).join('')).join('\n');
+            check(drawing.textContent === expected, 'mismatched skin ' + clip.skin);
+          }
+          el('dismiss').click();
+          check(!lineup.open && elapsed === at, 'close lineup');
+        }
+        count++;
+      }
+    }
+  }
+  check(document.body.scrollWidth <= innerWidth, 'page overflow');
+  skin.selectedIndex = 0;
+  mode.value = 'Full';
+  el('show').click();
+  el('layout').children[0].click();
+  seek(0);
+  press(stage, 'ArrowRight');
+  check(elapsed === 120, 'paper frame');
+  el('compare').click();
+  press(lineup, 'ArrowRight');
+  check(elapsed === 240 && Number(comparison.value) === 240, 'compare keyboard');
+  comparison.value = 960;
+  comparison.oninput();
+  const fox = tiles[1].drawing.textContent;
+  portraits.children[1].click();
+  check(!lineup.open && !playing && elapsed === 960 && skin.value === skins[1] &&
+    art.textContent === fox, 'apply paused skin');
+  const before = art.textContent;
+  const initialContrast = high;
+  contrast.click();
+  check(high !== initialContrast && art.textContent === before, 'contrast');
+  contrast.click();
+  el('compare').click();
+  el('compare-play').click();
+  check(playing && el('compare-play').textContent === play.textContent, 'shared play');
+  const change = new Event('change');
+  Object.defineProperty(change, 'matches', {value: true});
+  reduced.dispatchEvent(change);
+  check(mode.value === 'Static' && !playing && play.disabled && comparison.disabled &&
+    el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
+  el('dismiss').click();
+  parent.document.title = 'PASS ' + count;
+} catch (error) {
+  parent.document.title = 'FAIL ' + error.message;
+}

@@ -24,10 +24,10 @@ Before compositor-only launch, retire all native bodies with actual presentation
 
 ## ASCII Organism
 
-Anvil, Forge, Ember, Frost and Aether share the [resident body and eight ASCII
+Anvil, Forge, Ember, Frost and Aether share the [resident body and ten ASCII
 performances](docs/ascii-organism.md). With a matching coordinator, the
 resident body distinguishes running, awaiting review, failed and successful
-tasks. Full and compact resident bodies retain the same clock across a
+tasks. The 40 × 22, 16 × 6 and 9 × 4 bodies keep the same clock across a
 resize. In Calm, a paired terminal handles idle blinks locally and respects
 reduced motion. Select an expression on the Eva work card
 to play it once. Press **Esc** to return early. Generate a standalone preview

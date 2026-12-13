@@ -42,9 +42,13 @@ def send(session, app, command):
         session.submit_ember_shell(app, command)
     elif app == "aether":
         driver = session.aether_driver
-        driver.clear("#input")
-        driver.type("#input", command)
-        driver.click("#send")
+        # Type through the real terminal editor. The legacy Send form is
+        # hidden when the default integrated Block prompt is active.
+        if not driver.execute(
+            "return document.querySelector('#active-pane')?.dataset.chatSurface === 'prompt'"
+        ):
+            raise AssertionError("expected Aether's active local command prompt")
+        driver.type("#ime-input", command + "\ue007")
     else:
         session.command(
             "xdotool",

@@ -70,6 +70,23 @@ class WithdrawalContracts(legacy.DaemonContracts):
     def modern(self,name,*,work_pose=False,local_calm_idle=False):
         peer=ModernPeer(self.path,name,work_pose=work_pose,local_calm_idle=local_calm_idle);self.peers.append(peer);return peer
 
+    def test_switching_skin_exits_night_on_all_hosts_and_preserves_quiet(self):
+        owner = self.modern("appearance-owner", work_pose=True, local_calm_idle=True)
+        owner.activate()
+        token = owner.acquire()
+        owner.send(dict(type="presented", token=token))
+        older = self.peer("appearance-older")
+        owner.send(dict(type="comfort", quiet=True, night=True))
+        for host in [owner, older]:
+            host.until("comfort", lambda r: r["night"] and r["quiet"])
+            host.until("appearance", lambda r: r["skin"] == "night")
+        owner.send(dict(type="appearance", skin="fox", motion="full"))
+        for host in [owner, older, self.peer("appearance-join")]:
+            host.until("comfort", lambda r: not r["night"] and r["quiet"])
+            host.until("appearance", lambda r: r["skin"] == "fox" and r["motion"] == "full")
+        owner.send(dict(type="resync"))
+        owner.until("snapshot", lambda r: r.get("token") == token)
+
     def test_local_calm_idle_requires_negotiated_current_owner_and_keeps_work_and_input(self):
         owner = self.modern("local-owner", work_pose=True, local_calm_idle=True)
         owner.activate()

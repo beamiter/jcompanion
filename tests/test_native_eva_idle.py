@@ -120,7 +120,7 @@ class Fixture:
             self.process_fault(self, process, result)
         return result
 
-    def run(self, enabled_first=False):
+    def run(self, enabled_first=False, affinity=lambda process: [0, 1]):
         args = SimpleNamespace(
             app="frost",
             binary=Path("/fake/frost"),
@@ -133,6 +133,7 @@ class Fixture:
         )
         with (
             patch.object(idle, "NativeSession", self.session),
+            patch.object(idle, "cpu_set", affinity),
             patch.object(idle, "counters", self.counters),
             patch.object(
                 idle, "process_executable", lambda process: process.executable
@@ -146,6 +147,36 @@ class Fixture:
 
 
 class NativeIdleTests(unittest.TestCase):
+    def test_aether_requires_a_real_shell_before_creating_displays(self):
+        with self.assertRaisesRegex(ValueError, "--shell"):
+            idle.measure(SimpleNamespace(app="aether", shell=None))
+
+    def test_aether_requires_the_actual_native_owner_and_its_private_shell(self):
+        session = SimpleNamespace(
+            windows={"aether": "window"},
+            host_processes={"aether": Process(21, Path("/private/aether"), "enabled")},
+            command=lambda *args: SimpleNamespace(stdout="21\n"),
+            root=Path("/private"),
+            binaries={"jsh": Path("/private/bin/jsh")},
+            aether_driver=None,
+        )
+        with patch.object(
+            idle, "private_shell_ttys", return_value=[Path("/dev/pts/1")]
+        ) as ttys:
+            idle.check_aether(session, starting=True)
+            ttys.assert_called_once_with(Path("/private/bin/jsh"), Path("/private"))
+            session.aether_driver = object()
+            with self.assertRaisesRegex(RuntimeError, "directly"):
+                idle.check_aether(session, starting=False)
+            session.aether_driver = None
+            session.host_processes["aether"].pid = 22
+            with self.assertRaisesRegex(RuntimeError, "directly"):
+                idle.check_aether(session, starting=True)
+            session.host_processes["aether"].pid = 21
+            ttys.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "private shell"):
+                idle.check_aether(session, starting=False)
+
     def test_reversing_startup_preserves_residency_and_subtraction_direction(self):
         control = Fixture(seconds=600, overhead=0.6).run()
         reverse = Fixture(seconds=600, overhead=0.6).run(enabled_first=True)
@@ -156,6 +187,16 @@ class NativeIdleTests(unittest.TestCase):
         self.assertEqual(control["metrics"], reverse["metrics"])
         self.assertEqual(reverse["foreground_overhead_percent_of_one_core"], 0.6)
         self.assertFalse(reverse["foreground_idle_target_met"])
+
+    def test_cpu_affinity_is_reported_and_both_frontends_must_keep_the_same_set(self):
+        report = Fixture().run()
+        self.assertEqual(report["controller_allowed_cpus"]["enabled"], [0, 1])
+        self.assertEqual(report["idle_runs"][0]["controller_allowed_cpus"], [0, 1])
+        with self.assertRaisesRegex(RuntimeError, "different CPU affinities"):
+            Fixture().run(affinity=lambda process: [process.pid])
+        f = Fixture()
+        with self.assertRaisesRegex(RuntimeError, "CPU affinity changed"):
+            f.run(affinity=lambda process: [0] if f.clock.now > 5 else [0, 1])
 
     def test_disabled_baseline_does_not_launch_a_legacy_pet(self):
         original = "eva_companion_enabled = true\n"

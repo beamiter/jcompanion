@@ -96,6 +96,21 @@ def verify(root, report):
     return check_eyes(*bodies)
 
 
+def observe(image, bounds, baseline, previous):
+    """Compare the complete body, retaining the box only as a diagnostic.
+
+    Two different drawings can have the same difference bounds, e.g. when
+    stable edge pixels surround an eye that reopens. Keep both captures.
+    """
+    current = image.crop(bounds)
+    change = ImageChops.difference(current, baseline).getbbox()
+    distinct = (
+        previous is None
+        or ImageChops.difference(current, previous).getbbox() is not None
+    )
+    return current, change, distinct
+
+
 def record(session, app, report):
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
@@ -118,6 +133,7 @@ def record(session, app, report):
     baseline = original.crop(bounds)
     report.update(geometry=geometry, ink_bounds=bounds, observations=[], events=[])
     held = []
+    previous = None
     when = start + 3.5
     while time.monotonic() < start + 12.5:
         time.sleep(max(0, when - time.monotonic()))
@@ -127,8 +143,8 @@ def record(session, app, report):
         state = session.journal()
         if not state or state["phase"] != "active" or state["possible_body"] != token:
             raise AssertionError("residence changed during the sample")
-        change = ImageChops.difference(image.crop(bounds), baseline).getbbox()
-        if not held or held[-1][0] != change:
+        previous, change, distinct = observe(image, bounds, baseline, previous)
+        if distinct:
             held.append((change, pos, image))
         report["observations"].append([pos, change])
         if len(held) > 3 or (

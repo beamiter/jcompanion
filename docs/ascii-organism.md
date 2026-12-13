@@ -1,6 +1,6 @@
 # Eva on five terminals
 
-The Eva work card plays eight short local performances. Each one uses the
+The Eva work card plays ten short local performances. Each one uses the
 selected skin and ends automatically. **Close** or **Esc** returns to the
 window early. The stage does not read the terminal, send a message, change
 task state, save a preference or require a model call.
@@ -15,6 +15,8 @@ task state, save a preference or require a model call.
 | Send love | `affectionate` | Stretches up as hearts drift past | 4 s |
 | Star shower | `surprised` | Reaches for falling stars | 4.8 s |
 | Peekaboo | `shy` | Peeks both ways between curtains | 4 s |
+| Paper plane | `paper_plane` | Follows a folded plane across the sky | 6 s |
+| Rain shelter | `rain_shelter` | Shelters under an umbrella as raindrops splash | 5.6 s |
 
 Full motion includes travel. Calm holds the actor in place and changes poses
 and scenery at a slower pace. Quiet or nighttime preferences cap Full at Calm.
@@ -29,6 +31,20 @@ the scene switches to 44 columns and 20 rows. The smaller compositions
 keep the entire actor in view with shorter travel, and the Close control
 has its own space. Resizing preserves the current beat and the original
 end time. The high-contrast path uses white on black where enabled.
+
+## Changing the shared appearance
+
+In a connected Aether window, choose **Ask Eva** and open **Shared appearance**.
+Pick one of eight skins and Full, Calm or Static. **Use current** discards the
+local choice. **Apply to all terminals** sends the choice to the coordinator
+and waits for its update. The confirmed setting follows Eva between windows.
+Applying a choice exits the night overlay and preserves Quiet. The card keeps
+its text draft and never sends it as part of this change.
+
+In Anvil and Forge the work card follows the workspace rail. Expressions
+fill two equal columns. The controls use the system palette while desktop
+high contrast is active. The **High contrast ASCII** option for the
+character remains independent.
 
 ## Resident body
 
@@ -57,25 +73,28 @@ can also interrupt Full with its own four-second pose changes.
 
 ## Fitting the available space
 
-Both the full 40 × 22 and compact 16 × 6 bodies use one face, one clock
-and one set of task facts. Each compact skin is drawn directly from its
-own ASCII outline. The top row holds the work marker, and resting skins
-tuck their heads into their paws or chassis. The active body alone requests
-animation wakes. Resizing preserves the current gesture. A newly admitted
-visible body starts a fresh clock.
+The 40 × 22, 16 × 6 and 9 × 4 grids share the same clock and task facts.
+Each skin has its own compact and miniature outlines. On the 9 × 4 grid
+the longest marker fits across the top, leaving three rows for the
+portrait. The eyes still close, glance or look up for review. Resizing
+preserves the current gesture. Only the visible body requests animation
+wakes. A newly admitted body starts a fresh clock.
 
-- Anvil and Forge measure both grids and keep the plain sketch as a final
-  fallback when even the compact grid would cover protected controls.
-  During an uninterrupted task cue, a safe anchor and size survive the
-  transition to review or an outcome. Each candidate is remeasured. A
-  newly protected input field can force relocation. Recall, loss of the
-  owner, or an available visible marker in place of a plain sketch can
-  also change the selected placement.
-- Ember uses compact glyphs when they fit the safe region, then a clipped
-  text label when space is tighter.
-- Frost centers the small grid in its 120 × 121 navigation slot.
-- Aether uses it in the existing 152 × 70 native slot. Narrow-window
-  parking and surface retirement still take priority.
+- Anvil and Forge measure the layouts with Pango, use bold strokes on
+  the smallest grid and keep the captioned or plain sketch as a final
+  fallback. They check the selected text at its actual size. A safe
+  anchor can survive a transition from active work to review or an
+  outcome, including the wait for confirmation. A new exclusion, a
+  recall or a lost grant can change the placement.
+- Ember measures the glyphs at the current scale and tries all three
+  grids before falling back to a clipped text label. If no safe label
+  fits, the region is unavailable.
+- Frost keeps 260 logical pixels of height for navigation controls and
+  the list. It selects a 240 × 242, 120 × 121 or 88 × 62 slot when possible.
+- Aether keeps a 70-pixel native footer. At a window width of 720 logical
+  pixels or more it uses a 152-pixel slot. At 480–719 pixels it uses an
+  88-pixel slot. Below 480 it parks the body. Existing surface retirement
+  requirements still apply.
 
 ## Reading the task marker
 
@@ -86,20 +105,23 @@ owner. The accessible description names the same state.
 | Marker | Meaning | Behavior |
 | --- | --- | --- |
 | `[RUN ...]` | The active task is running | Dots cycle slowly in Full. Calm and Static use `[RUN >]`. |
-| `[REVIEW?]` | The task needs human review | Holds still until the observation changes. |
-| `[FAIL !]` | The task reported failure | Preserves the guard pose and cloud. |
+| `[REVIEW?]` | The task needs human review | Faces forward with wide eyes. The large portrait adds a review sheet. |
+| `[FAIL !]` | The task reported failure | The rain settles after 3.6 s, or 7.2 s with the Night skin. The marker and guard pose stay. |
 | `[OK +]` | The task reported success | Appears during the original short celebration only. |
 
 The dots give no estimate of progress. A missing outcome, an idle glance,
 and a manually requested cheer carry no task marker. Changing pane, project,
-task, or residence invalidates the old binding. See the
+task, or residence invalidates the old binding. A conflicting local fact
+clears the old marker immediately. A new marker waits for the matching
+coordinator observation. See the
 [negotiation rules](protocol-v1.md#resident-task-hints) for mixed versions.
 The offline preview separates these examples from the expression picker.
 
 ## Rendering and verification
 
 The host passes elapsed monotonic time, task hint, grid choice and the
-accepted local clock policy to `sample_body` or `LiveBody::update_body`.
+accepted local clock policy to `sample_grid` or `LiveBody::update_grid`.
+The two-size `sample_body` and `LiveBody::update_body` wrappers remain available.
 The original entry points `sample_resident` and `sample_compact` assume a
 coordinator that supplies Calm gestures.
 Ember and Frost reuse the previous body during unrelated window updates.
@@ -122,17 +144,24 @@ a performance releases it.
 
 From the coordinator repository, run the tests and generate the offline
 preview. Open the resulting HTML in a browser to switch skin, expression and
-motion, pause, seek or replay. The preview uses both sets of frames from
-the Rust renderer. Four tabs expose six resident states, four task sequences,
-eight short motions and eight full-window expressions. The task examples feed scripted
+motion, pause, seek or replay. The preview uses frames from the Rust
+renderer. Four tabs expose six resident states, four task sequences,
+eight short motions and ten full-window expressions. The task examples feed scripted
 facts into the same scheduler used by the coordinator every 100 ms. Select
 a step to inspect the transition to review, a new task after failure, a
 missing result or a temporary voice interruption. Static mode leaves the
 timeline under manual control. No audio is captured or played. Switch
-between automatic, wide and compact layouts during playback to compare the same scene at the same
-time. Focus the artwork to use Space for playback and the arrow keys for
+between automatic, wide and compact layouts during playback. The resident
+tracks also offer a miniature layout. Focus the artwork to use Space for playback and the arrow keys for
 frame stepping. High contrast changes only colors. **保存当前帧 .txt**
 saves the displayed grid with spacing and line breaks intact.
+
+Select **同时看 8 套皮肤** for a side-by-side comparison at the same time.
+The comparison shares playback, seek position, contrast and motion controls
+with the main stage. Night moves at half speed during resident gestures.
+Shorter clips hold their last frame. Selecting a portrait keeps the current
+time up to the end of its clip, including while paused. The failure example
+remains on screen for two seconds after the rain settles.
 
 ```sh
 cargo test --locked -p companion-core -p companion-host -p eva-character-atlas
@@ -142,6 +171,10 @@ XDG_SESSION_ID=eva-fault-test python3 tests/withdrawal_contracts.py \
   --binary target/debug/jcompaniond --report target/work-pose-ipc.json
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 ```
+
+To check the preview at four viewport widths, run
+`python3 tests/check_eva_stage.py eva-stage.html` with Google Chrome on
+the path, or pass `--browser chromium`. Each size gets a temporary profile.
 
 Each terminal builds from its own frozen host bundle. Run
 `python3 tools/check-host-bundle.py` from each terminal repository after
@@ -164,7 +197,7 @@ the executable from the build being reviewed.
 
 ```sh
 export XDG_SESSION_ID=eva-native-test
-python3 tests/native_windows.py --family --frame-sync --task-canvas \
+python3 tests/native_windows.py --family --appearance-trip --frame-sync --task-canvas \
   --wm "$JWM" --daemon "$DAEMON" --shell "$JSH" \
   --host anvil="$ANVIL" --host forge="$FORGE" --host ember="$EMBER" \
   --host frost="$FROST" --host aether="$AETHER"
@@ -179,12 +212,38 @@ python3 tests/native_eva_jsh_resident.py --app frost --binary "$FROST" \
   --wm "$JWM" --daemon "$DAEMON" --shell "$JSH"
 ```
 
+Use `--appearance-trip` to change Cat / Calm to Fox / Static from Aether
+after the first tour. All five windows stay open. The second tour checks
+the Fox palette in the previously measured slots, the same host identities,
+retirement records and preference revisions, then restores Cat / Calm.
+Omit the flag to run the original tour alone. Aether normally opens its
+integrated shell automatically. Use `--aether-welcome` for a manual start.
+
+To exercise the two new scenes on a real work card, run this check once
+per host. Pass `--shell "$JSH"` for Ember, Frost and Aether. For GTK keep
+`jterm_core` next to this checkout for the AT-SPI test helpers.
+
+```sh
+python3 tests/native_eva_performances.py --app aether --binary "$AETHER" \
+  --wm "$JWM" --daemon "$DAEMON" --shell "$JSH"
+```
+
+The fixture enters an unsent draft, checks that the drawings change, exits
+Paper plane with Esc and resizes the window during Rain shelter. The test
+checks for umbrella and cat pixels at both sizes and waits for the original
+expiry. It checks the entire draft before and after both performances.
+GTK and WebKit provide the text directly. Ember and Frost use `xclip`
+with a fresh marker on the private Xvfb clipboard and a separate visual
+check of the prefix.
+The fixture also compares the jsh history file before and after.
+
 The Calm check supports all five terminals. It requires Pillow with XCB,
 a private display and the default cat at 1×. Once the arrival animation
-settles, the test samples the window about every 60 ms. The closure must
-change two narrow groups of columns in the eye region and the next open
-pose must restore the original pixels in the body bounds. The reported
-timestamps describe when frames were sampled, not precise eyelid durations.
+settles, the test samples the window about every 60 ms. It compares
+consecutive crops pixel by pixel, so a repeated bounding box cannot hide
+an eyelid change. The closure must change two narrow groups of columns in
+the eye region and the next open pose must restore the original pixels in
+the body bounds. The reported timestamps are sampling times.
 
 Repeat the GTK command check with Forge. Add `--unmarked` for its negative control.
 Repeat the jsh check with Ember and Aether. The trials run a finite local
@@ -210,12 +269,44 @@ To recheck a saved five-host run, keep its PNGs next to the reported
 This checks image hashes, geometry, independent ink counts, the frozen
 interval and all six visible presentations against the recorded tokens.
 The result lists zero-based indices of verified visits and held samples.
+If the report includes an appearance tour, keep `appearance.json` beside
+it. The same command rechecks its images, settings and six epochs.
 Each screenshot precedes the journal read. Intermediate images can show
 the old body during a grant or no matching pixels during a transfer.
 
+## Rebuilding a GTK window
+
+Use the compiled Anvil or Forge GTK **test executable** for the clock
+fixture. It contains the same host adapter as the terminal. Repeat with
+`--host forge="$FORGE_TEST"` for Forge.
+
+```sh
+export XDG_SESSION_ID=eva-native-test
+for scenario in retired-rebuild unproved-rebuild
+do
+  python3 tests/native_gtk_clock.py --case "$scenario" \
+    --wm "$JWM" --daemon "$DAEMON" --host anvil="$ANVIL_TEST"
+done
+```
+
+The old surface, second window and replacement occupy three disjoint
+regions. The report records the old footprint separately from the live
+windows because the compositor can still show a closing animation after
+the original surface is destroyed. The fixture checks the original
+drawable and any unapproved replacement directly. A fading image never
+counts as a retirement receipt. The second window must remain empty when
+the old owner lacks clearance. After a confirmed retirement, a rebuilt
+surface can present and retire even when its frame counter starts lower.
+
+## Measuring idle CPU
+
 To compare resident and disabled foreground CPU, use the same host binary
-in two private displays. Repeat with each supported host. Pass the same
-shell as the handoff trial for Ember and Frost.
+in two private displays. Repeat with each of the five hosts. Pass the same
+jsh binary as the handoff trial for Ember, Frost and Aether. For Aether
+the sampler launches the native process directly. It checks the mapped
+window's PID and the private shell at the start and end. Aether's CPU
+sample covers the native host process. Separate WebKit processes, jsh
+and the GPU are outside the measurement.
 
 ```sh
 XDG_SESSION_ID=eva-native-test python3 tests/native_eva_idle.py \
@@ -226,11 +317,13 @@ XDG_SESSION_ID=eva-native-test python3 tests/native_eva_idle.py \
 Repeat with `--enabled-first` and a separate output file to check how
 launch order affects the result. Keep both reports, including any run
 which missed the target. The sign remains enabled minus disabled.
-Both sessions explicitly disable the legacy local organism. The sampler
-rejects mismatched builds and checks the active owner and measured processes every second
-and at completion. Changes between checks can go undetected. Thirty-second
-intervals distinguish early and late cost without inferring a pose from
-CPU usage. A short sample cannot pass the ten-minute foreground gate.
+The four hosts with a legacy organism explicitly disable it in both
+sessions. Aether toggles its shared-mode environment setting. The sampler
+rejects mismatched builds. It records the allowed CPUs and checks process
+identity, CPU affinity and the active owner every second and at completion.
+Changes between checks can go undetected. Thirty-second intervals
+distinguish early and late cost without inferring a pose from CPU usage.
+A short sample cannot pass the ten-minute foreground gate.
 Subtract disabled from enabled before rounding and compare the difference
 with 0.5 percentage points of one CPU core. The coordinator's CPU usage
 is reported separately. Use a separate run for each build configuration.

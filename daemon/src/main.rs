@@ -3768,20 +3768,29 @@ fn run() -> io::Result<()> {
                                 n.motion = motion.clone();
                                 n.profile_revision += 1;
                                 n.revision += 1;
-                                Some(Ok((
-                                    n,
-                                    peers
-                                        .values()
-                                        .filter_map(|p| p.host.as_ref())
-                                        .map(|h| Effect {
+                                // Choosing a skin exits the temporary night overlay.
+                                // Existing windows need the same Comfort state as a
+                                // newly registered window. Keep Quiet independent.
+                                let mut effects = Vec::new();
+                                for h in peers.values().filter_map(|p| p.host.as_ref()) {
+                                    if state.night {
+                                        effects.push(Effect {
                                             host: h.id.clone(),
-                                            reply: Reply::Appearance {
-                                                skin: skin.clone(),
-                                                motion: motion.clone(),
+                                            reply: Reply::Comfort {
+                                                quiet: n.quiet,
+                                                night: false,
                                             },
-                                        })
-                                        .collect(),
-                                )))
+                                        });
+                                    }
+                                    effects.push(Effect {
+                                        host: h.id.clone(),
+                                        reply: Reply::Appearance {
+                                            skin: skin.clone(),
+                                            motion: motion.clone(),
+                                        },
+                                    });
+                                }
+                                Some(Ok((n, effects)))
                             }
                             Request::TaskObservation {
                                 task_id,

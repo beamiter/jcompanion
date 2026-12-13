@@ -1,9 +1,9 @@
-//! Write a self-contained, offline preview of both native grids to stdout.
+//! Write a self-contained, offline preview of the native grids to stdout.
 //! Repeated colors and rows are interned across all skins and motion modes.
 use companion_core::behavior::{Facts, Motion as SchedulerMotion, Scheduler, Work};
 use companion_host::{
     atlas::{self, Motion, Pose, Skin},
-    expressions::{sample_body, work_label, Expression, Playback, StageFrame},
+    expressions::{sample_grid, work_label, BodyGrid, Expression, Playback, StageFrame},
     TaskStatus,
 };
 use serde_json::json;
@@ -73,7 +73,7 @@ impl Atlas {
     }
 }
 
-type Frames = Vec<(u64, Vec<usize>, Vec<usize>)>;
+type Frames = Vec<(u64, Vec<usize>, Vec<usize>, Vec<usize>)>;
 
 fn add_clip(
     atlas: &mut Atlas,
@@ -88,24 +88,27 @@ fn add_clip(
     let mut request = atlas::Request::new(skin, pose);
     request.motion = motion;
     while request.elapsed_ms < duration {
-        let frame = sample_body(request, status, false, true).unwrap();
-        let compact = sample_body(request, status, true, true).unwrap();
+        let frame = sample_grid(request, status, BodyGrid::Full, true).unwrap();
+        let compact = sample_grid(request, status, BodyGrid::Compact, true).unwrap();
+        let mini = sample_grid(request, status, BodyGrid::Mini, true).unwrap();
         let delay = frame
             .next_frame_in_ms
             .into_iter()
             .chain(compact.next_frame_in_ms)
+            .chain(mini.next_frame_in_ms)
             .min()
             .unwrap_or(duration);
         request.elapsed_ms = (request.elapsed_ms + delay).min(duration);
         let wide = atlas.resident_lines(&frame, skin);
         let narrow = atlas.resident_lines(&compact, skin);
-        if let Some((end, _, _)) = frames
+        let tiny = atlas.resident_lines(&mini, skin);
+        if let Some((end, _, _, _)) = frames
             .last_mut()
-            .filter(|(_, w, n)| *w == wide && *n == narrow)
+            .filter(|(_, w, n, m)| *w == wide && *n == narrow && *m == tiny)
         {
             *end = start + request.elapsed_ms;
         } else {
-            frames.push((start + request.elapsed_ms, wide, narrow));
+            frames.push((start + request.elapsed_ms, wide, narrow, tiny));
         }
     }
 }
@@ -193,17 +196,15 @@ fn resident_examples(atlas: &mut Atlas, skin: Skin, motion: Motion) -> Vec<serde
     use TaskStatus::*;
     let slow = if skin == Skin::Night { 2 } else { 1 };
     let calm = if motion == Motion::Calm { 2 } else { 1 };
+    // add_clip samples a half-open interval. Include a quiet hold after
+    // the last shower so the preview ends on the live resident's cells.
+    let guard = Pose::GuardFailure.durations().iter().sum::<u64>() * slow + 2_000;
     let mut examples = Vec::new();
     for (key, pose, status, duration) in [
         ("idle", Pose::Idle, None, 16_000 * slow),
         ("running", Pose::LookAt, Some(Running), 3_600 * slow),
         ("review", Pose::LookAt, Some(NeedsReview), 3_600),
-        (
-            "failed",
-            Pose::GuardFailure,
-            Some(Failed),
-            3_600 * slow * calm,
-        ),
+        ("failed", Pose::GuardFailure, Some(Failed), guard),
         ("success", Pose::CelebrateBriefly, Some(Succeeded), 1_200),
         ("rest", Pose::CurlUp, None, 3_600 * slow),
         ("blink", Pose::Blink, None, 800 * slow * calm),
@@ -270,7 +271,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scheduled_clips_show_only_the_current_fact_on_both_grids() {
+    fn failed_preview_ends_with_the_actual_settled_body_in_every_size() {
+        for skin in Skin::ALL {
+            for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+                let mut atlas = Atlas::default();
+                let clips = resident_examples(&mut atlas, skin, motion);
+                let failed = clips.iter().find(|clip| clip["key"] == "failed").unwrap();
+                let end = failed["frames"].as_array().unwrap().last().unwrap();
+                let mut request = atlas::Request::new(skin, Pose::GuardFailure);
+                request.motion = motion;
+                request.elapsed_ms = end[0].as_u64().unwrap() - 2_000;
+                for (column, grid) in BodyGrid::ALL.into_iter().enumerate() {
+                    let frame = sample_grid(request, Some(TaskStatus::Failed), grid, true).unwrap();
+                    assert_eq!(frame.next_frame_in_ms, None);
+                    assert_eq!(end[column + 1], json!(atlas.resident_lines(&frame, skin)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_clips_show_only_the_current_fact_on_all_three_grids() {
         for skin in Skin::ALL {
             for motion in [Motion::Full, Motion::Calm, Motion::Static] {
                 let mut atlas = Atlas::default();
@@ -291,7 +312,7 @@ mod tests {
                                 (_, 7200..) => None,
                                 _ => Some("[RUN "),
                             };
-                            for (grid, line) in [(1, 1), (2, 0)] {
+                            for (grid, line) in [(1, 1), (2, 0), (3, 0)] {
                                 let row = frame[grid][line].as_u64().unwrap() as usize;
                                 let text: String = atlas.rows[row]
                                     .iter()
