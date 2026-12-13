@@ -9,6 +9,7 @@ version = "0.1.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
+jagent = { version = "0.7.0", git = "https://github.com/beamiter/jagent.git", rev = "8385f462d18de61fca277f139fba9ac71bad8c9d" }
 companion-protocol = { path = "crates/companion-protocol" }
 companion-core = { path = "crates/companion-core" }
 companion-client = { path = "crates/companion-client" }

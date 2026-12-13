@@ -1,6 +1,6 @@
 # Explicit dependency plans in the coordinator
 
-The coordinator uses `jagent::planning::TaskPlan` as the shared dependency validator. `daemon/Cargo.toml` and `Cargo.lock` pin the planning implementation to an immutable Git revision.
+The coordinator uses `jagent::planning::TaskPlan` to validate task dependencies. The workspace `Cargo.toml` and `Cargo.lock` pin one Git revision of `jagent` for both the coordinator and `companion-openai`.
 
 ## IPC flow
 
