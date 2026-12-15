@@ -144,6 +144,7 @@ pub struct StageFrame {
 #[derive(Debug)]
 struct Layout {
     text: Box<str>,
+    foreground: Color,
     runs: Vec<Run>,
     row_offsets: [u16; ROWS + 1],
 }
@@ -168,9 +169,9 @@ impl StageFrame {
     pub fn rows(&self) -> impl Iterator<Item = impl Iterator<Item = (&str, Color)>> {
         // The public fallback can be edited by an owner of a StageFrame.
         // Never reuse byte ranges with a different string, even of equal size.
-        let layout = (self.art.len() <= ROWS * (COLS + 1) && self.art.is_ascii())
+        let layout = (self.art.len() <= ROWS * (COLS + 1))
             .then(|| self.layout.get_or_init(|| self.color_layout()))
-            .filter(|layout| *layout.text == self.art);
+            .filter(|layout| layout.foreground == self.foreground && *layout.text == self.art);
         self.art
             .lines()
             .zip(self.inks.iter())
@@ -187,7 +188,7 @@ impl StageFrame {
                         let run = runs.next()?;
                         (run.end as usize, run.color)
                     } else {
-                        self.next_run(line, inks, col)?
+                        self.next_run(line.as_bytes(), inks, col)?
                     };
                     col = end;
                     Some((&line[start..end], color))
@@ -202,7 +203,7 @@ impl StageFrame {
         let mut row_offsets = [0; ROWS + 1];
         for (i, (line, inks)) in self.art.lines().zip(self.inks.iter()).enumerate() {
             let mut col = 0;
-            while let Some((end, color)) = self.next_run(line, inks, col) {
+            while let Some((end, color)) = self.next_run(line.as_bytes(), inks, col) {
                 runs.push(Run {
                     end: end as u16,
                     color,
@@ -213,25 +214,26 @@ impl StageFrame {
         }
         Layout {
             text: self.art.as_str().into(),
+            foreground: self.foreground,
             runs,
             row_offsets,
         }
     }
 
-    fn next_run(&self, line: &str, inks: &[Ink; COLS], mut col: usize) -> Option<(usize, Color)> {
+    fn next_run(&self, line: &[u8], inks: &[Ink; COLS], mut col: usize) -> Option<(usize, Color)> {
         if col == line.len() {
             return None;
         }
-        if line.len() > COLS || !line.is_ascii() {
+        if col == 0 && (line.len() > COLS || !line.is_ascii()) {
             return Some((line.len(), self.foreground));
         }
-        while col + 1 < line.len() && line.as_bytes()[col] == b' ' {
+        while col + 1 < line.len() && line[col] == b' ' {
             col += 1;
         }
-        let color = self.palette.color(inks[col]);
+        let color = self.palette.colors[inks[col] as usize];
         col += 1;
         while col < line.len()
-            && (line.as_bytes()[col] == b' ' || self.palette.color(inks[col]) == color)
+            && (line[col] == b' ' || self.palette.colors[inks[col] as usize] == color)
         {
             col += 1;
         }

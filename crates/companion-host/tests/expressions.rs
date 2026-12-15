@@ -158,6 +158,15 @@ fn cached_color_runs_follow_edits_to_the_public_text_fallback() {
     }
     frame.art = text;
     assert_eq!(read(&frame), original);
+
+    // A caller can edit both fields before or after the first color scan.
+    for line in ["等候".to_owned(), "#".repeat(COLS + 1)] {
+        let mut edited = sample();
+        edited.art = line.clone();
+        assert_eq!(read(&edited), vec![vec![(line.clone(), edited.foreground)]]);
+        edited.foreground = [7, 23, 42];
+        assert_eq!(read(&edited), vec![vec![(line, edited.foreground)]]);
+    }
 }
 
 #[test]

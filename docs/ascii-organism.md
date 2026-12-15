@@ -201,6 +201,18 @@ python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium
 python3 tests/check_eva_exports.py eva-stage.html --browser chromium
 ```
 
+The release benchmark below measures the Rust scene scheduler and text or
+RGB iteration for 240 combinations of skin, expression and motion at each
+size. It uses a virtual scene clock, warms up each case once and reports the
+median elapsed nanoseconds per cue across five passes. The five-paint case
+includes the initial render and four repaints of the held cue. Compare the
+same build profile on the same idle machine. The benchmark excludes terminal
+layout, GPU work and display refresh.
+
+```sh
+cargo run --release --locked -p companion-host --example eva_stage_bench
+```
+
 Each terminal builds from its own frozen host bundle. Run
 `python3 tools/check-host-bundle.py` from each terminal repository after
 updating the module and its file hashes. The preview exercises the shared
