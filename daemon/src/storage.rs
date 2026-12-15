@@ -4,8 +4,9 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
         io::AsRawFd,
+        net::UnixDatagram,
     },
     path::{Path, PathBuf},
 };
@@ -66,9 +67,13 @@ fn valid_machine_id(value: &str) -> bool {
         && value.bytes().any(|byte| byte != b'0')
 }
 pub fn check_private_dir(dir: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(dir)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err(bad("expected an owned, non-symlink, private directory"));
+    // A trailing slash or "/." makes lstat traverse the final symlink.
+    // Strip these lexically without following links or resolving "..".
+    let m = fs::symlink_metadata(dir.components().as_path())?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o777 != 0o700 {
+        return Err(bad(
+            "expected an owned, non-symlink directory with mode 0700",
+        ));
     }
     Ok(())
 }
@@ -223,8 +228,8 @@ pub fn check_socket_namespace(profile: &Path, socket: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Separate socket namespace lock prevents two profiles racing stale-socket cleanup.
-pub fn lock_socket(path: &Path) -> io::Result<File> {
+/// Keep the namespace locked from stale-socket inspection through service.
+pub fn prepare_socket(path: &Path) -> io::Result<File> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -235,13 +240,127 @@ pub fn lock_socket(path: &Path) -> io::Result<File> {
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    remove_stale_socket(path)?;
     Ok(f)
+}
+
+pub fn private_socket(m: &fs::Metadata) -> bool {
+    m.file_type().is_socket()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.mode() & 0o777 == 0o600
+        && m.nlink() == 1
+}
+
+fn remove_stale_socket(path: &Path) -> io::Result<()> {
+    // Pin the inode through the identity recheck. O_PATH never opens a FIFO
+    // for reading or follows the final symlink with O_NOFOLLOW.
+    let entry = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let before = entry.metadata()?;
+    if !private_socket(&before) {
+        return Err(bad(
+            "expected an owned socket with mode 0600 and no aliases",
+        ));
+    }
+    // Linux checks socket type before stream listen state or backlog. A
+    // datagram probe returns EPROTOTYPE even for a bound but not-yet-listening
+    // stream and never occupies a queue slot. Only a refused probe is stale.
+    let probe = UnixDatagram::unbound()?;
+    probe.set_nonblocking(true)?;
+    // Probe the pinned inode, not a transient replacement at the same path.
+    match probe.connect(format!("/proc/self/fd/{}", entry.as_raw_fd())) {
+        Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {}
+        Err(e) if e.raw_os_error() != Some(libc::EPROTOTYPE) => return Err(e),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "socket already bound",
+            ))
+        }
+    }
+    let current = fs::symlink_metadata(path)?;
+    if !private_socket(&current) || (before.dev(), before.ino()) != (current.dev(), current.ino()) {
+        return Err(bad("socket changed during stale check"));
+    }
+    fs::remove_file(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::{
+        fs::{symlink, PermissionsExt},
+        net::{UnixListener, UnixStream},
+    };
+
+    #[test]
+    fn full_and_shutdown_listeners_stay_bound_then_stale_socket_recovers() {
+        let p = dir();
+        let path = p.join("eva.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let inode = fs::symlink_metadata(&path).unwrap().ino();
+        // Linux permits one connection with backlog zero. A second blocking
+        // stream connect would stall until the application accepts the first.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let client = UnixStream::connect(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = path.clone();
+        let worker = std::thread::spawn(move || tx.send(prepare_socket(&probe)));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        listener.accept().unwrap();
+        drop(client);
+        // A shutdown stream refuses ordinary connects but still owns the path.
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD) },
+            0
+        );
+        assert_eq!(
+            prepare_socket(&path).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+        drop(listener);
+        let _lock = prepare_socket(&path).unwrap();
+        let _replacement = UnixListener::bind(&path).unwrap();
+        assert!(prepare_socket(&path).is_err());
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_non_sockets_live_datagrams_and_ambiguous_entries() {
+        let p = dir();
+        let path = p.join("eva.sock");
+        fs::write(&path, b"preserve me").unwrap();
+        assert!(prepare_socket(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"preserve me");
+        fs::remove_file(&path).unwrap();
+        let endpoint = UnixDatagram::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(prepare_socket(&path).is_err());
+        drop(endpoint);
+        let alias = p.join("alias.sock");
+        symlink(&path, &alias).unwrap();
+        assert!(prepare_socket(&alias).is_err());
+        assert!(alias.is_symlink());
+        fs::remove_file(&alias).unwrap();
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(prepare_socket(&path).is_err());
+        fs::remove_file(&alias).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(prepare_socket(&path).is_err());
+        assert!(path.exists());
+        fs::remove_dir_all(p).unwrap();
+    }
 
     #[test]
     fn staging_must_be_private_regular_and_independent_of_last_checkpoint() {
@@ -311,7 +430,6 @@ mod tests {
         let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(store.load().is_err());
-        use std::os::unix::fs::FileTypeExt;
         assert!(fs::symlink_metadata(&path).unwrap().file_type().is_fifo());
         fs::remove_dir_all(p).unwrap();
     }

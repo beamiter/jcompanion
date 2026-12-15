@@ -74,7 +74,9 @@ PROFILE="${XDG_STATE_HOME:-$HOME/.local/state}/jcompanion-eva"
 jcompaniond --doctor "$PROFILE"
 ```
 
-The command prints a redacted JSON snapshot with schema version 1. It checks the
+The command prints a redacted JSON snapshot with schema version 1. Use
+`jcompaniond --doctor "$PROFILE" --zh` for a Chinese summary of the same
+checks with the same exit codes. The command checks the
 directory, checkpoint, staging file, session binding, Unix socket location and
 optional provider configuration. It reads no memory or dialogue database,
 resolves no credentials, takes no profile lock and never connects to a service.
@@ -85,7 +87,8 @@ tokens, display names or provider values.
 - Exit 0 allows informational `notes`. A fresh profile can have a missing journal
   and no socket. An absent provider is the normal `offline` default.
 - `socket_source` uses the same order as startup, override then runtime then
-  profile. A `private` socket has the expected file type, ownership and permissions.
+  profile. A `private` socket is owned by the current user, has mode 0600
+  and has one link.
   A stale socket can still pass this check. Use the service status for liveness.
 - For `socket: path_conflict`, clear the override on both ends or choose a
   separate name such as `eva.sock` in a private directory. The coordinator
@@ -101,6 +104,13 @@ tokens, display names or provider values.
   inspect locally; redact paths, prompts, IDs and environment before sharing.
 - Socket errors: verify same UID, graphical session, matching socket override,
   profile mode 0700, socket mode 0600, and no second daemon/profile owner.
+  On Linux, startup probes an existing private socket through `/proc/self/fd`
+  while holding its namespace lock. A full listener queue does not block this
+  check. Cleanup requires a refused probe and a matching inode on recheck.
+  If procfs is unavailable or the file has extra links or unexpected permissions,
+  startup leaves the path alone. An interrupted launch can leave the socket
+  with the wrong mode. Verify its identity and confirm no owner is running
+  before correcting permissions. Keep these directories private.
 - No body after crash/disconnect: see [recovery](recovery.md). A missing/frozen
   former owner blocks replacement. **Do not delete residence.json to force a grant.**
 - No reply: run `jcompaniond --provider-check PRIVATE_PROFILE` to inspect local configuration, model pricing and credential availability. See [the Responses adapter](../crates/companion-openai/README.md#verification--opt-in-live-smoke) for the fixture-based live probe.

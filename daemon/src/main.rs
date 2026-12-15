@@ -64,7 +64,7 @@ use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
     os::unix::{
-        fs::{FileTypeExt, PermissionsExt},
+        fs::PermissionsExt,
         io::AsRawFd,
         net::{UnixListener, UnixStream},
     },
@@ -668,10 +668,10 @@ fn main() {
     }
 }
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
-       jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY
+       jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
 
---doctor prints local configuration and recovery checks as redacted JSON.
+--doctor prints redacted JSON by default. Add --zh for a Chinese summary.
 --provider-check also checks credentials. Live requests require explicit opt-in.
 
 Operator commands (run without arguments for usage):
@@ -683,7 +683,10 @@ fn local_session() -> io::Result<String> {
     let session = env::var("XDG_SESSION_ID").map_err(|_| {
         io::Error::other("XDG_SESSION_ID required; SSH and unbound sessions unsupported")
     })?;
-    if !identifier(&session) || env::var_os("SSH_CONNECTION").is_some() {
+    if !identifier(&session)
+        || env::var_os("SSH_CONNECTION").is_some()
+        || env::var_os("SSH_TTY").is_some()
+    {
         return Err(io::Error::other("invalid/local graphical session required"));
     }
     Ok(session)
@@ -785,16 +788,7 @@ fn start(
     storage::check_private_dir(parent)?;
     std::os::unix::net::SocketAddr::from_pathname(&socket)?;
     storage::check_socket_namespace(&dir, &socket)?;
-    let _socket_lock = storage::lock_socket(&socket)?;
-    if let Ok(m) = fs::symlink_metadata(&socket) {
-        if UnixStream::connect(&socket).is_ok() {
-            return Err(io::Error::other("socket already served by another profile"));
-        }
-        if !m.file_type().is_socket() {
-            return Err(io::Error::other("socket path is not socket"));
-        }
-        fs::remove_file(&socket)?;
-    }
+    let _socket_lock = storage::prepare_socket(&socket)?;
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
