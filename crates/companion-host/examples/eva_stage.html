@@ -4,92 +4,140 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Eva · ASCII 剧场</title>
 <style>
-  :root{color-scheme:dark;--fg:#ddff87;--line:#333842;--muted:#abb1bf}
+  :root{color-scheme:dark;--accent:#85f2cc;--line:#303741;--panel:#181d26;--muted:#a0abbc}
   *{box-sizing:border-box}
-  body{margin:0;background:#101116;color:#f0f2f5;font:15px/1.5 system-ui,sans-serif}
-  main{width:min(1100px,93vw);margin:clamp(18px,5vh,64px) auto}
-  header,footer,.bar{display:flex;align-items:center;gap:16px;justify-content:space-between}
-  h1{margin:0;font-size:22px;letter-spacing:.02em}
-  h1 strong,.accent{color:var(--fg)}
-  small,output{color:var(--muted);font:13px monospace}
-  section{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:24px;margin:22px 0}
-  article{border:1px solid var(--line);border-radius:16px;overflow:hidden;background:#181a21;align-self:start}
-  #screen{container-type:size;aspect-ratio:1.5;display:grid;place-items:center;overflow:hidden}
+  [hidden]{display:none!important}
+  body{margin:0;background:#0f131a;color:#f1f4fa;font:14px/1.5 system-ui,"Noto Sans CJK SC",sans-serif}
+  main{width:min(1192px,93vw);margin:clamp(18px,4vh,44px) auto}
+  header,footer,.bar,.toolbar,h1,.exports,#actions,.status{display:flex;align-items:center;gap:12px}
+  header,footer,.toolbar,#actions{justify-content:space-between}
+  h1{margin:0;font-size:20px;letter-spacing:.03em;font-weight:600}
+  h1 strong{font:750 27px/1 system-ui;color:var(--accent);letter-spacing:-.04em}
+  h1 svg{width:38px;color:var(--accent)}
+  .status{font-size:13px;gap:8px;color:var(--muted)}
+  .status::before{content:'';width:7px;height:7px;background:var(--accent);border-radius:50%}
+  small,output{color:var(--muted);font:13px "DejaVu Sans Mono",monospace}
+  #tabs{display:flex;gap:30px;border-bottom:1px solid var(--line);margin:18px 0 22px}
+  #tabs button{font-size:15px;padding:12px 3px;background:none;color:var(--muted);border:0;border-bottom:2px solid transparent;border-radius:0}
+  #tabs button:is([aria-pressed=true],:hover){color:var(--accent);border-color:currentColor}
+  section{display:grid;grid-template-columns:minmax(0,1fr) 326px;gap:22px;align-items:start}
+  article,aside,dialog{border:1px solid var(--line);border-radius:16px;background:var(--panel);overflow:hidden}
+  .toolbar{padding:14px 19px;font-size:15px}
+  #caption{font-weight:600}
+  #grid{white-space:nowrap}
+  #screen{container-type:size;aspect-ratio:1.55;display:grid;place-items:center;overflow:hidden;border-block:1px solid var(--line)}
   pre,.drawing{margin:0;white-space:pre;font:min(2.18cqw,3cqh)/1.15 "DejaVu Sans Mono",Consolas,monospace;font-variant-ligatures:none}
   .compact :is(pre,.drawing){font-size:min(3.52cqw,4.02cqh)}
   .resident :is(pre,.drawing){font-size:min(3.9cqw,3.7cqh)}
   .resident.compact :is(pre,.drawing){font-size:min(9cqw,12.7cqh,45px)}
   .resident.mini :is(pre,.drawing){font-size:min(15cqw,18cqh,65px)}
-  #actions{display:flex;align-items:center;gap:8px;justify-content:space-between}
-  #actions button{font-size:13px;padding:7px 11px}
-  #contrast::before{content:'○ ';font-weight:700}
-  #contrast[aria-pressed=true]::before{content:'● '}
+  button,select{display:inline-flex;justify-content:center;align-items:center;gap:8px;font:inherit;color:inherit;border:1px solid #343d4a;border-radius:8px;padding:9px 10px;background:#202732;cursor:pointer;min-width:0}
+  button svg{width:18px;height:18px;flex-shrink:0}
+  button:hover:enabled,select:hover:enabled{border-color:var(--accent);color:var(--accent)}
+  button[aria-pressed=true],#steps button[aria-current=step]{background:#1a3736;border-color:#66ccae;color:var(--accent)}
+  button:disabled,select:disabled{opacity:.55;cursor:default}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
   #screen:focus-visible{outline-offset:-3px}
   @media(forced-colors:active){button[aria-pressed=true]{border:2px solid ButtonText}}
-  #layout,#tabs{display:flex;gap:6px}
-  #tabs button,#layout button{flex:1;font-size:14px;padding:7px 4px}
-  #tabs button{font-size:13px;white-space:nowrap}
-  #layout button[hidden]{display:none}
+  .bar{padding:14px 18px;gap:10px}
+  .bar button{font-size:14px;padding:7px;white-space:nowrap}
+  .bar button:not(#play,#compare-play){background:transparent;border-color:transparent}
+  .bar button[aria-pressed=true]{color:var(--accent);background:#1a3736!important}
+  #play,#compare-play{background:var(--accent);color:#101d20;border:0;min-width:5em;font-weight:650}
+  #play::before{content:'';border-left:10px solid currentColor;border-block:6px solid transparent}
+  #play.playing::before{width:4px;height:12px;border:0;border-inline:3px solid currentColor}
+  #speed{font:13px monospace;padding:7px 4px;width:70px;margin:0}
+  input[type=range]{flex:1;min-width:36px;accent-color:var(--accent);cursor:pointer}
   #steps{border-top:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:6px}
-  #steps[hidden]{display:none}
   #steps button{font-size:13px;padding:5px 8px}
-  #steps button span{font:11px monospace;margin-right:6px}
-  #steps button[aria-current=step]{border-color:var(--fg);color:var(--fg)}
-  #steps button[aria-current=step] span{font-weight:bold}
+  #steps button span{font:11px monospace}
   #hint{font-size:13px;margin:10px 0 0;color:var(--muted)}
-  @media(max-width:340px){#tabs{display:grid;grid-template-columns:1fr 1fr}}
-  .bar{padding:14px 18px;gap:12px;border-top:1px solid var(--line)}
-  #scrub,#compare-scrub{flex:1;min-width:36px;accent-color:var(--fg)}
-  button,select{color:inherit;font:inherit;border-radius:9px;padding:10px 12px;border:1px solid var(--line);background:#191c23;cursor:pointer}
-  button:hover,select:hover{border-color:var(--fg)}
-  :focus-visible{outline:2px solid var(--fg);outline-offset:3px}
-  button[aria-pressed=true],#play{background:var(--fg);color:#17191d;border-color:transparent;font-weight:650}
-  #play{min-width:5em;padding:7px}
-  #play:disabled,#compare-play:disabled{opacity:.6;cursor:default}
-  #compare{color:var(--fg);font-size:14px;padding:8px}
-  #lineup{color:inherit;background:#15171e;border:1px solid var(--line);border-radius:16px;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh}
+  aside{display:grid;gap:18px;padding:19px}
+  label{display:block;color:var(--muted);font-size:13px}
+  #choices,#moves,#states,#stories,.options,#layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #choices,#moves,#states,#stories,#layout,select{margin-top:8px}
+  #choices button{justify-content:flex-start;padding-left:16px}
+  #choices svg{color:#a7b7cd;margin-right:3px}
+  #choices button:is(:hover,[aria-pressed=true]) svg{color:inherit}
+  #layout{display:flex;gap:5px}
+  #layout button{flex:1;font-size:13px;padding:7px 3px}
+  select{width:100%;font-size:14px;color:#f1f4fa;display:block;padding:9px}
+  #compare{background:none;color:var(--accent)}
+  #actions{border-top:1px solid var(--line);padding-top:16px;gap:5px}
+  #actions button{font-size:13px;padding:7px 9px;gap:5px}
+  .exports{gap:6px}
+  footer{font-size:13px;color:var(--muted);margin:14px 0}
+  #lineup{color:inherit;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh;overflow:auto}
   #lineup::backdrop{background:#070b10de}
   #lineup header{padding:12px 16px}
   #lineup h2{font-size:18px;margin:0}
   #lineup p{color:var(--muted);font-size:13px;margin:3px 0 0}
-  #lineup .bar{position:sticky;bottom:0;background:#191c23}
-  #lineup .bar button,#dismiss{font-size:14px;padding:7px 12px;white-space:nowrap}
+  #lineup .bar{position:sticky;bottom:0;background:var(--panel)}
+  #dismiss{white-space:nowrap}
   #portraits{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;padding:0 15px 15px}
-  #portraits button{min-width:0;padding:0;overflow:hidden;font-size:14px}
-  #portraits button[aria-pressed=true]{border-color:var(--fg)}
+  #portraits button{display:block;padding:0;overflow:hidden;font-size:14px}
   .tile{container-type:size;display:grid;place-items:center;aspect-ratio:1.5;overflow:hidden}
   .skin-name{display:block;padding:6px}
-  @media(max-width:760px){
+  @media(min-width:961px) and (max-height:800px){
+    main{margin:16px auto}
+    #tabs{margin:6px 0 14px}
+    #screen{aspect-ratio:1.71}
+  }
+  @media(max-width:960px){
+    section{grid-template-columns:1fr;gap:16px}
+    aside{gap:14px}
+    #choices,#moves{grid-template-columns:repeat(4,1fr)}
+    #states{grid-template-columns:repeat(3,1fr)}
+    #choices button{padding:9px 3px;justify-content:center}
     #portraits{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;padding:0 9px 10px}
     #lineup header{padding:10px}
     #lineup h2{font-size:16px}
     .skin-name{font-size:12px;padding:4px}
   }
-  aside{display:flex;flex-direction:column;gap:15px}
-  label{display:block;font-size:14px;color:var(--muted)}
-  #choices,#moves,#states,#stories{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
-  select{display:block;color:#f0f2f5;width:100%;margin-top:6px}
-  .options{display:grid;gap:14px}
-  footer{border-top:1px solid var(--line);padding-top:16px;color:var(--muted);font-size:13px}
-  @media(max-width:820px){section{grid-template-columns:1fr;gap:16px}.options{grid-template-columns:1fr 1fr}aside{gap:12px}#choices,#moves{grid-template-columns:repeat(4,1fr)}#states{grid-template-columns:repeat(3,1fr)}#choices button,#moves button{padding:10px 3px;font-size:14px}}
-  @media(max-width:470px){header small{font-size:11px}.bar{padding:9px;gap:6px}output{font-size:11px}#choices,#moves,#states{grid-template-columns:repeat(2,1fr)}select{padding:8px 4px}}
+  @media(max-width:620px){
+    h1{font-size:16px;gap:8px}h1 strong{font-size:23px}h1 svg{width:31px}
+    #tabs{gap:0;justify-content:space-between;margin:10px 0 14px}
+    #tabs button{padding:10px 2px;font-size:14px}
+    #choices,#moves,#states{grid-template-columns:1fr 1fr}
+    #choices button{padding:8px 2px;gap:5px}
+    aside{padding:12px}
+    .toolbar{padding:11px 12px;font-size:14px}
+    .bar{padding:10px;gap:5px}
+    article .bar{display:grid;grid-template-columns:auto auto auto 1fr auto auto}
+    #scrub{grid-row:1;grid-column:1/5;width:96%}
+    #time{grid-row:1;grid-column:5/7}
+    #loop{grid-column:5;justify-self:end}
+    #speed{width:68px}
+    output,small{font-size:11px}
+    #actions button{padding:7px}
+    #screen{aspect-ratio:1.32}
+    footer{font-size:12px}
+  }
 </style>
 <main>
-  <header><h1><strong>Eva</strong> · ASCII 剧场</h1><small><span id="grid"></span> &nbsp; / &nbsp; 离线预览</small></header>
+  <header>
+    <h1><svg aria-hidden="true" viewBox="0 0 24 20" fill="currentColor" shape-rendering="crispEdges"><path d="M2 2h3v2h3v2h8V4h3V2h3v15h-3v2H5v-2H2z"/><path fill="#0f131a" d="M6 9h2v4H6zm10 0h2v4h-2zm-6 4h4v2h-4z"/></svg><strong>Eva</strong> ASCII 剧场</h1>
+    <span class="status">离线预览</span>
+  </header>
+  <div id="tabs" role="group" aria-label="预览类型">
+    <button id="show">表情舞台</button><button id="daily">常驻状态</button><button id="motion">小动作</button><button id="story">任务过程</button>
+  </div>
   <section>
     <article>
+      <div class="toolbar"><span id="caption"></span><small id="grid"></small></div>
       <div id="screen" tabindex="0" role="group" aria-label="按空格暂停或播放，按左右方向键切换画面"><pre id="art" role="img"></pre></div>
       <div class="bar">
+        <button id="prev" title="上一帧" aria-label="上一帧"></button>
         <button id="play">暂停</button>
+        <button id="next" title="下一帧" aria-label="下一帧"></button>
         <input id="scrub" type="range" min="0" step="1" aria-label="播放位置">
         <output id="time" aria-live="off"></output>
+        <button id="loop" title="循环播放" aria-label="循环播放" aria-pressed="false"></button>
+        <select id="speed" aria-label="播放速度"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
       </div>
       <div id="steps" role="group" aria-label="按阶段查看" hidden></div>
     </article>
     <aside>
-      <div id="tabs" role="group" aria-label="预览类型">
-        <button id="daily">常驻状态</button><button id="story">任务过程</button><button id="motion">小动作</button><button id="show">表情舞台</button>
-      </div>
       <div id="residents" hidden><label id="status-title">状态示例</label>
         <div id="states" role="group" aria-labelledby="status-title"></div>
       </div>
@@ -100,7 +148,7 @@
       <div id="gestures" hidden><label id="motion-title">动作示例</label>
         <div id="moves" role="group" aria-labelledby="motion-title"></div>
       </div>
-      <div id="stage-choices"><label id="title">表情</label><div id="choices" role="group" aria-labelledby="title"></div></div>
+      <div id="stage-choices"><label id="title">选择表情</label><div id="choices" role="group" aria-labelledby="title"></div></div>
       <div id="stage-layout"><label id="layout-title">舞台大小</label>
         <div id="layout" role="group" aria-labelledby="layout-title">
           <button value="auto">自动</button><button value="wide">宽屏</button><button value="compact">紧凑</button><button id="tiny" value="mini">迷你</button>
@@ -113,11 +161,14 @@
       <button id="compare" aria-haspopup="dialog" aria-controls="lineup">同时看 8 套皮肤</button>
       <div id="actions">
         <button id="contrast" aria-pressed="false">高对比度</button>
-        <button id="save" title="保留空格和换行，导出纯文本">保存当前帧 .txt</button>
+        <div class="exports">
+          <button id="save" title="保存当前帧，保留空格和换行" aria-label="保存当前帧 TXT">TXT</button>
+          <button id="png" title="保存当前帧彩色图片" aria-label="保存当前帧 PNG">PNG</button>
+        </div>
       </div>
     </aside>
   </section>
-  <footer><span id="caption" class="accent"></span><span id="help">选中表情重播 · 焦点在画面时按左右键切帧</span></footer>
+  <footer><span id="help">选中表情重播 · 焦点在画面时按左右键切帧</span></footer>
 </main>
 <dialog id="lineup" aria-labelledby="compare-title" aria-describedby="compare-help">
   <header>
@@ -165,13 +216,83 @@ function applyContrast(value) {
 }
 contrast.onclick = () => applyContrast(!high);
 systemContrast.addEventListener('change', e => applyContrast(e.matches));
-el('save').onclick = () => {
-  const url = URL.createObjectURL(new Blob([art.textContent+'\n'], {type:'text/plain;charset=utf-8'}));
+const icons = {
+  prev:'M5 5v14M19 5 9 12l10 7z', next:'M19 5v14M5 5l10 7-10 7z',
+  loop:'m14 2 4 4-4 4M18 6H7a4 4 0 0 0-4 4v2m7 10-4-4 4-4m-4 4h11a4 4 0 0 0 4-4v-2',
+  contrast:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18v18M15 6v12m3-10v8',
+  save:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
+  compare:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  happy:'M9 17V6l11-2v11M9 9l11-2M9 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  angry:'M13 2 4 14h7l-1 8 10-13h-8z',
+  quiet:'M3 16h18M6 13a6 6 0 0 1 12 0M12 2v2M4 5l2 2m14-2-2 2M7 20h10',
+  sleepy:'M20 15A9 9 0 0 1 9 4a9 9 0 1 0 11 11ZM15 3h5l-5 6h5',
+  curious:'M9 3c0 6-2 8-7 9 5 1 7 3 7 9 1-6 3-8 8-9-5-1-7-3-8-9ZM18 2v6m-3-3h6',
+  affectionate:'M12 21 4 13C-2 6 7 0 12 7c5-7 14-1 8 6z',
+  surprised:'m12 2 3 7 7 .5-5.5 5 1.5 7-6-4-6 4 1.5-7-5.5-5L9 9z',
+  shy:'M2 12Q12-4 22 12 12 28 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  paper_plane:'M2 10 22 2l-8 20-3-9zM11 13 22 2',
+  rain_shelter:'M2 12a10 9 0 0 1 20 0zM12 2v16a3 3 0 0 0 6 0'
+};
+function icon(id) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  path.setAttribute('d', icons[id]);
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '1.7');
+  path.setAttribute('stroke-linejoin', 'round');
+  path.setAttribute('stroke-linecap', 'round');
+  svg.append(path);
+  return svg;
+}
+for (const id of ['prev','next','loop','contrast','compare','save','png']) {
+  el(id).prepend(icon(id === 'png' ? 'save' : id));
+}
+function filename() {
+  return ['eva',track.skin,key,mini?'mini':compact?'compact':'wide',Math.floor(elapsed)+'ms'].join('-');
+}
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
   const file = document.createElement('a');
-  file.download = ['eva',track.skin,key,mini?'mini':compact?'compact':'wide',Math.floor(elapsed)+'ms'].join('-')+'.txt';
+  file.download = name;
   file.href = url;
   file.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+el('save').onclick = () => download(
+  new Blob([art.textContent+'\n'], {type:'text/plain;charset=utf-8'}), filename()+'.txt'
+);
+// Render the displayed rows on a fixed grid. Even a miniature portrait
+// exports at a readable size, with no browser chrome or font dependencies.
+function snapshot() {
+  const canvas = document.createElement('canvas');
+  const cell = mini ? 40 : compact && daily ? 30 : 18;
+  const line = cell*2, padding = cell*2;
+  canvas.width = painted[0].node.textContent.length*cell + padding*2;
+  canvas.height = painted.length*line + padding*2;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = stage.style.backgroundColor;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.font = Math.floor(cell*1.6)+'px "DejaVu Sans Mono",Consolas,monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (const [i, row] of painted.entries()) {
+    let x = padding + cell/2;
+    for (const [text, color] of rows[row.id]) {
+      ctx.fillStyle = palettes[Number(high)][color];
+      for (const c of text) {
+        if (c !== ' ') ctx.fillText(c, x, padding + (i+.5)*line);
+        x += cell;
+      }
+    }
+  }
+  return canvas;
+}
+el('png').onclick = () => {
+  const name = filename()+'.png';
+  snapshot().toBlob(blob => { if (blob) download(blob, name); });
 };
 const painted = [];
 function fit() {
@@ -184,6 +305,7 @@ function fit() {
   stage.classList.toggle('resident', daily);
   el('grid').textContent = daily ? (mini ? '9 × 4' : compact ? '16 × 6' : '40 × 22') : (compact ? '44 × 20' : '72 × 27');
   portraits.className = stage.className;
+  if (lineup.open) el('compare-title').textContent = title() + ' · ' + el('grid').textContent;
   for (const b of el('layout').children) b.setAttribute('aria-pressed', b.value === layout);
   if (track) draw();
 }
@@ -196,6 +318,7 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
   for (const [id, label] of Object.entries(entries)) {
     const button = document.createElement('button');
     button.textContent = label;
+    if (group === 'choices') button.prepend(icon(id));
     button.value = id;
     button.onclick = () => { key = id; load(); };
     el(group).append(button);
@@ -212,7 +335,7 @@ function selectGroup(next) {
     el(panel).hidden = name !== group;
   }
   el('layout-title').textContent = daily ? '角色大小' : '舞台大小';
-  el('help').textContent = daily ? '示例不执行任务' : '选中表情重播 · 焦点在画面时按左右键切帧';
+  el('help').textContent = '聚焦画面后，按空格播放或暂停，按 ← → 逐帧查看。' + (daily ? '示例不执行任务。' : '');
   track = null;
   fit();
   load();
@@ -252,9 +375,12 @@ function paint(clip, target, cache) {
 function clips() {
   return group === 'stories' ? sequences : daily ? residents : tracks;
 }
+function title() {
+  return ({choices:names, states:stateNames, moves:motionNames, stories:storyNames})[group][key];
+}
 function buildLineup() {
   portraits.replaceChildren();
-  el('compare-title').textContent = track.label + ' · ' + el('grid').textContent;
+  el('compare-title').textContent = title() + ' · ' + el('grid').textContent;
   tiles = skins.map(name => {
     const clip = clips().find(t => t.key === key && t.skin === name && t.mode === track.mode);
     const button = document.createElement('button');
@@ -281,6 +407,7 @@ function buildLineup() {
 function draw() {
   let next = paint(track, art, painted);
   if (lineup.open) {
+    if (next <= elapsed) next = duration;
     for (const {clip, tile, drawing, cache} of tiles) {
       tile.style.background = high ? '#000' : rgb(clip.bg);
       const end = paint(clip, drawing, cache);
@@ -289,6 +416,12 @@ function draw() {
     }
   }
   return next;
+}
+const loop = el('loop'), speed = el('speed');
+let rate = 1;
+function position(now) {
+  const at = (now - start) * rate;
+  return loop.getAttribute('aria-pressed') === 'true' ? at % duration : Math.min(at, duration);
 }
 function render() {
   let end = draw();
@@ -299,13 +432,16 @@ function render() {
     for (const [j, button] of [...el('steps').children].entries()) {
       button.setAttribute('aria-current', j === at ? 'step' : 'false');
     }
-    const desc = [track.skin, track.label, track.steps[at][1]].join(' · ');
+    const desc = [track.skin, title(), track.steps[at][1]].join(' · ');
     el('caption').textContent = desc;
     art.setAttribute('aria-label', desc);
   }
   scrub.value = elapsed;
   scrub.setAttribute('aria-valuetext', (elapsed/1000).toFixed(2)+' 秒，共 '+(duration/1000).toFixed(2)+' 秒');
   el('time').textContent = play.disabled && daily && !track.steps ? '保持当前姿势' : (elapsed/1000).toFixed(2) + ' / ' + (duration/1000).toFixed(2) + 's';
+  play.classList.toggle('playing', playing);
+  loop.disabled = speed.disabled = play.disabled;
+  el('prev').disabled = el('next').disabled = scrub.disabled;
   play.textContent = play.disabled ? '静态' : playing ? '暂停' : elapsed >= duration ? '重播' : '播放';
   if (lineup.open) {
     comparison.max = duration;
@@ -316,10 +452,12 @@ function render() {
     el('compare-play').textContent = play.textContent;
     el('compare-play').disabled = play.disabled;
   }
-  if (playing) timer = setTimeout(tick, Math.max(1, Math.ceil(start + end - performance.now())));
+  if (playing && !document.hidden) timer = setTimeout(tick, Math.max(1, Math.ceil(start + end/rate - performance.now())));
 }
 function tick() {
-  elapsed = Math.min(duration, performance.now() - start);
+  const now = performance.now();
+  elapsed = position(now);
+  start = now - elapsed/rate;
   playing = elapsed < duration;
   render();
 }
@@ -348,11 +486,10 @@ function load(at = 0, resume = true) {
   playing = resume && !play.disabled && elapsed < duration;
   for (const b of el(group).children) b.setAttribute('aria-pressed', b.value === key);
   contrast.setAttribute('aria-pressed',high);
-  document.documentElement.style.setProperty('--fg',high ? '#fff' : rgb(track.fg));
   stage.style.background = high ? '#000' : rgb(track.bg);
-  el('art').setAttribute('aria-label', track.skin + ' · ' + track.label);
-  el('caption').textContent = track.skin + ' · ' + track.label;
-  start = performance.now() - elapsed;
+  el('art').setAttribute('aria-label', track.skin + ' · ' + title());
+  el('caption').textContent = track.skin + ' · ' + title();
+  start = performance.now() - elapsed/rate;
   if (lineup.open) buildLineup();
   render();
 }
@@ -360,6 +497,8 @@ el('compare').onclick = () => {
   clearTimeout(timer);
   buildLineup();
   lineup.showModal();
+  duration = Math.max(...tiles.map(({clip}) => clip.frames.at(-1)[0]));
+  scrub.max = duration;
   if (playing) tick();
   else render();
 };
@@ -369,17 +508,33 @@ lineup.onclose = () => {
   clearTimeout(timer);
   portraits.replaceChildren();
   tiles = [];
-  if (playing) tick();
-  else render();
+  duration = track.frames.at(-1)[0];
+  scrub.max = duration;
+  if (playing) elapsed = (performance.now() - start)*rate;
+  elapsed = Math.min(elapsed, duration);
+  playing = playing && elapsed < duration;
+  render();
 };
 comparison.oninput = () => { scrub.value = comparison.value; scrub.oninput(); };
 el('compare-play').onclick = () => play.click();
+loop.onclick = () => {
+  loop.setAttribute('aria-pressed', loop.getAttribute('aria-pressed') !== 'true');
+};
+speed.onchange = () => {
+  clearTimeout(timer);
+  const now = performance.now();
+  if (playing) elapsed = position(now);
+  rate = Number(speed.value);
+  start = now - elapsed/rate;
+  playing = playing && elapsed < duration;
+  render();
+};
 play.onclick = () => {
   clearTimeout(timer);
-  if (playing) elapsed = Math.min(duration, performance.now() - start);
+  if (playing) elapsed = position(performance.now());
   else if (elapsed >= duration) elapsed = 0;
   playing = !playing;
-  start = performance.now() - elapsed;
+  start = performance.now() - elapsed/rate;
   render();
 };
 scrub.oninput = () => { clearTimeout(timer); playing = false; elapsed = Number(scrub.value); render(); };
@@ -392,19 +547,24 @@ stage.onkeydown = e => {
   }
   if (scrub.disabled || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
   e.preventDefault();
+  step(e.key);
+};
+el('prev').onclick = () => step('ArrowLeft');
+el('next').onclick = () => step('ArrowRight');
+function step(direction) {
   const active = lineup.open ? tiles.map(t => t.clip) : [track];
   const points = [0, ...active.flatMap(t => t.frames.map(frame => frame[0]))
     .filter(t => t < duration).sort((a,b) => a-b)];
-  const next = e.key === 'Home' ? 0 : e.key === 'End' ? duration :
-    e.key === 'ArrowRight' ? points.find(t=>t>elapsed) ?? duration :
+  const next = direction === 'Home' ? 0 : direction === 'End' ? duration :
+    direction === 'ArrowRight' ? points.find(t=>t>elapsed) ?? duration :
     points.findLast(t=>t<elapsed) ?? 0;
   scrub.value = next;
   scrub.oninput();
-};
+}
 lineup.onkeydown = e => {
   if (e.target !== comparison && e.key !== ' ') stage.onkeydown(e);
 };
-skin.onchange = () => load(playing ? performance.now() - start : elapsed, playing);
+skin.onchange = () => load(playing ? position(performance.now()) : elapsed, playing);
 mode.onchange = () => load();
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 // Preserve the current image if the OS reduces motion mid-scene.
@@ -424,6 +584,14 @@ reduced.addEventListener('change', e => {
     scrub.oninput();
   } else {
     play.disabled = scrub.disabled = true;
+    render();
+  }
+});
+// Preserve the last visible frame while the document is backgrounded.
+document.addEventListener('visibilitychange', () => {
+  clearTimeout(timer);
+  if (!document.hidden && playing) {
+    start = performance.now() - elapsed/rate;
     render();
   }
 });

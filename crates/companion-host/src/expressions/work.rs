@@ -1,5 +1,5 @@
 //! Owner-scoped task cues. A pose on its own is never a receipt.
-use super::{live::set_eyes, sample_live};
+use super::{compact::put, live::set_eyes, sample_live};
 use crate::{
     atlas::{Cell, Frame, Ink, Layer, Motion, Pose, Request, Skin},
     TaskStatus,
@@ -85,15 +85,10 @@ pub fn sample_resident(request: Request, work: Option<TaskStatus>) -> Option<Fra
         set_eyes(&mut frame, 'O');
         review_sheet(&mut frame);
     }
-    let badge = work_badge(original, status, &mut frame);
-    for (cell, glyph) in frame.cells[frame.width + 1..].iter_mut().zip(badge.chars()) {
-        debug_assert_eq!(cell.glyph, ' ');
-        *cell = Cell {
-            glyph,
-            ink: Ink::Effect,
-            layer: Layer::Effect,
-        };
-    }
+    debug_assert!(frame.cells[frame.width + 1..frame.width + 10]
+        .iter()
+        .all(|cell| cell.glyph == ' '));
+    paint_badge(original, status, &mut frame);
     frame.accessible_label = resident_label(original, Some(status));
     Some(frame)
 }
@@ -155,9 +150,11 @@ pub(super) fn resident_label(request: Request, work: Option<TaskStatus>) -> Stri
     format!("Eva · {} · {description}", request.skin.name())
 }
 
-pub(super) fn work_badge(request: Request, status: TaskStatus, frame: &mut Frame) -> &'static str {
+/// The animated running marker occupies the same nine cells on every beat.
+/// Repainting it in place also advances the deadline after a skipped cycle.
+pub(super) fn paint_badge(request: Request, status: TaskStatus, frame: &mut Frame) {
     let animated = request.motion == Motion::Full && !request.reduced_motion;
-    match status {
+    let badge = match status {
         TaskStatus::Running if animated => {
             // The heartbeat conveys no progress or time estimate.
             let step = if request.skin == crate::atlas::Skin::Night {
@@ -175,5 +172,11 @@ pub(super) fn work_badge(request: Request, status: TaskStatus, frame: &mut Frame
         TaskStatus::Failed => "[FAIL !]",
         TaskStatus::Succeeded => "[OK +]",
         TaskStatus::Unknown => unreachable!("unknown status has no task pose"),
-    }
+    };
+    let (x, y) = if frame.width == crate::atlas::WIDTH {
+        (1, 1)
+    } else {
+        ((frame.width - badge.len()) / 2, 0)
+    };
+    put(frame, x, y, badge, Ink::Effect, Layer::Effect);
 }

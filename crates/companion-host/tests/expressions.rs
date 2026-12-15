@@ -381,6 +381,47 @@ fn resident_hints_hold_one_body_with_stable_labels_in_all_motion_modes() {
 }
 
 #[test]
+fn running_marker_reuses_the_resident_cells_across_ticks_and_skipped_cycles() {
+    use companion_host::{
+        expressions::{sample_grid, BodyGrid, LiveBody},
+        TaskStatus::{NeedsReview, Running},
+    };
+    for skin in Skin::ALL {
+        let step = if skin == Skin::Night { 2400 } else { 1200 };
+        for grid in BodyGrid::ALL {
+            let mut body = LiveBody::default();
+            let mut r = Request::new(skin, Pose::LookAt);
+            r.motion = Motion::Full;
+            assert!(body.update_grid(r, Some(Running), grid, true));
+            let initial = body.frame().unwrap();
+            let cells = initial.cells.as_ptr();
+            let label = initial.accessible_label.as_ptr();
+            for t in [step - 1, step, 2 * step, 3 * step, 6 * step + 7, u64::MAX] {
+                r.elapsed_ms = t;
+                let expected = sample_grid(r, Some(Running), grid, true).unwrap();
+                let changed = expected.cells != body.frame().unwrap().cells;
+                let rev = body.glyph_revision();
+                assert_eq!(body.update_grid(r, Some(Running), grid, true), changed);
+                let frame = body.frame().unwrap();
+                assert_eq!(frame, &expected);
+                assert_eq!(frame.cells.as_ptr(), cells);
+                assert_eq!(frame.accessible_label.as_ptr(), label);
+                assert_eq!(body.glyph_revision(), rev + u64::from(changed));
+            }
+            // A new fact must invalidate the badge, label and deadline even
+            // when the pose, clock, grid and owner are unchanged.
+            assert!(body.update_grid(r, Some(NeedsReview), grid, true));
+            assert_eq!(
+                body.frame(),
+                sample_grid(r, Some(NeedsReview), grid, true).as_ref()
+            );
+            assert!(body.update_grid(r, None, grid, true));
+            assert_eq!(body.frame(), sample_grid(r, None, grid, true).as_ref());
+        }
+    }
+}
+
+#[test]
 fn generic_gestures_never_invent_task_receipts() {
     use companion_host::{
         expressions::{sample_resident, work_label},

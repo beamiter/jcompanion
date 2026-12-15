@@ -153,13 +153,18 @@ missing result or a temporary voice interruption. Static mode leaves the
 timeline under manual control. No audio is captured or played. Switch
 between automatic, wide and compact layouts during playback. The resident
 tracks also offer a miniature layout. Focus the artwork to use Space for playback and the arrow keys for
-frame stepping. High contrast changes only colors. **保存当前帧 .txt**
-saves the displayed grid with spacing and line breaks intact.
+frame stepping. The buttons on either side of Play also step through frames. The speed
+selector ranges from 0.5× to 2×. Changing speed preserves the playback position.
+The loop button repeats the current clip until paused or turned off. Moving the
+page to the background holds the current frame until the page is visible again.
+High contrast changes only colors. **TXT** saves the grid with spaces and line
+breaks intact. **PNG** exports a fixed-cell image of the current layout and
+palette. Neither export captures the surrounding window.
 
 Select **同时看 8 套皮肤** for a side-by-side comparison at the same time.
 The comparison shares playback, seek position, contrast and motion controls
 with the main stage. Night moves at half speed during resident gestures.
-Shorter clips hold their last frame. Selecting a portrait keeps the current
+The comparison runs to the longest clip. Shorter clips hold their last frame. Selecting a portrait keeps the current
 time up to the end of its clip, including while paused. The failure example
 remains on screen for two seconds after the rain settles.
 

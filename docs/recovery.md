@@ -4,6 +4,14 @@ Startup opens the residence, operation, goal, task-authority, plan and dialogue 
 
 `residence.json` is an atomic durable write-ahead checkpoint: persistent companion ID, profile revision, boot, bound session, epochs, mode/appearance, target, possibly visible token, revoke intent and phase. It is validated before every commit and after load, including identifier/counter/phase/token invariants. Profile flock and socket namespace flock remain held for the process lifetime. A new daemon instance rotates its boot identifier, preserves any possibly visible old token, drops speculative targets and enters RecoveryBlocked. It reconciles a returning exact old host/incarnation/surface with Revoke. No PID disappearance, SIGSTOP, heartbeat loss or lease expiry proves pixels absent.
 
+The writer checks the same 64 KiB limit as the reader before opening
+`residence.next`. It opens the staging file without following symlinks or
+waiting on FIFOs and checks ownership, private permissions, regular file
+type and a single link before truncating it. A private partial staging file
+can be reused after a crash. An unsafe file blocks the write and leaves the
+previous checkpoint intact. Use `jcompaniond --doctor PROFILE` for read-only
+checks of both files.
+
 A crash after grant persistence but before actual delivery can leave an uncertain token. A crash after retirement persistence but before the next grant preserves safety. Storage failures terminate before subsequent wire effects. If rename completed but directory sync failed, both possible durable states preserve authority. Corrupt or unsupported journals fail closed and retain their files. Keep the journal whenever old windows or surfaces may exist.
 
 When Linux provides machine and kernel boot IDs, new grants encode profile-scoped fingerprints in the daemon boot identifier carried by each token. On startup with a configured trusted desktop, a different kernel boot on the same machine proves that the old native surface cannot survive. The coordinator retires that exact token, preserves the identity and retired-token ledger, and waits for the authenticated desktop observer before it can grant a new body. This also covers logins that reuse the same session ID after a reboot. A same-kernel restart or a moved profile requires separate proof that the old surface is gone.

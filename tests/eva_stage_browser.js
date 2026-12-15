@@ -71,11 +71,37 @@ try {
   check(document.body.scrollWidth <= innerWidth, 'page overflow');
   skin.selectedIndex = 0;
   mode.value = 'Full';
+  el('motion').click();
+  seek(500);
+  const shortDuration = duration;
+  el('compare').click();
+  check(duration > shortDuration, 'night clip must finish');
+  seek(shortDuration + 1);
+  check(draw() > elapsed, 'no busy loop after shorter clip ends');
+  el('dismiss').click();
   el('show').click();
   el('layout').children[0].click();
   seek(0);
   press(stage, 'ArrowRight');
   check(elapsed === 120, 'paper frame');
+  el('prev').click();
+  check(!playing && elapsed === 0, 'previous frame');
+  el('next').click();
+  speed.value = '2';
+  speed.onchange();
+  check(!playing && elapsed === 120 && position(start+100) === 200, 'paused playback speed');
+  loop.click();
+  check(position(start + duration/2 + 60) === 120, 'loop at double speed');
+  loop.click();
+  check(position(start + duration) === duration, 'play once');
+  speed.value = '1';
+  speed.onchange();
+  const png = snapshot();
+  check(png.width > 0 && png.height > 0 && png.toDataURL().startsWith('data:image/png;'), 'PNG');
+  const pixels = png.getContext('2d').getImageData(0,0,png.width,png.height).data;
+  check(new Set(new Uint32Array(pixels.buffer)).size > 1 && elapsed === 120, 'empty or restarted export');
+  check(scrub.clientWidth >= 90, 'scrubber too small');
+  check(document.body.scrollWidth <= innerWidth, 'player overflow');
   el('compare').click();
   press(lineup, 'ArrowRight');
   check(elapsed === 240 && Number(comparison.value) === 240, 'compare keyboard');
@@ -96,7 +122,8 @@ try {
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
-  check(mode.value === 'Static' && !playing && play.disabled && comparison.disabled &&
+  check(mode.value === 'Static' && !playing && play.disabled && speed.disabled && loop.disabled &&
+    el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   el('dismiss').click();
   parent.document.title = 'PASS ' + count;

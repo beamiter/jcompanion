@@ -55,6 +55,16 @@ impl Store {
         self.book.as_ref()
     }
 
+    /// On an idle tick, inspect the borrowed book before cloning a candidate
+    /// transaction. The clock and the durable expiration boundary stay shared.
+    pub fn expire_due(&mut self, now_ms: u64) -> Result<bool, &'static str> {
+        let book = self.book.as_ref().ok_or("goal_store_unavailable")?;
+        if !book.active().any(|goal| goal.expires_at_ms <= now_ms) {
+            return Ok(false);
+        }
+        self.update(|book| !book.expire(now_ms).is_empty())
+    }
+
     /// Apply a change and persist it; on a write failure the change is not kept
     /// and goals become unavailable.
     pub fn update<T>(&mut self, f: impl FnOnce(&mut GoalBook) -> T) -> Result<T, &'static str> {
@@ -140,6 +150,23 @@ mod tests {
             broken.create(goal("x")).unwrap_err(),
             "goal_store_unavailable"
         );
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn expiry_commits_once_at_the_deadline_and_survives_restart() {
+        let d = dir();
+        let mut store = Store::open(&d);
+        let id = store.create(goal("test")).unwrap();
+        let expires = store.book().unwrap().get(&id).unwrap().expires_at_ms;
+        assert_eq!(store.expire_due(expires - 1), Ok(false));
+        assert_eq!(store.expire_due(expires), Ok(true));
+        let mut store = Store::open(&d);
+        assert_eq!(
+            store.book().unwrap().get(&id).unwrap().status,
+            Status::Expired
+        );
+        assert_eq!(store.expire_due(expires + 1), Ok(false));
         fs::remove_dir_all(d).unwrap();
     }
 

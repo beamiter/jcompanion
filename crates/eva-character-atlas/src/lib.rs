@@ -509,18 +509,31 @@ pub fn sample(r: Request) -> Option<Frame> {
     }
     let face = face(r, index);
     let body = art::ART[r.skin as usize][variant];
-    for (row, line) in body.lines().enumerate() {
-        let lean = if r.pose == Pose::Peek {
-            if index == 0 {
-                1
-            } else {
-                2
-            }
+    // The pose fixes the active limbs for this whole frame. Count rows once,
+    // and scan each contour's margins once, outside the per-glyph path.
+    let alternate = index % 2 == 1 && matches!(r.pose, Pose::Walk | Pose::Listen | Pose::Speak);
+    let height = if alternate { body.lines().count() } else { 0 };
+    let lean = if r.pose == Pose::Peek {
+        if index == 0 {
+            1
         } else {
-            0
+            2
+        }
+    } else {
+        0
+    };
+    for (row, line) in body.lines().enumerate() {
+        let Some(first) = line.bytes().position(|b| b != b' ') else {
+            continue;
         };
-        let mut col = 0;
-        while col < line.len() {
+        let last = line.bytes().rposition(|b| b != b' ').unwrap();
+        let limb = alternate && row + 2 >= height;
+        let mut col = first;
+        while col <= last {
+            if line.as_bytes()[col] == b' ' {
+                col += 1;
+                continue;
+            }
             if line.as_bytes()[col] == b'F' {
                 f.text(
                     x + col as i32 + lean,
@@ -545,8 +558,8 @@ pub fn sample(r: Request) -> Option<Frame> {
             }
             let mut c = line.as_bytes()[col] as char;
             // Alternate the anatomical legs, tail tip, antennae or skirt, not just the face.
-            if index % 2 == 1 && matches!(r.pose, Pose::Walk | Pose::Listen | Pose::Speak) {
-                if row > body.lines().count().saturating_sub(3) {
+            if alternate {
+                if limb {
                     c = match c {
                         '/' => '\\',
                         '\\' => '/',
@@ -591,16 +604,15 @@ pub fn sample(r: Request) -> Option<Frame> {
                 }
                 _ => c,
             };
-            let limb_offset =
-                if index % 2 == 1 && r.pose == Pose::Walk && row + 2 >= body.lines().count() {
-                    if col < line.len() / 2 {
-                        -1
-                    } else {
-                        1
-                    }
+            let limb_offset = if limb && r.pose == Pose::Walk {
+                if col < line.len() / 2 {
+                    -1
                 } else {
-                    0
-                };
+                    1
+                }
+            } else {
+                0
+            };
             f.put(
                 x + col as i32 + lean + limb_offset,
                 y + row as i32,
@@ -610,8 +622,6 @@ pub fn sample(r: Request) -> Option<Frame> {
             );
             // A restrained inner contour halo is made of real ASCII cells, not image glow.
             if dense == '#' && limb_offset == 0 {
-                let first = line.bytes().position(|b| b != b' ').unwrap_or(0);
-                let last = line.bytes().rposition(|b| b != b' ').unwrap_or(0);
                 let inner =
                     if col == first && col + 1 < line.len() && line.as_bytes()[col + 1] == b' ' {
                         Some(col + 1)

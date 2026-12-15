@@ -66,6 +66,31 @@ automatic restart or enable target, so persisted recovery uncertainty is visible
 
 ## Diagnosis
 
+Run the following from the local graphical session using the same environment
+and profile as the coordinator. Use `jcompaniond --help` to list other commands.
+
+```sh
+PROFILE="${XDG_STATE_HOME:-$HOME/.local/state}/jcompanion-eva"
+jcompaniond --doctor "$PROFILE"
+```
+
+The command prints a redacted JSON snapshot with schema version 1. It checks the
+directory, checkpoint, staging file, session binding, Unix socket location and
+optional provider configuration. It reads no memory or dialogue database,
+resolves no credentials, takes no profile lock and never connects to a service.
+It can run while a coordinator holds the lock. It prints no paths, session IDs,
+tokens, display names or provider values.
+
+- Exit 1 indicates a usage error or a failed local check. See `errors` for remedies.
+- Exit 0 allows informational `notes`. A fresh profile can have a missing journal
+  and no socket. An absent provider is the normal `offline` default.
+- `socket_source` uses the same order as startup, override then runtime then
+  profile. A `private` socket has the expected file type, ownership and permissions.
+  A stale socket can still pass this check. Use the service status for liveness.
+- `phase` and `possible_body` reflect the last checkpoint. They cannot establish
+  what is on screen. A `recovery_blocked` phase requires [recovery](recovery.md).
+  The diagnostic never clears a grant or changes state.
+
 - `systemctl --user status jcompanion.service` / `journalctl --user -u jcompanion.service`:
   inspect locally; redact paths, prompts, IDs and environment before sharing.
 - Socket errors: verify same UID, graphical session, matching socket override,

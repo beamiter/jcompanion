@@ -2,7 +2,7 @@
 //! Row zero is reserved for task facts. No cell comes from terminal content.
 use super::{
     live::{idle_beat, set_eyes, Beat},
-    work::{resident_label, settle_guard, work_badge},
+    work::{paint_badge, resident_label, settle_guard},
 };
 use crate::{
     atlas::{Cell, Direction, Frame, Ink, Layer, Mood, Motion, Pose, Request, Skin},
@@ -338,15 +338,7 @@ pub(super) fn sample_small(
         set_eyes(&mut f, eyes);
     }
     if let Some(status) = work {
-        let badge = work_badge(request, status, &mut f);
-        put(
-            &mut f,
-            (width - badge.len()) / 2,
-            0,
-            badge,
-            Ink::Effect,
-            Layer::Effect,
-        );
+        paint_badge(request, status, &mut f);
     }
     Some(f)
 }

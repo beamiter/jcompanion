@@ -1,5 +1,7 @@
 # Eva Companion coordinator
 
+[中文上手指南](docs/quickstart.zh-CN.md) · [Local diagnostics](docs/deployment.md#diagnosis) · [ASCII stage](docs/ascii-organism.md)
+
 Local Rust coordination foundation for one Eva across GUI hosts. **Enabled by default in the four terminals; started by JWM**. Default offline mode opens no network or audio. Optional explicitly configured Responses requests run in a bounded worker; GUI/renderer processes receive no provider credentials. No arbitrary shell executor exists. Source: https://github.com/beamiter/jcompanion. See [deployment](docs/deployment.md) for installation and diagnostics.
 
 **Before enabling shared mode:** close/disable legacy independent pets and upgrade all open terminal instances. This protocol cannot remotely silence an older pet that never registered. Keep the existing local-only fallback explicitly OFF in shared mode.
@@ -8,7 +10,8 @@ Local Rust coordination foundation for one Eva across GUI hosts. **Enabled by de
 cargo test --workspace
 cargo build -p jcompaniond
 mkdir -m 700 -p "$HOME/.local/state/jcompanion-eva"
-# Run inside the one selected graphical session with XDG_SESSION_ID set.
+# In the selected graphical session, check the profile before launch.
+./target/debug/jcompaniond --doctor "$HOME/.local/state/jcompanion-eva"
 ./target/debug/jcompaniond "$HOME/.local/state/jcompanion-eva"
 # Frontends explicitly opt in:
 export EVA_COMPANION_MODE=shared
@@ -31,13 +34,17 @@ tasks. The 40 × 22, 16 × 6 and 9 × 4 bodies keep the same clock across a
 resize. In Calm, a paired terminal handles idle blinks locally and respects
 reduced motion. Select an expression on the Eva work card
 to play it once. Press **Esc** to return early. Generate a standalone preview
-of all eight skins and three motion settings with this command.
+of all eight skins and three motion settings with this command. The preview
+supports frame stepping, looping, 0.5× to 2× playback and PNG or plain-text
+export, entirely offline.
 
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 ```
 
 ## Packages
+- `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
+- `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including long Chinese questions.
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.
 - `companion-client`: nonblocking bounded Unix transport, passive geometry/focus coalescing, peer/path checks.

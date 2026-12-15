@@ -262,6 +262,13 @@ impl State {
         Ok(self.recover(boot))
     }
     pub fn request(&self, host: Host) -> Result<(Self, Vec<Effect>), String> {
+        Ok(self
+            .request_if_changed(&host)?
+            .unwrap_or_else(|| (self.clone(), vec![])))
+    }
+    /// Evaluate repeated focus observations without cloning the residence
+    /// journal when the same host already owns the body.
+    pub fn request_if_changed(&self, host: &Host) -> Result<Option<(Self, Vec<Effect>)>, String> {
         if self.locked
             || (self.desktop_observed && !self.desktop_known)
             || self.mode == Presence::Hidden
@@ -277,7 +284,7 @@ impl State {
                     && t.boot_id == self.boot_id
             })
         {
-            return Ok((self.clone(), vec![]));
+            return Ok(None);
         }
         if self.require_compositor && host.retirement != RetirementCapability::CompositorPresented {
             return Err("compositor_retirement_required".into());
@@ -295,20 +302,18 @@ impl State {
             .as_ref()
             .is_some_and(|t| t.host_id == host.id && t.incarnation == host.incarnation)
         {
-            return Ok((self.clone(), vec![]));
+            return Ok(None);
         }
         let mut n = self.clone();
         n.epoch = n.epoch.checked_add(1).ok_or("epoch_exhausted")?;
         n.revision += 1;
         n.phase = Phase::Preparing;
         n.target = Some(host.clone());
-        Ok((
-            n.clone(),
-            vec![Effect {
-                host: host.id,
-                reply: Reply::Prepare { epoch: n.epoch },
-            }],
-        ))
+        let effect = Effect {
+            host: host.id.clone(),
+            reply: Reply::Prepare { epoch: n.epoch },
+        };
+        Ok(Some((n, vec![effect])))
     }
     pub fn prepared(&self, host: &Host, epoch: u64) -> Result<(Self, Vec<Effect>), String> {
         if self.phase != Phase::Preparing
@@ -631,6 +636,16 @@ mod tests {
         let (s, _) = initial().request(host("a")).unwrap();
         let (s, _) = s.prepared(&host("a"), 1).unwrap();
         s
+    }
+    #[test]
+    fn repeated_focus_requires_no_transition_and_cannot_bypass_a_pending_transfer() {
+        let state = active();
+        assert!(state.request_if_changed(&host("a")).unwrap().is_none());
+        let (preparing, effects) = state.request_if_changed(&host("b")).unwrap().unwrap();
+        assert!(matches!(effects[0].reply, Reply::Prepare { epoch: 2 }));
+        assert!(preparing.request_if_changed(&host("a")).is_err());
+        let blocked = state.recover("boot2".into());
+        assert!(blocked.request_if_changed(&host("a")).is_err());
     }
     #[test]
     fn transfer_requires_exact_proof() {

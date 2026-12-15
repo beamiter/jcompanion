@@ -346,6 +346,18 @@ impl LiveBody {
                     *previous = request;
                     return false;
                 }
+                // An acknowledged running task holds the actor completely
+                // still, even for Ghost and Stardust. Only the dots tick.
+                if request.pose == Pose::LookAt && work == Some(crate::TaskStatus::Running) {
+                    let index = frame.frame_index;
+                    super::work::paint_badge(request, crate::TaskStatus::Running, frame);
+                    *previous = request;
+                    let changed = frame.frame_index != index;
+                    if changed {
+                        self.glyph_revision = self.glyph_revision.wrapping_add(1);
+                    }
+                    return changed;
+                }
             }
         }
         self.local_calm_idle = local_calm_idle;

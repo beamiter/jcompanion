@@ -4,7 +4,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         io::AsRawFd,
     },
     path::{Path, PathBuf},
@@ -65,20 +65,26 @@ fn valid_machine_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         && value.bytes().any(|byte| byte != b'0')
 }
+pub fn check_private_dir(dir: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(bad("expected an owned, non-symlink, private directory"));
+    }
+    Ok(())
+}
+
+pub fn safe_staging_file(m: &fs::Metadata) -> bool {
+    m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0 && m.nlink() == 1
+}
+
+const MAX_JOURNAL: usize = 65536;
+
 impl Store {
     pub fn open(dir: &Path) -> io::Result<Self> {
-        if !dir.exists() {
-            fs::create_dir(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        if !dir.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(dir)?;
         }
-        let m = fs::symlink_metadata(dir)?;
-        if !m.is_dir()
-            || m.file_type().is_symlink()
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o077 != 0
-        {
-            return Err(bad("profile directory must be owned, non-symlink, 0700"));
-        }
+        check_private_dir(dir)?;
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -95,7 +101,12 @@ impl Store {
         })
     }
     pub fn load(&self) -> io::Result<Option<State>> {
-        let p = self.dir.join("residence.json");
+        Self::read_journal(&self.dir)
+    }
+    /// Read one atomic checkpoint without taking a lock or recovering the state.
+    /// The caller must have verified the directory. Only a locked Store can commit.
+    pub fn read_journal(dir: &Path) -> io::Result<Option<State>> {
+        let p = dir.join("residence.json");
         match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -112,8 +123,8 @@ impl Store {
                     ));
                 }
                 let mut b = vec![];
-                f.take(65537).read_to_end(&mut b)?;
-                if b.len() > 65536 {
+                f.take((MAX_JOURNAL + 1) as u64).read_to_end(&mut b)?;
+                if b.len() > MAX_JOURNAL {
                     return Err(bad("state_limit"));
                 }
                 let s: State = serde_json::from_slice(&b)
@@ -127,15 +138,24 @@ impl Store {
     }
     pub fn commit(&self, state: &State) -> io::Result<()> {
         state.validate().map_err(|e| bad(&e))?;
+        let b = serde_json::to_vec(state).map_err(|_| bad("encode state"))?;
+        if b.len() > MAX_JOURNAL {
+            return Err(bad("state_limit"));
+        }
         let p = self.dir.join("residence.next");
         let mut f = OpenOptions::new()
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&p)?;
-        let b = serde_json::to_vec(state).map_err(|_| bad("encode state"))?;
+        // A crash may leave a private staging file. Check the opened inode
+        // before truncation, especially if it aliases the last good journal.
+        if !safe_staging_file(&f.metadata()?) {
+            return Err(bad("unsafe residence staging file"));
+        }
+        f.set_len(0)?;
         f.write_all(&b)?;
         f.sync_all()?;
         fs::rename(p, self.dir.join("residence.json"))?;
@@ -160,6 +180,33 @@ pub fn lock_socket(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn staging_must_be_private_regular_and_independent_of_last_checkpoint() {
+        let p = dir();
+        let store = Store::open(&p).unwrap();
+        let mut state = State::new("eva".into(), "boot".into(), "session".into());
+        store.commit(&state).unwrap();
+        let next = p.join("residence.next");
+        fs::hard_link(p.join("residence.json"), &next).unwrap();
+        state.revision += 1;
+        assert!(store.commit(&state).is_err());
+        assert_eq!(store.load().unwrap().unwrap().revision, state.revision - 1);
+        fs::remove_file(&next).unwrap();
+        let fifo = std::ffi::CString::new(next.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(store.commit(&state).is_err());
+        fs::remove_file(&next).unwrap();
+        fs::write(&next, [0; 4096]).unwrap();
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(store.commit(&state).is_err());
+        assert_eq!(fs::metadata(&next).unwrap().len(), 4096);
+        fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
+        store.commit(&state).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().revision, state.revision);
+        fs::remove_dir_all(p).unwrap();
+    }
     fn dir() -> PathBuf {
         let p = std::env::temp_dir().join(format!("eva-store-{}", random_id().unwrap()));
         fs::create_dir(&p).unwrap();

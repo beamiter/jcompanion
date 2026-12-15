@@ -32,6 +32,16 @@ expired entries and a stable descending-ID cursor, so all entries remain
 reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
+For a dialogue question, `retrieve_relevant_assessed` scores distinct whole
+words and adjacent CJK character pairs in the key and value. It skips common
+English and Chinese question words such as “how”, “如何” and “请问”. A long
+question keeps eight opening terms and eight more from the end. A term counts
+once even if it appears in both fields. The store scans the unexpired entries
+of the granted scope in one SQLite snapshot and retains only the top results.
+More matches rank first, with ties resolved by confidence, review time and ID.
+If nothing matches, the same confidence and recency order supplies a fallback.
+Literal search keeps all words, including those skipped for questions.
+
 Updates and deletes require a matching revision. All changes advance the store
 generation and invalidate outstanding reviews. Deletion and edits clear local
 derived rows. Clearing is reviewed and scoped; deleting global preferences does
@@ -80,7 +90,7 @@ that body again. A body correction clears its prior assessment and derived
 state. An older schema-2 writer's revision change makes any older assessment
 ineligible for retrieval. The additive sidecar keeps the database at schema 2.
 
-Model retrieval sorts confidence weight first, then the reviewed body-update
+Literal retrieval sorts confidence weight first, then the reviewed body-update
 time and stable ID. Unknown confidence has neutral weight 500 and remains
 unknown in metadata. The confidence weight never changes expiry or scope.
 Management pagination keeps its stable descending-ID cursor. Consented text

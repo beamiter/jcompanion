@@ -6,6 +6,7 @@ mod credentials;
 mod dialogue;
 mod dialogue_events;
 mod dialogue_store;
+mod doctor;
 mod evaluation_feedback;
 mod goal_store;
 mod handoff_recovery;
@@ -26,6 +27,7 @@ mod providers;
 mod repair_application;
 mod repair_history;
 mod shell_validation;
+mod socket_poll;
 mod storage;
 mod task_authority;
 mod task_facts;
@@ -141,8 +143,7 @@ struct Peer {
     voice_text: bool,
     /// Retention state last pushed to this Eva connection.
     voice_retention: Option<bool>,
-    // The descriptor is borrowed from the live Framed transport.
-    socket_fd: std::os::fd::RawFd,
+    socket: socket_poll::Interest,
     io: Framed,
     host: Option<Host>,
     seq: u64,
@@ -642,11 +643,13 @@ fn retire_legacy_body(mut arguments: impl Iterator<Item = std::ffi::OsString>) -
 
 fn main() {
     let mut arguments = env::args_os().skip(1);
-    let result = match arguments
-        .next()
-        .as_deref()
-        .and_then(|argument| argument.to_str())
-    {
+    let first = arguments.next();
+    let result = match first.as_deref().and_then(|argument| argument.to_str()) {
+        Some("--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
+        Some("--doctor") => doctor::run(arguments),
         Some("--provider-check") => provider_check::run(arguments),
         Some("--plan-review") => plan_operator::run(false, arguments),
         Some("--plan-retire") => plan_operator::run(true, arguments),
@@ -656,25 +659,70 @@ fn main() {
         Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--retire-legacy-body") => retire_legacy_body(arguments),
-        _ => run(),
+        Some(flag) if flag.starts_with('-') => Err(io::Error::other(HELP)),
+        _ => start(first, arguments),
     };
     if let Err(e) = result {
         eprintln!("jcompaniond fail-closed: {e}");
         std::process::exit(1)
     }
 }
-fn run() -> io::Result<()> {
+const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
+       jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY
+       jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
+
+--doctor prints local configuration and recovery checks as redacted JSON.
+--provider-check also checks credentials. Live requests require explicit opt-in.
+
+Operator commands (run without arguments for usage):
+  --plan-review, --plan-retire, --plan-report, --plan-report-read,
+  --plan-report-list, --plan-report-release, --memory-confidence
+For offline --retire-legacy-body instructions see docs/recovery.md.";
+
+fn local_session() -> io::Result<String> {
     let session = env::var("XDG_SESSION_ID").map_err(|_| {
         io::Error::other("XDG_SESSION_ID required; SSH and unbound sessions unsupported")
     })?;
     if !identifier(&session) || env::var_os("SSH_CONNECTION").is_some() {
         return Err(io::Error::other("invalid/local graphical session required"));
     }
-    let dir = env::args_os().nth(1).map(PathBuf::from).ok_or_else(|| {
-        io::Error::other(
-            "usage: jcompaniond PRIVATE_PROFILE_DIRECTORY; enabled only by explicit launch",
+    Ok(session)
+}
+
+#[derive(serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum SocketSource {
+    Override,
+    Runtime,
+    Profile,
+}
+
+fn socket_path(dir: &std::path::Path) -> (PathBuf, SocketSource) {
+    if let Some(path) = env::var_os("EVA_COMPANION_SOCKET") {
+        (path.into(), SocketSource::Override)
+    } else if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") {
+        (
+            PathBuf::from(runtime).join("jcompanion/eva.sock"),
+            SocketSource::Runtime,
         )
-    })?;
+    } else {
+        (dir.join("companion.sock"), SocketSource::Profile)
+    }
+}
+
+fn start(
+    first: Option<std::ffi::OsString>,
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> io::Result<()> {
+    let dir = first
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other(HELP))?;
+    let compositor_only = match arguments.next() {
+        None => false,
+        Some(flag) if flag == "--compositor-only" && arguments.next().is_none() => true,
+        _ => return Err(io::Error::other(HELP)),
+    };
+    let session = local_session()?;
     let desktop_exe = env::var_os("EVA_COMPANION_DESKTOP_EXE")
         .map(|path| {
             let path = PathBuf::from(path);
@@ -719,38 +767,22 @@ fn run() -> io::Result<()> {
     if env::var("EVA_COMPANION_REQUIRE_COMPOSITOR").as_deref() == Ok("1") {
         state.require_compositor = true;
     }
-    if env::args().any(|a| a == "--compositor-only")
-        || env::var("EVA_COMPANION_COMPOSITOR_ONLY").as_deref() == Ok("1")
-    {
+    if compositor_only || env::var("EVA_COMPANION_COMPOSITOR_ONLY").as_deref() == Ok("1") {
         state.compositor_only = true;
     }
-    let mut runtime_lock = None;
-    let socket = if let Some(path) = env::var_os("EVA_COMPANION_SOCKET") {
-        PathBuf::from(path)
-    } else if let Some(runtime) = env::var_os("XDG_RUNTIME_DIR") {
-        let runtime = PathBuf::from(runtime).join("jcompanion");
-        if runtime.canonicalize().ok() != dir.canonicalize().ok() {
-            runtime_lock = Some(Store::open(&runtime)?);
-        }
-        runtime.join("eva.sock")
-    } else {
-        dir.join("companion.sock")
-    };
-    // Parent must already be a private application directory for explicit overrides.
+    let (socket, source) = socket_path(&dir);
     let parent = socket
         .parent()
         .ok_or_else(|| io::Error::other("socket parent required"))?;
-    let m = fs::symlink_metadata(parent)?;
-    use std::os::unix::fs::MetadataExt;
-    if !m.is_dir()
-        || m.file_type().is_symlink()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
+    let _runtime_lock = if source == SocketSource::Runtime
+        && parent.canonicalize().ok() != dir.canonicalize().ok()
     {
-        return Err(io::Error::other(
-            "socket parent must be owned private directory",
-        ));
-    }
+        Some(Store::open(parent)?)
+    } else {
+        None
+    };
+    // Explicit overrides must already have a private application directory.
+    storage::check_private_dir(parent)?;
     let _socket_lock = storage::lock_socket(&socket)?;
     if let Ok(m) = fs::symlink_metadata(&socket) {
         if UnixStream::connect(&socket).is_ok() {
@@ -761,7 +793,6 @@ fn run() -> io::Result<()> {
         }
         fs::remove_file(&socket)?;
     }
-    let _runtime_lock = runtime_lock;
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
@@ -849,6 +880,7 @@ fn run() -> io::Result<()> {
     let mut history_withheld = false;
     let mut voice_pending: Option<voice_text::Pending> = None;
     let mut voice_ids = 0u64;
+    let mut listener_interest = socket_poll::Interest::new(&listener);
     let mut ready_sockets = Vec::new();
     loop {
         // Every path that locks the desktop or loses its observer converges
@@ -896,8 +928,9 @@ fn run() -> io::Result<()> {
         history_withheld = withheld;
         // Eva may hold recent spoken text only while memory accepts writes
         // and the desktop is unlocked and known; otherwise it keeps nothing.
-        let retention = !withheld && !memories.paused();
+        // Only the negotiated voice peer needs this live SQLite setting.
         for p in peers.values_mut().filter(|p| p.voice_text) {
+            let retention = !withheld && !memories.paused();
             if p.voice_retention != Some(retention) {
                 p.queue(&companion_voice::text::Push::Retention { enabled: retention })?;
                 p.voice_retention = Some(retention);
@@ -915,7 +948,8 @@ fn run() -> io::Result<()> {
                 })?;
             }
         }
-        loop {
+        // Drain the listening socket to WouldBlock only when it is ready.
+        while listener_interest.readable(&ready_sockets) {
             match listener.accept() {
                 Ok((s, _)) => {
                     if peers.len() >= 32 {
@@ -998,7 +1032,7 @@ fn run() -> io::Result<()> {
                             agent_progress: None,
                             voice_text: false,
                             voice_retention: None,
-                            socket_fd: s.as_raw_fd(),
+                            socket: socket_poll::Interest::new(&s),
                             io: Framed::new(s)?,
                             host: None,
                             seq: 0,
@@ -1029,6 +1063,9 @@ fn run() -> io::Result<()> {
             }
             if p.io.flush().is_err() {
                 dead.push(id);
+                continue;
+            }
+            if !p.socket.readable(&ready_sockets) {
                 continue;
             }
             match p.io.read() {
@@ -6373,12 +6410,10 @@ fn run() -> io::Result<()> {
                             && p.focused
                             && p.host.as_ref().is_some_and(|h| h.id == id)
                     })
-                    .and_then(|p| p.host.clone())
+                    .and_then(|p| p.host.as_ref())
                 {
-                    if let Ok(c) = state.request(h) {
-                        if !c.1.is_empty() {
-                            commit(&store, &mut state, c, &mut peers, &mut native_loss)?;
-                        }
+                    if let Ok(Some(change)) = state.request_if_changed(h) {
+                        commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                     }
                 }
             }
@@ -6387,9 +6422,7 @@ fn run() -> io::Result<()> {
         // fulfilment notices to the body's host (the user asked to be told,
         // whatever project that host is in now). Nothing here calls a model.
         if now.saturating_sub(last_tick) >= 100 {
-            if let Ok(expired) = goals.update(|b| b.expire(unix_millis())) {
-                goals_dirty |= !expired.is_empty();
-            }
+            goals_dirty |= goals.expire_due(unix_millis()).unwrap_or(false);
         }
         let desktop_usable = !(state.locked || (state.desktop_observed && !state.desktop_known));
         // A queued watch notice is still pending until its host confirms
@@ -6415,47 +6448,49 @@ fn run() -> io::Result<()> {
             current
         });
         if desktop_usable {
-            let waiting: Vec<Goal> = goals
+            let mut waiting = goals
                 .book()
-                .map(|b| b.undelivered().cloned().collect())
-                .unwrap_or_default();
-            if !waiting.is_empty() {
-                let body = state.possible_body.as_ref().map(|t| t.host_id.clone());
+                .into_iter()
+                .flat_map(GoalBook::undelivered)
+                .peekable();
+            if waiting.peek().is_some() {
+                let body = state.possible_body.as_ref().map(|t| &t.host_id);
                 if let Some((peer_id, p)) = peers.iter_mut().find(|(_, p)| {
                     p.notices
                         && p.admission.admitted
                         && !p.withdrawing
                         && !p.delivery_failed
                         && p.context.is_some()
-                        && p.host.as_ref().map(|h| &h.id) == body.as_ref()
+                        && p.host.as_ref().map(|h| &h.id) == body
                 }) {
                     for g in waiting {
+                        let notice_id = format!("notice-{}", g.goal_id);
+                        if goal_deliveries.contains_key(&notice_id) {
+                            continue;
+                        }
                         let Some(notice) = goal_notice(
-                            &g,
+                            g,
+                            notice_id,
                             p.context.as_ref().expect("checked"),
                             handoff_titles.get(&g.task_id).map(String::as_str),
                         ) else {
                             continue;
                         };
-                        if !goal_deliveries.contains_key(&notice.notice_id) {
-                            if delivered.len() >= 64 {
-                                delivered.clear();
-                            }
-                            goal_deliveries.insert(
-                                notice.notice_id.clone(),
-                                (*peer_id, notice.context.clone()),
-                            );
-                            delivered.insert(
-                                notice.notice_id.clone(),
-                                Delivered {
-                                    peer: *peer_id,
-                                    cause: format!("goal:{}", g.goal_id),
-                                    displayed: false,
-                                    proactive_task: None,
-                                },
-                            );
-                            p.queue(&Reply::CognitionNotice { notice })?;
+                        if delivered.len() >= 64 {
+                            delivered.clear();
                         }
+                        goal_deliveries
+                            .insert(notice.notice_id.clone(), (*peer_id, notice.context.clone()));
+                        delivered.insert(
+                            notice.notice_id.clone(),
+                            Delivered {
+                                peer: *peer_id,
+                                cause: format!("goal:{}", g.goal_id),
+                                displayed: false,
+                                proactive_task: None,
+                            },
+                        );
+                        p.queue(&Reply::CognitionNotice { notice })?;
                     }
                 }
             }
@@ -7235,33 +7270,22 @@ fn run() -> io::Result<()> {
         if let Some(wake) = wakes.iter().map(|wake| wake.due).min() {
             next = next.min(wake);
         }
-        if provider.active_turn().is_some()
+        let worker_active = provider.active_turn().is_some()
             || provider.background_turn().is_some()
-            || voice_pending.is_some()
-            || provider_probe.is_some()
-        {
-            next = next.min(after_work.saturating_add(10));
-        }
+            || provider_probe.is_some();
         ready_sockets.clear();
-        ready_sockets.push(libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for peer in peers.values() {
-            ready_sockets.push(libc::pollfd {
-                fd: peer.socket_fd,
-                events: if peer.io.pending() == 0 {
-                    libc::POLLIN
-                } else {
-                    libc::POLLIN | libc::POLLOUT
-                },
-                revents: 0,
-            });
+        listener_interest.watch(&mut ready_sockets, false);
+        for peer in peers.values_mut() {
+            peer.socket
+                .watch(&mut ready_sockets, peer.io.pending() != 0);
         }
-        // Readable sockets and queued replies wake immediately. The deadline
-        // keeps scheduler, expiry, and worker checks independent of I/O.
-        let timeout = next.saturating_sub(after_work).min(100) as libc::c_int;
+        let timeout = socket_poll::timeout_ms(
+            next.saturating_sub(after_work),
+            worker_active,
+            voice_pending
+                .as_ref()
+                .map(|pending| pending.deadline.saturating_duration_since(Instant::now())),
+        );
         let ready = unsafe {
             libc::poll(
                 ready_sockets.as_mut_ptr(),
@@ -7274,6 +7298,7 @@ fn run() -> io::Result<()> {
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
             }
+            ready_sockets.clear();
         }
     }
 }
@@ -7917,7 +7942,12 @@ fn goal_views(b: &GoalBook, c: &ContextRef) -> Vec<GoalView> {
     v
 }
 /// The local, model-free notice for a fulfilled goal.
-fn goal_notice(g: &Goal, context: &ContextRef, handoff: Option<&str>) -> Option<Notice> {
+fn goal_notice(
+    g: &Goal,
+    notice_id: String,
+    context: &ContextRef,
+    handoff: Option<&str>,
+) -> Option<Notice> {
     let o = g.outcome.as_ref()?;
     let what = match o.status {
         TaskStatus::Failed => "失败了",
@@ -7959,7 +7989,7 @@ fn goal_notice(g: &Goal, context: &ContextRef, handoff: Option<&str>) -> Option<
         )
     };
     let notice = Notice {
-        notice_id: format!("notice-{}", g.goal_id),
+        notice_id,
         context: context.clone(),
         task_ref: task_ref(&g.task_id),
         mode: "report_status".into(),
