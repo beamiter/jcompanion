@@ -285,7 +285,9 @@ fn main() {
     .replace('<', "\\u003c");
     print!(
         "{}",
-        include_str!("eva_stage.html").replace("/*FRAMES*/", &data)
+        include_str!("eva_stage.html")
+            .replace("/*ANIMATED_PNG*/", include_str!("eva_apng.js"))
+            .replace("/*FRAMES*/", &data)
     );
 }
 

@@ -139,8 +139,11 @@ runs, including all spacing. Joining those runs recreates the plain text grid.
 Each native performance owns one `Playback`. Its `frame_for` method reuses
 the current frame while the cue, motion and grid are unchanged. The host
 still adjusts its font and placement to the actual content rectangle. The
-cache holds one frame regardless of the number of window repaints. Closing
-a performance releases it.
+cache holds one frame regardless of the number of window repaints. The
+latest actor silhouette can be reused across scene motion and grid changes
+until its pose or eyes change. A frame computes its color runs on the first
+call to `rows` and checks the source text before reusing them. Closing
+a performance releases its caches.
 
 From the coordinator repository, run the tests and generate the offline
 preview. Open the resulting HTML in a browser to switch skin, expression and
@@ -161,7 +164,14 @@ The loop button repeats the current clip until paused or turned off. Moving the
 page to the background holds the current frame until the page is visible again.
 High contrast changes only colors. **TXT** saves the grid with spaces and line
 breaks intact. **PNG** exports a fixed-cell image of the current layout and
-palette. Neither export captures the surrounding window.
+palette. **导出动图** saves the whole selected clip as an animated PNG with
+the current skin, layout, colors, speed and loop setting. Its file extension
+is `.png`. The export starts at the first frame even when the preview is
+paused mid-clip. It merges identical consecutive grids and encodes changed
+rows with their original timing. Select **取消导出** to cancel. Enabling
+reduced motion also cancels an active export. Static clips, layouts with
+only one distinct frame and browsers without `CompressionStream` keep the
+single-frame exports available. No export captures the surrounding window.
 
 Select **同时看 8 套皮肤** for a side-by-side comparison at the same time.
 The comparison shares playback, seek position, contrast and motion controls
@@ -182,6 +192,14 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 To check the preview at four viewport widths, run
 `python3 tests/check_eva_stage.py eva-stage.html` with Google Chrome on
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
+For environments that block local file URLs, the optional Python Playwright
+mode loads the HTML in memory. The second check also uses Pillow to decode
+actual downloads and verify animation timing, composited frames and looping.
+
+```sh
+python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium
+python3 tests/check_eva_exports.py eva-stage.html --browser chromium
+```
 
 Each terminal builds from its own frozen host bundle. Run
 `python3 tools/check-host-bundle.py` from each terminal repository after

@@ -63,9 +63,13 @@
   #layout button{flex:1;font-size:13px;padding:7px 3px}
   select{width:100%;font-size:14px;color:#f1f4fa;display:block;padding:9px}
   #compare{background:none;color:var(--accent)}
-  #actions{border-top:1px solid var(--line);padding-top:16px;gap:5px}
+  #actions{border-top:1px solid var(--line);padding-top:16px;flex-direction:column;align-items:stretch;gap:9px}
   #actions button{font-size:13px;padding:7px 9px;gap:5px}
-  .exports{gap:6px}
+  .exports{gap:6px;flex:1}
+  .exports button{flex:1;white-space:nowrap}
+  #actions #animation{flex:1.6;color:var(--accent)}
+  #export-message{font-size:12px;color:var(--muted)}
+  #export-message:empty{display:none}
   footer{font-size:13px;color:var(--muted);margin:14px 0}
   #lineup{color:inherit;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh;overflow:auto}
   #lineup::backdrop{background:#070b10de}
@@ -160,11 +164,15 @@
       </div>
       <button id="compare" aria-haspopup="dialog" aria-controls="lineup">同时看 8 套皮肤</button>
       <div id="actions">
-        <button id="contrast" aria-pressed="false">高对比度</button>
         <div class="exports">
-          <button id="save" title="保存当前帧，保留空格和换行" aria-label="保存当前帧 TXT">TXT</button>
-          <button id="png" title="保存当前帧彩色图片" aria-label="保存当前帧 PNG">PNG</button>
+          <button id="contrast" aria-pressed="false">高对比度</button>
+          <button id="animation">导出动图</button>
         </div>
+        <div class="exports">
+          <button id="save" title="保存当前帧，保留空格和换行" aria-label="保存当前帧 TXT">单帧 TXT</button>
+          <button id="png" title="保存当前帧彩色图片" aria-label="保存当前帧 PNG">单帧 PNG</button>
+        </div>
+        <span id="export-message" role="status"></span>
       </div>
     </aside>
   </section>
@@ -211,7 +219,6 @@ function applyContrast(value) {
   contrast.setAttribute('aria-pressed', high);
   if (!track) return;
   stage.style.background = high ? '#000' : rgb(track.bg);
-  document.documentElement.style.setProperty('--fg', high ? '#fff' : rgb(track.fg));
   draw();
 }
 contrast.onclick = () => applyContrast(!high);
@@ -265,24 +272,33 @@ el('save').onclick = () => download(
   new Blob([art.textContent+'\n'], {type:'text/plain;charset=utf-8'}), filename()+'.txt'
 );
 // Render the displayed rows on a fixed grid. Even a miniature portrait
-// exports at a readable size, with no browser chrome or font dependencies.
+// exports at a readable size using local fonts.
+function exportStyle() {
+  return {
+    cell: mini ? 40 : compact && daily ? 30 : 18,
+    palette: palettes[Number(high)], background: stage.style.backgroundColor
+  };
+}
 function snapshot() {
-  const canvas = document.createElement('canvas');
-  const cell = mini ? 40 : compact && daily ? 30 : 18;
+  return drawGrid(document.createElement('canvas'), painted.map(row => row.id), exportStyle());
+}
+function drawGrid(canvas, indices, {cell, palette, background}) {
   const line = cell*2, padding = cell*2;
-  canvas.width = painted[0].node.textContent.length*cell + padding*2;
-  canvas.height = painted.length*line + padding*2;
+  const columns = rows[indices[0]].reduce((width, run) => width + runs[run][0].length, 0);
+  const width = columns*cell + padding*2, height = indices.length*line + padding*2;
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = stage.style.backgroundColor;
+  ctx.fillStyle = background;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.font = Math.floor(cell*1.6)+'px "DejaVu Sans Mono",Consolas,monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  for (const [i, row] of painted.entries()) {
+  for (const [i, row] of indices.entries()) {
     let x = padding + cell/2;
-    for (const run of rows[row.id]) {
+    for (const run of rows[row]) {
       const [text, color] = runs[run];
-      ctx.fillStyle = palettes[Number(high)][color];
+      ctx.fillStyle = palette[color];
       for (const c of text) {
         if (c !== ' ') ctx.fillText(c, x, padding + (i+.5)*line);
         x += cell;
@@ -295,6 +311,7 @@ el('png').onclick = () => {
   const name = filename()+'.png';
   snapshot().toBlob(blob => { if (blob) download(blob, name); });
 };
+/*ANIMATED_PNG*/
 const painted = [];
 function fit() {
   const small = daily ? stage.clientWidth < 264 || stage.clientHeight < 242
@@ -308,7 +325,10 @@ function fit() {
   portraits.className = stage.className;
   if (lineup.open) el('compare-title').textContent = title() + ' · ' + el('grid').textContent;
   for (const b of el('layout').children) b.setAttribute('aria-pressed', b.value === layout);
-  if (track) draw();
+  if (track) {
+    updateAnimationButton();
+    draw();
+  }
 }
 for (const b of el('layout').children) {
   b.onclick = () => { layout = b.value; fit(); };
@@ -484,6 +504,7 @@ function load(at = 0, resume = true) {
   }
   scrub.disabled = track.frames.length === 1 && !track.steps;
   play.disabled = scrub.disabled || mode.value === 'Static';
+  updateAnimationButton();
   elapsed = Math.min(at, duration);
   playing = resume && !play.disabled && elapsed < duration;
   for (const b of el(group).children) b.setAttribute('aria-pressed', b.value === key);
@@ -576,6 +597,7 @@ if (reduced.matches) mode.value = 'Static';
 reduced.addEventListener('change', e => {
   mode.disabled = e.matches;
   if (!e.matches) return;
+  exporting?.abort();
   const at = elapsed;
   clearTimeout(timer);
   playing = false;
@@ -586,6 +608,7 @@ reduced.addEventListener('change', e => {
     scrub.oninput();
   } else {
     play.disabled = scrub.disabled = true;
+    updateAnimationButton();
     render();
   }
 });

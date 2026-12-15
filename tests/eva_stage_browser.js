@@ -31,6 +31,12 @@ try {
           if (button.hidden) continue;
           button.click();
           check(at === elapsed, 'resize restarted the clock');
+          const plan = animationPlan(track.frames, mini ? 3 : compact ? 2 : 1);
+          check(plan.reduce((n, f) => n + f.delay, 0) === track.frames.at(-1)[0] &&
+            plan.every((f, i) => f.delay > 0 && f.delay <= 65535 && f.id !== plan[i-1]?.id),
+            'animation timing or duplicate frame ' + key + ' / ' + layout);
+          check(animation.disabled === (play.disabled || plan.length === 1 || !window.CompressionStream),
+            'animation export availability');
           const [w,h] = daily ? mini ? [9,4] : compact ? [16,6] : [40,22]
                               : compact ? [44,20] : [72,27];
           const lines = art.textContent.split('\n');
@@ -69,6 +75,7 @@ try {
     }
   }
   check(document.body.scrollWidth <= innerWidth, 'page overflow');
+  check(pngChunk('IEND').slice(-4).join(',') === '174,66,96,130', 'PNG checksum');
   skin.selectedIndex = 0;
   mode.value = 'Full';
   el('motion').click();
@@ -122,7 +129,7 @@ try {
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
-  check(mode.value === 'Static' && !playing && play.disabled && speed.disabled && loop.disabled &&
+  check(mode.value === 'Static' && !playing && animation.disabled && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   el('dismiss').click();

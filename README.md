@@ -17,7 +17,14 @@ mkdir -m 700 -p "$HOME/.local/state/jcompanion-eva"
 export EVA_COMPANION_MODE=shared
 ```
 
-Default socket: `$XDG_RUNTIME_DIR/jcompanion/eva.sock`; without runtime directory: `PROFILE/companion.sock`. `EVA_COMPANION_SOCKET` overrides both ends; its parent must already be owned/private. Profile directory must be owned, nonsymlink, 0700. No OS security configuration is changed.
+Add `--zh` after the profile path in the doctor command for a Chinese summary.
+The default output is redacted JSON. The check runs offline and leaves the
+profile unchanged.
+
+The default socket is `$XDG_RUNTIME_DIR/jcompanion/eva.sock`, falling back to
+`PROFILE/companion.sock` without a runtime directory. `EVA_COMPANION_SOCKET`
+overrides both ends. Use an existing, owned 0700 parent for an override.
+The profile must also be an owned 0700 directory without a final symlink.
 
 `EVA_COMPANION_REQUIRE_COMPOSITOR=1` persists the requirement for compositor retirement evidence. Normal native mode allows truthful native body-free presentation submission evidence, **not** guaranteed physical scanout removal. Frozen or disconnected owners always block new grants; no timeout permits a replacement body.
 
@@ -35,8 +42,9 @@ resize. In Calm, a paired terminal handles idle blinks locally and respects
 reduced motion. Select an expression on the Eva work card
 to play it once. Press **Esc** to return early. Generate a standalone preview
 of all eight skins and three motion settings with this command. The preview
-supports frame stepping, looping, 0.5× to 2× playback and PNG or plain-text
-export, entirely offline.
+supports frame stepping, looping and 0.5× to 2× playback. Save a frame as
+PNG or plain text, or export the entire clip as an animated PNG (APNG).
+All rendering and export happen offline.
 
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
@@ -44,7 +52,7 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
-- `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including long Chinese questions.
+- `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including long Chinese questions and mixed phrases such as “Rust 编译”.
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.
 - `companion-client`: nonblocking bounded Unix transport, passive geometry/focus coalescing, peer/path checks.

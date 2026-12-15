@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Decode actual offline stage downloads with Playwright and Pillow."""
+
+import argparse
+import base64
+import io
+import shutil
+from pathlib import Path
+
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+
+def download(page, selector):
+    with page.expect_download(timeout=90_000) as pending:
+        page.click(selector)
+    return pending.value.path().read_bytes()
+
+
+def verify_animation(page, duration, repeat):
+    raw = download(page, "#animation")
+    assert page.evaluate("!playing && elapsed === 0"), "export moved playback"
+    with Image.open(io.BytesIO(raw)) as image:
+        assert image.format == "PNG" and image.is_animated
+        assert image.info["loop"] == repeat
+        elapsed = 0
+        for i in range(image.n_frames):
+            image.seek(i)
+            if i in (0, image.n_frames // 2, image.n_frames - 1):
+                # Compare the composited animation (including partial frames)
+                # against an independent seek to the same clock position.
+                url = page.evaluate("""time => {
+                  scrub.value = Math.round(time * rate);
+                  scrub.oninput();
+                  return snapshot().toDataURL();
+                }""", elapsed)
+                with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
+                    assert image.size == still.size
+                    assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes()
+            elapsed += image.info["duration"]
+        assert abs(elapsed - duration) < 0.01
+        print(f"{image.n_frames} frames, {duration} ms, {len(raw)} bytes", flush=True)
+    return raw
+
+
+def verify(page):
+    page.evaluate("scrub.value = 0; scrub.oninput()")
+    assert download(page, "#save").decode() == page.locator("#art").text_content() + "\n"
+    with Image.open(io.BytesIO(download(page, "#png"))) as image:
+        assert image.format == "PNG" and not image.is_animated
+        assert image.size == (1368, 1044)
+        image.verify()
+    page.click("#loop")
+    verify_animation(page, 6000, 0)
+
+    page.click("#loop")
+    page.click("#story")
+    page.click("#tiny")
+    page.click("#contrast")
+    page.select_option("#speed", "1.5")
+    page.evaluate("scrub.value = 0; scrub.oninput()")
+    verify_animation(page, 6000, 1)
+
+    page.click("#show")
+    page.click('#layout button[value="compact"]')
+    page.click("#contrast")
+    page.select_option("#skin", index=1)
+    page.select_option("#speed", "0.5")
+    page.click('#choices button[value="rain_shelter"]')
+    page.evaluate("scrub.value = 0; scrub.oninput()")
+    reference = verify_animation(page, 11200, 1)
+
+    # Export from the last frame, then change the preview before the first
+    # compression promise resolves. The saved clip must still be identical.
+    with page.expect_download(timeout=90_000) as pending:
+        page.evaluate("""() => {
+          animation.click();
+          contrast.click();
+          loop.click();
+          speed.value = '2';
+          speed.onchange();
+          skin.selectedIndex = 0;
+          skin.onchange();
+          el('layout').children[1].click();
+          el('choices').querySelector('[value=paper_plane]').click();
+        }""")
+    assert pending.value.path().read_bytes() == reference, "preview changes affected export"
+
+
+    unexpected = []
+    page.on("download", lambda item: unexpected.append(item.suggested_filename))
+    page.evaluate("animation.click(); animation.click()")
+    page.wait_for_function("!exporting")
+    assert "取消" in page.locator("#export-message").text_content()
+    page.click("#animation")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("!exporting && animation.disabled")
+    assert not unexpected
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("preview", type=Path)
+    parser.add_argument("--browser", help="Chrome or Chromium executable")
+    args = parser.parse_args()
+    browser = shutil.which(args.browser) if args.browser else (
+        shutil.which("google-chrome") or shutil.which("chromium")
+    )
+    if args.browser and not browser:
+        parser.error("browser executable not found")
+    with sync_playwright() as api:
+        chromium = api.chromium.launch(executable_path=browser)
+        try:
+            page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
+            page.set_content(args.preview.read_text(encoding="utf-8"))
+            verify(page)
+        finally:
+            chromium.close()
