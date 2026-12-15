@@ -1056,6 +1056,12 @@ const MAX_QUESTION_TERMS: usize = 16;
 // Whole Unicode words avoid matching e.g. "cat" inside "catch". Adjacent CJK
 // characters provide useful terms without requiring a dictionary or model call.
 fn question_terms(question: &str) -> Vec<String> {
+    // A single Han character can be the entire subject ("猫？"). Keep
+    // requiring pairs within longer questions to avoid matching particles.
+    let subject = question.trim_matches(|c: char| !c.is_alphanumeric());
+    if subject.starts_with(han_character) && subject.chars().nth(1).is_none() {
+        return vec![subject.to_owned()];
+    }
     let normalized = question.to_lowercase();
     let mut terms = Vec::new();
     for word in normalized.split(|character: char| !character.is_alphanumeric()) {
@@ -1144,9 +1150,13 @@ fn add_question_term(terms: &mut Vec<String>, term: String) {
     terms.push(term);
 }
 
-fn cjk_character(character: char) -> bool {
+fn han_character(character: char) -> bool {
     matches!(character as u32, 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff
-        | 0x20000..=0x2fa1f | 0x30000..=0x323af | 0x3040..=0x30ff | 0xac00..=0xd7af)
+        | 0x20000..=0x2fa1f | 0x30000..=0x323af)
+}
+
+fn cjk_character(character: char) -> bool {
+    han_character(character) || matches!(character as u32, 0x3040..=0x30ff | 0xac00..=0xd7af)
 }
 
 fn memory_relevance(terms: &[String], entry: &Entry) -> usize {
@@ -1158,7 +1168,7 @@ fn memory_relevance(terms: &[String], entry: &Entry) -> usize {
         .iter()
         .filter(|term| {
             if term.starts_with(cjk_character) {
-                // Keys are ASCII identifiers. Adjacent CJK pairs need no folding.
+                // Keys are ASCII identifiers. CJK terms need no folding.
                 return entry.value.contains(term.as_str());
             }
             let text = lowercase
@@ -1292,6 +1302,26 @@ mod tests {
         let terms = question_terms(&"different words repeated ".repeat(1000));
         assert!(terms.len() <= 16);
         assert!(!terms.contains(&"how".into()));
+    }
+
+    #[test]
+    fn a_single_han_question_can_find_an_older_note_without_matching_particles_in_prose() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "猫喜欢纸箱。"), 1);
+        let mut newer = put(Scope::Global, "狗的玩具。");
+        if let Change::Put { key, .. } = &mut newer {
+            *key = "other".into();
+        }
+        commit_change(&mut store, newer, 2);
+        for question in ["猫", "  “猫”？"] {
+            let rows = store
+                .retrieve_relevant_assessed(&Scope::Global, question, 3, 2)
+                .unwrap();
+            assert_eq!(rows.iter().map(|r| r.0.id).collect::<Vec<_>>(), [1]);
+        }
+        assert_eq!(question_terms("𠮷!"), ["𠮷"]);
+        assert_eq!(question_terms("Rust 的 SDK"), ["rust", "sdk"]);
+        assert!(question_terms("a?").is_empty());
     }
 
     #[test]

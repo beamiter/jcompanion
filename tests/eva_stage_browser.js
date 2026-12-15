@@ -57,8 +57,8 @@ try {
           for (const {clip, tile, drawing} of tiles) {
             fitInside(drawing, tile);
             const frame = clip.frames.find(f => f[0] > at) || clip.frames.at(-1);
-            const expected = frame[mini ? 3 : compact ? 2 : 1]
-              .map(index => rows[index].map(run => run[0]).join('')).join('\n');
+            const expected = grids[frame[mini ? 3 : compact ? 2 : 1]]
+              .map(index => rows[index].map(run => runs[run][0]).join('')).join('\n');
             check(drawing.textContent === expected, 'mismatched skin ' + clip.skin);
           }
           el('dismiss').click();

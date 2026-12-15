@@ -158,3 +158,49 @@ fn staging_alias_and_unusable_socket_are_flagged_without_writing() {
     assert!(r["errors"].to_string().contains("residence.next"));
     assert_eq!(fs::read_to_string(saved).unwrap(), "private-content");
 }
+
+#[test]
+fn socket_and_lock_cannot_occupy_profile_storage_even_before_first_launch() {
+    let profile = Profile::new("namespace");
+    let other = Profile::new("elsewhere");
+    let nested = profile.0.join("nested");
+    fs::DirBuilder::new().mode(0o700).create(&nested).unwrap();
+    let alias = nested.join("..");
+    for path in [
+        alias.join("residence.json"),
+        profile.0.join("residence.next"),
+        profile.0.join("profile.sock"),
+        profile.0.join("profile.lock"),
+        profile.0.join("dialogue-index.json"),
+        profile.0.join("memory.sqlite-wal"),
+        other.0.join("eva.lock"),
+    ] {
+        let r = report(
+            command(&profile.0).env("EVA_COMPANION_SOCKET", &path),
+            false,
+        );
+        assert_eq!(r["socket"], "path_conflict");
+    }
+    for path in [
+        profile.0.join("residence.sock"),
+        profile.0.join("custom.json"),
+        other.0.join("profile.sock"),
+        other.0.join("residence.json"),
+    ] {
+        let r = report(command(&profile.0).env("EVA_COMPANION_SOCKET", &path), true);
+        assert_eq!(r["socket"], "missing");
+    }
+    assert_eq!(fs::read_dir(&profile.0).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&other.0).unwrap().count(), 0);
+
+    let result = Command::new(env!("CARGO_BIN_EXE_jcompaniond"))
+        .env_clear()
+        .env("XDG_SESSION_ID", "private-session")
+        .env("EVA_COMPANION_SOCKET", profile.0.join("profile.sock"))
+        .arg(&profile.0)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("conflicts with profile storage"));
+    assert!(!profile.0.join("residence.json").exists());
+}

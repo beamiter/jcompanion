@@ -162,6 +162,67 @@ impl Store {
         File::open(&self.dir)?.sync_all()
     }
 }
+fn socket_lock_path(socket: &Path) -> PathBuf {
+    socket.with_extension("lock")
+}
+
+/// Both directories have already passed the private-directory check. Compare
+/// their identities so alternate spellings cannot bypass the profile check.
+/// Binding an absent journal name would appear to succeed until the first
+/// checkpoint rename silently replaced the socket.
+pub fn check_socket_namespace(profile: &Path, socket: &Path) -> io::Result<()> {
+    let lock = socket_lock_path(socket);
+    if socket == lock {
+        return Err(bad("socket path conflicts with its lock"));
+    }
+    let parent = fs::metadata(
+        socket
+            .parent()
+            .ok_or_else(|| bad("socket parent required"))?,
+    )?;
+    let dir = fs::metadata(profile)?;
+    if (parent.dev(), parent.ino()) != (dir.dev(), dir.ino()) {
+        return Ok(());
+    }
+    // Only the exact names used by profile storage are reserved. Custom
+    // socket names and extensions remain available in a private directory.
+    if lock.file_name().is_some_and(|name| name == "profile.lock")
+        || matches!(
+            socket.file_name().and_then(|name| name.to_str()),
+            Some(
+                "residence.json"
+                    | "residence.next"
+                    | "goals.json"
+                    | "goals.next"
+                    | "operations.json"
+                    | "operations.next"
+                    | "plans.json"
+                    | "plans.next"
+                    | "plan-reports"
+                    | "task-authority.json"
+                    | "task-authority.next"
+                    | "usage-ledger.json"
+                    | "usage-ledger.next"
+                    | "provider.json"
+                    | "provider-preferences.json"
+                    | "provider-preferences.next"
+                    | "dialogue-index.json"
+                    | "dialogue-events.json"
+                    | "evaluation-counters.json"
+                    | "memory.sqlite"
+                    | "memory.sqlite-shm"
+                    | "memory.sqlite-wal"
+                    | "memory.sqlite-journal"
+            )
+        )
+    {
+        return Err(bad(
+            "socket path or its lock conflicts with profile storage",
+        ));
+    }
+    Ok(())
+}
+
 /// Separate socket namespace lock prevents two profiles racing stale-socket cleanup.
 pub fn lock_socket(path: &Path) -> io::Result<File> {
     let f = OpenOptions::new()
@@ -170,7 +231,7 @@ pub fn lock_socket(path: &Path) -> io::Result<File> {
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path.with_extension("lock"))?;
+        .open(socket_lock_path(path))?;
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::last_os_error());
     }

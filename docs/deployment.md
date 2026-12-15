@@ -87,6 +87,12 @@ tokens, display names or provider values.
 - `socket_source` uses the same order as startup, override then runtime then
   profile. A `private` socket has the expected file type, ownership and permissions.
   A stale socket can still pass this check. Use the service status for liveness.
+- For `socket: path_conflict`, clear the override on both ends or choose a
+  separate name such as `eva.sock` in a private directory. The coordinator
+  replaces the last extension with `.lock` to derive its socket lock.
+  A socket named `eva.lock` would conflict with itself. Inside the profile,
+  `profile.sock` would collide with `profile.lock`, and journal names such
+  as `residence.json` are reserved even before their first write.
 - `phase` and `possible_body` reflect the last checkpoint. They cannot establish
   what is on screen. A `recovery_blocked` phase requires [recovery](recovery.md).
   The diagnostic never clears a grant or changes state.

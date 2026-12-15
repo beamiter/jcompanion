@@ -145,7 +145,9 @@ a performance releases it.
 From the coordinator repository, run the tests and generate the offline
 preview. Open the resulting HTML in a browser to switch skin, expression and
 motion, pause, seek or replay. The preview uses frames from the Rust
-renderer. Four tabs expose six resident states, four task sequences,
+renderer. The offline file stores each distinct colored text run, row and
+grid once. Each timestamp points directly to the grids for its layouts,
+so seeking backwards needs no replay or external assets. Four tabs expose six resident states, four task sequences,
 eight short motions and ten full-window expressions. The task examples feed scripted
 facts into the same scheduler used by the coordinator every 100 ms. Select
 a step to inspect the transition to review, a new task after failure, a

@@ -57,6 +57,25 @@ def launch(profile,path):
   time.sleep(.01)
  raise AssertionError('daemon startup')
 
+# The first checkpoint must never replace a live listener with a regular file.
+# A bad override must leave the profile usable for a subsequent valid launch.
+with tempfile.TemporaryDirectory() as profile:
+ for name in ('residence.json', 'residence.next', 'profile.sock', 'memory.sqlite', 'eva.lock'):
+  path=os.path.join(profile,name)
+  result=subprocess.run([BIN,profile],env={**os.environ,'EVA_COMPANION_SOCKET':path},capture_output=True,timeout=3)
+  assert result.returncode!=0 and b'conflict' in result.stderr, (name,result.stderr)
+  assert not os.path.lexists(path) and not os.path.exists(profile+'/residence.json')
+ path=profile+'/eva.sock'
+ daemon=launch(profile,path)
+ try:
+  peer=Host(path,'after-invalid-override')
+  peer.s.close()
+  assert stat.S_ISSOCK(os.lstat(path).st_mode)
+  assert stat.S_ISREG(os.lstat(profile+'/residence.json').st_mode)
+ finally:
+  daemon.terminate();daemon.wait(timeout=3)
+print('PASS: conflicting socket overrides refused before bind, subsequent valid launch reached handshake')
+
 # Every persisted startup authority must reject a FIFO without waiting for a
 # writer. A complete IPC handshake proves the coordinator reached its loop.
 for journal in ('residence.json', 'operations.json', 'goals.json',

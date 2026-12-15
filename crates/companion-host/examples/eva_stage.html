@@ -184,7 +184,7 @@
 </dialog>
 <script>
 'use strict';
-const {tracks, residents, sequences, rows, colors} = /*FRAMES*/;
+const {tracks, residents, sequences, grids, rows, runs, colors} = /*FRAMES*/;
 const el = id => document.getElementById(id);
 const names = {happy:'开心跳舞',angry:'生气跺脚',quiet:'静坐',sleepy:'入睡',curious:'追萤火虫',affectionate:'送爱心',surprised:'星雨',shy:'躲猫猫',paper_plane:'纸飞机',rain_shelter:'雨中撑伞'};
 const skin = el('skin'), mode = el('mode'), play = el('play'), scrub = el('scrub');
@@ -280,7 +280,8 @@ function snapshot() {
   ctx.textBaseline = 'middle';
   for (const [i, row] of painted.entries()) {
     let x = padding + cell/2;
-    for (const [text, color] of rows[row.id]) {
+    for (const run of rows[row.id]) {
+      const [text, color] = runs[run];
       ctx.fillStyle = palettes[Number(high)][color];
       for (const c of text) {
         if (c !== ' ') ctx.fillText(c, x, padding + (i+.5)*line);
@@ -346,7 +347,7 @@ el('motion').onclick = () => selectGroup('moves');
 el('show').onclick = () => selectGroup('choices');
 function paint(clip, target, cache) {
   const [end, wide, narrow, tiny] = clip.frames.find(([t]) => t > elapsed) || clip.frames.at(-1);
-  const indices = mini ? tiny : compact ? narrow : wide;
+  const indices = grids[mini ? tiny : compact ? narrow : wide];
   if (cache.length !== indices.length) {
     cache.length = 0;
     target.replaceChildren();
@@ -360,7 +361,8 @@ function paint(clip, target, cache) {
   for (const [i, index] of indices.entries()) {
     if (cache[i].id === index && cache[i].high === high) continue;
     const fragment = document.createDocumentFragment();
-    for (const [text, color] of rows[index]) {
+    for (const run of rows[index]) {
+      const [text, color] = runs[run];
       const span = document.createElement('span');
       span.textContent = text;
       span.style.color = palettes[Number(high)][color];

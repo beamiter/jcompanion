@@ -783,6 +783,8 @@ fn start(
     };
     // Explicit overrides must already have a private application directory.
     storage::check_private_dir(parent)?;
+    std::os::unix::net::SocketAddr::from_pathname(&socket)?;
+    storage::check_socket_namespace(&dir, &socket)?;
     let _socket_lock = storage::lock_socket(&socket)?;
     if let Ok(m) = fs::symlink_metadata(&socket) {
         if UnixStream::connect(&socket).is_ok() {

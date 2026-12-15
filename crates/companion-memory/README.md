@@ -33,10 +33,14 @@ reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
 For a dialogue question, `retrieve_relevant_assessed` scores distinct whole
-words and adjacent CJK character pairs in the key and value. It skips common
-English and Chinese question words such as “how”, “如何” and “请问”. A long
-question keeps eight opening terms and eight more from the end. A term counts
-once even if it appears in both fields. The store scans the unexpired entries
+words and adjacent CJK character pairs in the key and value. A question with
+just one Han character, such as “猫？”, searches for that character. Longer
+questions still use pairs. The scorer skips common question words such as
+“how”, “如何” and “请问”. A long question keeps eight opening terms and eight
+more from the end. A term counts once even if it appears in both fields.
+
+The daemon uses each granted scope once, in order of first appearance, even
+if a client repeats a scope in its request. The store scans the unexpired entries
 of the granted scope in one SQLite snapshot and retains only the top results.
 More matches rank first, with ties resolved by confidence, review time and ID.
 If nothing matches, the same confidence and recency order supplies a fallback.

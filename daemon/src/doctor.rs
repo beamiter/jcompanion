@@ -144,6 +144,12 @@ fn inspect(dir: &Path) -> Report {
                 .push("Check the selected socket directory, ownership and 0700 permissions.");
             "invalid_parent"
         }
+        Ok(()) if storage::check_socket_namespace(dir, &socket).is_err() => {
+            report
+                .errors
+                .push("Choose a socket path distinct from its lock and the profile storage files.");
+            "path_conflict"
+        }
         Ok(()) => match fs::symlink_metadata(socket) {
             Ok(m)
                 if m.file_type().is_socket()

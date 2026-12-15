@@ -1,5 +1,5 @@
 //! Write a self-contained, offline preview of the native grids to stdout.
-//! Repeated colors and rows are interned across all skins and motion modes.
+//! Colors, text runs, rows and whole grids are shared across skins and modes.
 use companion_core::behavior::{Facts, Motion as SchedulerMotion, Scheduler, Work};
 use companion_host::{
     atlas::{self, Motion, Pose, Skin},
@@ -9,18 +9,37 @@ use companion_host::{
 use serde_json::json;
 use std::{collections::HashMap, time::Duration};
 
-type Row = Vec<(String, usize)>;
+/// IDs are assigned in render order, independent of hash iteration order.
+/// The browser can address any frame directly, including on a backwards seek.
+#[derive(Default)]
+struct Table<T> {
+    values: Vec<T>,
+    indices: HashMap<T, usize>,
+}
+
+impl<T: Clone + Eq + std::hash::Hash> Table<T> {
+    fn intern(&mut self, value: T) -> usize {
+        if let Some(&id) = self.indices.get(&value) {
+            return id;
+        }
+        let id = self.values.len();
+        self.values.push(value.clone());
+        self.indices.insert(value, id);
+        id
+    }
+}
 
 #[derive(Default)]
 struct Atlas {
-    rows: Vec<Row>,
-    indices: HashMap<Row, usize>,
+    runs: Table<(String, usize)>,
+    rows: Table<Vec<usize>>,
+    grids: Table<Vec<usize>>,
     colors: Vec<([u8; 3], [u8; 3])>,
 }
 
 impl Atlas {
     fn line<'a>(&mut self, runs: impl Iterator<Item = (&'a str, [u8; 3], [u8; 3])>) -> usize {
-        let runs: Row = runs
+        let runs = runs
             .map(|(text, color, contrast)| {
                 let color = (color, contrast);
                 let id = self
@@ -31,29 +50,24 @@ impl Atlas {
                         self.colors.push(color);
                         self.colors.len() - 1
                     });
-                (text.to_owned(), id)
+                self.runs.intern((text.to_owned(), id))
             })
             .collect();
-        if let Some(&index) = self.indices.get(&runs) {
-            return index;
-        }
-        let index = self.rows.len();
-        self.rows.push(runs.clone());
-        self.indices.insert(runs, index);
-        index
+        self.rows.intern(runs)
     }
 
-    fn lines(&mut self, frame: &StageFrame) -> Vec<usize> {
-        frame
+    fn lines(&mut self, frame: &StageFrame) -> usize {
+        let rows = frame
             .rows()
             .map(|row| self.line(row.map(|(text, color)| (text, color, [255; 3]))))
-            .collect()
+            .collect();
+        self.grids.intern(rows)
     }
 
-    fn resident_lines(&mut self, frame: &atlas::Frame, skin: Skin) -> Vec<usize> {
+    fn resident_lines(&mut self, frame: &atlas::Frame, skin: Skin) -> usize {
         let palette = skin.palette(false);
         let contrast = skin.palette(true);
-        frame
+        let rows = frame
             .cells
             .chunks_exact(frame.width)
             .map(|row| {
@@ -69,11 +83,12 @@ impl Atlas {
                     )
                 }))
             })
-            .collect()
+            .collect();
+        self.grids.intern(rows)
     }
 }
 
-type Frames = Vec<(u64, Vec<usize>, Vec<usize>, Vec<usize>)>;
+type Frames = Vec<(u64, usize, usize, usize)>;
 
 fn add_clip(
     atlas: &mut Atlas,
@@ -257,9 +272,17 @@ fn main() {
             }
         }
     }
-    let data = json!({ "tracks": tracks, "residents": residents, "sequences":sequences, "rows": atlas.rows, "colors": atlas.colors })
-        .to_string()
-        .replace('<', "\\u003c");
+    let data = json!({
+        "tracks": tracks,
+        "residents": residents,
+        "sequences": sequences,
+        "runs": atlas.runs.values,
+        "rows": atlas.rows.values,
+        "grids": atlas.grids.values,
+        "colors": atlas.colors,
+    })
+    .to_string()
+    .replace('<', "\\u003c");
     print!(
         "{}",
         include_str!("eva_stage.html").replace("/*FRAMES*/", &data)
@@ -269,6 +292,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_preserves_spacing_color_and_row_order() {
+        let mut atlas = Atlas::default();
+        let dark = [0; 3];
+        let white = [255; 3];
+        let a = atlas.line([(" a ", dark, white), ("b", dark, white)].into_iter());
+        let b = atlas.line([(" a ", dark, white), ("b", white, white)].into_iter());
+        assert_ne!(a, b);
+        assert_eq!(atlas.runs.values.len(), 3);
+        assert_eq!(atlas.runs.values[0].0, " a ");
+        assert_eq!(atlas.rows.values[a], [0, 1]);
+        assert_eq!(atlas.rows.values[b], [0, 2]);
+        let id = atlas.grids.intern(vec![a, b, a]);
+        assert_eq!(atlas.grids.intern(vec![a, b, a]), id);
+        assert_ne!(atlas.grids.intern(vec![a, a, b]), id);
+    }
 
     #[test]
     fn failed_preview_ends_with_the_actual_settled_body_in_every_size() {
@@ -313,10 +353,11 @@ mod tests {
                                 _ => Some("[RUN "),
                             };
                             for (grid, line) in [(1, 1), (2, 0), (3, 0)] {
-                                let row = frame[grid][line].as_u64().unwrap() as usize;
-                                let text: String = atlas.rows[row]
+                                let id = frame[grid].as_u64().unwrap() as usize;
+                                let row = atlas.grids.values[id][line];
+                                let text: String = atlas.rows.values[row]
                                     .iter()
-                                    .map(|(text, _)| text.as_str())
+                                    .map(|&run| atlas.runs.values[run].0.as_str())
                                     .collect();
                                 if let Some(tag) = marker {
                                     assert!(text.contains(tag), "{story} {at} {text}");

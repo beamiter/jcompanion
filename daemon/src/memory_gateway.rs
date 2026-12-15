@@ -426,9 +426,14 @@ impl Gateway {
         let mut rows = Vec::new();
         if !scopes.is_empty() {
             let store = self.store.as_ref().ok_or("memory_unavailable")?;
-            for scope in scopes {
+            for (index, scope) in scopes.iter().enumerate() {
                 if !allowed(scope, context) {
                     return Err("memory_scope_denied".into());
+                }
+                // A grant can list up to three scopes, including repeats.
+                // Charge each once, in first-granted order, on both routes.
+                if scopes[..index].contains(scope) {
+                    continue;
                 }
                 let stored_scope = convert(scope)?;
                 let selected = match query {
@@ -590,6 +595,50 @@ mod tests {
         assert_eq!(
             recalled("x".repeat(4096)).into_items().unwrap_err(),
             "memory_context_budget_narrow_scope"
+        );
+    }
+
+    #[test]
+    fn repeated_scopes_charge_the_budget_once_and_preserve_first_grant_order() {
+        let mut g = Gateway {
+            scope_reviews: HashMap::new(),
+            grants: HashMap::new(),
+            store: Some(memory::Store::in_memory().unwrap()),
+            reviews: HashMap::new(),
+        };
+        let ctx = c();
+        let task = MemoryScope::Task("task".into());
+        let global = MemoryScope::Global;
+        for (scope, value) in [(&global, "猫".into()), (&task, "猫".repeat(700))] {
+            let (id, digest, _) = g
+                .propose_candidate(
+                    1,
+                    &ctx,
+                    scope,
+                    "note",
+                    &value,
+                    "source",
+                    None,
+                    Default::default(),
+                )
+                .unwrap();
+            g.approve_candidate(1, &ctx, id, &digest, 1).unwrap();
+        }
+        let scopes = [task.clone(), global.clone(), task.clone()];
+        let recall = || g.recall_for_question(&ctx, &scopes, "猫？", 2).unwrap();
+        assert_eq!(recall().into_prompt().unwrap().len(), 2);
+        for items in [
+            recall().into_items().unwrap(),
+            g.search_items(&ctx, &scopes, "猫", 2).unwrap(),
+        ] {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].scope, task);
+            assert_eq!(items[1].scope, global);
+        }
+        let denied = [task.clone(), task, MemoryScope::Project("other".into())];
+        assert_eq!(
+            g.search_items(&ctx, &denied, "猫", 2).unwrap_err(),
+            "memory_scope_denied"
         );
     }
 
