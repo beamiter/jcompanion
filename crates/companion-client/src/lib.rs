@@ -5,7 +5,7 @@ pub mod plans;
 use companion_protocol::*;
 use std::{
     collections::VecDeque,
-    io::{self, Read, Write},
+    io::{self, IoSlice, Read, Write},
     os::fd::{AsRawFd, BorrowedFd},
     os::unix::net::UnixStream,
     path::Path,
@@ -69,6 +69,7 @@ fn connect_checked(path: &Path) -> io::Result<UnixStream> {
 }
 const QUEUE_LIMIT: usize = 128;
 const READ_FRAME_LIMIT: usize = 200;
+const WRITE_BATCH: usize = 16;
 const HEADER: usize = size_of::<u32>();
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -109,22 +110,47 @@ impl Framed {
         Ok(())
     }
     pub fn flush(&mut self) -> io::Result<()> {
-        while let Some(f) = self.output.front() {
-            match self.stream.write(&f[self.offset..]) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
-                Ok(n) => {
-                    self.offset += n;
-                    if self.offset == f.len() {
-                        self.output.pop_front();
-                        self.offset = 0;
-                    }
+        Self::flush_to(&mut self.stream, &mut self.output, &mut self.offset)
+    }
+
+    fn flush_to(
+        writer: &mut impl Write,
+        output: &mut VecDeque<Vec<u8>>,
+        offset: &mut usize,
+    ) -> io::Result<()> {
+        while let Some(first) = output.front() {
+            let tail = &first[*offset..];
+            let result = if output.len() == 1 {
+                writer.write(tail)
+            } else {
+                // Borrow the encoded frames in order, even across the deque's wrap.
+                let mut parts = [IoSlice::new(&[]); WRITE_BATCH];
+                let count = output.len().min(WRITE_BATCH);
+                parts[0] = IoSlice::new(tail);
+                for (part, frame) in parts[1..count].iter_mut().zip(output.iter().skip(1)) {
+                    *part = IoSlice::new(frame);
                 }
+                writer.write_vectored(&parts[..count])
+            };
+            match result {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
+                Ok(n) => *offset += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
+            }
+            // One short write may finish several frames and split the next
+            // header or body. Only the first remaining frame owns the offset.
+            while let Some(frame) = output.front() {
+                if *offset < frame.len() {
+                    break;
+                }
+                *offset -= frame.len();
+                output.pop_front();
             }
         }
         Ok(())
     }
+
     pub fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let mut frames = Vec::new();
         let mut b = [0; 8192];
@@ -509,6 +535,120 @@ mod tests {
         );
         assert_eq!(f.pending(), QUEUE_LIMIT);
     }
+
+    // Force a short write at an exact byte without depending on socket buffer sizes.
+    struct LimitedWriter<'a> {
+        buffer: &'a mut [u8],
+        calls: Vec<usize>,
+    }
+    impl Write for LimitedWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.buffer.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.calls.push(1);
+            self.buffer.write(bytes)
+        }
+        fn write_vectored(&mut self, parts: &[IoSlice<'_>]) -> io::Result<usize> {
+            assert!((2..=WRITE_BATCH).contains(&parts.len()));
+            if self.buffer.is_empty() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            self.calls.push(parts.len());
+            self.buffer.write_vectored(parts)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn short_writes_resume_at_every_header_and_payload_byte() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        for value in ["a", "你好", "final"] {
+            framed.queue(&value).unwrap();
+        }
+        let mut expected = Vec::new();
+        let mut ends = vec![0];
+        for frame in &framed.output {
+            expected.extend_from_slice(frame);
+            ends.push(expected.len());
+        }
+        for split in 0..=expected.len() {
+            let mut output = framed.output.clone();
+            let mut offset = 0;
+            let mut bytes = vec![0; expected.len()];
+            let (start, rest) = bytes.split_at_mut(split);
+            let mut writer = LimitedWriter {
+                buffer: start,
+                calls: vec![],
+            };
+            Framed::flush_to(&mut writer, &mut output, &mut offset).unwrap();
+            assert!(writer.buffer.is_empty());
+            let sent = ends.partition_point(|&end| end <= split) - 1;
+            assert_eq!(output.len(), framed.pending() - sent);
+            assert_eq!(offset, split - ends[sent]);
+            writer.buffer = rest;
+            Framed::flush_to(&mut writer, &mut output, &mut offset).unwrap();
+            assert!(output.is_empty());
+            assert_eq!(offset, 0);
+            assert_eq!(bytes, expected, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn bounded_writes_preserve_wrapped_queue_order_and_single_frame_fast_path() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        framed.output.reserve(QUEUE_LIMIT);
+        for i in 0..QUEUE_LIMIT {
+            framed.queue(&i).unwrap();
+        }
+        framed.output.drain(..13);
+        for i in QUEUE_LIMIT..QUEUE_LIMIT + 13 {
+            framed.queue(&i).unwrap();
+        }
+        let expected = framed.output.iter().flatten().copied().collect::<Vec<_>>();
+        let mut bytes = vec![0; expected.len()];
+        let mut writer = LimitedWriter {
+            buffer: &mut bytes,
+            calls: vec![],
+        };
+        Framed::flush_to(&mut writer, &mut framed.output, &mut framed.offset).unwrap();
+        assert_eq!(writer.calls, vec![WRITE_BATCH; QUEUE_LIMIT / WRITE_BATCH]);
+        assert_eq!(framed.pending(), 0);
+        assert_eq!(bytes, expected);
+        framed.queue(&Reply::Ack).unwrap();
+        let mut writer = LimitedWriter {
+            buffer: &mut bytes,
+            calls: vec![],
+        };
+        Framed::flush_to(&mut writer, &mut framed.output, &mut framed.offset).unwrap();
+        assert_eq!(writer.calls, [1]);
+    }
+
+    #[test]
+    fn failed_batch_keeps_unsent_frames_on_the_failed_connection() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut failed = Framed::new(a).unwrap();
+        failed.queue(&1).unwrap();
+        failed.queue(&2).unwrap();
+        drop(b);
+        assert_eq!(
+            failed.flush().unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(failed.pending(), 2);
+
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut fresh = Framed::new(a).unwrap();
+        fresh.queue(&3).unwrap();
+        fresh.queue(&4).unwrap();
+        fresh.flush().unwrap();
+        assert_eq!(Framed::new(b).unwrap().read().unwrap(), [b"3", b"4"]);
+    }
+
     #[test]
     fn bursts_decode_in_order_at_every_header_and_body_split() {
         let (a, _b) = UnixStream::pair().unwrap();
