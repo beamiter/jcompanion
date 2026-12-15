@@ -46,15 +46,43 @@ function uint32(...values) {
   return data;
 }
 
-async function compressPixels(ctx, top, width, height) {
-  const pixels = ctx.getImageData(0, top, width, height).data;
-  const stride = width * 4;
-  // Each RGBA scanline starts with a zero filter byte.
-  const scanlines = new Uint8Array((stride + 1) * height);
-  for (let y = 0; y < height; y++) {
-    scanlines.set(pixels.subarray(y*stride, (y+1)*stride), y*(stride+1)+1);
+// Compare packed RGBA pixels, retaining the last opaque picture in previous.
+// Transparent pixels keep their old color under APNG's OVER operation.
+// Erased glyphs still write their opaque background color.
+function pixelDelta(current, previous, top, stride) {
+  let left = stride, right = -1, first = current.length, last = -1;
+  for (let i = 0, j = top * stride; i < current.length; i++, j++) {
+    if (current[i] === previous[j]) {
+      current[i] = 0;
+      continue;
+    }
+    previous[j] = current[i];
+    const x = i % stride;
+    left = Math.min(left, x);
+    right = Math.max(right, x);
+    first = Math.min(first, i);
+    last = i;
   }
-  const encoded = new Blob([scanlines]).stream().pipeThrough(new CompressionStream('deflate'));
+  // Different color IDs can be identical in high contrast. Preserve the delay.
+  if (last < 0) return [0, 0, 1, 1];
+  const y = Math.floor(first / stride);
+  return [left, y, right - left + 1, Math.floor(last / stride) - y + 1];
+}
+
+async function compressPixels(pixels, stride, x, y, width, height) {
+  // Each RGBA scanline starts with a zero filter byte.
+  const rowBytes = width * 4;
+  const scanlines = new Uint8Array((rowBytes + 1) * height);
+  for (let row = 0; row < height; row++) {
+    const offset = ((row + y) * stride + x) * 4;
+    scanlines.set(pixels.subarray(offset, offset + rowBytes), row * (rowBytes + 1) + 1);
+  }
+  const encoded = new ReadableStream({
+    start(controller) {
+      controller.enqueue(scanlines);
+      controller.close();
+    }
+  }).pipeThrough(new CompressionStream('deflate'));
   return new Uint8Array(await new Response(encoded).arrayBuffer());
 }
 
@@ -62,8 +90,15 @@ async function animatedPng(plan, style, speed, repeat, signal) {
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d', {willReadFrequently: true});
   const chunks = [Uint8Array.of(137,80,78,71,13,10,26,10)];
-  let sequence = 0;
+  let sequence = 0, previous;
+  let nextYield = performance.now() + 50;
   for (const [i, frame] of plan.entries()) {
+    // In-memory streams can finish entirely in microtasks. Let progress paint
+    // and dispatch cancellation even when compression never yields to input.
+    if (performance.now() >= nextYield) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      nextYield = performance.now() + 50;
+    }
     signal.throwIfAborted();
     exportMessage.textContent = '正在导出 ' + (i+1) + ' / ' + plan.length;
     drawGrid(canvas, grids[frame.id], style);
@@ -77,19 +112,25 @@ async function animatedPng(plan, style, speed, repeat, signal) {
     const view = new DataView(timing.buffer);
     view.setUint16(0, frame.delay);
     view.setUint16(2, speed * 1000);
-    // Replace only the changed band, including any cells that became blank.
-    // Row IDs incorporate both text and color. The first frame fills the canvas.
-    let top = 0, height = canvas.height;
+    // Limit canvas readback to rows with text or color changes, then crop to
+    // the exact pixel bounds. The first frame always fills the canvas.
+    let top = 0, band = canvas.height;
     if (i) {
       const current = grids[frame.id], prior = grids[plan[i-1].id];
       const changed = (row, j) => row !== prior[j];
       const first = current.findIndex(changed), last = current.findLastIndex(changed);
       const line = style.cell * 2;
       top = (first+1) * line;
-      height = (last-first+1) * line;
+      band = (last-first+1) * line;
+      timing[5] = 1; // APNG_BLEND_OP_OVER
     }
-    chunks.push(pngChunk('fcTL', uint32(sequence++, canvas.width, height, 0, top), timing));
-    const data = await compressPixels(ctx, top, canvas.width, height);
+    const pixels = ctx.getImageData(0, top, canvas.width, band).data;
+    const packed = new Uint32Array(pixels.buffer);
+    const [x, y, width, height] = previous ? pixelDelta(packed, previous, top, canvas.width)
+                                         : [0, 0, canvas.width, canvas.height];
+    if (!previous) previous = packed;
+    chunks.push(pngChunk('fcTL', uint32(sequence++, width, height, x, top + y), timing));
+    const data = await compressPixels(pixels, canvas.width, x, y, width, height);
     signal.throwIfAborted();
     chunks.push(i ? pngChunk('fdAT', uint32(sequence++), data) : pngChunk('IDAT', data));
   }

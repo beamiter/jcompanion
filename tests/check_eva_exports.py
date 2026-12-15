@@ -7,7 +7,7 @@ import io
 import shutil
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops
 from playwright.sync_api import sync_playwright
 
 
@@ -20,24 +20,41 @@ def download(page, selector):
 def verify_animation(page, duration, repeat):
     raw = download(page, "#animation")
     assert page.evaluate("!playing && elapsed === 0"), "export moved playback"
+    rate, timeline = page.evaluate("""() => [
+        rate, track.frames.map(frame => [frame[0], frame[mini ? 3 : compact ? 2 : 1]])
+    ]""")
+    # Only consecutive holds of the same grid may share a delay.
+    ends = [end for i, (end, grid) in enumerate(timeline)
+            if i + 1 == len(timeline) or timeline[i + 1][1] != grid]
     with Image.open(io.BytesIO(raw)) as image:
         assert image.format == "PNG" and image.is_animated
         assert image.info["loop"] == repeat
+        assert image.n_frames == len(ends)
+        previous = None
         elapsed = 0
-        for i in range(image.n_frames):
+        for i, end in enumerate(ends):
             image.seek(i)
-            if i in (0, image.n_frames // 2, image.n_frames - 1):
-                # Compare the composited animation (including partial frames)
-                # against an independent seek to the same clock position.
-                url = page.evaluate("""time => {
-                  scrub.value = Math.round(time * rate);
-                  scrub.oninput();
-                  return snapshot().toDataURL();
-                }""", elapsed)
-                with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
-                    assert image.size == still.size
-                    assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes()
+            # An independent seek must match every composited frame, including
+            # old glyphs erased between two disjoint areas of motion.
+            url = page.evaluate("""time => {
+              scrub.value = time;
+              scrub.oninput();
+              return snapshot().toDataURL();
+            }""", ends[i - 1] if i else 0)
+            with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
+                assert image.size == still.size
+                assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
+                current = still.convert("RGB")
+            if previous is not None:
+                bounds = ImageChops.difference(current, previous).getbbox()
+                if bounds:
+                    assert image.info["bbox"] == bounds, (i, image.info["bbox"], bounds)
+                else:
+                    x, y, right, bottom = image.info["bbox"]
+                    assert (right - x, bottom - y) == (1, 1)
+            previous = current
             elapsed += image.info["duration"]
+            assert abs(elapsed - end / rate) < 0.01, (i, elapsed, end / rate)
         assert abs(elapsed - duration) < 0.01
         print(f"{image.n_frames} frames, {duration} ms, {len(raw)} bytes", flush=True)
     return raw
