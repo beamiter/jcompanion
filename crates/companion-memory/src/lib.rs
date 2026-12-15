@@ -755,7 +755,7 @@ impl Store {
     }
 
     /// Select question-relevant memories from one bounded scope snapshot.
-    /// Matching terms take priority, then confidence and reviewed-body recency.
+    /// Matching terms and phrases take priority, then confidence and reviewed-body recency.
     /// A question with no matching terms retains the established retrieval order.
     pub fn retrieve_relevant_assessed(
         &self,
@@ -810,6 +810,7 @@ impl Store {
             ("ORDER BY weight DESC,recency DESC,e.id DESC", limit as i64)
         };
         let literal_query = if terms.is_some() { "" } else { query };
+        let phrases = terms.map_or_else(Vec::new, |terms| question_phrases(query, terms));
         let mut statement = tx.prepare(&format!(
             "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
                     e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms,
@@ -846,7 +847,7 @@ impl Store {
                     .map_err(|_| Error::Invalid("memory timestamp"))?,
                 confidence: decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?,
             };
-            let score = terms.map_or(0, |terms| memory_relevance(terms, &entry));
+            let score = terms.map_or(0, |terms| memory_relevance(terms, &phrases, &entry));
             if matched && score == 0 {
                 continue;
             }
@@ -1159,29 +1160,127 @@ fn cjk_character(character: char) -> bool {
     han_character(character) || matches!(character as u32, 0x3040..=0x30ff | 0xac00..=0xd7af)
 }
 
-fn memory_relevance(terms: &[String], entry: &Entry) -> usize {
+fn word_boundary(c: char) -> bool {
+    !c.is_alphanumeric() || cjk_character(c)
+}
+
+fn word_start(text: &str, word: &str) -> Option<usize> {
+    text.match_indices(word).find_map(|(start, _)| {
+        (text[..start].chars().next_back().is_none_or(word_boundary)
+            && text[start + word.len()..]
+                .chars()
+                .next()
+                .is_none_or(word_boundary))
+        .then_some(start)
+    })
+}
+
+// Check from the right so the last pair in 哈哈哈Rust can overlap the first.
+fn precedes(before: &str, first: &str, right_cjk: bool) -> bool {
+    let left = before.trim_end_matches([' ', '\t']);
+    let Some(prefix) = left.strip_suffix(first) else {
+        return false;
+    };
+    if first.starts_with(cjk_character) {
+        return !right_cjk;
+    }
+    // Allow Rust编译 and Rust 编译, but keep Latin words separate.
+    (right_cjk || left.len() < before.len()) && prefix.chars().next_back().is_none_or(word_boundary)
+}
+
+enum Phrase<'a> {
+    Triple(String),
+    Neighbors(&'a str, &'a str),
+}
+
+impl Phrase<'_> {
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Triple(subject) => text.contains(subject),
+            Self::Neighbors(first, second) => {
+                let right_cjk = second.starts_with(cjk_character);
+                text.match_indices(*second).any(|(start, _)| {
+                    (right_cjk
+                        || text[start + second.len()..]
+                            .chars()
+                            .next()
+                            .is_none_or(word_boundary))
+                        && precedes(&text[..start], first, right_cjk)
+                })
+            }
+        }
+    }
+}
+
+fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usize, Phrase<'a>)> {
+    if terms.len() < 2 {
+        return Vec::new();
+    }
+    // Each new term has at most one predecessor (15 links). Inspect its actual
+    // first occurrence so "cargo test cargo build" preserves both cargo pairs.
+    let normalized = question.to_lowercase();
+    terms
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter_map(|(j, right)| {
+            let right_cjk = right.starts_with(cjk_character);
+            let start = if right_cjk {
+                normalized.find(right)?
+            } else {
+                word_start(&normalized, right)?
+            };
+            let before = &normalized[..start];
+            terms[..j].iter().enumerate().find_map(|(i, left)| {
+                let phrase = if right_cjk && left.starts_with(cjk_character) {
+                    // Consecutive CJK pairs share their middle character.
+                    let suffix = right.strip_prefix(left.chars().next_back()?)?;
+                    let first = left.chars().next()?;
+                    if !before.ends_with(first) {
+                        return None;
+                    }
+                    Phrase::Triple(format!("{left}{suffix}"))
+                } else if precedes(before, left, right_cjk) {
+                    Phrase::Neighbors(left, right)
+                } else {
+                    return None;
+                };
+                Some((i, j, phrase))
+            })
+        })
+        .collect()
+}
+
+fn memory_relevance(
+    terms: &[String],
+    phrases: &[(usize, usize, Phrase<'_>)],
+    entry: &Entry,
+) -> usize {
     // Search for the bounded set of distinct terms directly. Avoid building a
     // dictionary of every word in every row, even for a CJK-only question.
     let mut lowercase = None;
-    let boundary = |c: char| !c.is_alphanumeric() || cjk_character(c);
-    terms
-        .iter()
-        .filter(|term| {
-            if term.starts_with(cjk_character) {
-                // Keys are ASCII identifiers. CJK terms need no folding.
-                return entry.value.contains(term.as_str());
-            }
+    let mut matched = [false; MAX_QUESTION_TERMS];
+    let mut score = 0;
+    for (i, term) in terms.iter().enumerate() {
+        matched[i] = if term.starts_with(cjk_character) {
+            // Keys are ASCII identifiers. CJK terms need no folding.
+            entry.value.contains(term.as_str())
+        } else {
+            // A newline prevents a phrase spanning the key/value boundary.
             let text = lowercase
-                .get_or_insert_with(|| format!("{} {}", entry.key, entry.value).to_lowercase());
-            text.match_indices(term.as_str()).any(|(start, _)| {
-                text[..start].chars().next_back().is_none_or(boundary)
-                    && text[start + term.len()..]
-                        .chars()
-                        .next()
-                        .is_none_or(boundary)
-            })
-        })
-        .count()
+                .get_or_insert_with(|| format!("{}\n{}", entry.key, entry.value).to_lowercase());
+            word_start(text, term).is_some()
+        };
+        score += usize::from(matched[i]);
+    }
+    // Only scan again for phrases whose two component terms both matched.
+    let text = lowercase.as_deref().unwrap_or(&entry.value);
+    for (i, j, phrase) in phrases {
+        if matched[*i] && matched[*j] && phrase.matches(text) {
+            score += 1;
+        }
+    }
+    score
 }
 
 #[cfg(test)]
@@ -1358,6 +1457,114 @@ mod tests {
             store.search(&Scope::Global, "请问", 10, 4).unwrap()[0].id,
             2
         );
+    }
+
+    #[test]
+    fn a_chinese_subject_outranks_scattered_pairs_and_keeps_confidence_ties() {
+        let mut store = Store::in_memory().unwrap();
+        for (index, value) in [
+            "按帧统计窗口渲染延迟。",
+            "窗口渲染延迟也可以分组统计。",
+            "测量、量窗、窗口、口渲、渲染、染延、延迟。",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut change = put(Scope::Global, value);
+            if let Change::Put { key, .. } = &mut change {
+                *key = format!("report-{index}");
+            }
+            commit_change(&mut store, change, index as u64 + 1);
+        }
+        for (id, weight) in [(1, 700), (3, 1000)] {
+            commit_change(
+                &mut store,
+                Change::SetConfidence {
+                    id,
+                    expected_revision: 1,
+                    confidence_permille: Some(weight),
+                    half_life_ms: None,
+                },
+                5,
+            );
+        }
+        let ids = |question| {
+            store
+                .retrieve_relevant_assessed(&Scope::Global, question, 10, 4)
+                .unwrap()
+                .into_iter()
+                .map(|(entry, _)| entry.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("如何测量窗口渲染延迟？"), [1, 2, 3]);
+        assert_eq!(ids("窗口"), [3, 1, 2]);
+    }
+
+    #[test]
+    fn phrase_links_respect_gaps_whole_words_and_the_term_budget() {
+        for question in ["Rust and Cargo", "编译，Rust", "Cargo\ntest"] {
+            assert!(question_phrases(question, &question_terms(question)).is_empty());
+        }
+        let query = "Cargo test cargo test";
+        let terms = question_terms(query);
+        let phrases = question_phrases(query, &terms);
+        assert_eq!(phrases.len(), 1);
+        assert!(phrases[0].2.matches("run cargo  test now"));
+        for text in ["cargo testbench", "mycargo test", "cargotest", "test cargo"] {
+            assert!(!phrases[0].2.matches(text));
+        }
+
+        let long = "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss";
+        let terms = question_terms(long);
+        // The two eight-term windows keep seven links each, with no bridge.
+        assert_eq!(question_phrases(long, &terms).len(), 14);
+    }
+
+    #[test]
+    fn repeated_words_and_overlapping_pairs_keep_their_actual_neighbor() {
+        let mut store = Store::in_memory().unwrap();
+        for (key, value) in [
+            ("build", "Run cargo build."),
+            ("scattered", "Run build via cargo."),
+            ("joined", "哈哈哈Rust"),
+            ("split", "Rust：哈哈哈"),
+        ] {
+            let mut change = put(Scope::Global, value);
+            if let Change::Put { key: target, .. } = &mut change {
+                *target = key.into();
+            }
+            commit_change(&mut store, change, 1);
+        }
+        for (question, expected) in [("cargo test cargo build", 1), ("哈哈哈Rust", 3)] {
+            let rows = store
+                .retrieve_relevant_assessed(&Scope::Global, question, 2, 1)
+                .unwrap();
+            assert_eq!(rows[0].0.id, expected);
+        }
+    }
+
+    #[test]
+    fn mixed_phrases_respect_token_boundaries_order_and_field_separation() {
+        let mut store = Store::in_memory().unwrap();
+        for (key, value) in [
+            ("compact", "清理 Rust编译缓存。"),
+            ("spaced", "默认保留 RUST 编译缓存。"),
+            ("backwards", "编译缓存；Rust 版本。"),
+            ("suffix", "Trust编译缓存。Rust 工具链。"),
+            ("rust", "编译缓存"),
+        ] {
+            let mut change = put(Scope::Global, value);
+            if let Change::Put { key: target, .. } = &mut change {
+                *target = key.into();
+            }
+            commit_change(&mut store, change, 1);
+        }
+        for question in ["Rust 编译缓存？", "如何管理Rust编译缓存？"] {
+            let rows = store
+                .retrieve_relevant_assessed(&Scope::Global, question, 10, 2)
+                .unwrap();
+            assert_eq!(rows.iter().map(|r| r.0.id).collect::<Vec<_>>(), [2, 1]);
+        }
     }
 
     #[test]

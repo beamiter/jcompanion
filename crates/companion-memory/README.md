@@ -42,7 +42,13 @@ more from the end. A term counts once even if it appears in both fields.
 The daemon uses each granted scope once, in order of first appearance, even
 if a client repeats a scope in its request. The store scans the unexpired entries
 of the granted scope in one SQLite snapshot and retains only the top results.
-More matches rank first, with ties resolved by confidence, review time and ID.
+Each matching term scores one point. Adjacent terms earn one extra point
+when joined in both the question and the same memory field. For example,
+“窗口渲染” earns more than scattered pairs, and “Rust 编译” matches
+“Rust编译”. Each new term can link to its immediate predecessor, so
+“cargo test cargo build” rewards both commands. At most 15 such pairs are
+checked. Repeating a phrase adds no points. Confidence, review time and ID
+break ties in that order.
 If nothing matches, the same confidence and recency order supplies a fallback.
 Literal search keeps all words, including those skipped for questions.
 
