@@ -25,6 +25,10 @@ try {
         check(track.key === option.value && track.mode === speed && track.skin === name, 'selection');
         if (playing) play.click();
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
+        for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
+          check(instructions.includes('空格') === !play.disabled &&
+            instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
+        }
         if (!scrub.disabled) seek(duration * .4);
         const at = elapsed;
         for (const button of el('layout').children) {
@@ -132,6 +136,8 @@ try {
   check(mode.value === 'Static' && !playing && animation.disabled && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
+  check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),
+    'stale motion freeze hints');
   el('dismiss').click();
   parent.document.title = 'PASS ' + count;
 } catch (error) {

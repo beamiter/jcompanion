@@ -86,7 +86,6 @@ def verify(page):
         }""")
     assert pending.value.path().read_bytes() == reference, "preview changes affected export"
 
-
     unexpected = []
     page.on("download", lambda item: unexpected.append(item.suggested_filename))
     page.evaluate("animation.click(); animation.click()")

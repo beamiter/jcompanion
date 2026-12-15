@@ -129,7 +129,7 @@
   <section>
     <article>
       <div class="toolbar"><span id="caption"></span><small id="grid"></small></div>
-      <div id="screen" tabindex="0" role="group" aria-label="按空格暂停或播放，按左右方向键切换画面"><pre id="art" role="img"></pre></div>
+      <div id="screen" tabindex="0" role="group" aria-label="Eva 舞台"><pre id="art" role="img"></pre></div>
       <div class="bar">
         <button id="prev" title="上一帧" aria-label="上一帧"></button>
         <button id="play">暂停</button>
@@ -356,7 +356,6 @@ function selectGroup(next) {
     el(panel).hidden = name !== group;
   }
   el('layout-title').textContent = daily ? '角色大小' : '舞台大小';
-  el('help').textContent = '聚焦画面后，按空格播放或暂停，按 ← → 逐帧查看。' + (daily ? '示例不执行任务。' : '');
   track = null;
   fit();
   load();
@@ -483,6 +482,13 @@ function tick() {
   playing = elapsed < duration;
   render();
 }
+function updateHelp() {
+  const controls = scrub.disabled ? '当前为静态画面' : play.disabled ?
+    '按左右方向键切换画面' : '按空格播放或暂停，按左右方向键切换画面';
+  stage.setAttribute('aria-label', 'Eva 舞台，' + controls);
+  const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + controls + '。';
+  el('help').textContent = hint + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
+}
 function load(at = 0, resume = true) {
   clearTimeout(timer);
   track = clips().find(t => t.key === key && t.skin === skin.value && t.mode === mode.value);
@@ -500,10 +506,10 @@ function load(at = 0, resume = true) {
       el('steps').append(button);
     }
     el('hint').textContent = hints[key];
-    el('help').textContent = '点击阶段停在对应画面 · 离线模拟';
   }
   scrub.disabled = track.frames.length === 1 && !track.steps;
   play.disabled = scrub.disabled || mode.value === 'Static';
+  updateHelp();
   updateAnimationButton();
   elapsed = Math.min(at, duration);
   playing = resume && !play.disabled && elapsed < duration;
@@ -608,6 +614,7 @@ reduced.addEventListener('change', e => {
     scrub.oninput();
   } else {
     play.disabled = scrub.disabled = true;
+    updateHelp();
     updateAnimationButton();
     render();
   }
