@@ -2,9 +2,11 @@ use companion_core::{Phase, State};
 use companion_protocol::Token;
 use serde_json::Value;
 use std::{
+    ffi::CString,
     fs,
     os::unix::{
-        fs::{symlink, DirBuilderExt, PermissionsExt},
+        fs::{symlink, DirBuilderExt, FileTypeExt, PermissionsExt},
+        io::AsRawFd,
         net::UnixListener,
     },
     path::{Path, PathBuf},
@@ -195,6 +197,8 @@ fn socket_and_lock_cannot_occupy_profile_storage_even_before_first_launch() {
         profile.0.join("profile.sock"),
         profile.0.join("profile.lock"),
         profile.0.join("dialogue-index.json"),
+        profile.0.join("plans-handoff.json"),
+        profile.0.join("plans-handoff.next"),
         profile.0.join("memory.sqlite-wal"),
         other.0.join("eva.lock"),
     ] {
@@ -206,6 +210,7 @@ fn socket_and_lock_cannot_occupy_profile_storage_even_before_first_launch() {
     }
     for path in [
         profile.0.join("residence.sock"),
+        profile.0.join("plans-handoff.sock"),
         profile.0.join("custom.json"),
         other.0.join("profile.sock"),
         other.0.join("residence.json"),
@@ -335,4 +340,85 @@ fn read_only_profile_and_socket_do_not_pass_diagnostics() {
     );
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(report(&mut command(&root.0), true)["socket"], "private");
+}
+
+#[test]
+fn lock_checks_accept_live_locks_and_reject_unsafe_files_without_writes() {
+    let root = Profile::new("active-lock");
+    let lock = root.0.join("profile.lock");
+    fs::write(&lock, "private-data").unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    let held = fs::File::open(&lock).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    report(&mut command(&root.0), true);
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    let alias = root.0.join("companion.lock");
+    fs::hard_link(&lock, &alias).unwrap();
+    let errors = report(&mut command(&root.0), false)["errors"].to_string();
+    assert!(errors.contains("profile.lock") && errors.contains("socket lock"));
+    fs::remove_file(&alias).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o400)).unwrap();
+    let zh = redacted_output(command(&root.0).arg("--zh"), false);
+    assert!(zh.contains("配置目录中的 profile.lock") && zh.contains("0600"));
+    assert_eq!(fs::read_to_string(lock).unwrap(), "private-data");
+}
+
+#[test]
+fn lock_checks_follow_the_selected_socket_and_never_print_its_name() {
+    let root = Profile::new("lock-source");
+    let runtime = root.0.join("jcompanion");
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    fs::create_dir(runtime.join("profile.lock")).unwrap();
+    let mut cmd = command(&root.0);
+    cmd.env("XDG_RUNTIME_DIR", &root.0);
+    let errors = report(&mut cmd, false)["errors"].to_string();
+    assert!(errors.contains("runtime") && errors.contains("profile.lock"));
+    // The XDG directory can also be the profile. It is checked only once.
+    let r = report(command(&runtime).env("XDG_RUNTIME_DIR", &root.0), false);
+    assert_eq!(r["errors"].as_array().unwrap().len(), 1);
+    cmd.env("EVA_COMPANION_SOCKET", runtime.join("private-custom.sock"));
+    report(&mut cmd, true);
+    let socket_lock = runtime.join("private-custom.lock");
+    symlink("private-missing", &socket_lock).unwrap();
+    let errors = report(&mut cmd, false)["errors"].to_string();
+    assert!(errors.contains("socket lock") && !errors.contains("profile.lock"));
+    assert!(redacted_output(cmd.arg("--zh"), false).contains("套接字对应的锁文件"));
+    assert!(socket_lock.is_symlink());
+    assert_eq!(fs::read_dir(runtime).unwrap().count(), 2);
+}
+
+#[test]
+fn optional_store_checks_only_inspect_metadata_and_do_not_fail_startup() {
+    let root = Profile::new("optional");
+    let db = root.0.join("memory.sqlite");
+    fs::write(&db, "private-data").unwrap();
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+    let goals = root.0.join("goals.json");
+    fs::write(&goals, "private-data").unwrap();
+    fs::set_permissions(&goals, fs::Permissions::from_mode(0o644)).unwrap();
+    let notes = report(&mut command(&root.0), true)["notes"].to_string();
+    assert!(!notes.contains("memory.sqlite") && !notes.contains("goals.json"));
+
+    fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&goals, root.0.join("dialogue-index.json")).unwrap();
+    let fifo = root.0.join("operations.json");
+    let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    fs::create_dir(root.0.join("plans.json")).unwrap();
+    let notes = report(&mut command(&root.0), true)["notes"].to_string();
+    let zh = redacted_output(command(&root.0).arg("--zh"), true);
+    for name in [
+        "memory.sqlite",
+        "dialogue-index.json",
+        "operations.json",
+        "plans.json",
+    ] {
+        assert!(notes.contains(name) && zh.contains(name));
+    }
+    assert_eq!(fs::read_to_string(db).unwrap(), "private-data");
+    assert!(fifo.metadata().unwrap().file_type().is_fifo());
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 5);
 }

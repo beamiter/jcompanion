@@ -12,7 +12,7 @@ use std::{
 };
 pub struct Store {
     dir: PathBuf,
-    _lock: File,
+    lock: File,
 }
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -78,8 +78,55 @@ pub fn check_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn safe_staging_file(m: &fs::Metadata) -> bool {
-    m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0 && m.nlink() == 1
+pub fn private_regular_file(m: &fs::Metadata) -> bool {
+    m.is_file()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.mode() & 0o777 == 0o600
+        && m.nlink() == 1
+}
+
+const INVALID_LOCK: &str = "lock must be an owned regular file with mode 0600 and no aliases";
+
+/// A missing lock is created by the coordinator. Inspection alone must neither
+/// create the file nor contend with an existing coordinator.
+pub fn check_lock_path(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if private_regular_file(&m) => Ok(()),
+        Ok(_) => Err(bad(INVALID_LOCK)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn verify_private_entry(path: &Path, held: &File) -> io::Result<()> {
+    let opened = held.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    if !private_regular_file(&named) || (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(bad("private file changed while held"));
+    }
+    Ok(())
+}
+
+fn exclusive_lock(path: &Path) -> io::Result<File> {
+    // Avoid opening special files. Recheck the actual descriptor before
+    // flock, since the name may change after the initial metadata check.
+    check_lock_path(path)?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !private_regular_file(&lock.metadata()?) {
+        return Err(bad(INVALID_LOCK));
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    verify_private_entry(path, &lock)?;
+    Ok(lock)
 }
 
 const MAX_JOURNAL: usize = 65536;
@@ -90,19 +137,10 @@ impl Store {
             fs::DirBuilder::new().mode(0o700).create(dir)?;
         }
         check_private_dir(dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("profile.lock"))?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let lock = exclusive_lock(&dir.join("profile.lock"))?;
         Ok(Self {
             dir: dir.to_owned(),
-            _lock: lock,
+            lock,
         })
     }
     pub fn load(&self) -> io::Result<Option<State>> {
@@ -147,6 +185,10 @@ impl Store {
         if b.len() > MAX_JOURNAL {
             return Err(bad("state_limit"));
         }
+        // An unlinked lock may still be held while a new coordinator owns
+        // its replacement. Check before staging and again after the disk wait.
+        let lock_path = self.dir.join("profile.lock");
+        verify_private_entry(&lock_path, &self.lock)?;
         let p = self.dir.join("residence.next");
         let mut f = OpenOptions::new()
             .write(true)
@@ -157,17 +199,19 @@ impl Store {
             .open(&p)?;
         // A crash may leave a private staging file. Check the opened inode
         // before truncation, especially if it aliases the last good journal.
-        if !safe_staging_file(&f.metadata()?) {
+        if !private_regular_file(&f.metadata()?) {
             return Err(bad("unsafe residence staging file"));
         }
         f.set_len(0)?;
         f.write_all(&b)?;
         f.sync_all()?;
+        verify_private_entry(&lock_path, &self.lock)?;
+        verify_private_entry(&p, &f)?;
         fs::rename(p, self.dir.join("residence.json"))?;
         File::open(&self.dir)?.sync_all()
     }
 }
-fn socket_lock_path(socket: &Path) -> PathBuf {
+pub fn socket_lock_path(socket: &Path) -> PathBuf {
     socket.with_extension("lock")
 }
 
@@ -203,6 +247,8 @@ pub fn check_socket_namespace(profile: &Path, socket: &Path) -> io::Result<()> {
                     | "operations.next"
                     | "plans.json"
                     | "plans.next"
+                    | "plans-handoff.json"
+                    | "plans-handoff.next"
                     | "plan-reports"
                     | "task-authority.json"
                     | "task-authority.next"
@@ -230,16 +276,7 @@ pub fn check_socket_namespace(profile: &Path, socket: &Path) -> io::Result<()> {
 
 /// Keep the namespace locked from stale-socket inspection through service.
 pub fn prepare_socket(path: &Path) -> io::Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(socket_lock_path(path))?;
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let f = exclusive_lock(&socket_lock_path(path))?;
     remove_stale_socket(path)?;
     Ok(f)
 }
@@ -379,9 +416,11 @@ mod tests {
         assert!(store.commit(&state).is_err());
         fs::remove_file(&next).unwrap();
         fs::write(&next, [0; 4096]).unwrap();
-        fs::set_permissions(&next, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(store.commit(&state).is_err());
-        assert_eq!(fs::metadata(&next).unwrap().len(), 4096);
+        for mode in [0o644, 0o200] {
+            fs::set_permissions(&next, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(store.commit(&state).is_err());
+            assert_eq!(fs::metadata(&next).unwrap().len(), 4096);
+        }
         fs::set_permissions(&next, fs::Permissions::from_mode(0o600)).unwrap();
         store.commit(&state).unwrap();
         assert_eq!(store.load().unwrap().unwrap().revision, state.revision);
@@ -393,6 +432,61 @@ mod tests {
         fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
         p
     }
+    #[test]
+    fn plan_handoff_names_are_reserved_only_in_the_profile() {
+        let profile = dir();
+        let other = dir();
+        for name in ["plans-handoff.json", "plans-handoff.next"] {
+            assert!(check_socket_namespace(&profile, &profile.join(name)).is_err());
+            check_socket_namespace(&profile, &other.join(name)).unwrap();
+        }
+        check_socket_namespace(&profile, &profile.join("plans-handoff.sock")).unwrap();
+        fs::remove_dir_all(profile).unwrap();
+        fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn private_lock_keeps_existing_contents_and_is_exclusive_until_drop() {
+        let p = dir();
+        let path = p.join("profile.lock");
+        check_lock_path(&path).unwrap();
+        assert!(!path.exists());
+        fs::write(&path, b"retained").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let lock = exclusive_lock(&path).unwrap();
+        check_lock_path(&path).unwrap();
+        assert_eq!(
+            exclusive_lock(&path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(lock);
+        let _next = exclusive_lock(&path).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"retained");
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn replacing_profile_lock_fences_old_writer_before_staging() {
+        let p = dir();
+        let original = Store::open(&p).unwrap();
+        let mut state = State::new("eva".into(), "boot".into(), "session".into());
+        original.commit(&state).unwrap();
+        fs::rename(p.join("profile.lock"), p.join("old.lock")).unwrap();
+        let new_owner = Store::open(&p).unwrap();
+        state.revision += 1;
+        new_owner.commit(&state).unwrap();
+        fs::write(p.join("residence.next"), b"preserve").unwrap();
+        fs::set_permissions(p.join("residence.next"), fs::Permissions::from_mode(0o600)).unwrap();
+        state.revision += 1;
+        assert!(original.commit(&state).is_err());
+        assert_eq!(fs::read(p.join("residence.next")).unwrap(), b"preserve");
+        assert_eq!(
+            new_owner.load().unwrap().unwrap().revision,
+            state.revision - 1
+        );
+        fs::remove_dir_all(p).unwrap();
+    }
+
     #[test]
     fn durable_identity_and_exclusive_profile() {
         let p = dir();

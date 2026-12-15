@@ -4,7 +4,7 @@ use crate::{local_session, read_provider_config, socket_path, storage, SocketSou
 use companion_core::Phase;
 use companion_protocol::Presence;
 use serde::Serialize;
-use std::{ffi::OsString, fs, io, path::Path};
+use std::{ffi::OsString, fs, io, os::unix::fs::MetadataExt, path::Path};
 
 // Only the original field value is serialized. The Chinese view consumes
 // the same findings without translating arbitrary strings from a profile.
@@ -80,6 +80,58 @@ impl Report {
     }
 }
 
+// Optional stores can disable individual features without preventing startup.
+// Match their loaders' file checks without opening journals or SQLite.
+fn check_optional_stores(dir: &Path, notes: &mut Vec<Text>) {
+    let invalid = |name: &str, private: bool| match fs::symlink_metadata(dir.join(name)) {
+        Ok(m) => {
+            !m.is_file()
+                || (private && (m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0))
+        }
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    };
+    // Only literal filenames can appear in diagnostic output.
+    macro_rules! store {
+        (private, $name:literal, $feature:literal) => {
+            if invalid($name, true) {
+                notes.push(text(
+                    concat!("Check ", $name, ". Expect an owned private regular file."),
+                    concat!(
+                        $feature,
+                        "可能不可用。请确认 ",
+                        $name,
+                        " 为当前用户的普通文件，权限建议为 0600。"
+                    ),
+                ));
+            }
+        };
+        (regular, $name:literal, $feature:literal) => {
+            if invalid($name, false) {
+                notes.push(text(
+                    concat!("Check ", $name, ". Expect a regular file."),
+                    concat!(
+                        "请确认",
+                        $feature,
+                        " ",
+                        $name,
+                        " 是普通文件，不能使用符号链接。"
+                    ),
+                ));
+            }
+        };
+    }
+    store!(private, "memory.sqlite", "记忆功能");
+    store!(private, "dialogue-index.json", "对话索引");
+    store!(private, "dialogue-events.json", "对话记录");
+    store!(private, "usage-ledger.json", "用量记录");
+    store!(private, "provider-preferences.json", "模型服务偏好设置");
+    store!(private, "operations.json", "操作记录");
+    store!(regular, "goals.json", "目标记录");
+    store!(regular, "task-authority.json", "任务授权记录");
+    store!(regular, "plans.json", "计划记录");
+    store!(regular, "plans-handoff.json", "计划交接记录");
+}
+
 fn inspect(dir: &Path) -> Report {
     let session = local_session().ok();
     let (socket, source) = socket_path(dir);
@@ -115,13 +167,19 @@ fn inspect(dir: &Path) -> Report {
         ));
         return report;
     }
+    if storage::check_lock_path(&dir.join("profile.lock")).is_err() {
+        report.errors.push(text(
+            "Check profile.lock. Use an owned 0600 regular file without aliases.",
+            "请检查配置目录中的 profile.lock。应为当前用户的普通文件，权限为 0600，不能是符号链接或有其他硬链接。",
+        ));
+    }
     // A normal checkpoint may be moving into place while we inspect it.
     match fs::symlink_metadata(dir.join("residence.next")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Ok(m) if storage::safe_staging_file(&m) => {}
+        Ok(m) if storage::private_regular_file(&m) => {}
         _ => report.errors.push(text(
-            "Check residence.next. Staging requires a private, owned regular file with no other links.",
-            "请检查 residence.next。它应是当前用户独占的普通文件，且没有其他硬链接。",
+            "Check residence.next. Staging requires an owned 0600 regular file with no other links.",
+            "请检查 residence.next。它应是当前用户的普通文件，权限为 0600，且没有其他硬链接。",
         )),
     }
     match Store::read_journal(dir) {
@@ -176,6 +234,7 @@ fn inspect(dir: &Path) -> Report {
             report.possible_body = Some(state.possible_body.is_some());
         }
     }
+    check_optional_stores(dir, &mut report.notes);
     report.provider = match read_provider_config(dir) {
         Err("provider_absent") => text("offline", "离线（未配置）"),
         Ok(config) if config.validate().is_ok() => {
@@ -226,19 +285,37 @@ fn inspect(dir: &Path) -> Report {
                 ));
             text("path_conflict", "路径冲突")
         }
-        Ok(()) => match fs::symlink_metadata(socket) {
-            Ok(m) if storage::private_socket(&m) => {
-                text("private", "文件属性正常，未检查进程是否在线")
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => NO_SOCKET,
-            _ => {
+        Ok(()) => {
+            // Only the default XDG socket takes a separate runtime directory lock.
+            if report.socket_source == SocketSource::Runtime
+                && parent.canonicalize().ok() != dir.canonicalize().ok()
+                && storage::check_lock_path(&parent.join("profile.lock")).is_err()
+            {
                 report.errors.push(text(
-                    "Check the socket override. Expect an owned, private Unix socket.",
-                    "请核对两端的套接字设置，确保 Unix 套接字属于当前用户、权限为 0600，且没有其他硬链接。",
+                    "Check the runtime directory's profile.lock. Use an owned 0600 regular file without aliases.",
+                    "请检查运行时目录中的 profile.lock。应为当前用户的普通文件，权限为 0600，不能是符号链接或有其他硬链接。",
                 ));
-                text("unsafe_or_inaccessible", "文件属性异常或无法访问")
             }
-        },
+            if storage::check_lock_path(&storage::socket_lock_path(&socket)).is_err() {
+                report.errors.push(text(
+                    "Check the socket lock (.lock). Use an owned 0600 regular file without aliases.",
+                    "请检查套接字对应的锁文件（.lock）。应为当前用户的普通文件，权限为 0600，不能是符号链接或有其他硬链接。",
+                ));
+            }
+            match fs::symlink_metadata(socket) {
+                Ok(m) if storage::private_socket(&m) => {
+                    text("private", "文件属性正常，未检查进程是否在线")
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => NO_SOCKET,
+                _ => {
+                    report.errors.push(text(
+                        "Check the socket override. Expect an owned, private Unix socket.",
+                        "请核对两端的套接字设置，确保 Unix 套接字属于当前用户、权限为 0600，且没有其他硬链接。",
+                    ));
+                    text("unsafe_or_inaccessible", "文件属性异常或无法访问")
+                }
+            }
+        }
     };
     if report.socket.json == NO_SOCKET.json {
         report.notes.push(text(

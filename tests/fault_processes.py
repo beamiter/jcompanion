@@ -60,7 +60,8 @@ def launch(profile,path):
 # The first checkpoint must never replace a live listener with a regular file.
 # A bad override must leave the profile usable for a subsequent valid launch.
 with tempfile.TemporaryDirectory() as profile:
- for name in ('residence.json', 'residence.next', 'profile.sock', 'memory.sqlite', 'eva.lock'):
+ for name in ('residence.json', 'residence.next', 'profile.sock', 'memory.sqlite', 'eva.lock',
+              'plans-handoff.json', 'plans-handoff.next'):
   path=os.path.join(profile,name)
   result=subprocess.run([BIN,profile],env={**os.environ,'EVA_COMPANION_SOCKET':path},capture_output=True,timeout=3)
   assert result.returncode!=0 and b'conflict' in result.stderr, (name,result.stderr)
@@ -75,6 +76,38 @@ with tempfile.TemporaryDirectory() as profile:
  finally:
   daemon.terminate();daemon.wait(timeout=3)
 print('PASS: conflicting socket overrides refused before bind, subsequent valid launch reached handshake')
+
+# Validate every daemon lock before replacing even a known stale socket.
+# A bad lock must remain available for local inspection.
+for location in ('profile', 'runtime', 'socket'):
+ for kind in ('fifo', 'directory', 'symlink', 'hardlink', 'public', 'read-only'):
+  with tempfile.TemporaryDirectory() as d:
+   profile=d+'/profile';runtime=d+'/jcompanion'
+   os.mkdir(profile,0o700);os.mkdir(runtime,0o700)
+   path=runtime+'/eva.sock'
+   with socket.socket(socket.AF_UNIX) as endpoint:
+    endpoint.bind(path);os.chmod(path,0o600)
+   stale=os.lstat(path)
+   lock={'profile':profile+'/profile.lock','runtime':runtime+'/profile.lock',
+         'socket':runtime+'/eva.lock'}[location]
+   other=d+'/preserve'
+   with open(other,'wb') as f:f.write(b'preserve')
+   os.chmod(other,0o600)
+   if kind=='fifo':os.mkfifo(lock,0o600)
+   elif kind=='directory':os.mkdir(lock,0o700)
+   elif kind=='symlink':os.symlink(other,lock)
+   elif kind=='hardlink':os.link(other,lock)
+   else:
+    with open(lock,'wb') as f:f.write(b'lock')
+    os.chmod(lock,0o644 if kind=='public' else 0o400)
+   before=os.lstat(lock)
+   result=subprocess.run([BIN,profile],capture_output=True,timeout=3,
+                         env={'XDG_SESSION_ID':'eva-fault-test','XDG_RUNTIME_DIR':d})
+   assert result.returncode==1 and b'lock must be' in result.stderr,(location,kind,result.stderr)
+   assert os.path.samestat(before,os.lstat(lock)) and os.path.samestat(stale,os.lstat(path))
+   assert not os.path.lexists(profile+'/residence.json')
+   with open(other,'rb') as f:assert f.read()==b'preserve'
+print('PASS: unsafe profile, runtime and socket locks refused before stale socket cleanup')
 
 # Every persisted startup authority must reject a FIFO without waiting for a
 # writer. A complete IPC handshake proves the coordinator reached its loop.

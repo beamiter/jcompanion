@@ -86,6 +86,15 @@ tokens, display names or provider values.
 - Exit 1 indicates a usage error or a failed local check. See `errors` for remedies.
 - Exit 0 allows informational `notes`. A fresh profile can have a missing journal
   and no socket. An absent provider is the normal `offline` default.
+  The doctor checks file metadata for optional memory, dialogue, usage,
+  provider preference and task stores. A warning means the related feature
+  may be unavailable. This check leaves their contents unread.
+- A missing lock is normal before first launch. Existing profile, runtime and
+  socket locks must be regular files owned by the current user with mode 0600
+  and a single link. The same rule applies to `residence.next`. The diagnostic
+  never takes the locks. Startup verifies the opened files against their
+  directory entries. Checkpoint writes recheck the profile lock before staging
+  and after syncing. Never replace a lock file under a running coordinator.
 - `socket_source` uses the same order as startup, override then runtime then
   profile. A `private` socket is owned by the current user, has mode 0600
   and has one link.
@@ -95,7 +104,8 @@ tokens, display names or provider values.
   replaces the last extension with `.lock` to derive its socket lock.
   A socket named `eva.lock` would conflict with itself. Inside the profile,
   `profile.sock` would collide with `profile.lock`, and journal names such
-  as `residence.json` are reserved even before their first write.
+  as `residence.json`, `plans-handoff.json` and `plans-handoff.next` are reserved
+  even before their first write.
 - `phase` and `possible_body` reflect the last checkpoint. They cannot establish
   what is on screen. A `recovery_blocked` phase requires [recovery](recovery.md).
   The diagnostic never clears a grant or changes state.
