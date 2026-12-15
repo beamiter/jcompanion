@@ -1,6 +1,6 @@
 //! One immutable rendered frame per open stage. Repaints and small resizes
 //! can borrow the same ASCII and palette without touching the atlas.
-use super::{Cue, Expression, Motion, Performance, Size, Skin, StageFrame};
+use super::{Actor, Cue, Expression, Motion, Performance, Size, Skin, StageFrame};
 use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -12,6 +12,7 @@ pub struct Playback(Mutex<State>);
 #[derive(Debug)]
 struct State {
     show: Performance,
+    actor: Actor,
     last: Option<(Motion, Cue, Arc<StageFrame>)>,
     frozen: Option<Cue>,
 }
@@ -20,6 +21,7 @@ impl Playback {
     pub fn new(expression: Expression, skin: Skin, motion: Motion, high_contrast: bool) -> Self {
         Self(Mutex::new(State {
             show: Performance::new(expression, skin, motion, high_contrast),
+            actor: Actor::default(),
             last: None,
             frozen: None,
         }))
@@ -96,7 +98,8 @@ impl Playback {
                 return Some(Arc::clone(frame));
             }
         }
-        let frame = Arc::new(state.show.render(cue, size)?);
+        let State { show, actor, .. } = &mut *state;
+        let frame = Arc::new(show.render(cue, size, actor)?);
         state.last = Some((state.show.motion, cue, Arc::clone(&frame)));
         Some(frame)
     }

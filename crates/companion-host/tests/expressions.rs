@@ -125,6 +125,74 @@ fn color_runs_preserve_every_ascii_cell_and_high_contrast() {
 }
 
 #[test]
+fn cached_color_runs_follow_edits_to_the_public_text_fallback() {
+    use companion_host::expressions::StageFrame;
+
+    let performance = Performance::new(Expression::RainShelter, Skin::Robot, Motion::Full, false);
+    let sample = || performance.sample(Duration::from_millis(1600)).unwrap();
+    let read = |f: &StageFrame| {
+        f.rows()
+            .map(|runs| runs.map(|(s, c)| (s.to_owned(), c)).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let mut frame = sample();
+    let original = read(&frame);
+    assert_eq!(read(&frame), original);
+    let text = frame.art.clone();
+    for edited in [
+        text.replace(' ', "."),
+        "   \n\nhi".to_owned(),
+        "Eva · 安静等待".to_owned(),
+        String::new(),
+    ] {
+        frame.art = edited.clone();
+        let mut fresh = sample();
+        fresh.art = edited.clone();
+        let runs = read(&frame);
+        assert_eq!(runs, read(&fresh));
+        let lines: Vec<String> = runs
+            .into_iter()
+            .map(|row| row.into_iter().map(|(text, _)| text).collect())
+            .collect();
+        assert_eq!(lines.join("\n"), edited);
+    }
+    frame.art = text;
+    assert_eq!(read(&frame), original);
+}
+
+#[test]
+fn stage_pose_reuse_preserves_blinks_direction_and_scenery_after_seeks() {
+    use companion_host::expressions::{Playback, StageFrame};
+    let colors = |frame: &StageFrame| {
+        frame
+            .rows()
+            .flatten()
+            .map(|(s, c)| (s.len(), c))
+            .collect::<Vec<_>>()
+    };
+    for skin in Skin::ALL {
+        for (expression, times) in [
+            (Expression::Quiet, [0, 800, 1600, 2000, 3600, 0]),
+            (Expression::RainShelter, [480, 640, 1120, 1280, 3680, 960]),
+            (Expression::PaperPlane, [240, 480, 2880, 3120, 5760, 0]),
+            (Expression::Curious, [100, 600, 1200, 2600, 3900, 200]),
+        ] {
+            let playing = Playback::new(expression, skin, Motion::Full, false);
+            for ms in times {
+                for (w, h) in [(800., 480.), (320., 240.)] {
+                    let time = Duration::from_millis(ms);
+                    let actual = playing.frame_for(time, w, h).unwrap();
+                    let fresh = Playback::new(expression, skin, Motion::Full, false);
+                    let expected = fresh.frame_for(time, w, h).unwrap();
+                    assert_eq!(actual.art, expected.art);
+                    assert_eq!(colors(&actual), colors(&expected));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn deadlines_skip_missed_frames_and_close_exactly() {
     for motion in [Motion::Full, Motion::Calm, Motion::Static] {
         for expression in Expression::ALL {

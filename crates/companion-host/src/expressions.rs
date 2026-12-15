@@ -137,7 +137,21 @@ pub struct StageFrame {
     pub background: Color,
     inks: Box<[[Ink; COLS]; ROWS]>,
     palette: atlas::Palette,
+    layout: std::sync::OnceLock<Layout>,
     size: Size,
+}
+
+#[derive(Debug)]
+struct Layout {
+    text: Box<str>,
+    runs: Vec<Run>,
+    row_offsets: [u16; ROWS + 1],
+}
+
+#[derive(Debug)]
+struct Run {
+    end: u16,
+    color: Color,
 }
 
 impl StageFrame {
@@ -152,29 +166,76 @@ impl StageFrame {
     /// Adjacent cells of one color, with spaces included for exact layout.
     /// Borrow directly from the plain-text grid. No per-cell string allocation.
     pub fn rows(&self) -> impl Iterator<Item = impl Iterator<Item = (&str, Color)>> {
+        // The public fallback can be edited by an owner of a StageFrame.
+        // Never reuse byte ranges with a different string, even of equal size.
+        let layout = (self.art.len() <= ROWS * (COLS + 1) && self.art.is_ascii())
+            .then(|| self.layout.get_or_init(|| self.color_layout()))
+            .filter(|layout| *layout.text == self.art);
         self.art
             .lines()
             .zip(self.inks.iter())
-            .map(move |(line, inks)| {
+            .enumerate()
+            .map(move |(i, (line, inks))| {
+                let mut cached = layout.map(|layout| {
+                    let [start, end] = [layout.row_offsets[i], layout.row_offsets[i + 1]];
+                    layout.runs[start as usize..end as usize].iter()
+                });
                 let mut col = 0;
                 std::iter::from_fn(move || {
-                    if col == line.len() {
-                        return None;
-                    }
                     let start = col;
-                    while col + 1 < line.len() && line.as_bytes()[col] == b' ' {
-                        col += 1;
-                    }
-                    let color = self.palette.color(inks[col]);
-                    col += 1;
-                    while col < line.len()
-                        && (line.as_bytes()[col] == b' ' || self.palette.color(inks[col]) == color)
-                    {
-                        col += 1;
-                    }
-                    Some((&line[start..col], color))
+                    let (end, color) = if let Some(runs) = cached.as_mut() {
+                        let run = runs.next()?;
+                        (run.end as usize, run.color)
+                    } else {
+                        self.next_run(line, inks, col)?
+                    };
+                    col = end;
+                    Some((&line[start..end], color))
                 })
             })
+    }
+
+    // Only color-aware clients pay for the layout. A held frame can be
+    // redrawn many times without repeating the scan of every ASCII cell.
+    fn color_layout(&self) -> Layout {
+        let mut runs = Vec::with_capacity(self.height() * 5);
+        let mut row_offsets = [0; ROWS + 1];
+        for (i, (line, inks)) in self.art.lines().zip(self.inks.iter()).enumerate() {
+            let mut col = 0;
+            while let Some((end, color)) = self.next_run(line, inks, col) {
+                runs.push(Run {
+                    end: end as u16,
+                    color,
+                });
+                col = end;
+            }
+            row_offsets[i + 1] = runs.len() as u16;
+        }
+        Layout {
+            text: self.art.as_str().into(),
+            runs,
+            row_offsets,
+        }
+    }
+
+    fn next_run(&self, line: &str, inks: &[Ink; COLS], mut col: usize) -> Option<(usize, Color)> {
+        if col == line.len() {
+            return None;
+        }
+        if line.len() > COLS || !line.is_ascii() {
+            return Some((line.len(), self.foreground));
+        }
+        while col + 1 < line.len() && line.as_bytes()[col] == b' ' {
+            col += 1;
+        }
+        let color = self.palette.color(inks[col]);
+        col += 1;
+        while col < line.len()
+            && (line.as_bytes()[col] == b' ' || self.palette.color(inks[col]) == color)
+        {
+            col += 1;
+        }
+        Some((col, color))
     }
 }
 
@@ -313,7 +374,7 @@ impl Performance {
         if elapsed >= self.duration() {
             return None;
         }
-        self.render(self.cue_at(elapsed), Size::Wide)
+        self.render(self.cue_at(elapsed), Size::Wide, &mut Actor::default())
     }
 
     fn cue_at(&self, elapsed: Duration) -> Cue {
@@ -324,7 +385,7 @@ impl Performance {
         self.cue(ms)
     }
 
-    fn render(&self, cue: Cue, size: Size) -> Option<StageFrame> {
+    fn render(&self, cue: Cue, size: Size, actor: &mut Actor) -> Option<StageFrame> {
         let mut stage = Stage::new(size);
         let full = self.motion == Motion::Full;
         let (pose, x, feet) = match cue {
@@ -376,12 +437,9 @@ impl Performance {
         {
             request.direction = Direction::Left;
         }
-        let mut body = atlas::sample(request)?;
-        if matches!(cue, Cue::Quiet { blink: true, .. })
-            || matches!(cue, Cue::Rain(t) if full && (t == 7 || t == 23))
-        {
-            live::set_eyes(&mut body, '-');
-        }
+        let blink = matches!(cue, Cue::Quiet { blink: true, .. })
+            || matches!(cue, Cue::Rain(t) if full && (t == 7 || t == 23));
+        actor.prepare(request, blink)?;
         let (x, feet) = match size {
             Size::Wide => (x, feet),
             Size::Compact => {
@@ -394,7 +452,7 @@ impl Performance {
                 (x / 3, 17 - (ground - feet).min(3))
             }
         };
-        stage.actor(&body, x, feet);
+        stage.actor(actor, x, feet);
         stage.finish(self)
     }
 }
@@ -457,6 +515,61 @@ const STOMP: [(Pose, isize, isize); 10] = [
     (Pose::Idle, 0, 0),
 ];
 
+// Scene travel, scenery and resizes do not change the static atlas pose.
+// Retain only the latest silhouette, including the spaces that mask scenery.
+#[derive(Debug, Default)]
+struct Actor {
+    key: Option<(atlas::Request, bool)>,
+    rows: Vec<ActorRow>,
+}
+
+#[derive(Debug)]
+struct ActorRow {
+    left: usize,
+    above_feet: usize,
+    len: usize,
+    glyphs: [u8; atlas::WIDTH],
+    inks: [Ink; atlas::WIDTH],
+}
+
+impl Actor {
+    fn prepare(&mut self, request: atlas::Request, blink: bool) -> Option<()> {
+        if self.key == Some((request, blink)) {
+            return Some(());
+        }
+        let mut body = atlas::sample(request)?;
+        if blink {
+            live::set_eyes(&mut body, '-');
+        }
+        let visible = |cell: &atlas::Cell| cell.glyph != ' ' && cell.layer != atlas::Layer::Effect;
+        self.rows.clear();
+        self.rows.reserve(body.height);
+        let mut bottom = None;
+        for (y, cells) in body.cells.chunks_exact(body.width).enumerate().rev() {
+            let Some(first) = cells.iter().position(visible) else {
+                continue;
+            };
+            let last = cells.iter().rposition(visible).unwrap();
+            let mut row = ActorRow {
+                left: first,
+                above_feet: *bottom.get_or_insert(y) - y,
+                len: last + 1 - first,
+                glyphs: [b' '; atlas::WIDTH],
+                inks: [Ink::Outline; atlas::WIDTH],
+            };
+            for (i, cell) in cells[first..=last].iter().enumerate() {
+                if visible(cell) {
+                    row.glyphs[i] = cell.glyph as u8;
+                }
+                row.inks[i] = cell.ink;
+            }
+            self.rows.push(row);
+        }
+        self.key = Some((request, blink));
+        Some(())
+    }
+}
+
 struct Stage {
     size: Size,
     glyphs: [[u8; COLS]; ROWS],
@@ -472,32 +585,19 @@ impl Stage {
         }
     }
 
-    fn actor(&mut self, body: &atlas::Frame, x: isize, feet: isize) {
+    fn actor(&mut self, actor: &Actor, x: isize, feet: isize) {
         let (cols, height) = self.size.dimensions();
-        let left = (cols - body.width) as isize / 2 + x;
-        let rows = body.cells.chunks_exact(body.width);
-        let visible = |cell: &atlas::Cell| cell.glyph != ' ' && cell.layer != atlas::Layer::Effect;
-        let Some(last_row) = rows.clone().rposition(|row| row.iter().any(visible)) else {
-            return;
-        };
-        let top = feet - last_row as isize;
-        for (row, cells) in rows.enumerate() {
-            let y = (top + row as isize) as usize;
-            let Some(first) = cells.iter().position(visible) else {
-                continue;
-            };
-            let last = cells.iter().rposition(visible).unwrap();
-            // Mask scenery behind the body, including the empty space around the face.
-            for (col, cell) in cells.iter().enumerate().take(last + 1).skip(first) {
-                let x = (left + col as isize) as usize;
-                debug_assert!(x < cols && y < height, "body outside stage at {x},{y}");
-                self.glyphs[y][x] = if visible(cell) {
-                    cell.glyph as u8
-                } else {
-                    b' '
-                };
-                self.inks[y][x] = cell.ink;
-            }
+        let left = (cols - atlas::WIDTH) as isize / 2 + x;
+        for row in &actor.rows {
+            let start = (left + row.left as isize) as usize;
+            let end = start + row.len;
+            let y = (feet - row.above_feet as isize) as usize;
+            debug_assert!(
+                end <= cols && y < height,
+                "body outside stage at {start},{y}"
+            );
+            self.glyphs[y][start..end].copy_from_slice(&row.glyphs[..row.len]);
+            self.inks[y][start..end].copy_from_slice(&row.inks[..row.len]);
         }
     }
 
@@ -535,6 +635,7 @@ impl Stage {
             background,
             inks: self.inks,
             palette,
+            layout: std::sync::OnceLock::new(),
             size: self.size,
         })
     }
