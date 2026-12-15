@@ -68,6 +68,8 @@ fn connect_checked(path: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 const QUEUE_LIMIT: usize = 128;
+const READ_FRAME_LIMIT: usize = 200;
+const HEADER: usize = size_of::<u32>();
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
@@ -94,13 +96,16 @@ impl Framed {
                 "control backpressure; retry without changing event ID",
             ));
         }
-        let b = serde_json::to_vec(value).map_err(|_| invalid("encode"))?;
-        if b.len() > MAX_FRAME {
+        // Serialize directly into the queued buffer, leaving room for the wire length.
+        let mut frame = Vec::with_capacity(128);
+        frame.resize(HEADER, 0);
+        serde_json::to_writer(&mut frame, value).map_err(|_| invalid("encode"))?;
+        let len = frame.len() - HEADER;
+        if len > MAX_FRAME {
             return Err(invalid("frame_limit"));
         }
-        let mut f = (b.len() as u32).to_be_bytes().to_vec();
-        f.extend(b);
-        self.output.push_back(f);
+        frame[..HEADER].copy_from_slice(&(len as u32).to_be_bytes());
+        self.output.push_back(frame);
         Ok(())
     }
     pub fn flush(&mut self) -> io::Result<()> {
@@ -137,29 +142,48 @@ impl Framed {
                         "daemon/host disconnected; hide body",
                     ));
                 }
-                Ok(n) => self.input.extend_from_slice(&b[..n]),
+                Ok(n) => self.read_chunk(&b[..n], &mut frames)?,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
-            loop {
-                if self.input.len() < 4 {
-                    break;
-                }
-                let n = u32::from_be_bytes(self.input[..4].try_into().unwrap()) as usize;
-                if n == 0 || n > MAX_FRAME {
-                    return Err(invalid("frame_limit"));
-                }
-                if self.input.len() < n + 4 {
-                    break;
-                }
-                frames.push(self.input[4..n + 4].to_vec());
-                self.input.drain(..n + 4);
-                if frames.len() > 200 {
-                    return Err(invalid("rate_limit"));
-                }
-            }
         }
         Ok(frames)
+    }
+
+    fn read_chunk(&mut self, bytes: &[u8], frames: &mut Vec<Vec<u8>>) -> io::Result<()> {
+        // Parse complete bursts directly from the read buffer. Only join chunks
+        // when a header or payload straddled the previous read.
+        let buffered = !self.input.is_empty();
+        let mut rest = if buffered {
+            self.input.extend_from_slice(bytes);
+            self.input.as_slice()
+        } else {
+            bytes
+        };
+        while let Some((header, payload)) = rest.split_first_chunk::<HEADER>() {
+            let len = u32::from_be_bytes(*header) as usize;
+            if !(1..=MAX_FRAME).contains(&len) {
+                return Err(invalid("frame_limit"));
+            }
+            let Some((body, tail)) = payload.split_at_checked(len) else {
+                break;
+            };
+            if frames.len() >= READ_FRAME_LIMIT {
+                return Err(invalid("rate_limit"));
+            }
+            frames.push(body.to_vec());
+            rest = tail;
+        }
+        // Move the unfinished tail at most once per read, never once per frame.
+        let remaining = rest.len();
+        if buffered {
+            let consumed = self.input.len() - remaining;
+            self.input.drain(..consumed);
+        } else {
+            self.input
+                .extend_from_slice(&bytes[bytes.len() - remaining..]);
+        }
+        Ok(())
     }
     pub fn pending(&self) -> usize {
         self.output.len()
@@ -484,6 +508,70 @@ mod tests {
             io::ErrorKind::WouldBlock
         );
         assert_eq!(f.pending(), QUEUE_LIMIT);
+    }
+    #[test]
+    fn bursts_decode_in_order_at_every_header_and_body_split() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        let expected: &[&[u8]] = &[b"1", r#""你好""#.as_bytes(), br#"{"ok":true}"#, b"4"];
+        let mut wire = Vec::new();
+        for body in expected {
+            wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            wire.extend_from_slice(body);
+        }
+        // Include a complete burst, byte-at-a-time reads, and a partial frame
+        // followed by several complete frames and another partial tail.
+        for width in (1..=wire.len()).rev() {
+            let mut frames = Vec::new();
+            for chunk in wire.chunks(width) {
+                framed.read_chunk(chunk, &mut frames).unwrap();
+            }
+            assert_eq!(frames, expected, "chunk width {width}");
+            assert!(framed.input.is_empty());
+            if width == wire.len() {
+                assert_eq!(framed.input.capacity(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_limits_apply_across_reads_and_reject_a_whole_oversized_burst() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        let single = [0, 0, 0, 1, b'0'];
+        let burst = single.repeat(READ_FRAME_LIMIT);
+        b.write_all(&burst).unwrap();
+        assert_eq!(framed.read().unwrap().len(), READ_FRAME_LIMIT);
+        let mut frames = Vec::new();
+        framed.read_chunk(&burst, &mut frames).unwrap();
+        framed.read_chunk(&single[..3], &mut frames).unwrap();
+        let error = framed.read_chunk(&single[3..], &mut frames).unwrap_err();
+        assert_eq!(error.to_string(), "rate_limit");
+        for len in [0, MAX_FRAME as u32 + 1] {
+            let (a, _b) = UnixStream::pair().unwrap();
+            let mut framed = Framed::new(a).unwrap();
+            let mut frames = Vec::new();
+            let header = len.to_be_bytes();
+            framed.read_chunk(&header[..2], &mut frames).unwrap();
+            let error = framed.read_chunk(&header[2..], &mut frames).unwrap_err();
+            assert_eq!(error.to_string(), "frame_limit");
+        }
+    }
+
+    #[test]
+    fn queued_wire_length_counts_encoded_bytes_and_excludes_header() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        let value = "猫".repeat((MAX_FRAME - 2) / 3) + &"x".repeat((MAX_FRAME - 2) % 3);
+        framed.queue(&value).unwrap();
+        let wire = framed.output.front().unwrap();
+        assert_eq!(&wire[..HEADER], &(MAX_FRAME as u32).to_be_bytes());
+        assert_eq!(&wire[HEADER..], serde_json::to_vec(&value).unwrap());
+        assert_eq!(
+            framed.queue(&(value + "x")).unwrap_err().to_string(),
+            "frame_limit"
+        );
+        assert_eq!(framed.pending(), 1);
     }
     #[test]
     fn framed_roundtrip() {
