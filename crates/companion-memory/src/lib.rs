@@ -48,13 +48,20 @@ fn identifier(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
 }
 impl Scope {
-    fn key(&self) -> Result<String> {
+    fn validate(&self) -> Result<()> {
         match self {
-            Self::Global => Ok("global".into()),
-            Self::Project(id) if identifier(id) => Ok(format!("project:{id}")),
-            Self::Task(id) if identifier(id) => Ok(format!("task:{id}")),
+            Self::Global => Ok(()),
+            Self::Project(id) | Self::Task(id) if identifier(id) => Ok(()),
             _ => Err(Error::Invalid("scope")),
         }
+    }
+    fn key(&self) -> Result<String> {
+        self.validate()?;
+        Ok(match self {
+            Self::Global => "global".into(),
+            Self::Project(id) => format!("project:{id}"),
+            Self::Task(id) => format!("task:{id}"),
+        })
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -828,6 +835,10 @@ impl Store {
         ))?;
         let mut rows =
             statement.query(params![scope.key()?, now as i64, literal_query, scan_limit])?;
+        // One buffer for the entire scan, only if the query has non-CJK words.
+        let mut scratch = terms
+            .filter(|terms| terms.iter().any(|term| !term.starts_with(cjk_character)))
+            .map(|_| String::new());
         let mut matched = false;
         let mut ranked = Vec::with_capacity(limit + 1);
         while let Some(row) = rows.next()? {
@@ -837,9 +848,9 @@ impl Store {
                 .or_else(|| (entry.revision == 1).then_some(entry.created_at as i64));
             let metadata = EntryMetadata {
                 provenance: decode_provenance(
-                    &row.get::<_, String>(8)?,
-                    &row.get::<_, String>(9)?,
-                    &row.get::<_, String>(10)?,
+                    row_text(row, 8)?,
+                    row_text(row, 9)?,
+                    row_text(row, 10)?,
                 )?,
                 updated_at: timestamp
                     .map(u64::try_from)
@@ -847,7 +858,9 @@ impl Store {
                     .map_err(|_| Error::Invalid("memory timestamp"))?,
                 confidence: decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?,
             };
-            let score = terms.map_or(0, |terms| memory_relevance(terms, &phrases, &entry));
+            let score = terms.map_or(0, |terms| {
+                memory_relevance(terms, &phrases, &entry, scratch.as_mut())
+            });
             if matched && score == 0 {
                 continue;
             }
@@ -1010,8 +1023,21 @@ impl Store {
         }))
     }
 }
+fn row_text<'a>(row: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<&'a str> {
+    let field = row.get_ref(i)?;
+    // Borrow SQLite's text for this row and keep Row::get's error categories.
+    if let rusqlite::types::ValueRef::Text(bytes) = field {
+        std::str::from_utf8(bytes).map_err(|e| rusqlite::Error::Utf8Error(i, e))
+    } else {
+        Err(rusqlite::Error::InvalidColumnType(
+            i,
+            row.as_ref().column_name(i)?.into(),
+            field.data_type(),
+        ))
+    }
+}
 fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
-    let key: String = r.get(1)?;
+    let key = row_text(r, 1)?;
     let scope = if key == "global" {
         Scope::Global
     } else if let Some(id) = key.strip_prefix("project:") {
@@ -1034,7 +1060,7 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     })
 }
 fn validate_entry(e: Entry) -> Result<Entry> {
-    e.scope.key()?;
+    e.scope.validate()?;
     if e.id <= 0
         || e.created_at > i64::MAX as u64
         || e.expires_at.is_some_and(|t| t > i64::MAX as u64)
@@ -1251,14 +1277,37 @@ fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usiz
         .collect()
 }
 
+fn folded_fields<'a>(entry: &Entry, scratch: &'a mut String) -> &'a str {
+    // Keys are ASCII. A newline keeps phrases from crossing field boundaries.
+    scratch.clear();
+    scratch.push_str(&entry.key);
+    scratch.push('\n');
+    // CJK characters are uncased. Use in-place ASCII conversion when possible,
+    // falling back to the full string for expansions and contextual Greek sigma.
+    if entry.value.is_ascii()
+        || entry
+            .value
+            .chars()
+            .all(|c| c.is_ascii() || cjk_character(c) || c.to_lowercase().eq([c]))
+    {
+        scratch.push_str(&entry.value);
+        scratch.make_ascii_lowercase();
+    } else {
+        scratch.make_ascii_lowercase();
+        scratch.push_str(&entry.value.to_lowercase());
+    }
+    scratch
+}
+
 fn memory_relevance(
     terms: &[String],
     phrases: &[(usize, usize, Phrase<'_>)],
     entry: &Entry,
+    scratch: Option<&mut String>,
 ) -> usize {
     // Search for the bounded set of distinct terms directly. Avoid building a
     // dictionary of every word in every row, even for a CJK-only question.
-    let mut lowercase = None;
+    let text = scratch.map_or(entry.value.as_str(), |buf| folded_fields(entry, buf));
     let mut matched = [false; MAX_QUESTION_TERMS];
     let mut score = 0;
     for (i, term) in terms.iter().enumerate() {
@@ -1266,15 +1315,11 @@ fn memory_relevance(
             // Keys are ASCII identifiers. CJK terms need no folding.
             entry.value.contains(term.as_str())
         } else {
-            // A newline prevents a phrase spanning the key/value boundary.
-            let text = lowercase
-                .get_or_insert_with(|| format!("{}\n{}", entry.key, entry.value).to_lowercase());
             word_start(text, term).is_some()
         };
         score += usize::from(matched[i]);
     }
     // Only scan again for phrases whose two component terms both matched.
-    let text = lowercase.as_deref().unwrap_or(&entry.value);
     for (i, j, phrase) in phrases {
         if matched[*i] && matched[*j] && phrase.matches(text) {
             score += 1;
@@ -1366,6 +1411,51 @@ mod tests {
                 .unwrap(),
             fallback
         );
+    }
+
+    #[test]
+    fn reused_search_text_matches_full_unicode_lowercase_and_clears_older_rows() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "seed"), 1);
+        let mut entry = store.get(1).unwrap().unwrap();
+        entry.key = "Build-FLAGS".into();
+        let mut scratch = String::new();
+        for value in [
+            "Rust编译缓存；Cargo TEST。",
+            "ΚΌΣΜΟΣ CAFÉ ẞ İ K",
+            "abc",
+            "中文、かな、한국어。🔧 FULL",
+            "aΣ bΣa",
+        ] {
+            entry.value = value.into();
+            assert_eq!(
+                folded_fields(&entry, &mut scratch),
+                format!("{}\n{}", entry.key, value).to_lowercase()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_provenance_in_a_nonmatching_row_still_blocks_retrieval() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "Rust 编译"), 1);
+        let mut other = put(Scope::Global, "unrelated");
+        if let Change::Put { key, .. } = &mut other {
+            *key = "other".into();
+        }
+        commit_change(&mut store, other, 2);
+        store
+            .db
+            .execute("UPDATE entries SET source_refs=x'5B5D' WHERE id=2", [])
+            .unwrap();
+        assert!(matches!(
+            store.retrieve_relevant_assessed(&Scope::Global, "Rust 编译", 3, 1),
+            Err(Error::Database(rusqlite::Error::InvalidColumnType(
+                10,
+                _,
+                _
+            )))
+        ));
     }
 
     #[test]
