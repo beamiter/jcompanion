@@ -1181,6 +1181,99 @@ fn sky_scenes_cross_the_stage_and_keep_their_margins() {
 }
 
 #[test]
+fn moon_boat_keeps_the_lantern_on_deck_through_both_grids_and_motion_limits() {
+    use companion_host::expressions::Playback;
+    for skin in Skin::ALL {
+        for motion in [Motion::Full, Motion::Calm, Motion::Static] {
+            let stage = Playback::new(Expression::MoonBoat, skin, motion, false);
+            assert_eq!(stage.duration(), Duration::from_millis(6400));
+            for (w, h, half, mast) in [(800., 480., 21, 7), (320., 240., 17, 5)] {
+                let mut at = Duration::ZERO;
+                let mut course = Vec::new();
+                while let Some(delay) = stage.next_wake(at) {
+                    let frame = stage.frame_for(at, w, h).unwrap();
+                    let position = |text: &str| {
+                        let i = frame.art.rfind(text).expect("intact boat detail");
+                        (i % (frame.cols() + 1), i / (frame.cols() + 1))
+                    };
+                    let (left, deck) = position(r"\'-.");
+                    assert_eq!(position(".--+"), (left + 2 * half - 3, deck - mast));
+                    assert_eq!(position(".^."), (left + 2 * half - 4, deck - mast + 1));
+                    assert!(frame.art.contains("|*|") || frame.art.contains("|+|"));
+                    assert!(frame.art.contains(".-''"));
+                    course.push((left, deck));
+                    at += delay;
+                }
+                assert_eq!(at, stage.duration());
+                if motion == Motion::Full {
+                    assert_eq!(course.len(), 40);
+                    assert!(course.windows(2).all(|p| p[0].0 <= p[1].0));
+                    assert!(course[39].0 >= course[0].0 + 6);
+                    assert!(course.iter().any(|p| p.1 < course[0].1));
+                } else {
+                    assert_eq!(course.len(), if motion == Motion::Calm { 8 } else { 1 });
+                    assert!(course.iter().all(|p| *p == course[0]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_snow_settles_on_each_silhouette_then_scatters_without_covering_the_face() {
+    use companion_host::expressions::Playback;
+    for skin in Skin::ALL {
+        let stage = Playback::new(Expression::SnowDay, skin, Motion::Full, false);
+        assert_eq!(stage.duration(), Duration::from_secs(6));
+        // Locate the actual top row of each skin independently of the stage.
+        let mut r = Request::new(skin, Pose::Sit);
+        r.motion = Motion::Static;
+        r.mood = Mood::Happy;
+        let body = atlas::sample(r).unwrap();
+        let visible = |cell: &atlas::Cell| cell.glyph != ' ' && cell.layer != Layer::Effect;
+        let mut rows = body.cells.chunks_exact(body.width);
+        let top = rows.position(|row| row.iter().any(visible)).unwrap();
+        let bottom = body
+            .cells
+            .chunks_exact(body.width)
+            .rposition(|row| row.iter().any(visible))
+            .unwrap();
+        let crown = &body.cells[top * body.width..(top + 1) * body.width];
+        let center = (crown.iter().position(visible).unwrap()
+            + crown.iter().rposition(visible).unwrap())
+        .div_ceil(2);
+        for (w, h, feet) in [(800., 480., 21), (320., 240., 17)] {
+            let frame = |beat: u64| {
+                stage
+                    .frame_for(Duration::from_millis(beat * 150), w, h)
+                    .unwrap()
+            };
+            let initial = frame(0);
+            let x = (initial.cols() - body.width) / 2 + center;
+            let y = feet - (bottom - top) - 1;
+            let at = y * (initial.cols() + 1) + x;
+            assert!(initial.art.lines().nth(2).unwrap().contains("--*--"));
+            assert!(initial.art.contains("[]"));
+            assert_eq!(frame(24).art.as_bytes()[at], b'*');
+            assert!(frame(24).art.contains("^  w  ^"));
+            assert!(frame(25).art.contains("-  w  -"));
+            let settled = frame(27);
+            assert!(settled.art.contains("^  w  ^"));
+            let sparkle = settled.art.lines().nth(y - 1).unwrap().as_bytes();
+            assert_eq!((sparkle[x - 1], sparkle[x + 1]), (b'+', b'+'));
+            for motion in [Motion::Calm, Motion::Static] {
+                let still = Playback::new(Expression::SnowDay, skin, motion, false);
+                for ms in [0, 1500, 3750, 5999] {
+                    let held = still.frame_for(Duration::from_millis(ms), w, h).unwrap();
+                    assert!(held.art.contains("^  w  ^"));
+                    assert_eq!(held.art.lines().nth(y - 3).unwrap().as_bytes()[x], b'*');
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn native_readouts_do_not_spell_out_internal_mood_keys_or_art() {
     use companion_host::{
         expressions::{display_label, sample_grid, BodyGrid},

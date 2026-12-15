@@ -11,7 +11,7 @@ try {
   };
   const seek = ms => { scrub.value = ms; scrub.oninput(); };
   const marker = {running:'[RUN ', review:'[REVIEW?]', success:'[OK +]', failed:'[FAIL !]'};
-  check(skins.length === 8 && tracks.length === 240 && sequences.length === 96 &&
+  check(skins.length === 8 && tracks.length === 288 && sequences.length === 96 &&
     residents.length === 336 && key === 'paper_plane', 'content inventory');
   let count = 0;
   for (const [tab, items] of [['show','choices'], ['daily','states'], ['motion','moves'], ['story','stories']]) {
@@ -23,6 +23,8 @@ try {
       for (const option of el(items).children) {
         option.click();
         check(track.key === option.value && track.mode === speed && track.skin === name, 'selection');
+        check(el('stage-choices').hidden === (tab !== 'show'), 'program visibility');
+        check(all.disabled === (daily || play.disabled), 'program availability');
         if (playing) play.click();
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
@@ -107,6 +109,66 @@ try {
   check(position(start + duration) === duration, 'play once');
   speed.value = '1';
   speed.onchange();
+  // Begin in the middle of the picker. A single program visits every
+  // performance exactly once without letting a late timer drift the clock.
+  const choose = name => el('choices').querySelector('[value="' + name + '"]').click();
+  choose('moon_boat');
+  all.click();
+  check(playing && program.length === 12 && new Set(program.map(t => t.id)).size === 12 &&
+    !el('program').hidden && el('earlier').disabled && !el('later').disabled, 'start program');
+  check(duration === 6400 && program[0].id === key, 'program origin');
+  const total = program.at(-1).end;
+  advanceProgram(duration + 230);
+  check(key === 'snow_day' && duration === 6000 && elapsed === 230 && playing, 'program time carry');
+  seek(420);
+  mode.value = 'Calm';
+  mode.onchange();
+  check(!playing && elapsed === 420 && track.mode === 'Calm' && program, 'paused motion change');
+  mode.value = 'Full';
+  mode.onchange();
+  press(stage, 'PageUp');
+  check(key === 'moon_boat' && elapsed === 0 && !playing, 'paused program back');
+  el('later').click();
+  check(key === 'snow_day' && elapsed === 0 && !playing, 'paused program forward');
+  el('earlier').click();
+  el('compare').click();
+  const focused = portraits.children[2];
+  focused.focus();
+  press(focused, 'PageDown');
+  check(document.activeElement === focused && key === 'snow_day', 'keyboard focus after skip');
+  advanceProgram(program[5].start - program[1].start + 100);
+  check(document.activeElement === focused, 'keyboard focus after automatic advance');
+  check(tiles.length === 8 && tiles.every(t => t.clip.key === program[5].id) &&
+    elapsed === 100 && playing, 'program comparison');
+  el('dismiss').click();
+  advanceProgram(total - program[5].start);
+  check(key === program.at(-1).id && !playing && elapsed === duration &&
+    el('later').disabled, 'program ends once');
+  play.click();
+  check(key === 'moon_boat' && elapsed === 0 && playing, 'program replay');
+  loop.click();
+  advanceProgram(total * 3 + program[1].start + 210);
+  check(key === 'snow_day' && elapsed === 210 && playing, 'whole program loop');
+  loop.click();
+  all.click();
+  check(!program && el('program').hidden && key === 'snow_day' && elapsed === 210 && playing,
+    'leave program without restarting scene');
+  all.click();
+  start = performance.now() - duration - 45;
+  speed.value = '2';
+  speed.onchange();
+  check(key === program[1].id && rate === 2 && playing && elapsed >= 45, 'late speed change');
+  start = performance.now() - duration / rate - 50;
+  skin.selectedIndex = 2;
+  skin.onchange();
+  check(key === program[2].id && track.skin === skins[2] && playing && elapsed >= 100, 'late skin change');
+  speed.value = '1';
+  speed.onchange();
+  skin.selectedIndex = 0;
+  el('motion').click();
+  check(!program && el('program').hidden, 'tab switch clears program');
+  el('show').click();
+  seek(120);
   const png = snapshot();
   check(png.width > 0 && png.height > 0 && png.toDataURL().startsWith('data:image/png;'), 'PNG');
   const pixels = png.getContext('2d').getImageData(0,0,png.width,png.height).data;
@@ -130,10 +192,12 @@ try {
   el('compare').click();
   el('compare-play').click();
   check(playing && el('compare-play').textContent === play.textContent, 'shared play');
+  all.click();
+  check(program && playing, 'program before motion freeze');
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
-  check(mode.value === 'Static' && !playing && animation.disabled && play.disabled && speed.disabled && loop.disabled &&
+  check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),

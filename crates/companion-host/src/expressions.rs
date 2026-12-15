@@ -1,5 +1,6 @@
 //! Local ASCII animation. Only an explicit expression selection opens a stage.
 mod compact;
+mod landscapes;
 mod live;
 mod mini;
 mod playback;
@@ -56,10 +57,12 @@ pub enum Expression {
     Shy,
     PaperPlane,
     RainShelter,
+    MoonBoat,
+    SnowDay,
 }
 
 impl Expression {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Happy,
         Self::Angry,
         Self::Quiet,
@@ -70,13 +73,15 @@ impl Expression {
         Self::Shy,
         Self::PaperPlane,
         Self::RainShelter,
+        Self::MoonBoat,
+        Self::SnowDay,
     ];
 
     fn mood(self) -> Mood {
         match self {
-            Self::Happy => Mood::Happy,
+            Self::Happy | Self::SnowDay => Mood::Happy,
             Self::Angry => Mood::Angry,
-            Self::Quiet | Self::RainShelter => Mood::Neutral,
+            Self::Quiet | Self::RainShelter | Self::MoonBoat => Mood::Neutral,
             Self::Sleepy => Mood::Sleepy,
             Self::Curious | Self::PaperPlane => Mood::Curious,
             Self::Affectionate => Mood::Affectionate,
@@ -90,6 +95,8 @@ impl Expression {
             Self::Quiet => "quiet",
             Self::PaperPlane => "paper_plane",
             Self::RainShelter => "rain_shelter",
+            Self::MoonBoat => "moon_boat",
+            Self::SnowDay => "snow_day",
             _ => self.mood().key(),
         }
     }
@@ -106,6 +113,8 @@ impl Expression {
             Self::Shy => "Peekaboo",
             Self::PaperPlane => "Paper plane",
             Self::RainShelter => "Rain shelter",
+            Self::MoonBoat => "Moon boat",
+            Self::SnowDay => "Snow day",
         }
     }
 
@@ -125,6 +134,8 @@ impl Expression {
             Self::Shy => ([223, 179, 255], [32, 20, 43]),
             Self::PaperPlane => ([255, 241, 198], [13, 31, 57]),
             Self::RainShelter => ([255, 193, 109], [12, 28, 42]),
+            Self::MoonBoat => ([255, 219, 145], [17, 23, 48]),
+            Self::SnowDay => ([233, 250, 255], [14, 41, 53]),
         }
     }
 }
@@ -265,7 +276,8 @@ impl Performance {
             Expression::Angry => STOMP.len() as u64 * BEAT_MS,
             Expression::Quiet => 4_500,
             Expression::Sleepy | Expression::RainShelter => 5_600,
-            Expression::PaperPlane => 6_000,
+            Expression::PaperPlane | Expression::SnowDay => 6_000,
+            Expression::MoonBoat => 6_400,
             Expression::Curious | Expression::Surprised => 4_800,
             Expression::Affectionate | Expression::Shy => 4_000,
         })
@@ -277,8 +289,11 @@ impl Performance {
             (Motion::Static, _) => return None,
             (Motion::Calm, Expression::PaperPlane) | (_, Expression::Sleepy) => 600,
             (Motion::Calm, Expression::RainShelter) => 700,
+            (Motion::Calm, Expression::MoonBoat) => 800,
+            (Motion::Calm, Expression::SnowDay) => 750,
             (Motion::Full, Expression::PaperPlane) => 120,
-            (Motion::Full, Expression::RainShelter) => 160,
+            (Motion::Full, Expression::RainShelter | Expression::MoonBoat) => 160,
+            (Motion::Full, Expression::SnowDay) => 150,
             (_, Expression::Quiet) | (Motion::Calm, _) => BEAT_MS,
             (_, Expression::Happy | Expression::Angry) => 80,
             (_, Expression::Shy) => 200,
@@ -352,6 +367,8 @@ impl Performance {
             Expression::Surprised => Cue::Stars(ms),
             Expression::PaperPlane => Cue::Flight(ms / if full { 120 } else { 600 }),
             Expression::RainShelter => Cue::Rain(ms / if full { 160 } else { 700 }),
+            Expression::MoonBoat => Cue::Boat(ms / if full { 160 } else { 800 }),
+            Expression::SnowDay => Cue::Snow(ms / if full { 150 } else { 750 }),
             Expression::Shy => {
                 let t = (ms / 200) as isize;
                 let pose = match t % 10 {
@@ -422,6 +439,8 @@ impl Performance {
             }
             Cue::Flight(t) => stage.flight(t, full),
             Cue::Rain(t) => stage.rain(t, full),
+            Cue::Boat(t) => stage.moon_boat(t, full),
+            Cue::Snow(t) => stage.snow_day(t, full),
             Cue::Hearts(t) => stage.hearts(t, full),
             Cue::Stars(t) => stage.stars(t, full),
             Cue::Peek { side, sway, pose } => {
@@ -440,7 +459,11 @@ impl Performance {
             request.direction = Direction::Left;
         }
         let blink = matches!(cue, Cue::Quiet { blink: true, .. })
-            || matches!(cue, Cue::Rain(t) if full && (t == 7 || t == 23));
+            || (full
+                && matches!(
+                    cue,
+                    Cue::Rain(7 | 23) | Cue::Boat(8 | 29) | Cue::Snow(25 | 26)
+                ));
         actor.prepare(request, blink)?;
         let (x, feet) = match size {
             Size::Wide => (x, feet),
@@ -455,6 +478,9 @@ impl Performance {
             }
         };
         stage.actor(actor, x, feet);
+        if let Cue::Snow(t) = cue {
+            stage.snowflake(actor, x, feet, t, full);
+        }
         stage.finish(self)
     }
 }
@@ -478,6 +504,8 @@ enum Cue {
     },
     Flight(u64),
     Rain(u64),
+    Boat(u64),
+    Snow(u64),
     Hearts(u64),
     Stars(u64),
     Peek {
@@ -616,6 +644,8 @@ impl Stage {
         palette.colors[Ink::Dim as usize] = match performance.expression {
             Expression::PaperPlane => [120, 171, 223],
             Expression::RainShelter => [123, 182, 212],
+            Expression::MoonBoat => [128, 175, 227],
+            Expression::SnowDay => [119, 192, 202],
             _ => foreground.map(|c| c / 2 + 24),
         };
         if performance.high_contrast {

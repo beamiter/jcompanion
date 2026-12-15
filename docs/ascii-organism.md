@@ -1,6 +1,6 @@
 # Eva on five terminals
 
-The Eva work card plays ten short local performances. Each one uses the
+The shared Eva renderer provides twelve short local performances. Each one uses the
 selected skin and ends automatically. **Close** or **Esc** returns to the
 window early. The stage does not read the terminal, send a message, change
 task state, save a preference or require a model call.
@@ -17,6 +17,8 @@ task state, save a preference or require a model call.
 | Peekaboo | `shy` | Peeks both ways between curtains | 4 s |
 | Paper plane | `paper_plane` | Follows a folded plane across the sky | 6 s |
 | Rain shelter | `rain_shelter` | Shelters under an umbrella as raindrops splash | 5.6 s |
+| Moon boat | `moon_boat` | Drifts past a crescent moon with a lantern and a shooting star | 6.4 s |
+| Snow day | `snow_day` | Blinks as a snowflake lands on the head or antenna and scatters | 6 s |
 
 Full motion includes travel. Calm holds the actor in place and changes poses
 and scenery at a slower pace. Quiet or nighttime preferences cap Full at Calm.
@@ -149,9 +151,11 @@ From the coordinator repository, run the tests and generate the offline
 preview. Open the resulting HTML in a browser to switch skin, expression and
 motion, pause, seek or replay. The preview uses frames from the Rust
 renderer. The offline file stores each distinct colored text run, row and
-grid once. Each timestamp points directly to the grids for its layouts,
+grid once. The file stores run padding as counts and shares five-row strips
+between grids. The browser restores the lookup tables on load.
+Each timestamp points directly to the grids for its layouts,
 so seeking backwards needs no replay or external assets. Four tabs expose six resident states, four task sequences,
-eight short motions and ten full-window expressions. The task examples feed scripted
+eight short motions and twelve full-window expressions. The task examples feed scripted
 facts into the same scheduler used by the coordinator every 100 ms. Select
 a step to inspect the transition to review, a new task after failure, a
 missing result or a temporary voice interruption. Static mode leaves the
@@ -160,15 +164,24 @@ between automatic, wide and compact layouts during playback. The resident
 tracks also offer a miniature layout. Focus the artwork to use Space for playback and the arrow keys for
 frame stepping. The buttons on either side of Play also step through frames. The speed
 selector ranges from 0.5× to 2×. Changing speed preserves the playback position.
-The loop button repeats the current clip until paused or turned off. Moving the
-page to the background holds the current frame until the page is visible again.
+The loop button normally repeats the current clip. Moving the page to the
+background holds the current frame until the page is visible again.
+
+Select **连播全部** to play each expression once, starting with the selected
+one and wrapping around the list. Loop then repeats the full program.
+Use the previous and next scene buttons or Page Up and Page Down with focus
+on the stage to skip a scene. A skip while paused stays paused. **结束连播**
+keeps the current clip and position. Changing tabs or enabling static motion
+exits the program. The scrubber and exports always refer to the current clip.
+
 High contrast changes only colors. **TXT** saves the grid with spaces and line
 breaks intact. **PNG** exports a fixed-cell image of the current layout and
 palette. **导出动图** saves the whole selected clip as an animated PNG with
 the current skin, layout, colors, speed and loop setting. Its file extension
 is `.png`. The export starts at the first frame even when the preview is
-paused mid-clip. It merges identical consecutive grids and encodes changed
-rows with their original timing. Select **取消导出** to cancel. Enabling
+paused mid-clip. It merges identical consecutive grids and encodes the
+smallest rectangle containing the changed pixels. Transparent pixels retain
+unchanged areas while erased glyphs restore the opaque background. Select **取消导出** to cancel. Enabling
 reduced motion also cancels an active export. Static clips, layouts with
 only one distinct frame and browsers without `CompressionStream` keep the
 single-frame exports available. No export captures the surrounding window.
@@ -194,7 +207,7 @@ To check the preview at four viewport widths, run
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
 For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check also uses Pillow to decode
-actual downloads and verify animation timing, composited frames and looping.
+actual downloads and verify timing, every composited frame, changed bounds and looping.
 
 ```sh
 python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium
@@ -202,7 +215,7 @@ python3 tests/check_eva_exports.py eva-stage.html --browser chromium
 ```
 
 The release benchmark below measures the Rust scene scheduler and text or
-RGB iteration for 240 combinations of skin, expression and motion at each
+RGB iteration for 288 combinations of skin, expression and motion at each
 size. It uses a virtual scene clock, warms up each case once and reports the
 median elapsed nanoseconds per cue across five passes. The five-paint case
 includes the initial render and four repaints of the held cue. Compare the

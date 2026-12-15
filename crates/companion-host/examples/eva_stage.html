@@ -56,7 +56,17 @@
   label{display:block;color:var(--muted);font-size:13px}
   #choices,#moves,#states,#stories,.options,#layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
   #choices,#moves,#states,#stories,#layout,select{margin-top:8px}
-  #choices button{justify-content:flex-start;padding-left:16px}
+  #choices button{justify-content:flex-start;padding-left:13px}
+  #program-head,#program{display:flex;align-items:center;justify-content:space-between;gap:6px}
+  #program-head{margin:-4px 0}
+  #all,#program button{padding:4px 8px;font-size:13px;gap:6px;white-space:nowrap}
+  #all{color:var(--accent);border:0;background:none}
+  #all[aria-pressed=true]{background:#1a3736}
+  #program{padding:9px 18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+  #program button{color:#f1f4fa}
+  #part{color:var(--accent);font-variant-numeric:tabular-nums}
+  #upcoming{margin-left:10px}
+  @media(max-width:440px){#upcoming{display:none}#program{padding:8px 12px}}
   #choices svg{color:#a7b7cd;margin-right:3px}
   #choices button:is(:hover,[aria-pressed=true]) svg{color:inherit}
   #layout{display:flex;gap:5px}
@@ -84,6 +94,9 @@
   .skin-name{display:block;padding:6px}
   @media(min-width:961px) and (max-height:800px){
     main{margin:16px auto}
+    aside{gap:12px;padding:14px 17px}
+    #choices{gap:6px}
+    #choices button{padding-block:7px}
     #tabs{margin:6px 0 14px}
     #screen{aspect-ratio:1.71}
   }
@@ -139,6 +152,11 @@
         <button id="loop" title="循环播放" aria-label="循环播放" aria-pressed="false"></button>
         <select id="speed" aria-label="播放速度"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
       </div>
+      <div id="program" role="group" aria-label="连播进度" hidden>
+        <button id="earlier" title="上一段 (Page Up)">上一段</button>
+        <div role="status"><span id="part"></span><span id="upcoming"></span></div>
+        <button id="later" title="下一段 (Page Down)">下一段</button>
+      </div>
       <div id="steps" role="group" aria-label="按阶段查看" hidden></div>
     </article>
     <aside>
@@ -152,7 +170,13 @@
       <div id="gestures" hidden><label id="motion-title">动作示例</label>
         <div id="moves" role="group" aria-labelledby="motion-title"></div>
       </div>
-      <div id="stage-choices"><label id="title">选择表情</label><div id="choices" role="group" aria-labelledby="title"></div></div>
+      <div id="stage-choices">
+        <div id="program-head">
+          <label id="title">选择表情</label>
+          <button id="all" aria-pressed="false" aria-controls="program"><span>连播全部</span></button>
+        </div>
+        <div id="choices" role="group" aria-labelledby="title"></div>
+      </div>
       <div id="stage-layout"><label id="layout-title">舞台大小</label>
         <div id="layout" role="group" aria-labelledby="layout-title">
           <button value="auto">自动</button><button value="wide">宽屏</button><button value="compact">紧凑</button><button id="tiny" value="mini">迷你</button>
@@ -192,9 +216,20 @@
 </dialog>
 <script>
 'use strict';
-const {tracks, residents, sequences, grids, rows, runs, colors} = /*FRAMES*/;
+const {tracks, residents, sequences, grids, rows, runs, colors} = (() => {
+  const {packedGrids, blocks, packedRuns, ...data} = /*FRAMES*/;
+  // Rebuild once. Seeking and exports still read each grid directly.
+  const grids = packedGrids.map(ids => ids.flatMap(id => blocks[id]));
+  const runs = packedRuns.map(([text, color, left, width]) =>
+    [text.padStart(left + text.length).padEnd(width), color]);
+  return {...data, grids, runs};
+})();
 const el = id => document.getElementById(id);
-const names = {happy:'开心跳舞',angry:'生气跺脚',quiet:'静坐',sleepy:'入睡',curious:'追萤火虫',affectionate:'送爱心',surprised:'星雨',shy:'躲猫猫',paper_plane:'纸飞机',rain_shelter:'雨中撑伞'};
+const names = {
+  paper_plane:'纸飞机', rain_shelter:'雨中撑伞', moon_boat:'月下泛舟', snow_day:'初雪',
+  happy:'开心跳舞', angry:'生气跺脚', quiet:'静坐', sleepy:'入睡',
+  curious:'追萤火虫', affectionate:'送爱心', surprised:'星雨', shy:'躲猫猫'
+};
 const skin = el('skin'), mode = el('mode'), play = el('play'), scrub = el('scrub');
 const rgb = c => 'rgb(' + c.join(',') + ')';
 const stateNames = {idle:'空闲',running:'运行中',review:'待审阅',failed:'失败',success:'成功',rest:'休息'};
@@ -229,6 +264,9 @@ const icons = {
   contrast:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18v18M15 6v12m3-10v8',
   save:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
   compare:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  all:'M3 5h16M3 11h9M3 17h6m6-6 7 5-7 5z',
+  moon_boat:'M2 14h20l-4 5H6zM3 22h18M12 2v12M12 3l7 8h-7M8 3a4 4 0 1 0 0 7 5 5 0 0 1 0-7',
+  snow_day:'M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3M3 11l4-2-1-4M21 13l-4 2 1 4M3 13l4 2-1 4M21 11l-4-2 1-4',
   happy:'M9 17V6l11-2v11M9 9l11-2M9 17a3 3 0 1 1-6 0 3 3 0 0 1 6 0m11-2a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   angry:'M13 2 4 14h7l-1 8 10-13h-8z',
   quiet:'M3 16h18M6 13a6 6 0 0 1 12 0M12 2v2M4 5l2 2m14-2-2 2M7 20h10',
@@ -254,7 +292,7 @@ function icon(id) {
   svg.append(path);
   return svg;
 }
-for (const id of ['prev','next','loop','contrast','compare','save','png']) {
+for (const id of ['prev','next','loop','contrast','compare','all','save','png']) {
   el(id).prepend(icon(id === 'png' ? 'save' : id));
 }
 function filename() {
@@ -346,6 +384,7 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
   }
 }
 function selectGroup(next) {
+  program = null;
   group = next;
   daily = group !== 'choices';
   el('tiny').hidden = !daily;
@@ -400,10 +439,15 @@ function title() {
   return ({choices:names, states:stateNames, moves:motionNames, stories:storyNames})[group][key];
 }
 function buildLineup() {
-  portraits.replaceChildren();
   el('compare-title').textContent = title() + ' · ' + el('grid').textContent;
-  tiles = skins.map(name => {
+  // Keep focused skin buttons and their drawing nodes across scene changes.
+  tiles = skins.map((name, index) => {
     const clip = clips().find(t => t.key === key && t.skin === name && t.mode === track.mode);
+    if (tiles[index]) {
+      tiles[index].clip = clip;
+      tiles[index].button.setAttribute('aria-pressed', name === skin.value);
+      return tiles[index];
+    }
     const button = document.createElement('button');
     button.setAttribute('aria-pressed', name === skin.value);
     const tile = document.createElement('span');
@@ -422,7 +466,7 @@ function buildLineup() {
       skin.onchange();
     };
     portraits.append(button);
-    return {clip, tile, drawing, cache: []};
+    return {clip, button, tile, drawing, cache: []};
   });
 }
 function draw() {
@@ -440,9 +484,79 @@ function draw() {
 }
 const loop = el('loop'), speed = el('speed');
 let rate = 1;
+// The scrubber and exports always address one performance. The program
+// starts at the current selection and returns to it only when looping.
+const all = el('all');
+let program = null;
+function makeProgram() {
+  const order = Object.keys(names);
+  const first = order.indexOf(key);
+  let end = 0;
+  return order.slice(first).concat(order.slice(0, first)).map(id => {
+    const clip = tracks.find(t => t.key === id && t.mode === mode.value && t.skin === skin.value);
+    const start = end;
+    end += clip.frames.at(-1)[0];
+    return {id, start, end};
+  });
+}
+function updateProgram() {
+  const active = !!program;
+  all.disabled = daily || play.disabled;
+  all.setAttribute('aria-pressed', active);
+  all.lastElementChild.textContent = active ? '结束连播' : '连播全部';
+  all.title = active ? '结束连播，保留当前表情' : '从当前表情开始，依次播放全部表情';
+  el('program').hidden = !active;
+  loop.title = active ? '循环整场表演' : '循环播放';
+  loop.setAttribute('aria-label', loop.title);
+  if (!active) return;
+  const index = program.findIndex(item => item.id === key);
+  const next = program[index+1];
+  el('earlier').disabled = index === 0;
+  el('later').disabled = !next;
+  el('part').textContent = '连播 ' + (index+1) + ' / ' + program.length;
+  el('upcoming').textContent = next ? '下一段 · ' + names[next.id] : '最后一段';
+}
+all.onclick = () => {
+  if (program) {
+    program = null;
+    updateProgram();
+    updateHelp();
+  } else {
+    program = makeProgram();
+    load();
+  }
+};
+function skip(delta) {
+  const next = program[program.findIndex(item => item.id === key) + delta];
+  if (next) {
+    key = next.id;
+    load(0, playing);
+  }
+}
+el('earlier').onclick = () => skip(-1);
+el('later').onclick = () => skip(1);
+
+// Resolve a delayed wake against the whole program, even if several
+// performances ended while the browser's event loop was busy.
+function advanceIfDue(now, resume = true, nextRate = rate) {
+  // User input can arrive ahead of a timer delayed by a busy event loop.
+  const at = (now - start) * rate;
+  if (!program || !playing || at < duration) return false;
+  rate = nextRate;
+  advanceProgram(at, resume);
+  return true;
+}
+function advanceProgram(at, resume = true) {
+  const total = program.at(-1).end;
+  const absolute = program.find(item => item.id === key).start + at;
+  const cursor = loop.getAttribute('aria-pressed') === 'true' ? absolute % total : Math.min(absolute, total);
+  const clip = program.find(item => cursor < item.end) || program.at(-1);
+  key = clip.id;
+  load(cursor - clip.start, resume && cursor < total);
+}
 function position(now) {
   const at = (now - start) * rate;
-  return loop.getAttribute('aria-pressed') === 'true' ? at % duration : Math.min(at, duration);
+  return !program && loop.getAttribute('aria-pressed') === 'true' ? at % duration : Math.min(at, duration);
 }
 function render() {
   let end = draw();
@@ -477,6 +591,7 @@ function render() {
 }
 function tick() {
   const now = performance.now();
+  if (advanceIfDue(now)) return;
   elapsed = position(now);
   start = now - elapsed/rate;
   playing = elapsed < duration;
@@ -487,7 +602,7 @@ function updateHelp() {
     '按左右方向键切换画面' : '按空格播放或暂停，按左右方向键切换画面';
   stage.setAttribute('aria-label', 'Eva 舞台，' + controls);
   const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + controls + '。';
-  el('help').textContent = hint + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
+  el('help').textContent = hint + (program ? '按 Page Up 或 Page Down 换段。动图仅导出当前表情。' : '') + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
 }
 function load(at = 0, resume = true) {
   clearTimeout(timer);
@@ -509,6 +624,8 @@ function load(at = 0, resume = true) {
   }
   scrub.disabled = track.frames.length === 1 && !track.steps;
   play.disabled = scrub.disabled || mode.value === 'Static';
+  if (play.disabled) program = null;
+  updateProgram();
   updateHelp();
   updateAnimationButton();
   elapsed = Math.min(at, duration);
@@ -539,6 +656,7 @@ lineup.onclose = () => {
   tiles = [];
   duration = track.frames.at(-1)[0];
   scrub.max = duration;
+  if (playing && program) return tick();
   if (playing) elapsed = (performance.now() - start)*rate;
   elapsed = Math.min(elapsed, duration);
   playing = playing && elapsed < duration;
@@ -552,6 +670,7 @@ loop.onclick = () => {
 speed.onchange = () => {
   clearTimeout(timer);
   const now = performance.now();
+  if (advanceIfDue(now, true, Number(speed.value))) return;
   if (playing) elapsed = position(now);
   rate = Number(speed.value);
   start = now - elapsed/rate;
@@ -560,8 +679,16 @@ speed.onchange = () => {
 };
 play.onclick = () => {
   clearTimeout(timer);
-  if (playing) elapsed = position(performance.now());
-  else if (elapsed >= duration) elapsed = 0;
+  const now = performance.now();
+  if (advanceIfDue(now, false)) return;
+  if (playing) elapsed = position(now);
+  else if (elapsed >= duration) {
+    if (program && key === program.at(-1).id) {
+      key = program[0].id;
+      return load();
+    }
+    elapsed = 0;
+  }
   playing = !playing;
   start = performance.now() - elapsed/rate;
   render();
@@ -572,6 +699,11 @@ stage.onkeydown = e => {
   if (e.key === ' ') {
     e.preventDefault();
     if (!e.repeat) play.click();
+    return;
+  }
+  if (program && (e.key === 'PageUp' || e.key === 'PageDown')) {
+    e.preventDefault();
+    if (!e.repeat) skip(e.key === 'PageUp' ? -1 : 1);
     return;
   }
   if (scrub.disabled || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
@@ -593,8 +725,15 @@ function step(direction) {
 lineup.onkeydown = e => {
   if (e.target !== comparison && e.key !== ' ') stage.onkeydown(e);
 };
-skin.onchange = () => load(playing ? position(performance.now()) : elapsed, playing);
-mode.onchange = () => load();
+function reloadSelection() {
+  const now = performance.now();
+  if (!advanceIfDue(now)) load(playing ? position(now) : elapsed, playing);
+}
+skin.onchange = reloadSelection;
+mode.onchange = () => {
+  if (play.disabled || mode.value === 'Static') load();
+  else reloadSelection();
+};
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 // Preserve the current image if the OS reduces motion mid-scene.
 // Subsequent selections use the still version until the restriction clears.
@@ -604,6 +743,7 @@ reduced.addEventListener('change', e => {
   mode.disabled = e.matches;
   if (!e.matches) return;
   exporting?.abort();
+  program = null;
   const at = elapsed;
   clearTimeout(timer);
   playing = false;
@@ -614,6 +754,7 @@ reduced.addEventListener('change', e => {
     scrub.oninput();
   } else {
     play.disabled = scrub.disabled = true;
+    updateProgram();
     updateHelp();
     updateAnimationButton();
     render();

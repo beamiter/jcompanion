@@ -14,7 +14,7 @@ TIMEOUT_SECONDS = 120
 
 
 def verify(width, height, status):
-    if status != "PASS 672":
+    if status != "PASS 720":
         raise AssertionError(f"{width} × {height}: {status}")
     print(f"{width} × {height}  {status}", flush=True)
 

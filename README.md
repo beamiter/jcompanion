@@ -34,7 +34,7 @@ Before compositor-only launch, retire all native bodies with actual presentation
 
 ## ASCII Organism
 
-Anvil, Forge, Ember, Frost and Aether share the [resident body and ten ASCII
+Anvil, Forge, Ember, Frost and Aether share the [resident body and twelve ASCII
 performances](docs/ascii-organism.md). With a matching coordinator, the
 resident body distinguishes running, awaiting review, failed and successful
 tasks. The 40 × 22, 16 × 6 and 9 × 4 bodies keep the same clock across a
@@ -42,7 +42,9 @@ resize. In Calm, a paired terminal handles idle blinks locally and respects
 reduced motion. Select an expression on the Eva work card
 to play it once. Press **Esc** to return early. Generate a standalone preview
 of all eight skins and three motion settings with this command. The preview
-supports frame stepping, looping and 0.5× to 2× playback. Save a frame as
+includes Moon boat and Snow day. Select **连播全部** to watch all twelve
+performances from the current selection. The player supports frame stepping,
+looping and 0.5× to 2× playback. Save a frame as
 PNG or plain text, or export the entire clip as an animated PNG (APNG).
 All rendering and export happen offline.
 
@@ -55,7 +57,7 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 - `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including long Chinese questions and mixed phrases such as “Rust 编译”.
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.
-- `companion-client`: nonblocking bounded Unix transport, passive geometry/focus coalescing, peer/path checks.
+- `companion-client`: nonblocking bounded Unix transport with batched writes, passive geometry/focus coalescing, peer/path checks.
 - `companion-cognition`: pure decision v2 contract, commit check, scoped task-fact world model, behaviour compilation, wake filter, money ledger and operation lifecycle ([cognition v2](docs/cognition-v2.md)).
 - `jcompaniond`: exclusive profile/runtime/socket authority, durable write-ahead residence checkpoint, singleton Eva observation role.
 

@@ -242,6 +242,34 @@ fn resident_examples(atlas: &mut Atlas, skin: Skin, motion: Motion) -> Vec<serde
     examples
 }
 
+// Neighboring grids often share the actor or a strip of scenery even when
+// the first and last rows both change. Five-row blocks keep those strips
+// addressable independently, including the short tail of a 27-row stage.
+fn pack_grids(grids: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let mut blocks = Table::default();
+    let packed = grids
+        .iter()
+        .map(|grid| {
+            grid.chunks(5)
+                .map(|strip| blocks.intern(strip.to_vec()))
+                .collect()
+        })
+        .collect();
+    (packed, blocks.values)
+}
+
+// The renderer emits printable ASCII. Keep internal spaces and store only
+// the offsets of the padding, even for a completely blank colored run.
+fn pack_run(text: &str, color: usize) -> (&str, usize, usize, usize) {
+    let content = text.trim_start_matches(' ');
+    (
+        content.trim_end_matches(' '),
+        color,
+        text.len() - content.len(),
+        text.len(),
+    )
+}
+
 fn main() {
     let mut atlas = Atlas::default();
     let mut tracks = Vec::new();
@@ -272,13 +300,21 @@ fn main() {
             }
         }
     }
+    let (packed_grids, blocks) = pack_grids(&atlas.grids.values);
+    let packed_runs: Vec<_> = atlas
+        .runs
+        .values
+        .iter()
+        .map(|(text, color)| pack_run(text, *color))
+        .collect();
     let data = json!({
         "tracks": tracks,
         "residents": residents,
         "sequences": sequences,
-        "runs": atlas.runs.values,
+        "packedRuns": packed_runs,
         "rows": atlas.rows.values,
-        "grids": atlas.grids.values,
+        "packedGrids": packed_grids,
+        "blocks": blocks,
         "colors": atlas.colors,
     })
     .to_string()
@@ -294,6 +330,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_preview_recovers_padding_and_shared_partial_blocks() {
+        for text in ["", " ", "  <  > ", "   o", "O    ", " # # ", "X"] {
+            let (inner, color, left, width) = pack_run(text, 7);
+            let mut restored = " ".repeat(left) + inner;
+            restored.push_str(&" ".repeat(width - restored.len()));
+            assert_eq!(restored, text);
+            assert_eq!(color, 7);
+        }
+        let mut grids: Vec<Vec<usize>> = [4, 6, 20, 22, 27].map(|n| (0..n).collect()).into();
+        grids.push(vec![0, 1, 2, 3, 4, 5, 6]);
+        let (packed, blocks) = pack_grids(&grids);
+        assert_eq!(packed[1][0], packed[5][0]);
+        for (grid, ids) in grids.iter().zip(packed) {
+            let restored: Vec<_> = ids
+                .iter()
+                .flat_map(|&id| blocks[id].iter().copied())
+                .collect();
+            assert_eq!(*grid, restored);
+        }
+    }
 
     #[test]
     fn sharing_preserves_spacing_color_and_row_order() {
