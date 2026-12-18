@@ -48,6 +48,21 @@ fill two equal columns. The controls use the system palette while desktop
 high contrast is active. The **High contrast ASCII** option for the
 character remains independent.
 
+## Walking Eva with the mouse
+
+In Anvil, Forge, Ember and Frost, open **Eva**, check **Follow mouse** and
+close the card. In Aether, toggle **Follow mouse** in the footer. Move the
+pointer over the local terminal without pressing a button. Eva follows a
+short distance behind and stops beside the pointer. Move out of the pane
+or turn the option off to restore the usual placement.
+
+This switch starts off in each window. **Follow me** still controls
+residence across windows. The host moves the authorized body without
+adding a second character or taking clicks. Full adds a small bounce,
+Calm follows without bouncing, and Static or reduced motion updates the
+position directly. Once Eva catches up, only ordinary resident animation
+can request another animation frame. Pointer coordinates stay in the GUI.
+
 ## Resident body
 
 The coordinator selects the real pose. Full motion uses one uninterrupted
