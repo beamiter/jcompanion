@@ -50,7 +50,12 @@ reorder a subset. Save the playlist to a local JSON file and import it
 later to edit or replay the same selection. The player supports frame
 stepping, looping and 0.5× to 2× playback. Scrub across the program or
 within a single scene. Save a frame as PNG or plain text, or export a
-clip or the chosen program as an animated PNG (APNG). Open **同时看 8 套皮肤**
+clip or the chosen program as an animated PNG (APNG). For a shorter
+animation, open **选段导出**, mark the start and end on the timeline or
+enter seconds to three decimal places, then choose **导出选段动图**.
+A selection can cross scene boundaries.
+
+Open **同时看 8 套皮肤**
 and choose **保存对照图 PNG** to capture the same instant across all eight
 skins in one labeled image. Choose **导出对照动图** to save the entire
 current clip with all eight skins moving together. You can pause, resume
@@ -59,6 +64,20 @@ or cancel the export. Rendering and export happen offline.
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 ```
+
+## Save a local memory
+
+With the coordinator running, try a [reviewed addition](docs/cards-and-consent.md#save-a-new-memory)
+in the same desktop session.
+
+```sh
+./target/debug/jcompaniond --memory-add --scope project:alpha --kind preference
+```
+
+Enter a key such as `answer.style` and a single line such as `Start with the result`
+at the two prompts. Confirm the project with `y`. Check the full review on
+stderr and type its six-character code to save, or press Enter to cancel.
+This command never overwrites a key and grants no model access.
 
 ## Find a saved memory
 
