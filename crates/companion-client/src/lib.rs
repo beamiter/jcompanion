@@ -15,18 +15,31 @@ use std::{
 /// Render reviewed data as JSON while escaping Unicode terminal controls.
 pub fn terminal_safe_json(value: &serde_json::Value) -> String {
     let text = serde_json::to_string_pretty(value).expect("serializable review value");
+    // serde_json already escapes ASCII controls except for formatting
+    // newlines. Copy runs of ordinary text only if an escape is needed.
     let mut output = String::new();
-    for character in text.chars() {
-        if character.escape_debug().to_string().starts_with("\\u{") {
-            use std::fmt::Write;
-            let mut units = [0; 2];
-            for unit in character.encode_utf16(&mut units) {
-                write!(&mut output, "\\u{unit:04x}").expect("string write");
-            }
-        } else {
-            output.push(character);
+    let mut start = 0;
+    for (at, character) in text.char_indices() {
+        if matches!(character, ' '..='~' | '\n')
+            || !character.escape_debug().take(3).eq("\\u{".chars())
+        {
+            continue;
         }
+        use std::fmt::Write;
+        if start == 0 {
+            output.reserve(text.len());
+        }
+        output.push_str(&text[start..at]);
+        let mut units = [0; 2];
+        for unit in character.encode_utf16(&mut units) {
+            write!(&mut output, "\\u{unit:04x}").expect("string write");
+        }
+        start = at + character.len_utf8();
     }
+    if start == 0 {
+        return text;
+    }
+    output.push_str(&text[start..]);
     output
 }
 
@@ -625,6 +638,23 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_output_preserves_json_and_escapes_adjacent_controls() {
+        let ordinary = serde_json::json!({"中文": "space \n \t \" \\ \u{1b} 🐈"});
+        assert_eq!(
+            terminal_safe_json(&ordinary),
+            serde_json::to_string_pretty(&ordinary).unwrap()
+        );
+        let value = serde_json::json!({"\u{7f}\u{9b}": "中\u{202e}\u{e0001}\\u{202e}👍"});
+        let output = terminal_safe_json(&value);
+        assert!(output.contains(r"\u007f\u009b"));
+        assert!(output.contains(r"中\u202e\udb40\udc01\\u{202e}👍"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+            value
+        );
+    }
 
     #[test]
     fn full_listener_returns_would_block_then_accepts_a_fresh_connection() {
