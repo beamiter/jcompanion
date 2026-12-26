@@ -124,6 +124,10 @@ pub struct DialogueHistory {
 pub struct ConversationCompaction {
     sources: Vec<CompactedSource>,
     omitted_turns: usize,
+    // Size of this message with a maximum-width omission counter. Sources
+    // are immutable after admission and clear() resets this with the data.
+    #[serde(skip)]
+    reserved_bytes: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +147,33 @@ fn excerpt(text: &str, limit: usize) -> String {
     text[..end].to_owned()
 }
 
+impl CompactedSource {
+    fn empty(turn: &HistoryTurn) -> Self {
+        Self {
+            turn_id: turn.turn_id.clone(),
+            user_excerpt: String::new(),
+            assistant_excerpt: String::new(),
+            user_truncated: !turn.user.is_empty(),
+            assistant_truncated: !turn.assistant.is_empty(),
+        }
+    }
+
+    fn set_excerpts(&mut self, turn: &HistoryTurn, budget: usize) {
+        self.user_excerpt = excerpt(&turn.user, budget.min(512));
+        self.assistant_excerpt = excerpt(&turn.assistant, budget.saturating_sub(512));
+        self.user_truncated = self.user_excerpt.len() < turn.user.len();
+        self.assistant_truncated = self.assistant_excerpt.len() < turn.assistant.len();
+    }
+
+    fn wire_bytes(&self) -> usize {
+        // Each source is JSON inside a single input_text JSON string. Count
+        // both escaping passes, excluding that string's two outer quotes.
+        serde_json::to_string(self)
+            .and_then(|text| serde_json::to_vec(&text))
+            .map_or(usize::MAX, |bytes| bytes.len() - 2)
+    }
+}
+
 impl ConversationCompaction {
     /// Admit eligible excluded pairs newest first and retain chronological order.
     pub fn include(&mut self, turn: &HistoryTurn) {
@@ -157,41 +188,45 @@ impl ConversationCompaction {
             self.omitted_turns = self.omitted_turns.saturating_add(1);
             return;
         }
-        let source = CompactedSource {
-            turn_id: turn.turn_id.clone(),
-            user_excerpt: String::new(),
-            assistant_excerpt: String::new(),
-            user_truncated: !turn.user.is_empty(),
-            assistant_truncated: !turn.assistant.is_empty(),
-        };
-        self.sources.insert(0, source);
-        let mut low = 0usize;
-        let mut high = 768usize;
-        while low < high {
-            let budget = (low + high).div_ceil(2);
-            self.set_excerpts(turn, budget);
-            if self.reserved_wire_bytes() <= MAX_COMPACTION_BYTES {
-                low = budget;
-            } else {
-                high = budget - 1;
-            }
-        }
-        self.set_excerpts(turn, low);
-        if self.reserved_wire_bytes() > MAX_COMPACTION_BYTES
-            || (self.sources[0].user_excerpt.is_empty()
-                && self.sources[0].assistant_excerpt.is_empty())
-        {
-            self.sources.remove(0);
+        let mut source = CompactedSource::empty(turn);
+        // Existing sources and their escapes never change. Only the new
+        // object and (for a nonempty array) one comma can grow the message.
+        let used = self
+            .reserved_bytes
+            .unwrap_or_else(|| self.reserved_wire_bytes());
+        let prefix = used.saturating_add(usize::from(!self.sources.is_empty()));
+        let available = MAX_COMPACTION_BYTES.saturating_sub(prefix);
+        // An empty source is a lower bound: adding text also changes any
+        // completed field's truncation flag from "true" to the longer "false".
+        if source.wire_bytes() >= available {
             self.omitted_turns = self.omitted_turns.saturating_add(1);
+            return;
         }
-    }
-
-    fn set_excerpts(&mut self, turn: &HistoryTurn, budget: usize) {
-        let source = &mut self.sources[0];
-        source.user_excerpt = excerpt(&turn.user, budget.min(512));
-        source.assistant_excerpt = excerpt(&turn.assistant, budget.saturating_sub(512));
-        source.user_truncated = source.user_excerpt.len() < turn.user.len();
-        source.assistant_truncated = source.assistant_excerpt.len() < turn.assistant.len();
+        const MAX_EXCERPT: usize = 768;
+        source.set_excerpts(turn, MAX_EXCERPT);
+        let mut size = source.wire_bytes();
+        if size > available {
+            // Only the boundary source normally needs a search.
+            let mut low = 0usize;
+            let mut high = MAX_EXCERPT - 1;
+            while low < high {
+                let budget = (low + high).div_ceil(2);
+                source.set_excerpts(turn, budget);
+                if source.wire_bytes() <= available {
+                    low = budget;
+                } else {
+                    high = budget - 1;
+                }
+            }
+            source.set_excerpts(turn, low);
+            size = source.wire_bytes();
+        }
+        if source.user_excerpt.is_empty() && source.assistant_excerpt.is_empty() {
+            self.omitted_turns = self.omitted_turns.saturating_add(1);
+            return;
+        }
+        self.reserved_bytes = Some(prefix + size);
+        self.sources.insert(0, source);
     }
 
     fn reserved_wire_bytes(&self) -> usize {
@@ -1696,6 +1731,111 @@ mod compaction_tests {
         }
     }
 
+    // Original whole-message sizing, for comparison on valid, distinct IDs.
+    // Deliberately independent of source-level byte accounting.
+    fn compact_whole_message(turns: &[HistoryTurn]) -> ConversationCompaction {
+        let mut result = ConversationCompaction::default();
+        for turn in turns {
+            if result.sources.len() == MAX_COMPACTED_SOURCES {
+                result.omitted_turns += 1;
+                continue;
+            }
+            result.sources.insert(0, CompactedSource::empty(turn));
+            let (mut low, mut high) = (0usize, 768usize);
+            while low < high {
+                let budget = (low + high).div_ceil(2);
+                result.sources[0].set_excerpts(turn, budget);
+                if result.reserved_wire_bytes() <= MAX_COMPACTION_BYTES {
+                    low = budget;
+                } else {
+                    high = budget - 1;
+                }
+            }
+            result.sources[0].set_excerpts(turn, low);
+            if result.reserved_wire_bytes() > MAX_COMPACTION_BYTES
+                || (result.sources[0].user_excerpt.is_empty()
+                    && result.sources[0].assistant_excerpt.is_empty())
+            {
+                result.sources.remove(0);
+                result.omitted_turns += 1;
+            }
+        }
+        result
+    }
+
+    fn compact_incrementally(turns: &[HistoryTurn]) -> ConversationCompaction {
+        let mut result = ConversationCompaction::default();
+        for turn in turns {
+            result.include(turn);
+        }
+        result
+    }
+
+    fn compaction_cases() -> impl Iterator<Item = (&'static str, Vec<HistoryTurn>)> {
+        [
+            ("short", "Constraint 甲".to_owned(), "Noted".to_owned()),
+            (
+                "mixed",
+                "简体中文 Mixed words 😀\n".repeat(220),
+                "Response 結果 👀\n".repeat(320),
+            ),
+            (
+                "escapes",
+                "界\u{1}\"\\\n".repeat(1000),
+                "Answer\t\u{c}\\\"".repeat(620),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, user, assistant)| {
+            let turns = (0..64)
+                .rev()
+                .map(|i| pair(&format!("turn-{i}"), &user, &assistant))
+                .collect();
+            (name, turns)
+        })
+    }
+
+    #[test]
+    fn incremental_compaction_preserves_exact_wire_and_omissions() {
+        for (name, turns) in compaction_cases() {
+            let expected = compact_whole_message(&turns);
+            let actual = compact_incrementally(&turns);
+            assert_eq!(
+                actual.reserved_bytes,
+                Some(actual.reserved_wire_bytes()),
+                "{name}"
+            );
+            assert_eq!(
+                actual.message().unwrap(),
+                expected.message().unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "release timing comparison for 64 prebuilt turns"]
+    fn benchmark_compaction() {
+        use std::{hint::black_box, time::Instant};
+        for (name, turns) in compaction_cases() {
+            let median = |build: fn(&[HistoryTurn]) -> ConversationCompaction| {
+                let mut samples = [0; 9];
+                for sample in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..20 {
+                        black_box(build(black_box(&turns)));
+                    }
+                    *sample = start.elapsed().as_nanos() / 20;
+                }
+                samples.sort_unstable();
+                samples[4]
+            };
+            let old = median(compact_whole_message);
+            let new = median(compact_incrementally);
+            println!("{name} median ns per compaction: whole={old}, incremental={new}");
+        }
+    }
+
     #[test]
     fn compaction_keeps_literal_sources_chronological_and_caps_double_escaped_wire() {
         let mut compacted = ConversationCompaction::default();
@@ -1742,6 +1882,7 @@ mod compaction_tests {
         compacted.clear();
         assert!(compacted.is_empty());
         assert_eq!(compacted.omitted_turns, 0);
+        assert_eq!(compacted.reserved_bytes, None);
     }
 
     #[test]

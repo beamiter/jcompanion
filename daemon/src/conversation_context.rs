@@ -408,9 +408,15 @@ impl Conversations {
                 let Some(pair) = ledger.history_pair(&old.id, &old.context) else {
                     continue;
                 };
-                let next = bytes.saturating_add(pair.encoded_bytes());
-                if history.recent.len() < MAX_HISTORY_TURNS && next <= MAX_HISTORY_BYTES {
-                    bytes = next;
+                // Raw UTF-8 is a lower bound on encoded size. A full recent
+                // window or an oversize pair needs no full JSON allocation.
+                let available = MAX_HISTORY_BYTES - bytes;
+                let size = (history.recent.len() < MAX_HISTORY_TURNS
+                    && pair.user.len().saturating_add(pair.assistant.len()) <= available)
+                    .then(|| pair.encoded_bytes())
+                    .filter(|size| *size <= available);
+                if let Some(size) = size {
+                    bytes += size;
                     history.recent.push(pair);
                 } else if compaction {
                     history.compacted.include(&pair);
