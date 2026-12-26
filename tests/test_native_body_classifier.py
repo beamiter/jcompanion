@@ -3,14 +3,24 @@
 from pathlib import Path
 import unittest
 from PIL import Image
-from native_windows import cat_components, cat_ink
+from native_windows import cat_components, cat_ink, rgb_pixels
 
 FIXTURE=Path(__file__).with_name('fixtures')/'native-cat-guard-failure.png'
 
 class NativeBodyClassifier(unittest.TestCase):
+    def test_rgb_triples_match_pixel_coordinates_across_rows(self):
+        with Image.open(FIXTURE) as image:
+            rgb = image.crop((29, 78, 42, 103)).convert("RGB")
+            self.assertEqual(
+                list(rgb_pixels(rgb)),
+                [rgb.getpixel((x, y)) for y in range(rgb.height) for x in range(rgb.width)],
+            )
+            with self.assertRaises(ValueError):
+                rgb_pixels(rgb.convert("L"))
+
     def test_actual_frost_live_badge_is_not_a_companion(self):
         with Image.open(FIXTURE.with_name('native-frost-live-dot.png')) as image:
-            self.assertEqual(sum(cat_ink(c) for c in image.convert('RGB').getdata()), 0)
+            self.assertEqual(sum(cat_ink(c) for c in rgb_pixels(image.convert('RGB'))), 0)
 
     def test_one_native_cat_with_detached_dim_cloud_is_one_body(self):
         with Image.open(FIXTURE) as image:

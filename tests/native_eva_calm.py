@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from native_windows import FAMILY, SESSION, NativeSession, anvil_cat_ink, cat_ink, sha
+from native_windows import FAMILY, SESSION, NativeSession, anvil_cat_ink, cat_ink, rgb_pixels, sha
 from PIL import Image, ImageChops, ImageGrab
 
 
@@ -37,7 +37,7 @@ def ink_bounds(image, app, geometry):
         c for _, c in region.getcolors(region.width * region.height) if classify(c)
     }
     points = [
-        divmod(i, region.width) for i, c in enumerate(region.getdata()) if c in colors
+        divmod(i, region.width) for i, c in enumerate(rgb_pixels(region)) if c in colors
     ]
     if len(points) < 20:
         raise AssertionError("missing default-cat body")

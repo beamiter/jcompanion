@@ -9,7 +9,7 @@ import json
 import time
 
 from check_native_handoff import check_png, check_timeline, region, require
-from native_windows import FAMILY, NativeSession, anvil_cat_ink, cat_ink
+from native_windows import FAMILY, NativeSession, anvil_cat_ink, cat_ink, rgb_pixels
 from PIL import Image
 
 
@@ -32,7 +32,7 @@ def ink(image, box, matches):
         color for _, color in area.getcolors(area.width * area.height) if matches(color)
     }
     points = [
-        divmod(i, area.width) for i, c in enumerate(area.getdata()) if c in colors
+        divmod(i, area.width) for i, c in enumerate(rgb_pixels(area)) if c in colors
     ]
     if not points:
         return {"count": 0, "box": None}

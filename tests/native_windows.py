@@ -23,6 +23,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import termios
@@ -33,6 +34,15 @@ from PIL import Image, ImageChops
 
 SESSION = "eva-native-test"
 FAMILY = {"anvil", "forge", "ember", "frost", "aether"}
+
+
+def rgb_pixels(image):
+    """Iterate RGB triples in scan order on both older and newer Pillow."""
+    if image.mode != "RGB":
+        raise ValueError("expected an RGB image")
+    # Pillow 14 removes getdata(). Use packed bytes instead of materializing
+    # a tuple of all the pixel tuples for a full terminal window.
+    return struct.iter_unpack("BBB", image.tobytes())
 
 
 def cat_ink(color):
@@ -82,7 +92,7 @@ def cat_components(area):
     width, height = area.size
     cols, rows = (width + 5) // 6, (height + 5) // 6
     coarse = mask.resize((cols, rows), getattr(Image, "Resampling", Image).BOX)
-    occupied = {i: value for i, value in enumerate(coarse.getdata()) if value}
+    occupied = {i: value for i, value in enumerate(coarse.tobytes()) if value}
     groups = []
     while occupied:
         first, value = occupied.popitem()
