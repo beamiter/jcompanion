@@ -1,10 +1,18 @@
 //! A snapshot of local prerequisites. Never create a profile, acquire its
-//! lock, connect to a peer, resolve credentials or initiate recovery.
+//! lock, resolve credentials or initiate recovery. Only an explicit --probe
+//! may send an operator handshake to the selected local coordinator.
 use crate::{local_session, read_provider_config, socket_path, storage, SocketSource, Store};
+use companion_client::Client;
 use companion_core::Phase;
-use companion_protocol::Presence;
+use companion_protocol::{Presence, Reply};
 use serde::Serialize;
-use std::{ffi::OsString, fs, io, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    ffi::OsString,
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 // Only the original field value is serialized. The Chinese view consumes
 // the same findings without translating arbitrary strings from a profile.
@@ -33,6 +41,8 @@ struct Report {
     phase: Option<Phase>,
     possible_body: Option<bool>,
     socket: Text,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    probe: Option<Text>,
     provider: Text,
     errors: Vec<Text>,
     notes: Vec<Text>,
@@ -70,6 +80,9 @@ impl Report {
             println!("根据上次记录，可能仍有窗口在展示 Eva。");
         }
         println!("套接字　　{}（{source}）", self.socket.zh);
+        if let Some(probe) = &self.probe {
+            println!("本地握手　{}", probe.zh);
+        }
         println!("模型服务　{}", self.provider.zh);
         for error in &self.errors {
             println!("需处理　{}", error.zh);
@@ -132,7 +145,88 @@ fn check_optional_stores(dir: &Path, notes: &mut Vec<Text>) {
     store!(regular, "plans-handoff.json", "计划交接记录");
 }
 
-fn inspect(dir: &Path) -> Report {
+// Use exactly one OperatorHello. This role never registers a body, submits
+// focus or asks for any plan contents. Never print peer-supplied strings.
+fn probe(socket: &Path, session: &str, boot: &str) -> Result<(), (Text, Text)> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let source = format!("doctor-{}", std::process::id());
+    let mut client = match Client::connect_operator(socket, session, source) {
+        Ok(client) => client,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return Err((
+                text("busy", "连接队列已满"),
+                text(
+                    "The local socket is busy. Wait for the coordinator to accept pending connections and retry.",
+                    "请等待协调器处理排队的连接后重试。",
+                ),
+            ));
+        }
+        Err(_) => {
+            return Err((
+                text("unavailable", "无法连接"),
+                text(
+                    "Check coordinator startup and the selected socket. A stale file can have valid permissions.",
+                    "请确认协调器正在运行并核对套接字路径。进程退出后也可能留下权限正常的文件。",
+                ),
+            ));
+        }
+    };
+    loop {
+        if Instant::now() >= deadline {
+            return Err((
+                text("timeout", "等待超时"),
+                text(
+                    "No handshake within one second. Check coordinator load and retry.",
+                    "一秒内未收到握手回复。请检查协调器负载后重试。",
+                ),
+            ));
+        }
+        match client.poll().as_deref() {
+            Ok([]) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(
+                [Reply::OperatorAccepted {
+                    boot_id,
+                    session_id,
+                }],
+            ) if session_id == session => {
+                return if boot_id == boot {
+                    Ok(())
+                } else {
+                    Err((
+                        text("boot_mismatch", "启动记录不匹配"),
+                        text(
+                            "The peer and checkpoint have different boot IDs. Check the profile and socket, then retry after any restart.",
+                            "套接字对端与状态记录的启动标识不同。请核对配置目录和套接字，若正在重启请稍后重试。",
+                        ),
+                    ))
+                };
+            }
+            _ => {
+                return Err((
+                    text("handshake_failed", "握手失败"),
+                    text(
+                        "Check that the socket serves a compatible coordinator in this session.",
+                        "请确认套接字属于本会话中版本兼容的协调器。",
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+fn executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+        return false;
+    };
+    // Check access for this process, including group, ACL and mount rules.
+    // The terminated path lives for the entire call. Never execute the file.
+    unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+}
+
+fn inspect(dir: &Path, probe_requested: bool) -> Report {
     let session = local_session().ok();
     let (socket, source) = socket_path(dir);
     let mut report = Report {
@@ -144,6 +238,7 @@ fn inspect(dir: &Path) -> Report {
         phase: None,
         possible_body: None,
         socket: UNCHECKED,
+        probe: probe_requested.then_some(UNCHECKED),
         provider: UNCHECKED,
         errors: Vec::new(),
         notes: Vec::new(),
@@ -154,6 +249,17 @@ fn inspect(dir: &Path) -> Report {
             "Run in the selected local graphical session with XDG_SESSION_ID set.",
             "请在运行 Eva 的本地图形会话中检查，确认已设置 XDG_SESSION_ID。",
         ));
+    }
+    match crate::desktop_executable() {
+        Err(_) => report.errors.push(text(
+            "Set EVA_COMPANION_DESKTOP_EXE to the absolute path of the actual desktop executable. Startup cannot resolve this setting.",
+            "协调器启动时无法解析 EVA_COMPANION_DESKTOP_EXE。请使用实际桌面程序的绝对路径。",
+        )),
+        Ok(Some(path)) if !executable_file(&path) => report.notes.push(text(
+            "Check EVA_COMPANION_DESKTOP_EXE. The desktop observer needs an executable file.",
+            "请检查 EVA_COMPANION_DESKTOP_EXE。桌面观察器需要可执行的普通文件。",
+        )),
+        _ => {}
     }
     if let Err(e) = storage::check_private_dir(dir) {
         report.profile = if e.kind() == io::ErrorKind::NotFound {
@@ -182,6 +288,7 @@ fn inspect(dir: &Path) -> Report {
             "请检查 residence.next。它应是当前用户的普通文件，权限为 0600，且没有其他硬链接。",
         )),
     }
+    let mut boot = None;
     match Store::read_journal(dir) {
         Err(_) => {
             report.journal = text("invalid_or_inaccessible", "无效或无法读取");
@@ -199,7 +306,7 @@ fn inspect(dir: &Path) -> Report {
         }
         Ok(Some(state)) => {
             report.journal = text("valid", "有效");
-            if session.is_some_and(|id| id != state.session_id) {
+            if session.as_ref().is_some_and(|id| id != &state.session_id) {
                 report.session = text("mismatch", "与配置绑定的会话不一致");
                 report.errors.push(text(
                     "Use the bound session or trusted desktop migration. See docs/recovery.md.",
@@ -230,6 +337,7 @@ fn inspect(dir: &Path) -> Report {
                     "仅合成器模式下，终端只提供定位信息，由合成器绘制 Eva。",
                 ));
             }
+            boot = Some(state.boot_id);
             report.phase = Some(state.phase);
             report.possible_body = Some(state.possible_body.is_some());
         }
@@ -302,9 +410,13 @@ fn inspect(dir: &Path) -> Report {
                     "请检查套接字对应的锁文件（.lock）。应为当前用户的普通文件，权限为 0600，不能是符号链接或有其他硬链接。",
                 ));
             }
-            match fs::symlink_metadata(socket) {
+            match fs::symlink_metadata(&socket) {
                 Ok(m) if storage::private_socket(&m) => {
-                    text("private", "文件属性正常，未检查进程是否在线")
+                    if probe_requested {
+                        text("private", "文件属性正常")
+                    } else {
+                        text("private", "文件属性正常，未检查进程是否在线")
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => NO_SOCKET,
                 _ => {
@@ -318,26 +430,55 @@ fn inspect(dir: &Path) -> Report {
         }
     };
     if report.socket.json == NO_SOCKET.json {
-        report.notes.push(text(
+        let advice = text(
             "No socket found. Check daemon startup and the socket selection in both processes.",
             "请确认协调器已启动，并核对终端和协调器的套接字路径。",
-        ));
+        );
+        if probe_requested {
+            report.probe = Some(text("missing_socket", "缺少套接字"));
+            report.errors.push(advice);
+        } else {
+            report.notes.push(advice);
+        }
+    }
+    if probe_requested && report.errors.is_empty() {
+        if let (Some(session), Some(boot)) = (session, boot) {
+            report.probe = Some(match probe(&socket, &session, &boot) {
+                Ok(()) => text("matched", "已响应，会话与启动记录一致"),
+                Err((status, advice)) => {
+                    report.errors.push(advice);
+                    status
+                }
+            });
+        } else {
+            report.probe = Some(text("missing_checkpoint", "缺少启动记录"));
+            report.errors.push(text(
+                "A checkpoint is required to match the running coordinator. Check the profile.",
+                "没有状态记录，无法核对正在运行的协调器。请检查配置目录。",
+            ));
+        }
     }
     report
 }
 
 pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let usage = || io::Error::other("usage: jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh]");
+    let usage = || {
+        io::Error::other("usage: jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]")
+    };
     let dir = arguments
         .next()
-        .filter(|arg| arg != "--zh")
+        .filter(|arg| !arg.as_encoded_bytes().starts_with(b"--"))
         .ok_or_else(usage)?;
-    let chinese = match arguments.next() {
-        None => false,
-        Some(flag) if flag == "--zh" && arguments.next().is_none() => true,
-        _ => return Err(usage()),
-    };
-    let report = inspect(Path::new(&dir));
+    let mut chinese = false;
+    let mut probe_requested = false;
+    for flag in arguments {
+        match flag.to_str() {
+            Some("--zh") if !chinese => chinese = true,
+            Some("--probe") if !probe_requested => probe_requested = true,
+            _ => return Err(usage()),
+        }
+    }
+    let report = inspect(Path::new(&dir), probe_requested);
     if chinese {
         report.print_zh();
     } else {

@@ -79,7 +79,7 @@ The command prints a redacted JSON snapshot with schema version 1. Use
 checks with the same exit codes. The command checks the
 directory, checkpoint, staging file, session binding, Unix socket location and
 optional provider configuration. It reads no memory or dialogue database,
-resolves no credentials, takes no profile lock and never connects to a service.
+resolves no credentials, takes no profile lock and, by default, makes no connection.
 It can run while a coordinator holds the lock. It prints no paths, session IDs,
 tokens, display names or provider values.
 
@@ -98,7 +98,11 @@ tokens, display names or provider values.
 - `socket_source` uses the same order as startup, override then runtime then
   profile. A `private` socket is owned by the current user, has mode 0600
   and has one link.
-  A stale socket can still pass this check. Use the service status for liveness.
+  A stale socket can still pass this check. Use the optional handshake below
+  to verify a running instance.
+- When set, `EVA_COMPANION_DESKTOP_EXE` must resolve from an absolute path
+  as it does at startup. The doctor warns if the target is not a regular
+  file this user can execute. It never runs that file.
 - For `socket: path_conflict`, clear the override on both ends or choose a
   separate name such as `eva.sock` in a private directory. The coordinator
   replaces the last extension with `.lock` to derive its socket lock.
@@ -109,6 +113,31 @@ tokens, display names or provider values.
 - `phase` and `possible_body` reflect the last checkpoint. They cannot establish
   what is on screen. A `recovery_blocked` phase requires [recovery](recovery.md).
   The diagnostic never clears a grant or changes state.
+
+### Optional local handshake
+
+After startup, run `jcompaniond --doctor "$PROFILE" --probe` in the same
+graphical session. Add `--zh` for Chinese output. After local checks pass,
+the probe connects to the selected private Unix socket, sends one
+`OperatorHello` with the session ID and checks the returned session and
+boot ID against the checkpoint. It sends no subsequent requests, registers
+no host and contacts no model. Only this option adds `probe` to JSON.
+
+| `probe` | Meaning |
+| --- | --- |
+| `matched` | The local coordinator answered for this session and recorded boot. This says nothing about display or model availability. |
+| `unchecked` | A local prerequisite failed. Resolve the errors before retrying. |
+| `missing_checkpoint` or `missing_socket` | Check the profile and daemon startup. No connection was attempted. |
+| `busy` | The local listener queue is full. Wait and retry. |
+| `unavailable` | Connection failed. Check for a stopped coordinator or a stale socket. |
+| `timeout` | The handshake did not complete within one second. Check load and retry. |
+| `handshake_failed` | Check the session and coordinator version. No valid operator confirmation arrived. |
+| `boot_mismatch` | Check the socket override and profile. Retry if the coordinator restarted during inspection. |
+
+With `--probe`, only `matched` exits 0. The response is a point-in-time
+check under the same-UID assumptions of the [local protocol](protocol-v1.md).
+
+### Service troubleshooting
 
 - `systemctl --user status jcompanion.service` / `journalctl --user -u jcompanion.service`:
   inspect locally; redact paths, prompts, IDs and environment before sharing.

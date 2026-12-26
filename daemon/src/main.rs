@@ -668,10 +668,11 @@ fn main() {
     }
 }
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
-       jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh]
+       jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
 
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
+Add --probe to verify a running local coordinator against its checkpoint.
 --provider-check also checks credentials. Live requests require explicit opt-in.
 
 Operator commands (run without arguments for usage):
@@ -713,6 +714,18 @@ fn socket_path(dir: &std::path::Path) -> (PathBuf, SocketSource) {
     }
 }
 
+fn desktop_executable() -> io::Result<Option<PathBuf>> {
+    env::var_os("EVA_COMPANION_DESKTOP_EXE")
+        .map(|path| {
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Err(io::Error::other("desktop executable must be absolute"));
+            }
+            fs::canonicalize(path)
+        })
+        .transpose()
+}
+
 fn start(
     first: Option<std::ffi::OsString>,
     mut arguments: impl Iterator<Item = std::ffi::OsString>,
@@ -726,15 +739,7 @@ fn start(
         _ => return Err(io::Error::other(HELP)),
     };
     let session = local_session()?;
-    let desktop_exe = env::var_os("EVA_COMPANION_DESKTOP_EXE")
-        .map(|path| {
-            let path = PathBuf::from(path);
-            if !path.is_absolute() {
-                return Err(io::Error::other("desktop executable must be absolute"));
-            }
-            fs::canonicalize(path)
-        })
-        .transpose()?;
+    let desktop_exe = desktop_executable()?;
     let mut native_loss = x11_loss::Authority::new(
         desktop_exe.is_some() && env::var("EVA_COMPANION_X11_LOSS").as_deref() == Ok("1"),
     );

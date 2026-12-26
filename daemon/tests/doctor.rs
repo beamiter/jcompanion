@@ -256,6 +256,8 @@ fn doctor_rejects_duplicate_misplaced_and_unknown_options() {
         vec!["--zh"],
         vec!["--zh", "other"],
         vec!["profile", "--zh", "--zh"],
+        vec!["profile", "--probe", "--probe"],
+        vec!["--probe", "profile"],
         vec!["profile", "--live"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_jcompaniond"))
@@ -421,4 +423,213 @@ fn optional_store_checks_only_inspect_metadata_and_do_not_fail_startup() {
     assert_eq!(fs::read_to_string(db).unwrap(), "private-data");
     assert!(fifo.metadata().unwrap().file_type().is_fifo());
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 5);
+}
+
+fn write_checkpoint(dir: &Path) -> Vec<u8> {
+    let state = State::new(
+        "private-id".into(),
+        "private-boot".into(),
+        "private-session".into(),
+    );
+    let path = dir.join("residence.json");
+    let bytes = serde_json::to_vec(&state).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    bytes
+}
+
+#[test]
+fn probe_only_contacts_a_private_socket_after_preflight_and_session_checks() {
+    let root = Profile::new("probe-preflight");
+    assert!(report(&mut command(&root.0), true).get("probe").is_none());
+    let mut cmd = command(&root.0);
+    cmd.arg("--probe");
+    assert_eq!(report(&mut cmd, false)["probe"], "missing_socket");
+    let path = root.0.join("companion.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(report(&mut cmd, false)["probe"], "missing_checkpoint");
+    write_checkpoint(&root.0);
+    assert_eq!(
+        report(cmd.env("XDG_SESSION_ID", "private-other"), false)["probe"],
+        "unchecked"
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        report(cmd.env("XDG_SESSION_ID", "private-session"), false)["probe"],
+        "unchecked"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn silent_peer_times_out_after_only_an_operator_hello() {
+    use std::io::Read;
+    let root = Profile::new("probe-silent");
+    let bytes = write_checkpoint(&root.0);
+    let path = root.0.join("companion.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        report(command(&root.0).arg("--probe"), false)["probe"],
+        "timeout"
+    );
+    listener.set_nonblocking(true).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut frame = Vec::new();
+    stream.read_to_end(&mut frame).unwrap();
+    assert_eq!(
+        u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize,
+        frame.len() - 4
+    );
+    let hello: companion_protocol::Envelope = serde_json::from_slice(&frame[4..]).unwrap();
+    assert!(matches!(
+        hello.body,
+        companion_protocol::Request::OperatorHello
+    ));
+    assert!(hello.boot_id.is_empty());
+    assert_eq!(fs::read(root.0.join("residence.json")).unwrap(), bytes);
+}
+
+#[test]
+fn probe_matches_a_real_coordinator_distinguishes_other_profiles_and_detects_exit() {
+    use std::time::{Duration, Instant};
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let root = Profile::new("probe-live");
+    let other = Profile::new("probe-other");
+    let socket = root.0.join("companion.sock");
+    let daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_jcompaniond"))
+            .env_clear()
+            .env("XDG_SESSION_ID", "private-session")
+            .arg(&root.0)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let checkpoint = root.0.join("residence.json");
+    while !checkpoint.exists() {
+        assert!(Instant::now() < deadline, "coordinator startup timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = fs::read(&checkpoint).unwrap();
+    let live = report(command(&root.0).arg("--probe"), true);
+    assert_eq!(live["probe"], "matched");
+    let zh = redacted_output(command(&root.0).args(["--zh", "--probe"]), true);
+    assert!(zh.contains("会话与启动记录一致") && !zh.contains("未检查进程"));
+    write_checkpoint(&other.0);
+    let different = report(
+        command(&other.0)
+            .env("EVA_COMPANION_SOCKET", &socket)
+            .arg("--probe"),
+        false,
+    );
+    assert_eq!(different["probe"], "boot_mismatch");
+    assert_eq!(fs::read(&checkpoint).unwrap(), before);
+    drop(daemon);
+    assert_eq!(report(&mut command(&root.0), true)["socket"], "private");
+    assert_eq!(
+        report(command(&root.0).arg("--probe"), false)["probe"],
+        "unavailable"
+    );
+    assert!(socket.exists());
+}
+
+#[test]
+fn desktop_path_matches_startup_checks_and_stays_redacted() {
+    let root = Profile::new("desktop");
+    let mut cmd = command(&root.0);
+    let variable = "EVA_COMPANION_DESKTOP_EXE";
+    for path in [
+        PathBuf::from("private-relative"),
+        root.0.join("private-absent"),
+    ] {
+        let r = report(cmd.env(variable, path), false);
+        assert!(r["errors"].to_string().contains(variable));
+    }
+    assert!(report(cmd.env(variable, &root.0), true)["notes"]
+        .to_string()
+        .contains(variable));
+    let file = root.0.join("private-observer");
+    fs::write(&file, "private-contents").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(report(cmd.env(variable, &file), true)["notes"]
+        .to_string()
+        .contains(variable));
+    fs::remove_file(file).unwrap();
+    assert!(
+        !report(cmd.env(variable, env!("CARGO_BIN_EXE_jcompaniond")), true)["notes"]
+            .to_string()
+            .contains(variable)
+    );
+    assert!(
+        redacted_output(cmd.env(variable, "private-relative").arg("--zh"), false)
+            .contains("绝对路径")
+    );
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+}
+
+#[test]
+fn full_listener_is_busy_and_does_not_receive_an_extra_connection() {
+    let root = Profile::new("probe-busy");
+    write_checkpoint(&root.0);
+    let path = root.0.join("companion.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+    let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    let mut cmd = command(&root.0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || tx.send(report(cmd.arg("--probe"), false)));
+    let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+    listener.accept().unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(result.unwrap()["probe"], "busy");
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn handshake_failure_never_echoes_the_peer_reason() {
+    use std::io::{Read, Write};
+    let root = Profile::new("probe-rejected");
+    write_checkpoint(&root.0);
+    let path = root.0.join("companion.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cmd = command(&root.0);
+    let worker = std::thread::spawn(move || report(cmd.arg("--probe"), false));
+    let mut ready = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut ready, 1, 3000) }, 1);
+    let (mut peer, _) = listener.accept().unwrap();
+    let mut header = [0; 4];
+    peer.read_exact(&mut header).unwrap();
+    let len = u32::from_be_bytes(header) as usize;
+    assert!(len <= companion_protocol::MAX_FRAME);
+    peer.read_exact(&mut vec![0; len]).unwrap();
+    let rejection = serde_json::to_vec(&companion_protocol::Reply::Rejected {
+        reason: "private-detail".into(),
+    })
+    .unwrap();
+    peer.write_all(&(rejection.len() as u32).to_be_bytes())
+        .unwrap();
+    peer.write_all(&rejection).unwrap();
+    assert_eq!(worker.join().unwrap()["probe"], "handshake_failed");
 }
