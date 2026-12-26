@@ -202,6 +202,22 @@ to revise the last custom order. The page keeps it in memory until reload.
 **取消** or Esc discards edits and resumes the previous playback state.
 Selecting an expression outside the active program ends continuous playback.
 
+To reuse a draft on another device, choose **保存节目单** in the editor.
+The browser downloads `eva-playlist.json` with just the expressions and
+their order. No draft is saved automatically or sent over the network.
+Open **节目单** and choose **导入节目单** to load the file. A valid file
+replaces the draft for review. Choose **开始连播** to play it with the
+current skin and playback settings. An invalid file leaves the draft intact.
+
+The file must be a UTF-8 `.json` file of at most 4 KiB. If the browser
+reports a media type, it must be `application/json`. The first item is the
+format version. The second lists one to twelve distinct host keys from the
+table above. This example plays four scenes in 21.6 seconds at 1×.
+
+```json
+["eva-playlist/v1",["moon_boat","surprised","curious","sleepy"]]
+```
+
 Loop repeats the current program. Use the previous and next scene buttons or Page Up and Page Down with focus
 on the stage to skip a scene. A skip while paused stays paused. **结束连播**
 keeps the current clip and position. Changing tabs or enabling static motion
@@ -245,8 +261,10 @@ To check the preview at four viewport widths, run
 `python3 tests/check_eva_stage.py eva-stage.html` with Google Chrome on
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
 For environments that block local file URLs, the optional Python Playwright
-mode loads the HTML in memory. The second check also uses Pillow to decode
-actual downloads and verify timing, every composited frame, changed bounds and looping.
+mode loads the HTML in memory. The second check reloads a downloaded playlist
+and checks that invalid files and late reads leave edits intact. It also uses
+Pillow to verify timing, every composited frame, changed bounds and looping
+in the downloaded animations.
 
 ```sh
 python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium

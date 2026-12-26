@@ -182,9 +182,12 @@ try {
   const move = (index, action) => orderList.children[index].querySelector('[value=' + action + ']').click();
   fitInside(edit, el('program-head'));
   edit.click();
-  check(editor.open && !playing && begin.disabled && !el('empty').hidden, 'empty playlist');
+  check(editor.open && !playing && begin.disabled && !el('empty').hidden &&
+    el('save-order').disabled && !el('open-order').disabled, 'empty playlist');
+  for (const id of ['open-order','save-order','file-status']) fitInside(el(id), editor);
   el('select-all').click();
-  check(el('select-all').disabled && el('summary').textContent.includes('1:00.5'), 'select all');
+  check(el('select-all').disabled && !el('save-order').disabled &&
+    el('summary').textContent.includes('1:00.5'), 'select all');
   check(editor.scrollWidth === editor.clientWidth && el('arrange').scrollWidth === el('arrange').clientWidth,
     'playlist overflow');
   fitInside(begin, editor);

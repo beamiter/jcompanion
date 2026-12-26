@@ -90,7 +90,11 @@
   #editor[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
   #editor :is(header,footer){padding:14px 18px;margin:0}
   #editor h2{font-size:18px;margin:0}
-  #editor header{border-bottom:1px solid var(--line)}
+  #editor header{border-bottom:1px solid var(--line);flex-wrap:wrap}
+  #files{flex-basis:100%;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  #files button{padding:7px 10px;font-size:13px}
+  #file-status{color:var(--muted);font-size:12px}
+  #file-status.error{color:#ffb99c}
   #editor footer{border-top:1px solid var(--line)}
   #editor footer button{color:#f1f4fa;font-size:14px;flex:1;padding:8px}
   #editor #begin{background:var(--accent);color:#101d20;font-weight:650;flex:2}
@@ -112,6 +116,8 @@
   @media(max-width:690px){
     #arrange{grid-template-columns:1fr;gap:12px;padding:10px 12px 14px}
     #editor :is(header,footer){padding:10px 12px}
+    #files button{flex:1}
+    #file-status{flex-basis:100%}
     #catalog{grid-template-columns:repeat(3,1fr)}
     #catalog button{font-size:13px;gap:5px;padding:7px}
   }
@@ -246,6 +252,12 @@
   <header>
     <h2 id="editor-title">自选节目单</h2>
     <output id="summary"></output>
+    <div id="files">
+      <button id="open-order" title="从本地 JSON 文件导入并替换草稿">导入节目单</button>
+      <input type="file" id="order-file" accept=".json,application/json" hidden>
+      <button id="save-order" title="下载当前草稿为 JSON 文件">保存节目单</button>
+      <span id="file-status" role="status"></span>
+    </div>
   </header>
   <div id="arrange">
     <div>
@@ -325,6 +337,7 @@ const icons = {
   contrast:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18v18M15 6v12m3-10v8',
   save:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
   compare:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  'open-order':'M12 16V3m-5 5 5-5 5 5M4 16v4h16v-4',
   edit:'M3 5h17M3 12h9M3 19h5m5 2 1-4 6-6 3 3-6 6z',
   up:'M5 11l7-7 7 7M12 4v16', down:'M5 13l7 7 7-7M12 20V4', remove:'M6 6l12 12M18 6 6 18',
   all:'M3 5h16M3 11h9M3 17h6m6-6 7 5-7 5z',
@@ -604,9 +617,60 @@ all.onclick = () => {
   }
 };
 
-// Draft changes stay inside this page. Only Start replaces playback.
+// Only Start replaces playback. Saving and opening affect the draft alone.
 const editor = el('editor'), catalog = el('catalog'), orderList = el('order');
 let playlist = [], draft = [], resumeAfterEdit = false;
+const orderFile = el('order-file'), fileStatus = el('file-status');
+const orderFormat = 'eva-playlist/v1';
+let orderRevision = 0;
+function orderMessage(message, error = false) {
+  fileStatus.textContent = message;
+  fileStatus.classList.toggle('error', error);
+}
+el('save-order').prepend(icon('save'));
+el('save-order').onclick = () => {
+  if (!draft.length) return;
+  const data = JSON.stringify([orderFormat, draft]) + '\n';
+  download(new Blob([data], {type:'application/json'}), 'eva-playlist.json');
+  orderMessage('已生成节目单，共 ' + draft.length + ' 段。');
+};
+el('open-order').prepend(icon('open-order'));
+el('open-order').onclick = () => orderFile.click();
+orderFile.onchange = async () => {
+  const file = orderFile.files[0];
+  orderFile.value = ''; // Allow the same file to be picked again.
+  if (!file || !editor.open) return;
+  const revision = ++orderRevision;
+  // A second import, an edit or a reopened dialog supersedes this read.
+  const current = () => editor.open && revision === orderRevision;
+  if (!/\.json$/i.test(file.name) || (file.type && file.type !== 'application/json')) {
+    return orderMessage('请选择 JSON 节目单文件。', true);
+  }
+  if (!file.size || file.size > 4096) return orderMessage('请选择非空且不超过 4 KiB 的文件。', true);
+  orderMessage('正在读取节目单…');
+  let data;
+  try {
+    const bytes = await file.arrayBuffer();
+    if (!current()) return;
+    data = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes));
+  } catch {
+    if (current()) orderMessage('读取失败，请检查 UTF-8 和 JSON 格式。', true);
+    return;
+  }
+  if (!Array.isArray(data) || data.length !== 2 || data[0] !== orderFormat || !Array.isArray(data[1])) {
+    return orderMessage('节目单格式或版本不受支持。', true);
+  }
+  const ids = data[1];
+  if (!ids.length || ids.length > catalog.children.length) return orderMessage('节目单应包含 1 至 12 段。', true);
+  if (!ids.every(id => typeof id === 'string' && Object.hasOwn(names, id))) {
+    return orderMessage('无法识别节目单中的表情。', true);
+  }
+  if (new Set(ids).size !== ids.length) return orderMessage('同一表情只能加入一次。', true);
+  draft = ids;
+  showOrder();
+  orderList.scrollTop = 0;
+  orderMessage('已导入 ' + draft.length + ' 段。点「开始连播」应用。');
+};
 for (const [id, label] of Object.entries(names)) {
   const button = document.createElement('button');
   button.value = id;
@@ -623,6 +687,9 @@ for (const [id, label] of Object.entries(names)) {
   catalog.append(button);
 }
 function showOrder() {
+  orderRevision++;
+  orderMessage('仅保存表情和顺序，导入将替换草稿。');
+  el('save-order').disabled = !draft.length;
   const total = draft.reduce((time, id) => time + sceneDuration(id), 0);
   el('summary').textContent = draft.length + ' 段 · 原速 ' + clock(total);
   el('empty').hidden = draft.length > 0;

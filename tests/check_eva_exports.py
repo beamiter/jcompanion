@@ -4,6 +4,7 @@
 import argparse
 import base64
 import io
+import json
 import shutil
 from pathlib import Path
 
@@ -73,6 +74,68 @@ def verify_animation(page, duration, repeat, whole=False):
     return raw
 
 
+def verify_playlist(page):
+    # Save an uncommitted selection, then read that download back through
+    # the real file chooser. Playback stays paused until Start.
+    scenes = ["snow_day", "quiet", "paper_plane"]
+    raw = download(page, "#save-order")
+    assert len(raw) < 4096 and json.loads(raw) == ["eva-playlist/v1", scenes]
+    page.click("#clear-order")
+    page.click("#catalog [value=happy]")
+    state = "() => [draft, playlist, key, elapsed, playing, program, track.skin, track.mode, rate]"
+    before = page.evaluate(state)
+    assert before[:2] == [["happy"], []] and not before[4]
+
+    def upload(data, name="show.json", mime="application/json"):
+        with page.expect_file_chooser() as picker:
+            page.click("#open-order")
+        picker.value.set_files({"name": name, "mimeType": mime, "buffer": data})
+        page.wait_for_function("!fileStatus.textContent.includes('正在读取')")
+        assert page.locator("#order-file").input_value() == ""
+
+    for invalid in [
+        (raw, "show.txt"),
+        (raw, "show.json", "text/html"),
+        (b"",),
+        (raw.ljust(4097),),
+        (b"\xff",),
+        (b"{",),
+        (b'{"scenes":["happy"]}',),
+        (b'["eva-playlist/v2",["quiet"]]',),
+        (b'["eva-playlist/v1",["quiet"],{}]',),
+        (b'["eva-playlist/v1",[]]',),
+        (json.dumps(["eva-playlist/v1", ["happy"] * 13]).encode(),),
+        (b'["eva-playlist/v1","happy"]',),
+        (b'["eva-playlist/v1",[["quiet"]]]',),
+        (b'["eva-playlist/v1",["quiet","quiet"]]',),
+        (b'["eva-playlist/v1",["constructor"]]',),
+        (b'["eva-playlist/v1",["unknown"]]',),
+    ]:
+        upload(*invalid)
+        assert page.evaluate("fileStatus.classList.contains('error') && !el('begin').disabled")
+        assert page.evaluate(state) == before, invalid[0][:64]
+
+    # A slow disk must not replace edits made after the import began.
+    page.evaluate("""() => {
+      const file = new File(['[]'], 'slow.json', {type:'application/json'});
+      file.arrayBuffer = () => new Promise(resolve => {
+        window.finishRead = () => resolve(new TextEncoder().encode('["eva-playlist/v1",["quiet"]]'));
+      });
+      const transfer = new DataTransfer();
+      transfer.items.add(file);
+      orderFile.files = transfer.files;
+      window.pendingRead = orderFile.onchange();
+    }""")
+    page.click("#catalog [value=angry]")
+    page.evaluate("finishRead(); pendingRead")
+    assert page.evaluate("draft.join() === 'happy,angry'")
+    for args in [(raw.ljust(4096), "show.JSON", ""), (raw,)]:
+        upload(*args)
+        assert page.evaluate("!fileStatus.classList.contains('error') && !el('begin').disabled")
+        assert page.evaluate(state) == [scenes, *before[1:]]
+    print("playlist round trip, invalid files and delayed reads passed", flush=True)
+
+
 def verify(page):
     page.evaluate("scrub.value = 0; scrub.oninput()")
     assert download(page, "#save").decode() == page.locator("#art").text_content() + "\n"
@@ -133,6 +196,7 @@ def verify(page):
     for key in ("quiet", "snow_day", "paper_plane"):
         page.click(f"#catalog [value={key}]")
     page.click("#order li:nth-child(2) [value=up]")
+    verify_playlist(page)
     page.click("#begin")
     page.evaluate("programScrub.value = 11400; programScrub.oninput()")
     assert page.evaluate("key === 'paper_plane' && elapsed === 900 && !playing")
