@@ -182,32 +182,36 @@ impl Provenance {
     fn valid(&self) -> bool {
         self.source_refs.len() <= MAX_SOURCE_REFS && self.source_refs.iter().all(|r| source_ref(r))
     }
-}
-fn decode_provenance(origin: &str, kind: &str, refs: &str) -> Result<Provenance> {
-    let origin = match origin {
-        "user" => Origin::User,
-        "eva_suggestion" => Origin::EvaSuggestion,
-        _ => return Err(Error::Invalid("memory origin")),
-    };
-    let kind = match kind {
-        "note" => Kind::Note,
-        "preference" => Kind::Preference,
-        "project_knowledge" => Kind::ProjectKnowledge,
-        "experience" => Kind::Experience,
-        "procedure" => Kind::Procedure,
-        _ => return Err(Error::Invalid("memory kind")),
-    };
-    let source_refs: Vec<String> =
-        serde_json::from_str(refs).map_err(|_| Error::Invalid("memory source refs"))?;
-    let p = Provenance {
-        origin,
-        kind,
-        source_refs,
-    };
-    if !p.valid() {
-        return Err(Error::Invalid("memory source refs"));
+
+    fn read(&mut self, origin: &str, kind: &str, refs: &str) -> Result<()> {
+        self.origin = match origin {
+            "user" => Origin::User,
+            "eva_suggestion" => Origin::EvaSuggestion,
+            _ => return Err(Error::Invalid("memory origin")),
+        };
+        self.kind = match kind {
+            "note" => Kind::Note,
+            "preference" => Kind::Preference,
+            "project_knowledge" => Kind::ProjectKnowledge,
+            "experience" => Kind::Experience,
+            "procedure" => Kind::Procedure,
+            _ => return Err(Error::Invalid("memory kind")),
+        };
+        // Reuse the vector and its strings while scanning discarded records.
+        // Keep from_str's rejection of trailing JSON and invalid identifiers.
+        if refs == "[]" {
+            self.source_refs.clear();
+        } else {
+            let mut decoder = serde_json::Deserializer::from_str(refs);
+            Vec::<String>::deserialize_in_place(&mut decoder, &mut self.source_refs)
+                .and_then(|()| decoder.end())
+                .map_err(|_| Error::Invalid("memory source refs"))?;
+            if !self.valid() {
+                return Err(Error::Invalid("memory source refs"));
+            }
+        }
+        Ok(())
     }
-    Ok(p)
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -836,31 +840,33 @@ impl Store {
                AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR instr(lower(e.value),lower(?3))>0)
              {order} LIMIT ?4",
         ))?;
+        let scope_key = scope.key()?;
         let mut rows =
-            statement.query(params![scope.key()?, now as i64, literal_query, scan_limit])?;
+            statement.query(params![scope_key, now as i64, literal_query, scan_limit])?;
         // One buffer for the entire scan, only if the query has non-CJK words.
         let mut scratch = terms.and_then(FoldedFields::for_terms);
         let mut matched = false;
-        let mut ranked = Vec::with_capacity(limit + 1);
+        let mut ranked: Vec<(_, (Entry, EntryMetadata))> = Vec::with_capacity(limit);
+        let mut provenance = Provenance::default();
         while let Some(row) = rows.next()? {
-            let entry = validate_entry(decode_row(row)?)?;
+            // Score borrowed SQLite text. Even discarded rows must pass
+            // every existing record and metadata check before moving on.
+            if row_text(row, 1)? != scope_key {
+                return Err(Error::Invalid("scope"));
+            }
+            let entry = EntryFields::read(row)?;
+            entry.validate()?;
             let timestamp = row
                 .get::<_, Option<i64>>(11)?
                 .or_else(|| (entry.revision == 1).then_some(entry.created_at as i64));
-            let metadata = EntryMetadata {
-                provenance: decode_provenance(
-                    row_text(row, 8)?,
-                    row_text(row, 9)?,
-                    row_text(row, 10)?,
-                )?,
-                updated_at: timestamp
-                    .map(u64::try_from)
-                    .transpose()
-                    .map_err(|_| Error::Invalid("memory timestamp"))?,
-                confidence: decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?,
-            };
+            provenance.read(row_text(row, 8)?, row_text(row, 9)?, row_text(row, 10)?)?;
+            let updated_at = timestamp
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| Error::Invalid("memory timestamp"))?;
+            let confidence = decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?;
             let score = terms.map_or(0, |terms| {
-                memory_relevance(terms, &phrases, &entry, scratch.as_mut())
+                memory_relevance(terms, &phrases, entry.key, entry.value, scratch.as_mut())
             });
             if matched && score == 0 {
                 continue;
@@ -875,8 +881,21 @@ impl Store {
             let rank = (score, weight, recency, entry.id);
             let at = ranked.partition_point(|(previous, _)| *previous > rank);
             if at < limit {
+                // All slots were materialized from this same scope. Reuse
+                // the evicted strings even if every row improves the rank.
+                let (entry, spare) = if ranked.len() == limit {
+                    let (_, (mut evicted, old)) = ranked.pop().expect("positive limit");
+                    entry.copy_into(&mut evicted);
+                    (evicted, old.provenance)
+                } else {
+                    (entry.into_entry(scope.clone()), Provenance::default())
+                };
+                let metadata = EntryMetadata {
+                    provenance: std::mem::replace(&mut provenance, spare),
+                    updated_at,
+                    confidence,
+                };
                 ranked.insert(at, (rank, (entry, metadata)));
-                ranked.truncate(limit);
             }
         }
         Ok(ranked.into_iter().map(|(_, row)| row).collect())
@@ -1025,8 +1044,10 @@ impl Store {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| Error::Invalid("memory timestamp"))?;
+        let mut provenance = Provenance::default();
+        provenance.read(&origin, &kind, &refs)?;
         Ok(Some(EntryMetadata {
-            provenance: decode_provenance(&origin, &kind, &refs)?,
+            provenance,
             updated_at,
             confidence: decode_confidence(confidence, assessed, half_life)?,
         }))
@@ -1056,33 +1077,87 @@ fn decode_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     } else {
         return Err(rusqlite::Error::InvalidQuery);
     };
-    Ok(Entry {
-        id: r.get(0)?,
-        scope,
-        key: r.get(2)?,
-        value: r.get(3)?,
-        source_event_id: r.get(4)?,
-        consent_status: "confirmed".into(),
-        revision: r.get::<_, i64>(5)? as u64,
-        created_at: r.get::<_, i64>(6)? as u64,
-        expires_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-    })
+    Ok(EntryFields::read(r)?.into_entry(scope))
 }
+
+/// The text of one row can be borrowed until SQLite advances the cursor.
+struct EntryFields<'a> {
+    id: i64,
+    key: &'a str,
+    value: &'a str,
+    source_event_id: &'a str,
+    revision: u64,
+    created_at: u64,
+    expires_at: Option<u64>,
+}
+
+impl<'a> EntryFields<'a> {
+    fn read(row: &'a rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            key: row_text(row, 2)?,
+            value: row_text(row, 3)?,
+            source_event_id: row_text(row, 4)?,
+            revision: row.get::<_, i64>(5)? as u64,
+            created_at: row.get::<_, i64>(6)? as u64,
+            expires_at: row.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.id <= 0
+            || self.created_at > i64::MAX as u64
+            || self.expires_at.is_some_and(|t| t > i64::MAX as u64)
+            || self.revision == 0
+            || self.revision > i64::MAX as u64
+            || !identifier(self.key)
+            || !identifier(self.source_event_id)
+            || self.value.is_empty()
+            || self.value.len() > MAX_VALUE_BYTES
+            || self.value.contains('\0')
+        {
+            return Err(Error::Invalid("corrupt memory record"));
+        }
+        Ok(())
+    }
+
+    fn into_entry(self, scope: Scope) -> Entry {
+        Entry {
+            id: self.id,
+            scope,
+            key: self.key.into(),
+            value: self.value.into(),
+            source_event_id: self.source_event_id.into(),
+            consent_status: "confirmed".into(),
+            revision: self.revision,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+        }
+    }
+
+    fn copy_into(self, entry: &mut Entry) {
+        entry.id = self.id;
+        self.key.clone_into(&mut entry.key);
+        self.value.clone_into(&mut entry.value);
+        self.source_event_id.clone_into(&mut entry.source_event_id);
+        entry.revision = self.revision;
+        entry.created_at = self.created_at;
+        entry.expires_at = self.expires_at;
+    }
+}
+
 fn validate_entry(e: Entry) -> Result<Entry> {
     e.scope.validate()?;
-    if e.id <= 0
-        || e.created_at > i64::MAX as u64
-        || e.expires_at.is_some_and(|t| t > i64::MAX as u64)
-        || e.revision == 0
-        || e.revision > i64::MAX as u64
-        || !identifier(&e.key)
-        || !identifier(&e.source_event_id)
-        || e.value.is_empty()
-        || e.value.len() > MAX_VALUE_BYTES
-        || e.value.contains('\0')
-    {
-        return Err(Error::Invalid("corrupt memory record"));
+    EntryFields {
+        id: e.id,
+        key: &e.key,
+        value: &e.value,
+        source_event_id: &e.source_event_id,
+        revision: e.revision,
+        created_at: e.created_at,
+        expires_at: e.expires_at,
     }
+    .validate()?;
     Ok(e)
 }
 
@@ -1338,31 +1413,30 @@ impl FoldedFields {
         })
     }
 
-    fn text(&mut self, entry: &Entry) -> &str {
+    fn text(&mut self, key: &str, value: &str) -> &str {
         // Keys are ASCII. A newline keeps phrases from crossing field boundaries.
         let scratch = &mut self.scratch;
         scratch.clear();
-        scratch.push_str(&entry.key);
+        scratch.push_str(key);
         scratch.push('\n');
         // For ASCII words mixed with uncased CJK terms only two non-ASCII
         // letters can add an ASCII character or alter a word boundary when
         // lowercased. Check those two without decoding every code point.
         let ascii_suffices = if self.ascii_words {
-            !entry.value.contains('İ') && !entry.value.contains('K')
+            !value.contains('İ') && !value.contains('K')
         } else {
-            entry.value.is_ascii()
-                || entry
-                    .value
+            value.is_ascii()
+                || value
                     .chars()
                     .all(|c| c.is_ascii() || cjk_character(c) || c.to_lowercase().eq([c]))
         };
         if ascii_suffices {
-            scratch.push_str(&entry.value);
+            scratch.push_str(value);
             scratch.make_ascii_lowercase();
         } else {
             // Preserve expansions and contextual Greek sigma.
             scratch.make_ascii_lowercase();
-            scratch.push_str(&entry.value.to_lowercase());
+            scratch.push_str(&value.to_lowercase());
         }
         scratch
     }
@@ -1371,18 +1445,19 @@ impl FoldedFields {
 fn memory_relevance(
     terms: &[String],
     phrases: &[(usize, usize, Phrase<'_>)],
-    entry: &Entry,
+    key: &str,
+    value: &str,
     scratch: Option<&mut FoldedFields>,
 ) -> usize {
     // Search for the bounded set of distinct terms directly. Avoid building a
     // dictionary of every word in every row, even for a CJK-only question.
-    let text = scratch.map_or(entry.value.as_str(), |buf| buf.text(entry));
+    let text = scratch.map_or(value, |buf| buf.text(key, value));
     let mut matched = [false; MAX_QUESTION_TERMS];
     let mut score = 0;
     for (i, term) in terms.iter().enumerate() {
         matched[i] = if term.starts_with(cjk_character) {
             // Keys are ASCII identifiers. CJK terms need no folding.
-            entry.value.contains(term.as_str())
+            value.contains(term.as_str())
         } else {
             word_start(text, term).is_some()
         };
@@ -1498,7 +1573,7 @@ mod tests {
         ] {
             entry.value = value.into();
             assert_eq!(
-                scratch.text(&entry),
+                scratch.text(&entry.key, &entry.value),
                 format!("{}\n{}", entry.key, value).to_lowercase()
             );
         }
@@ -1543,8 +1618,8 @@ mod tests {
         ] {
             entry.value = format!("{} {value}", "测试内容 ".repeat(60));
             assert_eq!(
-                memory_relevance(&terms, &phrases, &entry, Some(&mut fast)),
-                memory_relevance(&terms, &phrases, &entry, Some(&mut full)),
+                memory_relevance(&terms, &phrases, &entry.key, &entry.value, Some(&mut fast)),
+                memory_relevance(&terms, &phrases, &entry.key, &entry.value, Some(&mut full)),
                 "{value}"
             );
         }
@@ -1571,6 +1646,123 @@ mod tests {
                 _
             )))
         ));
+        store
+            .db
+            .execute("UPDATE entries SET source_refs='[] []' WHERE id=2", [])
+            .unwrap();
+        assert!(matches!(
+            store.retrieve_relevant_assessed(&Scope::Global, "Rust 编译", 3, 1),
+            Err(Error::Invalid("memory source refs"))
+        ));
+        store
+            .db
+            .execute(
+                "UPDATE entries SET source_refs='[]',value=CAST(x'FF' AS TEXT) WHERE id=2",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.retrieve_relevant_assessed(&Scope::Global, "Rust 编译", 3, 1),
+            Err(Error::Database(rusqlite::Error::Utf8Error(3, _)))
+        ));
+    }
+
+    #[test]
+    fn replacing_ranked_rows_preserves_the_exact_reviewed_record_and_sources() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("build".into());
+        for n in 1..=30 {
+            let body = if n % 3 == 0 {
+                "unrelated"
+            } else {
+                "Rust 编译"
+            };
+            let change = Change::Put {
+                scope: scope.clone(),
+                key: format!("note-{n:02}"),
+                value: format!("{body} {n} {}", "文本".repeat(30 - n)),
+                source_event_id: format!("source-{n}"),
+                expected_revision: None,
+                expires_at: (n % 2 == 0).then_some(100 + n as u64),
+            };
+            let provenance = Provenance {
+                origin: if n % 2 == 0 {
+                    Origin::User
+                } else {
+                    Origin::EvaSuggestion
+                },
+                kind: if n % 2 == 0 {
+                    Kind::Note
+                } else {
+                    Kind::Procedure
+                },
+                source_refs: (0..n % (MAX_SOURCE_REFS + 1))
+                    .map(|i| format!("evidence-{n}:{i}"))
+                    .collect(),
+            };
+            let review = store.propose_with(change, provenance).unwrap();
+            let approved = store.approve(review.id, &review.digest).unwrap();
+            store.commit(approved, n as u64).unwrap();
+            if n % 2 == 0 {
+                commit_change(
+                    &mut store,
+                    Change::SetConfidence {
+                        id: n as i64,
+                        expected_revision: 1,
+                        confidence_permille: Some(500),
+                        half_life_ms: Some(1000),
+                    },
+                    n as u64,
+                );
+            }
+        }
+        // Exercise repeated eviction, falling back to a different record,
+        // and the same outcomes when SQLite scans in the opposite order.
+        for reverse in [false, true] {
+            store
+                .db
+                .pragma_update(None, "reverse_unordered_selects", reverse)
+                .unwrap();
+            for (question, expected) in [
+                ("Rust 编译", [29, 28, 26, 25]),
+                ("absent", [30, 29, 28, 27]),
+            ] {
+                let rows = store
+                    .retrieve_relevant_assessed(&scope, question, 50, 4)
+                    .unwrap();
+                assert_eq!(rows.len(), expected.len());
+                for ((entry, metadata), id) in rows.into_iter().zip(expected) {
+                    assert_eq!(entry, store.get(id).unwrap().unwrap());
+                    assert_eq!(metadata, store.entry_metadata(&entry).unwrap().unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn source_buffer_reuse_checks_json_boundaries_and_replaces_every_reference() {
+        let mut provenance = Provenance::default();
+        for (json, expected) in [
+            (r#"["a", "b", "c"]"#, vec!["a", "b", "c"]),
+            (r#"["evt\u003Atest"] "#, vec!["evt:test"]),
+            ("[]", vec![]),
+            (r#"["new"]"#, vec!["new"]),
+            ("[ ]", vec![]),
+        ] {
+            provenance.read("user", "note", json).unwrap();
+            assert_eq!(provenance.source_refs, expected);
+        }
+        for json in [
+            r#"["ok"] []"#,
+            r#"["invalid id"]"#,
+            "[null]",
+            r#"["a","b","c","d","e","f","g","h","i"]"#,
+        ] {
+            assert!(matches!(
+                provenance.read("user", "note", json),
+                Err(Error::Invalid("memory source refs")),
+            ));
+        }
     }
 
     #[test]

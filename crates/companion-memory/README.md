@@ -42,6 +42,13 @@ more from the end. A term counts once even if it appears in both fields.
 The daemon uses each granted scope once, in order of first appearance, even
 if a client repeats a scope in its request. The store scans the unexpired entries
 of the granted scope in one SQLite snapshot and retains only the top results.
+During the scan, the scorer borrows each row's text from SQLite. It validates
+the full entry, provenance, and confidence even when the row will be discarded.
+Only candidates entering the current top results need owned text. A replacement
+can reuse the outgoing entry's string buffers. Source identifiers are decoded
+into reusable storage and replaced for each row. All scratch space belongs to
+one query.
+
 Each matching term scores one point. Adjacent terms earn one extra point
 when joined in both the question and the same memory field. For example,
 “窗口渲染” earns more than scattered pairs. A question that separates
@@ -166,14 +173,18 @@ restart, project isolation and retrieval revocation.
 
 ```sh
 cargo run --locked --release -p companion-memory --example recall_bench
+cargo run --locked --release -p companion-memory --example recall_bench -- --cited
 ```
 
-The benchmark creates a fresh in-memory project with 4,096 synthetic
-entries. Each contains 8,084 bytes of bilingual text. Only the oldest
-entry includes the target phrase. Each of five questions runs nine times
-with a result limit of four. The example checks the result count and
-first ID, then prints median wall time for each question. Setup and
-insertion are outside the timed interval. Compare the same example on
-the same machine with a similar workload. No real profile is opened.
+Both commands create a fresh in-memory project with 4,096 synthetic
+entries. The default case uses 8,084 bytes of bilingual filler per entry.
+The `--cited` case uses 94 bytes of filler, a unique suffix, and eight
+distinct evidence identifiers per entry. Only the oldest entry includes
+the target phrase. Each of five questions runs nine times with a result
+limit of four. The example checks all returned IDs and, for cited entries,
+their suffixes and evidence identifiers. It prints median wall time for
+each question. Setup, insertion and result checks are outside the timed
+interval. Compare the same example on the same machine under a similar
+workload. No real profile is opened.
 
 Dependency API: <https://docs.rs/rusqlite/0.41.1/rusqlite/>.
