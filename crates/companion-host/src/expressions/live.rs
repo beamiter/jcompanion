@@ -12,6 +12,17 @@ pub(super) enum Beat {
     Settle,
 }
 
+impl Beat {
+    pub(super) fn gaze(self) -> Option<char> {
+        match self {
+            Self::Blink => Some('-'),
+            Self::Left => Some('<'),
+            Self::Right => Some('>'),
+            _ => None,
+        }
+    }
+}
+
 // Long holds interspersed with two breaths, blinks and a pair of glances.
 // Keep the first breath of the original atlas. No polling between beats.
 const IDLE: &[(u64, Beat)] = &[
@@ -38,11 +49,7 @@ pub fn sample_live(mut request: Request) -> Option<Frame> {
     if !request.visible {
         return None;
     }
-    if request.pose != Pose::Idle
-        || request.mood != Mood::Neutral
-        || request.reduced_motion
-        || request.motion == Motion::Static
-    {
+    if !animated_idle(request) || request.motion == Motion::Static {
         return atlas::sample(request);
     }
     if request.motion == Motion::Calm {
@@ -60,12 +67,10 @@ pub fn sample_live(mut request: Request) -> Option<Frame> {
         0
     };
     let mut frame = atlas::sample(request)?;
-    match beat {
-        Beat::Blink => set_eyes(&mut frame, '-'),
-        Beat::Left => set_eyes(&mut frame, '<'),
-        Beat::Right => set_eyes(&mut frame, '>'),
-        Beat::Gesture | Beat::Settle => gesture(&mut frame, request.skin, beat == Beat::Gesture),
-        _ => {}
+    if let Some(gaze) = beat.gaze() {
+        set_eyes(&mut frame, gaze);
+    } else if matches!(beat, Beat::Gesture | Beat::Settle) {
+        gesture(&mut frame, request.skin, beat == Beat::Gesture);
     }
     // Galley caches key on the visual index, including both glances.
     frame.frame_index = beat as usize;
@@ -168,18 +173,43 @@ fn gesture(frame: &mut Frame, skin: Skin, peak: bool) {
     }
 }
 
-/// Keep the skin's own mouth and silhouette. Round eyes have a second
-/// face-layer pixel above each pupil, which disappears as the lids close.
+struct EyePair {
+    positions: [usize; 2],
+    open: [char; 2],
+}
+
+impl EyePair {
+    fn find(row: &[atlas::Cell], start: usize) -> Option<Self> {
+        let face = |cell: &atlas::Cell| cell.layer == Layer::Face;
+        let columns = [row.iter().position(face)?, row.iter().rposition(face)?];
+        Some(Self {
+            positions: columns.map(|x| start + x),
+            open: columns.map(|x| row[x].glyph),
+        })
+    }
+
+    // Round eyes have an upper pixel which disappears as the lids close.
+    fn paint(&self, cells: &mut [atlas::Cell], gaze: Option<char>) -> bool {
+        let glyphs = match gaze {
+            None => self.open,
+            Some(_) if self.open[0] == '#' => [' '; 2],
+            Some(glyph) => [glyph; 2],
+        };
+        let mut changed = false;
+        for (i, glyph) in self.positions.into_iter().zip(glyphs) {
+            changed |= cells[i].glyph != glyph;
+            cells[i].glyph = glyph;
+        }
+        changed
+    }
+}
+
+/// Keep the skin's own mouth and silhouette.
 pub(super) fn set_eyes(frame: &mut Frame, glyph: char) {
     for row in frame.cells.chunks_exact_mut(frame.width) {
-        let face = |cell: &atlas::Cell| cell.layer == Layer::Face;
-        let Some(left) = row.iter().position(face) else {
-            continue;
-        };
-        let right = row.iter().rposition(face).unwrap();
-        let mark = if row[left].glyph == '#' { ' ' } else { glyph };
-        row[left].glyph = mark;
-        row[right].glyph = mark;
+        if let Some(pair) = EyePair::find(row, 0) {
+            pair.paint(row, Some(glyph));
+        }
     }
 }
 
@@ -235,34 +265,99 @@ pub fn sample_grid(
         BodyGrid::Compact => super::sample_compact,
         BodyGrid::Mini => super::sample_mini,
     };
-    if !local_calm_idle
-        || request.pose != Pose::Idle
-        || request.mood != Mood::Neutral
-        || request.motion != Motion::Calm
-        || request.reduced_motion
-    {
+    if !local_calm_idle || request.motion != Motion::Calm || !animated_idle(request) {
         return renderer(request, work);
     }
     // Leave the body, its mouth, and the accessible idle label in place.
-    // Night runs at half speed. No separate particle timer for Stardust.
+    let (closed, remaining) = calm_blink(request);
+    request.motion = Motion::Static;
+    let mut frame = renderer(request, work)?;
+    if closed {
+        set_eyes(&mut frame, '-');
+        frame.frame_index = 1;
+    }
+    frame.next_frame_in_ms = Some(remaining);
+    Some(frame)
+}
+
+fn animated_idle(request: Request) -> bool {
+    request.pose == Pose::Idle && request.mood == Mood::Neutral && !request.reduced_motion
+}
+
+// Night runs at half speed. No separate particle timer for Stardust.
+fn calm_blink(request: Request) -> (bool, u64) {
     let scale = if request.skin == Skin::Night { 2 } else { 1 };
     let cycle = 8_000 * scale;
     let close = 5_200 * scale;
     let open = close + 240 * scale;
     let t = request.elapsed_ms % cycle;
-    request.motion = Motion::Static;
-    let mut frame = renderer(request, work)?;
-    let next = if t < close {
-        close
+    if t < close {
+        (false, close - t)
     } else if t < open {
-        set_eyes(&mut frame, '-');
-        frame.frame_index = 1;
-        open
+        (true, open - t)
     } else {
-        cycle + close
+        (false, cycle + close - t)
+    }
+}
+
+// Cache only the neutral pupils and optional upper pixels. The first sample
+// may already be a glance, so wait for an open rest before saving glyphs.
+struct IdleEyes {
+    rows: [Option<EyePair>; 2],
+}
+
+impl IdleEyes {
+    fn capture(frame: &Frame) -> Option<Self> {
+        if frame.frame_index != 0 {
+            return None;
+        }
+        let mut rows = frame
+            .cells
+            .chunks_exact(frame.width)
+            .enumerate()
+            .filter_map(|(y, row)| EyePair::find(row, y * frame.width));
+        let eyes = Self {
+            rows: [Some(rows.next()?), rows.next()],
+        };
+        // A future portrait with more face rows can use the ordinary renderer.
+        rows.next().is_none().then_some(eyes)
+    }
+}
+
+fn update_idle_eyes(
+    frame: &mut Frame,
+    eyes: &mut Option<IdleEyes>,
+    request: Request,
+    local_calm_idle: bool,
+) -> Option<bool> {
+    if !animated_idle(request) {
+        return None;
+    }
+    let (index, gaze, remaining) = match request.motion {
+        Motion::Calm if local_calm_idle => {
+            let (closed, remaining) = calm_blink(request);
+            (usize::from(closed), closed.then_some('-'), remaining)
+        }
+        Motion::Full => {
+            let (beat, remaining, _) = idle_beat(request);
+            let gaze = beat.gaze();
+            if beat != Beat::Rest && gaze.is_none() {
+                return None;
+            }
+            (beat as usize, gaze, remaining)
+        }
+        _ => return None,
     };
-    frame.next_frame_in_ms = Some(next - t);
-    Some(frame)
+    if eyes.is_none() {
+        *eyes = IdleEyes::capture(frame);
+    }
+    let mut changed = false;
+    for pair in eyes.as_ref()?.rows.iter().flatten() {
+        changed |= pair.paint(&mut frame.cells, gaze);
+    }
+    frame.frame_index = index;
+    frame.next_frame_in_ms = Some(remaining);
+    Some(changed)
 }
 
 /// One frame per live body for hosts that repaint on unrelated terminal traffic.
@@ -270,12 +365,14 @@ pub fn sample_grid(
 #[derive(Default)]
 pub struct LiveBody {
     current: Option<(Request, Option<crate::TaskStatus>, Frame)>,
+    eyes: Option<IdleEyes>,
     glyph_revision: u64,
     local_calm_idle: bool,
 }
 
 impl LiveBody {
     pub fn clear(&mut self) {
+        self.eyes = None;
         if self.current.take().is_some() {
             self.glyph_revision = self.glyph_revision.wrapping_add(1);
         }
@@ -348,11 +445,16 @@ impl LiveBody {
                 }
                 // An acknowledged running task holds the actor completely
                 // still, even for Ghost and Stardust. Only the dots tick.
-                if request.pose == Pose::LookAt && work == Some(crate::TaskStatus::Running) {
-                    let index = frame.frame_index;
-                    super::work::paint_badge(request, crate::TaskStatus::Running, frame);
+                let in_place =
+                    if request.pose == Pose::LookAt && work == Some(crate::TaskStatus::Running) {
+                        let index = frame.frame_index;
+                        super::work::paint_badge(request, crate::TaskStatus::Running, frame);
+                        Some(frame.frame_index != index)
+                    } else {
+                        update_idle_eyes(frame, &mut self.eyes, request, local_calm_idle)
+                    };
+                if let Some(changed) = in_place {
                     *previous = request;
-                    let changed = frame.frame_index != index;
                     if changed {
                         self.glyph_revision = self.glyph_revision.wrapping_add(1);
                     }
@@ -375,7 +477,86 @@ impl LiveBody {
         if glyphs_changed {
             self.glyph_revision = self.glyph_revision.wrapping_add(1);
         }
+        self.eyes = None;
         self.current = Some((request, work, frame));
         glyphs_changed || label_changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_eye_beats_reuse_storage_and_match_fresh_samples_after_skips() {
+        for skin in Skin::ALL {
+            let scale = if skin == Skin::Night { 2 } else { 1 };
+            for grid in BodyGrid::ALL {
+                for (motion, times) in [
+                    (
+                        Motion::Calm,
+                        &[0, 5199, 5200, 5439, 5440, 13200, 21200, 21440][..],
+                    ),
+                    (
+                        Motion::Full,
+                        &[
+                            2010, 4400, 4560, 8000, 8560, 8970, 9470, 24970, 40970, 41470,
+                        ][..],
+                    ),
+                ] {
+                    let mut body = LiveBody::default();
+                    let mut request = Request::new(skin, Pose::Idle);
+                    request.motion = motion;
+                    for &ms in times {
+                        request.elapsed_ms = ms * scale;
+                        let expected = sample_grid(request, None, grid, true).unwrap();
+                        let old = body.frame();
+                        let changed = old.is_none_or(|f| f.cells != expected.cells);
+                        let storage = |f: &Frame| (f.cells.as_ptr(), f.accessible_label.as_ptr());
+                        let previous = old.map(storage);
+                        let revision = body.glyph_revision();
+                        assert_eq!(body.update_grid(request, None, grid, true), changed);
+                        let frame = body.frame().unwrap();
+                        assert_eq!(frame, &expected, "{skin:?} {grid:?} {motion:?} at {ms}");
+                        assert_eq!(body.glyph_revision(), revision + u64::from(changed));
+                        if let Some(previous) = previous {
+                            assert_eq!(storage(frame), previous);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn idle_eyes_follow_the_current_frame_across_resizes_and_clock_changes() {
+        let mut body = LiveBody::default();
+        for grid in BodyGrid::ALL {
+            for skin in Skin::ALL {
+                let mut request = Request::new(skin, Pose::Idle);
+                let scale = if skin == Skin::Night { 2 } else { 1 };
+                for (motion, local, times) in [
+                    (Motion::Calm, true, &[5200, 5440, 13200][..]),
+                    (Motion::Calm, false, &[13200, 13440, 14000][..]),
+                    (
+                        Motion::Full,
+                        false,
+                        &[
+                            0, 1800, 2010, 4400, 12000, 12210, 13360, 13600, 13840, 15850,
+                        ][..],
+                    ),
+                ] {
+                    request.motion = motion;
+                    for &ms in times {
+                        request.elapsed_ms = ms * scale;
+                        body.update_grid(request, None, grid, local);
+                        assert_eq!(
+                            body.frame(),
+                            sample_grid(request, None, grid, local).as_ref()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

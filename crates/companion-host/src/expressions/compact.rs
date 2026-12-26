@@ -194,12 +194,7 @@ fn gaze(r: Request, index: usize, beat: Beat, work: Option<TaskStatus>) -> Optio
         }),
         Pose::Blink if index == 1 => Some('-'),
         Pose::CurlUp => Some('-'),
-        _ => match beat {
-            Beat::Blink => Some('-'),
-            Beat::Left => Some('<'),
-            Beat::Right => Some('>'),
-            _ => None,
-        },
+        _ => beat.gaze(),
     }
 }
 
