@@ -41,6 +41,13 @@ With `conversation_sources_v1`, `ConversationContext.used_turns` carries the use
 
 Requests: residency, geometry/focus/input, appearance, presence, content-free task observations, session lock/resume, audio observation, resync. Task status comes from bound source metadata; no command/output/cwd is transported. Appearance skin/motion are whitelist-validated and persisted once for all hosts. Audio speaking requires nonzero actual played counter; connecting/generated samples alone never imply listening/playback. Turn counter regression/replay is rejected, disconnect clears audio posture.
 
+On Linux the client connects nonblocking. A full listen queue returns
+`WouldBlock` and the caller can retry with a fresh connection.
+After a successful handshake the client batches queued requests, preserving
+control order across partial writes. If the outbound queue fills, `poll`
+continues delivering inbound replies while unsent requests await writable
+capacity. Serialization stops at the frame limit before enqueueing.
+
 Passive geometry/focus are latest-value coalesced client-side before serialization. Retirement/task/control frames are never silently evicted. Queue max128; saturation returns explicit backpressure, and an integration unable to retry must disconnect/hide rather than pretend success. Daemon queue saturation terminates fail-closed with the durable possible body retained. No approval/execution messages exist in this foundational protocol; adding one requires a reviewed bounded control lane, not reusing geometry.
 
 ## Explicit desktop observer and healthy close

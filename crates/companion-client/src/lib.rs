@@ -28,11 +28,41 @@ pub fn terminal_safe_json(value: &serde_json::Value) -> String {
     }
     output
 }
+
+// A blocking connect can wait indefinitely when the daemon's listen queue
+// fills. Linux AF_UNIX returns EAGAIN here so callers can retry a fresh socket.
+fn connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
+    use std::os::{fd::FromRawFd, unix::ffi::OsStrExt};
+    let bytes = path.as_os_str().as_bytes();
+    // sockaddr_un is an integer and a byte array. Leave a terminating NUL.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.is_empty() || bytes.contains(&0) || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid_socket_path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = src as libc::c_char;
+    }
+    let len = std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1;
+    let flags = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    let fd = unsafe { libc::socket(libc::AF_UNIX, flags, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Take sole ownership immediately so every error path closes the fd.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // The address and socket stay live and len includes the terminator.
+    if unsafe { libc::connect(fd, (&raw const addr).cast(), len as libc::socklen_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stream)
+}
+
 fn connect_checked(path: &Path) -> io::Result<UnixStream> {
-    use std::os::unix::{
-        fs::{FileTypeExt, MetadataExt},
-        io::AsRawFd,
-    };
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let parent = path.parent().ok_or_else(|| invalid("socket_parent"))?;
     let m = std::fs::symlink_metadata(parent)?;
     if !m.is_dir()
@@ -47,7 +77,7 @@ fn connect_checked(path: &Path) -> io::Result<UnixStream> {
     {
         return Err(invalid("unsafe_socket"));
     }
-    let stream = UnixStream::connect(path)?;
+    let stream = connect_nonblocking(path)?;
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     if unsafe {
@@ -74,6 +104,23 @@ const HEADER: usize = size_of::<u32>();
 fn invalid(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
 }
+
+// Stop the serializer at the byte limit, even for a stream of small values
+// or strings whose JSON escapes expand far beyond the original input.
+struct FrameWriter<'a>(&'a mut Vec<u8>);
+impl Write for FrameWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > HEADER + MAX_FRAME - self.0.len() {
+            return Err(invalid("frame_limit"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Framed {
     stream: UnixStream,
     input: Vec<u8>,
@@ -98,13 +145,17 @@ impl Framed {
             ));
         }
         // Serialize directly into the queued buffer, leaving room for the wire length.
-        let mut frame = Vec::with_capacity(128);
+        let mut frame = Vec::with_capacity(HEADER + 128);
         frame.resize(HEADER, 0);
-        serde_json::to_writer(&mut frame, value).map_err(|_| invalid("encode"))?;
+        serde_json::to_writer(FrameWriter(&mut frame), value).map_err(|error| {
+            // The only I/O error from FrameWriter is an oversized payload.
+            invalid(if error.is_io() {
+                "frame_limit"
+            } else {
+                "encode"
+            })
+        })?;
         let len = frame.len() - HEADER;
-        if len > MAX_FRAME {
-            return Err(invalid("frame_limit"));
-        }
         frame[..HEADER].copy_from_slice(&(len as u32).to_be_bytes());
         self.output.push_back(frame);
         Ok(())
@@ -135,6 +186,7 @@ impl Framed {
             match result {
                 Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed")),
                 Ok(n) => *offset += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
@@ -169,6 +221,7 @@ impl Framed {
                     ));
                 }
                 Ok(n) => self.read_chunk(&b[..n], &mut frames)?,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
             }
@@ -392,28 +445,37 @@ impl Client {
                 Ok(())
             }
             _ => {
-                self.flush_passive()?;
-                self.send_now(body)
+                // A new control cannot overtake one accepted before the handshake.
+                self.queue_pending()?;
+                self.queue_request(body)?;
+                self.io.flush()
             }
         }
     }
-    fn flush_passive(&mut self) -> io::Result<()> {
+    fn queue_pending(&mut self) -> io::Result<()> {
         if self.boot.is_empty() {
             return Ok(());
         }
         if let Some(r) = self.pending_geometry.clone() {
-            self.send_now(r)?;
+            self.queue_request(r)?;
             self.pending_geometry = None;
         }
         if let Some(r) = self.pending_focus.clone() {
-            self.send_now(r)?;
+            self.queue_request(r)?;
             self.pending_focus = None;
+        }
+        while let Some(r) = self.pending_control.front().cloned() {
+            self.queue_request(r)?;
+            self.pending_control.pop_front();
         }
         Ok(())
     }
-    fn send_now(&mut self, body: Request) -> io::Result<()> {
+    fn queue_request(&mut self, body: Request) -> io::Result<()> {
         if !self.connected {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "disconnected"));
+        }
+        if self.io.pending() == QUEUE_LIMIT {
+            self.io.flush()?;
         }
         let seq = self
             .seq
@@ -430,15 +492,21 @@ impl Client {
         };
         self.io.queue(&e)?;
         self.seq = seq;
-        self.io.flush()
+        Ok(())
+    }
+    fn flush_ready(&mut self) -> io::Result<()> {
+        match self.queue_pending() {
+            Ok(()) => self.io.flush(),
+            // A full queue has already attempted a flush. Its unsent requests
+            // stay pending until POLLOUT. Keep draining replies in the meantime.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(e),
+        }
     }
     pub fn poll(&mut self) -> io::Result<Vec<Reply>> {
         let result = (|| {
-            self.io.flush()?;
-            match self.flush_passive() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                other => other?,
-            };
+            self.flush_ready()?;
+            let awaiting_boot = self.boot.is_empty();
             let mut out = vec![];
             for b in self.io.read()? {
                 let r: Reply = serde_json::from_slice(&b).map_err(|_| invalid("invalid_reply"))?;
@@ -464,12 +532,8 @@ impl Client {
                 }
                 out.push(r)
             }
-            if !self.boot.is_empty() {
-                self.flush_passive()?;
-                while let Some(r) = self.pending_control.front().cloned() {
-                    self.send_now(r)?;
-                    self.pending_control.pop_front();
-                }
+            if awaiting_boot && !self.boot.is_empty() {
+                self.flush_ready()?;
             }
             Ok(out)
         })();
@@ -522,6 +586,42 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_listener_returns_would_block_then_accepts_a_fresh_connection() {
+        use std::fs::{self, DirBuilder, Permissions};
+        use std::os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        };
+        let dir = std::env::temp_dir().join(format!("eva-client-{}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let path = dir.join("伴侣.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        // With backlog zero Linux permits one connection to wait for accept.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 0) }, 0);
+        let _first = connect_checked(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = path.clone();
+        let worker = std::thread::spawn(move || tx.send(connect_checked(&probe)));
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        listener.accept().unwrap();
+        worker.join().unwrap().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut client = connect_checked(&path).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        assert_eq!(
+            client.read(&mut [0]).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn backpressure_preserves_control() {
         let (a, _b) = UnixStream::pair().unwrap();
@@ -713,6 +813,22 @@ mod tests {
         );
         assert_eq!(framed.pending(), 1);
     }
+
+    #[test]
+    fn oversized_sequences_stop_encoding_when_the_frame_is_full() {
+        struct LongSequence(std::cell::Cell<usize>);
+        impl serde::Serialize for LongSequence {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.collect_seq((0..MAX_FRAME).inspect(|_| self.0.set(self.0.get() + 1)))
+            }
+        }
+        let (a, _b) = UnixStream::pair().unwrap();
+        let mut framed = Framed::new(a).unwrap();
+        let value = LongSequence(std::cell::Cell::new(0));
+        assert_eq!(framed.queue(&value).unwrap_err().to_string(), "frame_limit");
+        assert!(value.0.get() < MAX_FRAME / 2);
+        assert_eq!(framed.pending(), 0);
+    }
     #[test]
     fn framed_roundtrip() {
         let (a, b) = UnixStream::pair().unwrap();
@@ -726,8 +842,8 @@ mod tests {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
-    #[test]
-    fn early_controls_wait_for_accepted_boot() {
+
+    fn start_handshake() -> (Client, Framed) {
         let (a, b) = UnixStream::pair().unwrap();
         let mut c = Client {
             pending_control: VecDeque::new(),
@@ -750,6 +866,20 @@ mod handshake_tests {
             host: c.host.clone(),
         })
         .unwrap();
+        assert_eq!(server.read().unwrap().len(), 1);
+        server
+            .queue(&Reply::Accepted {
+                boot_id: "boot".into(),
+                companion_id: "eva".into(),
+                session_id: "session".into(),
+            })
+            .unwrap();
+        (c, server)
+    }
+
+    #[test]
+    fn early_controls_wait_for_accepted_boot() {
+        let (mut c, mut server) = start_handshake();
         c.send(Request::Input {
             active: true,
             selecting: false,
@@ -768,19 +898,78 @@ mod handshake_tests {
             exclusions: vec![],
         })
         .unwrap();
-        assert_eq!(server.read().unwrap().len(), 1);
-        server
-            .queue(&Reply::Accepted {
-                boot_id: "boot".into(),
-                companion_id: "eva".into(),
-                session_id: "session".into(),
-            })
-            .unwrap();
+        assert!(server.read().unwrap().is_empty());
         server.flush().unwrap();
         c.poll().unwrap();
         let frames = server.read().unwrap();
         assert_eq!(frames.len(), 2);
         assert!(frames.iter().all(|f| decode(f).unwrap().boot_id == "boot"));
+    }
+
+    #[test]
+    fn blocked_output_keeps_receipts_and_retries_accepted_controls_in_order() {
+        let (mut client, mut server) = start_handshake();
+        let request = |n: usize| Request::ProfileName {
+            name: format!("name-{n}"),
+        };
+        client.send(Request::Focus { focused: true }).unwrap();
+        for n in 0..QUEUE_LIMIT {
+            client.send(request(n)).unwrap();
+        }
+        // Fill only the outgoing socket buffer. The server can still reply.
+        let mut padding = 0;
+        loop {
+            match client.io.stream.write(&[0; 8192]) {
+                Ok(0) => panic!("unexpected closed socket"),
+                Ok(n) => padding += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        server.flush().unwrap();
+        assert!(matches!(
+            client.poll().unwrap().as_slice(),
+            [Reply::Accepted { .. }]
+        ));
+        assert_eq!(client.io.pending(), QUEUE_LIMIT);
+        assert_eq!(client.pending_control.len(), 1);
+        let blocked = client.send(request(QUEUE_LIMIT)).unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::WouldBlock);
+        client.send(Request::Focus { focused: true }).unwrap();
+        client.send(Request::Focus { focused: false }).unwrap();
+        server.queue(&Reply::Ack).unwrap();
+        server.flush().unwrap();
+        assert_eq!(client.poll().unwrap(), [Reply::Ack]);
+        assert!(client.connected());
+
+        server.stream.read_exact(&mut vec![0; padding]).unwrap();
+        let mut received = Vec::new();
+        for _ in 0..=QUEUE_LIMIT + 2 {
+            assert!(client.poll().unwrap().is_empty());
+            received.extend(server.read().unwrap());
+            if client.io.pending() == 0 {
+                break;
+            }
+        }
+        client.send(request(QUEUE_LIMIT)).unwrap();
+        received.extend(server.read().unwrap());
+        assert_eq!(received.len(), QUEUE_LIMIT + 3);
+        let mut controls = 0;
+        let mut focus = Vec::new();
+        for (index, bytes) in received.iter().enumerate() {
+            let frame = decode(bytes).unwrap();
+            assert_eq!(frame.boot_id, "boot");
+            assert_eq!(frame.source_seq, index as u64 + 2);
+            match frame.body {
+                Request::Focus { focused } => focus.push(focused),
+                control => {
+                    assert_eq!(control, request(controls));
+                    controls += 1;
+                }
+            }
+        }
+        assert_eq!(controls, QUEUE_LIMIT + 1);
+        assert_eq!(focus, [true, false]);
     }
 }
 #[cfg(test)]
