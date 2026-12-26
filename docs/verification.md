@@ -1,5 +1,27 @@
 # Verification scope
 
+## Dialogue history benchmark
+
+Build each revision in release mode with the same toolchain. Pass one or
+more binary paths to alternate version order between runs.
+
+```sh
+cargo build --release --locked -p jcompaniond
+env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
+  python3 tests/bench_history.py --runs 7 target/release/jcompaniond
+```
+
+Each run starts a private offline coordinator, creates one synthetic
+turn, stops the process, fills its private metadata index with 4,096
+distinct turn IDs and restarts. It checks 16 pages at the newest end
+and 16 at the oldest end. Each batch includes the first lookup and
+checks all eight IDs, session boundaries and continuation cursors on
+every page. The last measurement covers five new offline turns at
+capacity. The script reports the median of each batch's mean main-thread
+CPU time in microseconds per page or per turn, from Linux schedstat.
+Startup, Python execution and time waiting for disk are excluded. This
+is a protocol benchmark. The host view still holds at most 32 entries.
+
 ## Coordinator dispatch benchmark
 
 Build each revision with the same release toolchain. Keep the earlier

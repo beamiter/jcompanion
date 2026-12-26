@@ -155,15 +155,6 @@ fn in_scope(
         _ => false,
     }
 }
-fn history_cursor(row: &crate::dialogue_store::Turn) -> String {
-    use sha2::{Digest, Sha256};
-    let identity = serde_json::to_vec(&(&row.boot_id, &row.turn_id, &row.entry.origin))
-        .expect("history identity is plain data");
-    Sha256::digest(identity)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
 impl Ledger {
     /// One read-only page, newest first. The caller has already checked that
     /// `context` is the requesting host's current context and the desktop is
@@ -195,51 +186,47 @@ impl Ledger {
             .as_ref()
             .filter(|_| !self.journal_failed)
             .ok_or("history_unavailable")?;
-        let rows: Vec<_> = journal
-            .turns()
-            .iter()
-            .rev()
-            .filter(|row| {
-                in_scope(&row.entry.origin, context, scope)
-                    || (scope == view::Scope::Context
-                        && row.boot_id == journal.boot_id()
-                        && transferred.iter().any(|(id, origin)| {
-                            id == &row.turn_id
-                                && row.entry.origin == Origin::Text(origin.clone())
-                                && self
-                                    .entries
-                                    .get(&Key::Text(id.clone()))
-                                    .is_some_and(|entry| {
-                                        !entry.reviewed_selection
-                                            && self.history_pair(id, origin).is_some()
-                                    })
-                        }))
-            })
-            .collect();
-        let start = match before {
-            Some(before) => {
-                rows.iter()
-                    .position(|row| history_cursor(row) == before)
-                    .ok_or("history_cursor_stale")?
-                    + 1
-            }
-            None => 0,
-        };
-        let mut entries = Vec::new();
+        let mut rows = journal.turns().iter().rev().filter(|row| {
+            in_scope(&row.entry.origin, context, scope)
+                || (scope == view::Scope::Context
+                    && row.boot_id == journal.boot_id()
+                    && transferred.iter().any(|(id, origin)| {
+                        id == &row.turn_id
+                            && matches!(&row.entry.origin, Origin::Text(c) if c == origin)
+                            && self
+                                .history_entry(id, origin)
+                                .is_some_and(|e| !e.reviewed_selection)
+                    }))
+        });
+        // A cursor is a position only within the *current* visible subset.
+        // Never accept one from another pane or a withdrawn transfer.
+        if let Some(before) = before {
+            rows.find(|row| row.cursor() == before)
+                .ok_or("history_cursor_stale")?;
+        }
+        let mut entries = Vec::with_capacity(view::MAX_PAGE);
         let mut bytes = 0;
-        for row in &rows[start..] {
+        let mut more = false;
+        for row in rows {
+            if entries.len() == view::MAX_PAGE {
+                more = true;
+                break;
+            }
             let current = row.boot_id == journal.boot_id();
-            let key = match &row.entry.origin {
-                Origin::Text(_) => Key::Text(row.turn_id.clone()),
-                Origin::Voice { owner, .. } => Key::Voice {
-                    source: owner.source_id.clone(),
-                    turn: row.turn_id.clone(),
-                },
+            let live = if current {
+                let key = match &row.entry.origin {
+                    Origin::Text(_) => Key::Text(row.turn_id.clone()),
+                    Origin::Voice { owner, .. } => Key::Voice {
+                        source: owner.source_id.clone(),
+                        turn: row.turn_id.clone(),
+                    },
+                };
+                self.entries
+                    .get(&key)
+                    .filter(|live| live.origin == row.entry.origin)
+            } else {
+                None
             };
-            let live = current
-                .then(|| self.entries.get(&key))
-                .flatten()
-                .filter(|live| live.origin == row.entry.origin);
             let entry = live.unwrap_or(&row.entry);
             let (source, text, receipts) = match &entry.origin {
                 Origin::Text(origin) => {
@@ -268,7 +255,7 @@ impl Ledger {
             };
             let shown = text == Text::Shown;
             let mut page = view::Entry {
-                cursor: history_cursor(row),
+                cursor: row.cursor().to_owned(),
                 turn_id: row.turn_id.clone(),
                 created_at_ms: row.created_at_ms,
                 route: match entry.route {
@@ -310,14 +297,15 @@ impl Ledger {
                     .map_err(|_| "history_unavailable")?
                     .len();
             }
-            if entries.len() == view::MAX_PAGE || bytes + size > view::MAX_PAGE_BYTES {
+            if bytes + size > view::MAX_PAGE_BYTES {
+                more = true;
                 break;
             }
             debug_assert!(page.valid());
             bytes += size;
             entries.push(page);
         }
-        let next = (start + entries.len() < rows.len())
+        let next = more
             .then(|| entries.last().map(|e| e.cursor.clone()))
             .flatten();
         Ok((entries, next))
@@ -566,21 +554,25 @@ impl Ledger {
         entry.usage = usage;
         self.checkpoint(&Key::Text(id.into()))
     }
+    fn history_entry(&self, id: &str, origin: &ContextRef) -> Option<&Entry> {
+        let entry = self.entries.get(&Key::Text(id.into()))?;
+        (!self.journal_failed
+            && entry.finished
+            && entry.generated
+            && !entry.interrupted
+            && entry.route == Route::TextResponses
+            && matches!(&entry.origin, Origin::Text(c) if c == origin)
+            && entry.user_input.is_some()
+            && entry.model_output.is_some())
+        .then_some(entry)
+    }
+
     pub(crate) fn history_pair(
         &self,
         id: &str,
         origin: &ContextRef,
     ) -> Option<companion_openai::HistoryTurn> {
-        let entry = self.entries.get(&Key::Text(id.into()))?;
-        if self.journal_failed
-            || !entry.finished
-            || !entry.generated
-            || entry.interrupted
-            || entry.route != Route::TextResponses
-            || entry.origin != Origin::Text(origin.clone())
-        {
-            return None;
-        }
+        let entry = self.history_entry(id, origin)?;
         Some(companion_openai::HistoryTurn {
             turn_id: id.into(),
             user: entry.user_input.clone()?,

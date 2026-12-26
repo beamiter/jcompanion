@@ -8,13 +8,14 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TURNS: usize = 4096;
 const MAX_RESULTS: usize = 4096;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Turn {
     pub boot_id: String,
@@ -23,11 +24,26 @@ pub struct Turn {
     pub updated_at_ms: u64,
     pub recovered_after_restart: bool,
     pub entry: Entry,
+    // Only identity is cached. Access, transfer eligibility and session
+    // text are checked again on every read and never stored here.
+    #[serde(skip)]
+    cursor: OnceLock<String>,
+}
+
+impl Turn {
+    pub(crate) fn cursor(&self) -> &str {
+        use sha2::{Digest, Sha256};
+        self.cursor.get_or_init(|| {
+            let identity = serde_json::to_vec(&(&self.boot_id, &self.turn_id, &self.entry.origin))
+                .expect("history identity is plain data");
+            format!("{:x}", Sha256::digest(identity))
+        })
+    }
 }
 
 /// A reference to an already authenticated task receipt, not its output, an
 /// action permit, or a replacement for the original executor's result ledger.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResultRef {
     pub boot_id: String,
@@ -40,7 +56,7 @@ pub struct ResultRef {
     pub observed_at_ms: u64,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
     schema: u16,
@@ -67,23 +83,28 @@ fn now_ms() -> io::Result<u64> {
 }
 
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // A directory may allow rename but deny opening it for sync. Acquire
+    // the handle before changing the checkpoint in that case.
+    let parent = File::open(path.parent().ok_or_else(|| invalid("dialogue_parent"))?)?;
     let temp = path.with_file_name(format!("dialogue-{}.next", crate::storage::random_id()?));
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let replace = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, path)?;
-        File::open(path.parent().ok_or_else(|| invalid("dialogue_parent"))?)?.sync_all()
+        fs::rename(&temp, path)
     })();
-    if result.is_err() {
+    if let Err(error) = replace {
         let _ = fs::remove_file(temp);
+        return Err(error);
     }
-    result
+    // After rename a sync error leaves durability unknown. Propagate it
+    // so the caller stops using this journal instead of retrying the edit.
+    parent.sync_all()
 }
 fn entry_valid(entry: &Entry) -> bool {
     let origin = match &entry.origin {
@@ -208,24 +229,44 @@ impl Journal {
                 }
             }
         }
-        let mut journal = Self {
+        let journal = Self {
             path,
             boot_id: boot_id.into(),
             document,
         };
         if recovered {
-            journal.commit(journal.document.clone())?;
+            journal.persist()?;
         }
         Ok(journal)
     }
 
-    fn commit(&mut self, next: Document) -> io::Result<()> {
-        let bytes = serde_json::to_vec(&next).map_err(|_| invalid("dialogue_encoding"))?;
+    fn persist(&self) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&self.document).map_err(|_| invalid("dialogue_encoding"))?;
         if bytes.len() > MAX_BYTES {
             return Err(invalid("dialogue_limit"));
         }
-        write_private(&self.path, &bytes)?;
-        self.document = next;
+        write_private(&self.path, &bytes)
+    }
+
+    // The journal is exclusively borrowed until the atomic write finishes.
+    // Keep only the changed row for rollback, even at the retention limit.
+    fn append<T>(
+        &mut self,
+        rows: fn(&mut Document) -> &mut Vec<T>,
+        row: T,
+        evict: Option<usize>,
+    ) -> io::Result<()> {
+        let list = rows(&mut self.document);
+        let removed = evict.map(|i| (i, list.remove(i)));
+        list.push(row);
+        if let Err(error) = self.persist() {
+            let list = rows(&mut self.document);
+            list.pop();
+            if let Some((i, old)) = removed {
+                list.insert(i, old);
+            }
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -233,32 +274,41 @@ impl Journal {
         if !identifier(turn_id) || !entry_valid(entry) {
             return Err(invalid("dialogue_record"));
         }
-        let mut next = self.document.clone();
         let time = now_ms()?;
-        if let Some(turn) = next.turns.iter_mut().find(|t| {
+        let turns = &mut self.document.turns;
+        if let Some(i) = turns.iter().position(|t| {
             t.boot_id == self.boot_id && t.turn_id == turn_id && t.entry.origin == entry.origin
         }) {
-            turn.entry = metadata(entry);
-            turn.updated_at_ms = time;
-        } else {
-            if next.turns.len() >= MAX_TURNS {
-                let oldest = next
-                    .turns
+            // Updates preserve the creation order and the cursor identity.
+            let old = std::mem::replace(&mut turns[i].entry, metadata(entry));
+            let updated = std::mem::replace(&mut turns[i].updated_at_ms, time);
+            if let Err(error) = self.persist() {
+                self.document.turns[i].entry = old;
+                self.document.turns[i].updated_at_ms = updated;
+                return Err(error);
+            }
+            return Ok(());
+        }
+        let evict = if turns.len() >= MAX_TURNS {
+            Some(
+                turns
                     .iter()
                     .position(|t| t.boot_id != self.boot_id && t.entry.finished)
-                    .ok_or_else(|| invalid("dialogue_capacity"))?;
-                next.turns.remove(oldest);
-            }
-            next.turns.push(Turn {
-                boot_id: self.boot_id.clone(),
-                turn_id: turn_id.into(),
-                created_at_ms: time,
-                updated_at_ms: time,
-                recovered_after_restart: false,
-                entry: metadata(entry),
-            });
-        }
-        self.commit(next)
+                    .ok_or_else(|| invalid("dialogue_capacity"))?,
+            )
+        } else {
+            None
+        };
+        let turn = Turn {
+            boot_id: self.boot_id.clone(),
+            turn_id: turn_id.into(),
+            created_at_ms: time,
+            updated_at_ms: time,
+            recovered_after_restart: false,
+            entry: metadata(entry),
+            cursor: OnceLock::new(),
+        };
+        self.append(|doc| &mut doc.turns, turn, evict)
     }
 
     pub fn result(
@@ -276,7 +326,6 @@ impl Journal {
         {
             return Err(invalid("dialogue_result_ref"));
         }
-        let mut next = self.document.clone();
         let receipt = ResultRef {
             boot_id: self.boot_id.clone(),
             host_id: host.id.clone(),
@@ -287,12 +336,14 @@ impl Journal {
             status,
             observed_at_ms: now_ms()?,
         };
-        if let Some(old) = next.results.iter_mut().find(|r| {
+        let results = &mut self.document.results;
+        if let Some(i) = results.iter().position(|r| {
             r.boot_id == self.boot_id
                 && r.host_id == host.id
                 && r.host_incarnation == host.incarnation
                 && r.task_id == task
         }) {
+            let old = &results[i];
             if old.revision > revision
                 || old
                     .project_id
@@ -304,14 +355,15 @@ impl Journal {
                     "dialogue_stale_result",
                 ));
             }
-            *old = receipt;
-        } else {
-            if next.results.len() >= MAX_RESULTS {
-                next.results.remove(0);
+            let old = std::mem::replace(&mut results[i], receipt);
+            if let Err(error) = self.persist() {
+                self.document.results[i] = old;
+                return Err(error);
             }
-            next.results.push(receipt);
+            return Ok(());
         }
-        self.commit(next)
+        let evict = (results.len() >= MAX_RESULTS).then_some(0);
+        self.append(|doc| &mut doc.results, receipt, evict)
     }
 }
 
@@ -820,6 +872,123 @@ mod tests {
         let before = fs::read(temp.path()).unwrap();
         assert!(Journal::open(&temp.0, "another-companion", "boot2").is_err());
         assert_eq!(fs::read(temp.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn cursor_cache_is_lazy_volatile_and_stable_across_updates_and_restarts() {
+        use companion_protocol::history::{Scope, MAX_PAGE};
+        let temp = Temp::new();
+        let mut ledger = Ledger::open(&temp.0, "eva", "boot").unwrap();
+        for i in 0..=MAX_PAGE {
+            say(&mut ledger, &format!("turn-{i}"), &context(), false);
+        }
+        let (page, before) = ledger.history(&context(), Scope::Context, None).unwrap();
+        let cursor = page[0].cursor.clone();
+        let mut entry = ledger.entry(&page[0].turn_id).unwrap().clone();
+        drop(ledger);
+        let mut journal = Journal::open(&temp.0, "eva", "boot").unwrap();
+        assert!(journal.turns().iter().all(|t| t.cursor.get().is_none()));
+        assert_eq!(journal.turns().last().unwrap().cursor(), cursor);
+        entry.displayed = true;
+        journal.record(&page[0].turn_id, &entry).unwrap();
+        let updated = journal.turns().last().unwrap();
+        assert_eq!(updated.cursor.get(), Some(&cursor));
+        assert!(updated.entry.displayed);
+        let disk = fs::read_to_string(temp.path()).unwrap();
+        assert!(!disk.contains("cursor") && !disk.contains(&cursor));
+        drop(journal);
+        let reopened = Ledger::open(&temp.0, "eva", "next").unwrap();
+        let (page, next) = reopened
+            .history(&context(), Scope::Context, before.as_deref())
+            .unwrap();
+        assert_eq!(ids(&page), ["turn-0"]);
+        assert!(next.is_none() && page[0].input.is_none() && page[0].reply.is_none());
+    }
+
+    #[test]
+    fn failed_checkpoint_restores_edits_and_evictions_in_both_tables() {
+        let temp = Temp::new();
+        let mut ledger = Ledger::open(&temp.0, "eva", "boot").unwrap();
+        say(&mut ledger, "seed", &context(), false);
+        let mut entry = ledger.entry("seed").unwrap().clone();
+        drop(ledger);
+        let mut journal = Journal::open(&temp.0, "eva", "boot").unwrap();
+        journal
+            .result(&host(), "task", None, 1, TaskStatus::Running)
+            .unwrap();
+        // Keep the current row at slot zero so turn eviction must skip it.
+        journal.document.turns.extend((1..MAX_TURNS).map(|i| Turn {
+            boot_id: "older".into(),
+            turn_id: format!("older-{i}"),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            recovered_after_restart: false,
+            entry: metadata(&entry),
+            cursor: OnceLock::new(),
+        }));
+        journal
+            .document
+            .results
+            .extend((1..MAX_RESULTS).map(|i| ResultRef {
+                boot_id: "older".into(),
+                host_id: "host".into(),
+                host_incarnation: 1,
+                task_id: format!("older-{i}"),
+                project_id: None,
+                revision: 1,
+                status: TaskStatus::Running,
+                observed_at_ms: 1,
+            }));
+        let first_old = journal.turns()[1].cursor().to_owned();
+        journal.persist().unwrap();
+        let snapshot = fs::read(temp.path()).unwrap();
+        let original = journal.path.clone();
+        journal.path = temp.0.join("missing").join("journal");
+        entry.displayed = true;
+        assert!(journal.record("seed", &entry).is_err());
+        assert!(journal.record("new", &entry).is_err());
+        assert!(journal
+            .result(&host(), "task", None, 2, TaskStatus::Succeeded)
+            .is_err());
+        assert!(journal
+            .result(&host(), "new", None, 1, TaskStatus::Running)
+            .is_err());
+        assert_eq!(journal.turns()[1].cursor.get(), Some(&first_old));
+        assert_eq!(serde_json::to_vec(&journal.document).unwrap(), snapshot);
+        assert_eq!(fs::read(temp.path()).unwrap(), snapshot);
+        journal.path = original;
+        journal.record("new", &entry).unwrap();
+        journal
+            .result(&host(), "new", None, 1, TaskStatus::Running)
+            .unwrap();
+        let rows = temp.document();
+        assert_eq!(rows.turns.len(), MAX_TURNS);
+        assert_eq!(rows.turns[0].turn_id, "seed");
+        assert_eq!(rows.turns[1].turn_id, "older-2");
+        assert_eq!(rows.turns.last().unwrap().turn_id, "new");
+        assert_eq!(rows.results.len(), MAX_RESULTS);
+        assert_eq!(rows.results[0].task_id, "older-1");
+        assert_eq!(rows.results.last().unwrap().task_id, "new");
+    }
+
+    #[test]
+    fn parent_open_failure_cannot_replace_the_last_checkpoint() {
+        let temp = Temp::new();
+        write_private(&temp.path(), b"before").unwrap();
+        // Write + search permits rename but not opening the directory for
+        // sync. Privileged runners may still have permission to do both.
+        fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o300)).unwrap();
+        let can_open = File::open(&temp.0).is_ok();
+        let result = write_private(&temp.path(), b"after");
+        fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o700)).unwrap();
+        if can_open {
+            result.unwrap();
+            assert_eq!(fs::read(temp.path()).unwrap(), b"after");
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(temp.path()).unwrap(), b"before");
+        }
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 
     #[test]

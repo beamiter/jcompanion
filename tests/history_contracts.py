@@ -232,6 +232,32 @@ class HistoryContracts(legacy.DaemonContracts):
         self.assertEqual(host.until('operation_error')['reason'], 'invalid_history_request')
         self.record('paging', first=len(first['entries']), second=len(second['entries']))
 
+    def test_reused_turn_id_after_restart_keeps_distinct_cursors_and_text(self):
+        host = self.host('reused-id')
+        context = host.context(project='alpha')
+        host.say('same-id', context, 'old session text')
+        old = host.history(context, 'context')['entries'][0]['cursor']
+        host.close()
+        self.peers.remove(host)
+        self.stop()
+        self.start()
+        host = self.host('reused-id')
+        context = host.context(project='alpha')
+        host.say('same-id', context, 'new session text')
+        current, earlier = host.history(context, 'context')['entries']
+        self.assertNotEqual(current['cursor'], old)
+        self.assertEqual(current['input'], 'new session text')
+        self.assertEqual((earlier['cursor'], earlier['text']), (old, 'earlier_session'))
+        self.assertIsNone(earlier['input'])
+        self.assertIsNone(earlier['reply'])
+        self.assertEqual(host.history(context, 'context', current['cursor'])['entries'], [earlier])
+        self.assertEqual(host.history(context, 'context', old)['entries'], [])
+        changed = host.context(project='beta', revision=2)
+        for cursor in (current['cursor'], old):
+            refused = host.history(changed, 'context', cursor)
+            self.assertEqual((refused['status'], refused['entries']), ('history_cursor_stale', []))
+        self.record('reused turn ID', distinct_cursors=True, cross_project_refused=True)
+
     def test_restart_keeps_metadata_but_no_text_and_no_new_authority(self):
         host = self.host('restart-host')
         context = host.context(project='p')
