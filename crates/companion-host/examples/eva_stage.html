@@ -127,14 +127,21 @@
   #lineup h2{font-size:18px;margin:0}
   #lineup p{color:var(--muted);font-size:13px;margin:3px 0 0}
   #lineup .bar{border-top:1px solid var(--line)}
-  #compare-tools{display:flex;align-items:center;gap:10px}
-  #compare-status{color:var(--muted);font-size:12px}
-  #lineup #compare-png{border-color:var(--line);color:var(--accent);font-size:13px;padding:8px 12px}
-  #lineup #compare-png:hover{border-color:currentColor}
+  #compare-tools{display:flex;align-items:center;gap:8px}
+  #compare-status{color:var(--muted);font-size:12px;margin-right:auto}
+  #lineup #compare-tools button{border-color:var(--line);color:var(--accent);font-size:13px;padding:8px 12px}
+  #lineup #compare-tools button:hover:enabled{border-color:currentColor}
+  #lineup #compare-tools #compare-animation{background:#1a3736;border-color:#377a69}
   #compare-png[aria-disabled=true]{opacity:.6;cursor:progress}
-  @media(max-width:690px){
+  @media(max-width:960px){
     #lineup .bar{flex-wrap:wrap}
-    #compare-tools{flex-basis:100%;justify-content:space-between}
+    #compare-tools{flex-basis:100%;flex-wrap:wrap}
+  }
+  @media(max-width:540px){
+    #compare-tools{gap:5px}
+    #compare-status{flex-basis:100%;text-align:center}
+    #compare-status:empty{display:none}
+    #lineup #compare-tools button{flex:1;gap:5px;padding:8px 4px}
   }
   #dismiss{white-space:nowrap}
   #portraits{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:max-content;gap:10px;padding:5px 15px 15px;overflow:auto}
@@ -249,6 +256,7 @@
           <button id="animation">导出动图</button>
         </div>
         <button id="program-export" hidden>导出整场动图</button>
+        <button id="pause-export" hidden>暂停导出</button>
         <div class="exports">
           <button id="save" title="保存当前帧，保留空格和换行" aria-label="保存当前帧 TXT">单帧 TXT</button>
           <button id="png" title="保存当前帧彩色图片" aria-label="保存当前帧 PNG">单帧 PNG</button>
@@ -299,6 +307,8 @@
     <div id="compare-tools">
       <span id="compare-status" role="status"></span>
       <button id="compare-png" title="保存当前时刻的八套皮肤和名称">保存对照图 PNG</button>
+      <button id="compare-pause" hidden>暂停导出</button>
+      <button id="compare-animation">导出对照动图</button>
     </div>
   </div>
 </dialog>
@@ -447,21 +457,24 @@ el('png').onclick = () => {
   const name = filename()+'.png';
   snapshot().toBlob(blob => { if (blob) download(blob, name); });
 };
-// Use the eight visible grids, including any shorter clips holding their
-// final pose. Draw at whole-cell sizes, never scale a screenshot or seek.
-function lineupSnapshot() {
-  const width = 912, first = tiles[0].cache;
-  const cell = Math.floor(width / (gridColumns(first[0].id) + 4));
-  const height = (first.length + 2)*cell*2;
-  const gap = 32, margin = 48, header = 168, label = 108;
-  const sheet = document.createElement('canvas'), grid = document.createElement('canvas');
-  sheet.width = 2*margin + 4*width + 3*gap;
-  sheet.height = header + 2*(height + label) + gap + margin;
-  const ctx = sheet.getContext('2d');
+// Share the sheet and labels between the 3840px still and 1920px animation.
+// Capture the settings once. Only a changed portrait or task heading needs
+// redrawing. One small scratch canvas serves all eight portraits.
+function lineupPainter(sheet, clips, first, animated) {
+  const scale = animated ? .5 : 1;
+  const width = 912, gap = 32, margin = 48, header = 168, label = 108;
+  const cell = Math.floor(width*scale / (gridColumns(first[0]) + 4));
+  const height = (first.length + 2)*cell*2/scale;
+  const grid = document.createElement('canvas');
+  sheet.width = (2*margin + 4*width + 3*gap)*scale;
+  sheet.height = (header + 2*(height + label) + gap + margin)*scale;
+  const ctx = sheet.getContext('2d', {willReadFrequently:animated});
   const ink = high ? '#fff' : '#f1f4fa', muted = high ? '#fff' : '#b2bed0';
   const accent = high ? '#fff' : '#85f2cc', base = high ? '#000' : '#0f131a';
+  const scene = title();
   ctx.fillStyle = base;
   ctx.fillRect(0, 0, sheet.width, sheet.height);
+  ctx.scale(scale, scale);
   ctx.textBaseline = 'middle';
   function text(value, x, y, size, color, align = 'left') {
     ctx.fillStyle = color;
@@ -479,21 +492,18 @@ function lineupSnapshot() {
   ctx.restore();
   text('Eva', 170, 86, 74, accent);
   text('ASCII 剧场', 354, 90, 54, ink);
-  const step = track.steps?.findLast(([at]) => at <= elapsed);
-  text(title() + (step ? ' · ' + step[1] : ''), 760, 89, 60, ink);
   const details = [el('grid').textContent, mode.selectedOptions[0].textContent];
   if (high) details.push('高对比度');
-  details.push(el('compare-time').textContent);
-  text(details.join('   ·   '), sheet.width - margin, 90, 46, muted, 'right');
-  tiles.forEach(({clip, tile, cache}, i) => {
+  if (animated) details.push(rate + '×', (duration/rate/1000).toFixed(2) + 's');
+  else details.push(el('compare-time').textContent);
+  text(details.join('   ·   '), sheet.width/scale - margin, 90, 46, muted, 'right');
+  const boxes = clips.map((clip, i) => {
     const x = margin + i%4*(width + gap);
     const y = header + Math.floor(i/4)*(height + label + gap);
     const current = clip.skin === skin.value;
-    const style = {cell, palette:palettes[Number(high)], background:tile.style.backgroundColor};
-    drawGrid(grid, cache.map(row => row.id), style);
+    const style = {cell, palette:palettes[Number(high)], background:high ? '#000' : rgb(clip.bg)};
     ctx.fillStyle = style.background;
     ctx.fillRect(x, y, width, height);
-    ctx.drawImage(grid, x + (width-grid.width)/2, y);
     ctx.fillStyle = high ? '#000' : current ? '#1a3736' : '#1d2632';
     ctx.fillRect(x, y + height, width, label);
     ctx.lineWidth = 4;
@@ -503,18 +513,50 @@ function lineupSnapshot() {
     text('0' + (i+1), x+36, baseline, 40, high ? ink : rgb(clip.fg));
     text(clip.skin, x+132, baseline, 48, ink);
     if (current) text('当前', x+width-36, baseline, 38, accent, 'right');
+    return {x:x*scale, y:y*scale, style};
   });
+  ctx.resetTransform();
+  return (frame, prior) => {
+    let top = sheet.height, bottom = 0;
+    if (!prior || prior.step !== frame.step) {
+      ctx.save();
+      ctx.scale(scale, scale);
+      ctx.fillStyle = base;
+      ctx.fillRect(730, 0, 1600, header-4);
+      text(frame.step ? scene + ' · ' + frame.step : scene, 760, 89, 60, ink);
+      ctx.restore();
+      top = 0;
+      bottom = header*scale;
+    }
+    frame.portraits.forEach((indices, i) => {
+      if (prior?.portraits[i] === indices) return;
+      const {x, y, style} = boxes[i];
+      drawGrid(grid, indices, style);
+      ctx.drawImage(grid, x + Math.floor((width*scale-grid.width)/2), y);
+      top = Math.min(top, y);
+      bottom = Math.max(bottom, y+grid.height);
+    });
+    return prior ? [top, bottom-top] : [0, sheet.height];
+  };
+}
+function lineupSnapshot(animated = false) {
+  const sheet = document.createElement('canvas');
+  const portraits = tiles.map(({cache}) => cache.map(row => row.id));
+  const paint = lineupPainter(sheet, tiles.map(t => t.clip), portraits[0], animated);
+  paint({portraits, step:track.steps?.findLast(([at]) => at <= elapsed)?.[1]});
   return sheet;
 }
 const comparePNG = el('compare-png'), compareStatus = el('compare-status');
 comparePNG.prepend(icon('save'));
 comparePNG.onclick = () => {
-  if (!lineup.open || comparePNG.getAttribute('aria-disabled') === 'true') return;
+  if (!lineup.open || exporting || comparePNG.getAttribute('aria-disabled') === 'true') return;
   const name = filename('8-skins') + '.png';
   comparePNG.setAttribute('aria-disabled', 'true');
+  updateAnimationButton();
   compareStatus.textContent = '正在生成…';
   const finish = blob => {
     comparePNG.removeAttribute('aria-disabled');
+    updateAnimationButton();
     compareStatus.textContent = blob ? '对照图已生成' : '生成失败，请重试';
     if (blob) download(blob, name);
   };
@@ -986,17 +1028,21 @@ function load(at = 0, resume = true) {
   el('art').setAttribute('aria-label', track.skin + ' · ' + title());
   el('caption').textContent = track.skin + ' · ' + title();
   start = performance.now() - elapsed/rate;
-  if (lineup.open) buildLineup();
+  if (lineup.open) {
+    buildLineup();
+    updateAnimationButton();
+  }
   render();
 }
 el('compare').onclick = () => {
   clearTimeout(timer);
-  if (!comparePNG.hasAttribute('aria-disabled')) compareStatus.textContent = '';
+  if (!comparePNG.hasAttribute('aria-disabled')) compareStatus.textContent = exporting ? exportMessage.textContent : '';
   buildLineup();
   lineup.showModal();
   portraits.scrollTop = 0;
   duration = Math.max(...tiles.map(({clip}) => clip.frames.at(-1)[0]));
   scrub.max = duration;
+  updateAnimationButton();
   if (playing) tick();
   else render();
 };

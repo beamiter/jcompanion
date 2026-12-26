@@ -66,9 +66,18 @@ try {
           check(lineup.open && portraits.children.length === 8, 'lineup');
           check(lineup.scrollWidth <= lineup.clientWidth + 1, 'lineup overflow');
           fitInside(comparePNG, lineup);
+          fitInside(compareAnimation, lineup);
           fitInside(comparison, lineup);
           check(!comparePNG.disabled && comparison.clientWidth >= 80, 'comparison controls');
           check(elapsed === at && !playing && comparison.disabled === scrub.disabled, 'shared clock');
+          const column = mini ? 3 : compact ? 2 : 1;
+          const sheet = lineupPlan(tiles.map(t => t.clip), column);
+          const still = tiles.every(({clip}) => clip.frames.every(f => f[column] === clip.frames[0][column]));
+          check(compareAnimation.disabled === (play.disabled || still || !window.CompressionStream),
+            'comparison animation availability');
+          check(sheet.reduce((ms, frame) => ms + frame.delay, 0) === duration &&
+            sheet.every(frame => frame.portraits.length === 8 && frame.delay > 0 && frame.delay <= 65535),
+            'comparison animation duration');
           for (const {clip, tile, drawing} of tiles) {
             fitInside(drawing, tile);
             const frame = clip.frames.find(f => f[0] > at) || clip.frames.at(-1);
@@ -94,6 +103,15 @@ try {
   check(duration > shortDuration, 'night clip must finish');
   seek(shortDuration + 1);
   check(draw() > elapsed, 'no busy loop after shorter clip ends');
+  const compressor = window.CompressionStream;
+  try {
+    window.CompressionStream = undefined;
+    updateAnimationButton();
+    check(compareAnimation.disabled && animation.disabled && !comparePNG.disabled, 'no compression');
+  } finally {
+    window.CompressionStream = compressor;
+    updateAnimationButton();
+  }
   el('dismiss').click();
   el('show').click();
   el('layout').children[0].click();
@@ -298,7 +316,7 @@ try {
   reduced.dispatchEvent(change);
   check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
-    el('compare-play').disabled && !comparePNG.disabled &&
+    el('compare-play').disabled && compareAnimation.disabled && !comparePNG.disabled &&
     art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),
     'stale motion freeze hints');

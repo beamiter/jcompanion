@@ -236,8 +236,14 @@ preview during export leave the captured skin, motion, layout, colors, speed
 and loop setting intact. The encoder merges identical consecutive grids,
 redraws only changed rows when the background stays the same and encodes
 the smallest rectangle containing the changed pixels. Transparent pixels retain
-unchanged areas while erased glyphs restore the opaque background. Select **取消导出** to cancel. Enabling
-reduced motion also cancels an active export. Static clips, layouts with
+unchanged areas while erased glyphs restore the opaque background.
+
+During any animation export, use **暂停导出** and **继续导出** to pause
+and resume the encoder independently of playback. **取消导出** discards
+the unfinished animation, including while paused. These controls follow
+the export between the main stage and the comparison window. Only one
+animation can export at a time. Enabling reduced motion cancels an active
+export. Static clips, layouts with
 only one distinct frame and browsers without `CompressionStream` keep the
 single-frame exports available. No export captures the surrounding window.
 
@@ -258,6 +264,22 @@ paused as it was. Static and reduced-motion previews also support this
 export. With a portrait focused, use the arrow keys to step through frames.
 Tab to **保存对照图 PNG** and press Enter to download.
 
+Choose **导出对照动图** in the same toolbar to animate all eight skins
+in one APNG. This captures the current clip from its first frame, even
+if you paused in the middle of a longer program. Set the speed and loop
+on the main stage before opening the comparison. The file keeps those
+settings along with the layout, motion, contrast and selected skin at the
+start of export. You can close the comparison or change scenes during
+export. Task headings update with each step.
+
+The comparison animation is 1920 pixels wide and at most 1192 pixels
+high. Its timeline includes every skin's frame boundaries. Shorter actions
+hold their final pose until the longest one ends. The encoder reuses one
+scratch canvas for the portraits and keeps the previous composite for
+pixel comparison. It stores compressed changes as it goes. Static mode,
+reduced motion and layouts with no movement across the eight skins leave
+the still image available.
+
 ```sh
 cargo test --locked -p companion-core -p companion-host -p eva-character-atlas
 cargo test --locked -p companion-host --example eva_stage
@@ -274,9 +296,10 @@ For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check reloads a downloaded playlist
 and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
-in the downloaded animations. The comparison check verifies skin labels
-and compares all eight downloaded portraits pixel by pixel against their
-respective frames.
+in the downloaded animations. The comparison checks verify skin labels
+and compare all eight portraits pixel by pixel against their respective
+frames in the still and animation. They also cover pausing, resuming,
+cancelling and changing settings during export.
 
 ```sh
 python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium

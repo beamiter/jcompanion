@@ -122,24 +122,36 @@ def verify_lineup(page):
     print("eight-skin PNG pixels, labels, keyboard, playback, held poses and static steps passed", flush=True)
 
 
-def verify_animation(page, duration, repeat, whole=False):
-    state = "() => [key, elapsed, playing]"
+def verify_animation(page, duration, repeat, whole=False, comparison=False):
+    state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate]"
     before = page.evaluate(state)
-    raw = download(page, "#program-export" if whole else "#animation")
+    selector = "#compare-animation" if comparison else "#program-export" if whole else "#animation"
+    raw = download(page, selector)
     assert page.evaluate(state) == before, "export moved playback"
-    rate, timeline = page.evaluate("""whole => {
+    rate, timeline = page.evaluate("""([whole, comparison]) => {
+        const column = mini ? 3 : compact ? 2 : 1;
+        if (comparison) {
+            // Sample the end of each interval, holding shorter clips at their last pose.
+            const ends = new Set(tiles.flatMap(t => t.clip.frames.map(f => f[0])));
+            for (const [ms] of track.steps || []) if (ms > 0) ends.add(ms);
+            return [rate, [...ends].sort((a,b) => a-b).map(end => {
+                const ids = tiles.map(({clip}) =>
+                    (clip.frames.find(f => f[0] >= end) || clip.frames.at(-1))[column]);
+                return [end, [ids, track.steps?.findLast(([at]) => at < end)?.[1]]];
+            })];
+        }
         const order = whole ? program.map(({id}) => tracks.find(t =>
             t.key === id && t.skin === skin.value && t.mode === mode.value)) : [track];
         let offset = 0;
         const timeline = [];
         for (const clip of order) {
             for (const frame of clip.frames) {
-                timeline.push([offset + frame[0], [frame[mini ? 3 : compact ? 2 : 1], high ? 0 : clip.bg]]);
+                timeline.push([offset + frame[0], [frame[column], high ? 0 : clip.bg]]);
             }
             offset += clip.frames.at(-1)[0];
         }
         return [rate, timeline];
-    }""", whole)
+    }""", [whole, comparison])
     # Only consecutive holds of the same grid may share a delay.
     ends = [end for i, (end, grid) in enumerate(timeline)
             if i + 1 == len(timeline) or timeline[i + 1][1] != grid]
@@ -147,18 +159,20 @@ def verify_animation(page, duration, repeat, whole=False):
         assert image.format == "PNG" and image.is_animated
         assert image.info["loop"] == repeat
         assert image.n_frames == len(ends)
+        if comparison:
+            assert image.width == 1920 and image.height <= 1192
         previous = None
         elapsed = 0
         for i, end in enumerate(ends):
             image.seek(i)
             # An independent seek must match every composited frame, including
             # old glyphs erased between two disjoint areas of motion.
-            url = page.evaluate("""([whole, time]) => {
-              const slider = whole ? programScrub : scrub;
+            url = page.evaluate("""([whole, sheet, time]) => {
+              const slider = sheet ? comparison : whole ? programScrub : scrub;
               slider.value = time;
               slider.oninput();
-              return snapshot().toDataURL();
-            }""", [whole, ends[i - 1] if i else 0])
+              return (sheet ? lineupSnapshot(true) : snapshot()).toDataURL();
+            }""", [whole, comparison, ends[i - 1] if i else 0])
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
                 assert image.size == still.size
                 assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
@@ -176,6 +190,68 @@ def verify_animation(page, duration, repeat, whole=False):
         assert abs(elapsed - duration) < 0.01
         print(f"{image.n_frames} frames, {duration} ms, {len(raw)} bytes", flush=True)
     return raw
+
+
+def verify_lineup_animation(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.click("#loop")
+    page.click('#layout [value="wide"]')
+    page.select_option("#skin", index=6)
+    page.click('#choices [value="moon_boat"]')
+    page.click("#compare")
+    page.evaluate("comparison.value = 3120; comparison.oninput()")
+    reference = verify_animation(page, 6400, 0, comparison=True)
+
+    # Stop the encoder immediately, then change the scene, settings, and
+    # layout while paused. Resume from the main player after closing the dialog.
+    def pause():
+        page.evaluate("compareAnimation.click(); comparePause.click()")
+        assert page.evaluate("!!exporting.paused && comparePause.textContent === '继续导出'")
+        assert page.evaluate("lineup.scrollWidth <= lineup.clientWidth && !compareAnimation.disabled")
+        assert page.evaluate("compareAnimation.textContent === '取消导出' && !pauseExport.hidden")
+        return page.locator("#compare-status").inner_text()
+
+    with page.expect_download(timeout=90_000) as pending:
+        progress = pause()
+        page.locator("#compare-play").press("ArrowRight")
+        assert progress == page.locator("#compare-status").inner_text()
+        page.locator("#portraits button").first.click()
+        page.click("#loop")
+        page.click("#contrast")
+        page.click("#motion")
+        page.select_option("#speed", "1.5")
+        page.click('#layout [value="compact"]')
+        assert page.locator("#export-message").inner_text() == progress
+        page.locator("#pause-export").press("Enter")
+    assert pending.value.suggested_filename == "eva-8-skins-moon_boat-wide-1x-animated.png"
+    assert pending.value.path().read_bytes() == reference
+
+    # Night continues after the selected skin has finished walking.
+    page.click("#compare")
+    page.evaluate("comparison.value = duration-1; comparison.oninput()")
+    assert page.evaluate("elapsed > track.frames.at(-1)[0] && duration === 2040")
+    verify_animation(page, 1360, 1, comparison=True)
+    page.click("#dismiss")
+    page.click("#story")
+    page.click("#tiny")
+    page.click('#stories [value="retry"]')
+    page.select_option("#speed", "2")
+    page.click("#compare")
+    page.evaluate("comparison.value = 4100; comparison.oninput()")
+    verify_animation(page, 4500, 1, comparison=True)
+    unexpected = []
+    page.on("download", lambda item: unexpected.append(item.suggested_filename))
+    pause()
+    page.locator("#compare-animation").press("Enter")
+    page.wait_for_function("!exporting && !comparePNG.hidden")
+    assert "取消" in page.locator("#compare-status").inner_text()
+    pause()
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("!exporting && mode.disabled && compareAnimation.disabled")
+    assert "取消" in page.locator("#compare-status").inner_text()
+    assert page.evaluate("!comparePNG.hidden && !comparePNG.disabled && !playing")
+    assert not unexpected
+    print("eight-skin APNG timing, pixels, pause/resume, cancellation and reduced motion passed", flush=True)
 
 
 def verify_playlist(page):
@@ -354,12 +430,11 @@ if __name__ == "__main__":
     with sync_playwright() as api:
         chromium = api.chromium.launch(executable_path=browser)
         try:
-            page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
-            page.set_content(args.preview.read_text(encoding="utf-8"))
-            verify(page)
-            page.close()
-            page = chromium.new_page(reduced_motion="no-preference")
-            page.set_content(args.preview.read_text(encoding="utf-8"))
-            verify_lineup(page)
+            preview = args.preview.read_text(encoding="utf-8")
+            for check in [verify, verify_lineup, verify_lineup_animation]:
+                page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
+                page.set_content(preview)
+                check(page)
+                page.close()
         finally:
             chromium.close()
