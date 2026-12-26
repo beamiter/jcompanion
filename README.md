@@ -81,25 +81,29 @@ This command never overwrites a key and grants no model access.
 
 ## Find a saved memory
 
-With the local coordinator running, list the names of scopes that have
-saved entries. Choose one of the names under `scopes` for `--scope`.
-Use `--memory-list` to browse keys and metadata, or `--memory-search`
-to find a phrase and see excerpts. Enter the phrase at the prompt.
+Use the same scope you chose when saving. To find the preference above,
+run these commands one at a time. Confirm the project with `y` when
+prompted. For the search, enter `answer.style` before confirming.
 
 ```sh
 ./target/debug/jcompaniond --memory-scopes
-./target/debug/jcompaniond --memory-list --scope global --limit 5
-./target/debug/jcompaniond --memory-search --scope global --limit 5
+./target/debug/jcompaniond --memory-list --scope project:alpha --limit 5
+./target/debug/jcompaniond --memory-search --scope project:alpha --limit 5
 ```
 
-To read one full value, use the ID and revision from the same entry.
-For example, `./target/debug/jcompaniond --memory-show 12 --scope global --revision 3`
-asks you to confirm the key before it prints the value. Keep names, keys
-and command output private.
+The first command lists saved scope names, including `global`, `project:ID`
+or `task:ID` when present. The list command shows keys and metadata.
+Search also prints an excerpt. To see a full value, replace `12` and
+`1` with the ID and revision from the same result.
 
-Use `--scope project:ID` or `--scope task:ID` for a [reviewed local
-search](docs/cards-and-consent.md#local-memory-search). The command
-can show expired entries and works while model retrieval is paused.
+```sh
+./target/debug/jcompaniond --memory-show 12 --scope project:alpha --revision 1
+```
+
+Confirm the project, then check the key before approving the full value.
+These [local reads](docs/cards-and-consent.md#local-memory-search)
+include expired entries and work while model retrieval is paused. Keep
+the results private.
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
