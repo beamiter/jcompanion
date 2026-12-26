@@ -6419,15 +6419,15 @@ fn start(
                 }
             }
         }
-        if let Some(wanted) = state.pending_recall.clone() {
+        if let Some(wanted) = state.pending_recall.as_ref() {
             if peers.values().any(|p| {
                 p.geometry
                     && p.admission.admitted
                     && !p.withdrawing
                     && p.compositor == state.compositor_only
-                    && p.host.as_ref() == Some(&wanted)
+                    && p.host.as_ref() == Some(wanted)
             }) {
-                if let Ok(change) = state.drive_recall(&wanted) {
+                if let Ok(change) = state.drive_recall(wanted) {
                     commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
                 }
             }

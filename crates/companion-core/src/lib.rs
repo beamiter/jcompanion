@@ -262,8 +262,11 @@ impl State {
         Ok(self.recover(boot))
     }
     pub fn request(&self, host: Host) -> Result<(Self, Vec<Effect>), String> {
+        self.request_host(&host)
+    }
+    fn request_host(&self, host: &Host) -> Result<(Self, Vec<Effect>), String> {
         Ok(self
-            .request_if_changed(&host)?
+            .request_if_changed(host)?
             .unwrap_or_else(|| (self.clone(), vec![])))
     }
     /// Evaluate repeated focus observations without cloning the residence
@@ -486,9 +489,10 @@ impl State {
         if self.pending_recall.as_ref() != Some(host) {
             return Err("recall_target_changed".into());
         }
-        let mut n = self.clone();
+        // The daemon retries while locked or awaiting removal proof. Check
+        // the borrowed state first, then consume the recall only on success.
+        let (mut n, e) = self.request_host(host)?;
         n.pending_recall = None;
-        let (mut n, e) = n.request(host.clone())?;
         n.revision += 1;
         Ok((n, e))
     }
@@ -1042,18 +1046,53 @@ mod recall_and_retirement_tests {
         let (s, e) = s.recall(host("b"));
         assert_eq!(s.mode, Presence::FollowMe);
         assert!(e.is_empty());
-        assert!(s.drive_recall(&host("b")).is_err());
+        assert_eq!(
+            s.drive_recall(&host("b")).unwrap_err(),
+            "handoff_or_recovery_pending"
+        );
         let (s, _) = s.retired(&host("a"), &token, 1).unwrap();
-        let (s, e) = s.drive_recall(&host("b")).unwrap();
-        assert!(matches!(e[0].reply, Reply::Prepare { .. }));
-        assert!(s.possible_body.is_none());
+        let (next, effects) = s.drive_recall(&host("b")).unwrap();
+        assert_eq!(next.revision, s.revision + 2);
+        assert_eq!(next.epoch, s.epoch + 1);
+        assert_eq!(next.phase, Phase::Preparing);
+        assert_eq!(next.target, Some(host("b")));
+        assert!(next.pending_recall.is_none() && next.possible_body.is_none());
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].host, "b");
+        assert!(matches!(effects[0].reply, Reply::Prepare { epoch } if epoch == next.epoch));
+        next.validate().unwrap();
+    }
+    #[test]
+    fn same_owner_recall_only_consumes_the_exact_pending_request() {
+        let owner = host("a");
+        let s = active();
+        let token = s.possible_body.clone().unwrap();
+        let (s, _) = s.presented(&owner, &token).unwrap();
+        let (s, _) = s.recall(owner.clone());
+        let stale = Host {
+            incarnation: owner.incarnation + 1,
+            ..owner.clone()
+        };
+        assert_eq!(s.drive_recall(&stale).unwrap_err(), "recall_target_changed");
+        let (next, effects) = s.drive_recall(&owner).unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(next.phase, Phase::Active);
+        assert_eq!(next.possible_body, Some(token));
+        assert_eq!(next.epoch, s.epoch);
+        assert_eq!(next.revision, s.revision + 1);
+        assert!(next.pending_recall.is_none());
+        assert_eq!(
+            next.drive_recall(&owner).unwrap_err(),
+            "recall_target_changed"
+        );
+        next.validate().unwrap();
     }
     #[test]
     fn locked_recall_never_unhides_lock_or_overrides_proof() {
         let (s, _) = active().lock(true);
         let (s, _) = s.recall(host("b"));
         assert!(s.locked);
-        assert!(s.drive_recall(&host("b")).is_err());
+        assert_eq!(s.drive_recall(&host("b")).unwrap_err(), "hidden");
         let (s, _) = s.lock(false);
         assert!(s.drive_recall(&host("b")).is_err());
         assert!(s.disconnected("b").pending_recall.is_none());
