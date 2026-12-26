@@ -18,6 +18,110 @@ def download(page, selector):
     return pending.value.path().read_bytes()
 
 
+def verify_lineup(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.evaluate("""() => {
+        window.sheetLabels = [];
+        const write = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+            if (this.canvas.width === 3840) sheetLabels.push(text);
+            return write.call(this, text, ...args);
+        };
+    }""")
+
+    def check(cell, title):
+        # Resolve the timeline independently for every skin, including held frames.
+        state = "() => [key, elapsed, duration, skin.value, high, layout, mode.value, playing, lineup.open]"
+        before = page.evaluate(state)
+        assert before[-2:] == [False, True]
+        names, pictures = page.evaluate("""cell => {
+            sheetLabels.length = 0;
+            return [skins, skins.map(name => {
+                const clip = clips().find(t => t.skin === name && t.key === key && t.mode === track.mode);
+                const frame = clip.frames.find(f => f[0] > elapsed) || clip.frames.at(-1);
+                const indices = grids[frame[mini ? 3 : compact ? 2 : 1]];
+                return drawGrid(document.createElement('canvas'), indices,
+                    {cell, palette:palettes[+high], background:high ? '#000' : rgb(clip.bg)}).toDataURL();
+            })];
+        }""", cell)
+        with page.expect_download() as pending:
+            page.locator("#compare-png").press("Enter")
+        assert page.evaluate(state) == before
+        assert page.evaluate("document.activeElement === comparePNG && !comparePNG.hasAttribute('aria-disabled')")
+        assert pending.value.suggested_filename == f"eva-8-skins-{before[0]}-{before[5]}-{before[1]}ms.png"
+        labels = page.evaluate("sheetLabels")
+        assert title in labels and labels.count("当前") == 1
+        assert [text for text in labels if text in names] == names
+        raw = pending.value.path().read_bytes()
+        with Image.open(io.BytesIO(raw)) as sheet:
+            assert sheet.format == "PNG" and not sheet.is_animated and len(pictures) == 8
+            for i, url in enumerate(pictures):
+                with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as grid:
+                    w, h = grid.size
+                    assert sheet.size == (3840, 464 + 2*h) and w <= 912
+                    x = 48 + i%4*944 + (912-w)//2
+                    y = 168 + i//4*(h+140)
+                    tile = sheet.crop((x, y, x+w, y+h))
+                    assert tile.convert("RGBA").tobytes() == grid.convert("RGBA").tobytes(), names[i]
+        return raw
+
+    page.click('#layout [value="wide"]')
+    page.click('#choices [value="moon_boat"]')
+    page.click("#compare")
+    # Tab to the final portrait and make sure the toolbar does not cover it.
+    page.focus("#dismiss")
+    for _ in range(8):
+        page.keyboard.press("Tab")
+    assert page.evaluate("""() => {
+        const last = portraits.lastElementChild;
+        return document.activeElement === last &&
+            last.getBoundingClientRect().bottom <= portraits.getBoundingClientRect().bottom + 1;
+    }""")
+    page.evaluate("comparison.value = 3120; comparison.oninput()")
+    paused = check(12, "月下泛舟")
+    # Export the same instant during playback and immediately change the display.
+    with page.expect_download() as pending:
+        page.evaluate("""() => {
+            el('compare-play').click();
+            comparePNG.click();
+            if (!playing || !lineup.open || elapsed !== 3120) throw Error('interrupted playback');
+            comparison.value = 100;
+            comparison.oninput();
+            el('dismiss').click();
+        }""")
+    assert pending.value.path().read_bytes() == paused
+
+    page.click("#motion")
+    page.click("#compare")
+    page.evaluate("comparison.value = duration-1; comparison.oninput()")
+    assert page.evaluate("elapsed > track.frames.at(-1)[0]")
+    check(20, "走动")
+    page.click("#dismiss")
+    page.click("#story")
+    page.click('#stories [value="retry"]')
+    page.click("#tiny")
+    page.click("#contrast")
+    page.select_option("#mode", "Static")
+    page.click("#compare")
+    page.evaluate("comparison.value = 4100; comparison.oninput()")
+    check(70, "失败重试 · 重新运行")
+    page.click("#dismiss")
+    page.click("#daily")
+    page.click('#layout [value="compact"]')
+    page.click("#compare")
+    assert page.evaluate("play.disabled && comparison.disabled")
+    check(45, "运行中")
+    page.click("#dismiss")
+    page.click("#show")
+    page.select_option("#mode", "Calm")
+    page.click("#compare")
+    page.evaluate("comparison.value = 840; comparison.oninput()")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("mode.disabled && !playing && comparison.disabled")
+    check(19, "纸飞机")
+    print("eight-skin PNG pixels, labels, keyboard, playback, held poses and static steps passed", flush=True)
+
+
 def verify_animation(page, duration, repeat, whole=False):
     state = "() => [key, elapsed, playing]"
     before = page.evaluate(state)
@@ -253,5 +357,9 @@ if __name__ == "__main__":
             page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
             page.set_content(args.preview.read_text(encoding="utf-8"))
             verify(page)
+            page.close()
+            page = chromium.new_page(reduced_motion="no-preference")
+            page.set_content(args.preview.read_text(encoding="utf-8"))
+            verify_lineup(page)
         finally:
             chromium.close()

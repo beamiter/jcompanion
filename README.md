@@ -48,10 +48,11 @@ includes Moon boat and Snow day. Select **连播全部** to watch all twelve
 performances from the current selection, or open **节目单** to pick and
 reorder a subset. Save the playlist to a local JSON file and import it
 later to edit or replay the same selection. The player supports frame
-stepping, looping and 0.5× to 2× playback. Scrub across the program or within a single scene. Save a
-frame as PNG or plain text, or export a clip or the chosen program as an
-animated PNG (APNG).
-All rendering and export happen offline.
+stepping, looping and 0.5× to 2× playback. Scrub across the program or
+within a single scene. Save a frame as PNG or plain text, or export a
+clip or the chosen program as an animated PNG (APNG). Open **同时看 8 套皮肤**
+and choose **保存对照图 PNG** to capture the same instant across all eight
+skins in one labeled image. Rendering and export happen offline.
 
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
@@ -59,10 +60,12 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 
 ## Find a saved memory
 
-With the local coordinator running, search one scope at a time. Enter
-the search phrase at the prompt. Keep the returned excerpts private.
+With the local coordinator running, list the names of scopes that have
+saved entries. Choose one of the names under `scopes` for `--scope`.
+Enter the search phrase at the prompt. Keep scope names and excerpts private.
 
 ```sh
+./target/debug/jcompaniond --memory-scopes
 ./target/debug/jcompaniond --memory-search --scope global --limit 5
 ```
 

@@ -65,6 +65,9 @@ try {
           el('compare').click();
           check(lineup.open && portraits.children.length === 8, 'lineup');
           check(lineup.scrollWidth <= lineup.clientWidth + 1, 'lineup overflow');
+          fitInside(comparePNG, lineup);
+          fitInside(comparison, lineup);
+          check(!comparePNG.disabled && comparison.clientWidth >= 80, 'comparison controls');
           check(elapsed === at && !playing && comparison.disabled === scrub.disabled, 'shared clock');
           for (const {clip, tile, drawing} of tiles) {
             fitInside(drawing, tile);
@@ -262,6 +265,18 @@ try {
   el('compare').click();
   press(lineup, 'ArrowRight');
   check(elapsed === 240 && Number(comparison.value) === 240, 'compare keyboard');
+  // Even a failed encoder must leave the dialog and its keyboard controls usable.
+  const encoder = HTMLCanvasElement.prototype.toBlob;
+  try {
+    HTMLCanvasElement.prototype.toBlob = callback => callback(null);
+    comparePNG.click();
+    check(!comparePNG.hasAttribute('aria-disabled') && compareStatus.textContent.includes('失败') &&
+      elapsed === 240 && !playing && lineup.open, 'comparison export failure');
+    fitInside(compareStatus, lineup);
+    fitInside(comparePNG, lineup);
+  } finally {
+    HTMLCanvasElement.prototype.toBlob = encoder;
+  }
   comparison.value = 960;
   comparison.oninput();
   const fox = tiles[1].drawing.textContent;
@@ -283,7 +298,8 @@ try {
   reduced.dispatchEvent(change);
   check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
-    el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
+    el('compare-play').disabled && !comparePNG.disabled &&
+    art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),
     'stale motion freeze hints');
   el('dismiss').click();

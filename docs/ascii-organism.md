@@ -225,8 +225,8 @@ exits the program. The upper scrubber moves within the current clip.
 Drag **全程** to pause anywhere in the program, including
 across scene boundaries. The program clock shows the position at 1× speed.
 
-High contrast changes only colors. **TXT** saves the grid with spaces and line
-breaks intact. **PNG** exports a fixed-cell image of the current layout and
+High contrast changes only colors. **单帧 TXT** saves the grid with spaces and line
+breaks intact. **单帧 PNG** exports a fixed-cell image of the current layout and
 palette. **导出动图** (labeled **导出本段动图** during continuous playback)
 saves the current clip from its first frame. **导出整场动图** saves every
 scene in the active program in order, starting with its first scene even
@@ -248,6 +248,16 @@ The comparison runs to the longest clip. Shorter clips hold their last frame. Se
 time up to the end of its clip, including while paused. The failure example
 remains on screen for two seconds after the rain settles.
 
+Choose **保存对照图 PNG** in the comparison toolbar to save all eight
+portraits at the displayed instant. The 3840-pixel-wide image places four
+skins in each row with their Chinese names and marks the selected skin
+with **当前**. Its heading identifies the scene, task step when present,
+grid size and motion setting. The image keeps the current layout and
+contrast, even on a narrow screen. Saving leaves playback running or
+paused as it was. Static and reduced-motion previews also support this
+export. With a portrait focused, use the arrow keys to step through frames.
+Tab to **保存对照图 PNG** and press Enter to download.
+
 ```sh
 cargo test --locked -p companion-core -p companion-host -p eva-character-atlas
 cargo test --locked -p companion-host --example eva_stage
@@ -264,7 +274,9 @@ For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check reloads a downloaded playlist
 and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
-in the downloaded animations.
+in the downloaded animations. The comparison check verifies skin labels
+and compares all eight downloaded portraits pixel by pixel against their
+respective frames.
 
 ```sh
 python3 tests/check_eva_stage.py eva-stage.html --playwright --browser chromium
