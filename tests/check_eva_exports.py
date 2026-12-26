@@ -127,6 +127,22 @@ def verify(page):
     assert page.evaluate("key === 'snow_day' && elapsed === 4050 && !playing")
     verify_animation(page, 30250, 0, whole=True)
 
+    # Custom order and subset, independent of active scene and loop state.
+    page.click("#loop")
+    page.click("#edit")
+    for key in ("quiet", "snow_day", "paper_plane"):
+        page.click(f"#catalog [value={key}]")
+    page.click("#order li:nth-child(2) [value=up]")
+    page.click("#begin")
+    page.evaluate("programScrub.value = 11400; programScrub.oninput()")
+    assert page.evaluate("key === 'paper_plane' && elapsed === 900 && !playing")
+    assert page.evaluate("program.map(p => p.id)") == ["snow_day", "quiet", "paper_plane"]
+    verify_animation(page, 8250, 1, whole=True)
+    page.click("#edit")
+    page.click("#clear-order")
+    page.keyboard.press("Escape")
+    assert page.evaluate("!editor.open && !playing && program.length === 3")
+
     unexpected = []
     page.on("download", lambda item: unexpected.append(item.suggested_filename))
     page.evaluate("""() => {
@@ -148,6 +164,13 @@ def verify(page):
     page.emulate_media(reduced_motion="reduce")
     page.wait_for_function("!exporting && animation.disabled")
     assert not unexpected
+
+    page.emulate_media(reduced_motion="no-preference")
+    page.wait_for_function("!mode.disabled")
+    page.select_option("#mode", "Full")
+    page.click("#edit")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("!editor.open && !program && !playing && el('edit').disabled")
 
 
 if __name__ == "__main__":

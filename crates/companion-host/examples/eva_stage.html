@@ -59,8 +59,10 @@
   #choices button{justify-content:flex-start;padding-left:13px}
   #program-head,#program{display:flex;align-items:center;justify-content:space-between;gap:6px}
   #program-head{margin:-4px 0}
-  #all,#program button{padding:4px 8px;font-size:13px;gap:6px;white-space:nowrap}
-  #all{color:var(--accent);border:0;background:none}
+  #program-head button,#program button{padding:4px 8px;font-size:13px;gap:6px;white-space:nowrap}
+  #program-head button{color:var(--accent);border:0;background:none}
+  #edit{margin-left:auto}
+  #program-head button:hover:enabled{background:#29333e}
   #all[aria-pressed=true]{background:#1a3736}
   #program{flex-wrap:wrap;padding:9px 18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
   #program .range{flex-basis:100%;display:flex;align-items:center;gap:8px}
@@ -83,7 +85,37 @@
   #export-message:empty{display:none}
   footer{font-size:13px;color:var(--muted);margin:14px 0}
   #lineup{color:inherit;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh;overflow:auto}
-  #lineup::backdrop{background:#070b10de}
+  dialog::backdrop{background:#070b10de}
+  #editor{color:inherit;width:min(710px,95vw);max-width:95vw;max-height:92dvh;padding:0}
+  #editor[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+  #editor :is(header,footer){padding:14px 18px;margin:0}
+  #editor h2{font-size:18px;margin:0}
+  #editor header{border-bottom:1px solid var(--line)}
+  #editor footer{border-top:1px solid var(--line)}
+  #editor footer button{color:#f1f4fa;font-size:14px;flex:1;padding:8px}
+  #editor #begin{background:var(--accent);color:#101d20;font-weight:650;flex:2}
+  #arrange{display:grid;grid-template-columns:1fr 1fr;gap:20px;padding:14px 18px 18px;overflow:auto}
+  #arrange h3{margin:0;font-size:14px;font-weight:600}
+  #arrange .toolbar{padding:0;height:34px;margin-bottom:6px}
+  #arrange .toolbar button{color:var(--accent);font-size:13px;padding:5px 9px}
+  #catalog{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+  #catalog button{justify-content:flex-start}
+  #catalog button span{margin-left:auto;font-size:12px;color:var(--accent)}
+  #order{list-style:none;padding:0;margin:0;display:grid;gap:4px;counter-reset:scene}
+  #order li{display:flex;align-items:center;gap:4px;border-radius:8px;background:#202732;padding:3px}
+  #order li::before{counter-increment:scene;content:counter(scene);width:24px;text-align:center;color:var(--accent);font-size:12px}
+  #order small{font-size:11px;margin-left:auto}
+  #order button{border-color:transparent;background:none;padding:7px}
+  #order button:focus-visible{outline-offset:-2px}
+  #empty{margin:0;text-align:center;border:1px dashed #414d5e;border-radius:8px;color:var(--muted);padding:24px 8px}
+  @media(min-width:691px){#order{max-height:276px;overflow:auto}}
+  @media(max-width:690px){
+    #arrange{grid-template-columns:1fr;gap:12px;padding:10px 12px 14px}
+    #editor :is(header,footer){padding:10px 12px}
+    #catalog{grid-template-columns:repeat(3,1fr)}
+    #catalog button{font-size:13px;gap:5px;padding:7px}
+  }
+  @media(max-width:410px){#catalog{grid-template-columns:1fr 1fr}}
   #lineup header{padding:12px 16px}
   #lineup h2{font-size:18px;margin:0}
   #lineup p{color:var(--muted);font-size:13px;margin:3px 0 0}
@@ -179,6 +211,7 @@
       <div id="stage-choices">
         <div id="program-head">
           <label id="title">选择表情</label>
+          <button id="edit" aria-haspopup="dialog" aria-controls="editor">节目单</button>
           <button id="all" aria-pressed="false" aria-controls="program"><span>连播全部</span></button>
         </div>
         <div id="choices" role="group" aria-labelledby="title"></div>
@@ -209,6 +242,27 @@
   </section>
   <footer><span id="help">选中表情重播 · 焦点在画面时按左右键切帧</span></footer>
 </main>
+<dialog id="editor" aria-labelledby="editor-title">
+  <header>
+    <h2 id="editor-title">自选节目单</h2>
+    <output id="summary"></output>
+  </header>
+  <div id="arrange">
+    <div>
+      <div class="toolbar"><h3 id="pick-title">点选表情</h3><button id="select-all">全选</button></div>
+      <div id="catalog" role="group" aria-labelledby="pick-title"></div>
+    </div>
+    <div>
+      <div class="toolbar"><h3 id="order-title">播放顺序</h3><button id="clear-order">清空</button></div>
+      <p id="empty">点选表情，按加入顺序连播。</p>
+      <ol id="order" aria-labelledby="order-title"></ol>
+    </div>
+  </div>
+  <footer>
+    <button id="cancel-order">取消</button>
+    <button id="begin">开始连播</button>
+  </footer>
+</dialog>
 <dialog id="lineup" aria-labelledby="compare-title" aria-describedby="compare-help">
   <header>
     <div><h2 id="compare-title"></h2><p id="compare-help">同一时刻对照 · 夜猫的常驻动作较慢 · 选中角色回到主画面</p></div>
@@ -271,6 +325,8 @@ const icons = {
   contrast:'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18v18M15 6v12m3-10v8',
   save:'M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4',
   compare:'M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z',
+  edit:'M3 5h17M3 12h9M3 19h5m5 2 1-4 6-6 3 3-6 6z',
+  up:'M5 11l7-7 7 7M12 4v16', down:'M5 13l7 7 7-7M12 20V4', remove:'M6 6l12 12M18 6 6 18',
   all:'M3 5h16M3 11h9M3 17h6m6-6 7 5-7 5z',
   moon_boat:'M2 14h20l-4 5H6zM3 22h18M12 2v12M12 3l7 8h-7M8 3a4 4 0 1 0 0 7 5 5 0 0 1 0-7',
   snow_day:'M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3M3 11l4-2-1-4M21 13l-4 2 1 4M3 13l4 2-1 4M21 11l-4-2 1-4',
@@ -299,7 +355,7 @@ function icon(id) {
   svg.append(path);
   return svg;
 }
-for (const id of ['prev','next','loop','contrast','compare','all','save','png']) {
+for (const id of ['prev','next','loop','contrast','compare','edit','all','save','png']) {
   el(id).prepend(icon(id === 'png' ? 'save' : id));
 }
 function filename() {
@@ -391,7 +447,11 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
     button.textContent = label;
     if (group === 'choices') button.prepend(icon(id));
     button.value = id;
-    button.onclick = () => { key = id; load(); };
+    button.onclick = () => {
+      if (program && !program.some(item => item.id === id)) program = null;
+      key = id;
+      load();
+    };
     el(group).append(button);
   }
 }
@@ -497,23 +557,24 @@ function draw() {
 const loop = el('loop'), speed = el('speed');
 let rate = 1;
 // The main scrubber stays clip-local. The program has its own absolute
-// timeline, starting with the expression selected at the time of launch.
+// timeline, starting with the first scene in the chosen order.
 const all = el('all'), programScrub = el('program-scrub');
 let program = null;
-function makeProgram() {
-  const order = Object.keys(names);
-  const first = order.indexOf(key);
+function sceneDuration(id) {
+  const clip = tracks.find(t => t.key === id && t.mode === mode.value && t.skin === skin.value);
+  return clip.frames.at(-1)[0];
+}
+function makeProgram(order) {
   let end = 0;
-  return order.slice(first).concat(order.slice(0, first)).map(id => {
-    const clip = tracks.find(t => t.key === id && t.mode === mode.value && t.skin === skin.value);
+  return order.map(id => {
     const start = end;
-    end += clip.frames.at(-1)[0];
+    end += sceneDuration(id);
     return {id, start, end};
   });
 }
 function updateProgram() {
   const active = !!program;
-  all.disabled = daily || play.disabled;
+  all.disabled = el('edit').disabled = daily || play.disabled;
   all.setAttribute('aria-pressed', active);
   all.lastElementChild.textContent = active ? '结束连播' : '连播全部';
   all.title = active ? '结束连播，保留当前表情' : '从当前表情开始，依次播放全部表情';
@@ -536,9 +597,100 @@ all.onclick = () => {
     updateHelp();
     updateAnimationButton();
   } else {
-    program = makeProgram();
+    const order = Object.keys(names);
+    const first = order.indexOf(key);
+    program = makeProgram(order.slice(first).concat(order.slice(0, first)));
     load();
   }
+};
+
+// Draft changes stay inside this page. Only Start replaces playback.
+const editor = el('editor'), catalog = el('catalog'), orderList = el('order');
+let playlist = [], draft = [], resumeAfterEdit = false;
+for (const [id, label] of Object.entries(names)) {
+  const button = document.createElement('button');
+  button.value = id;
+  const number = document.createElement('span');
+  number.setAttribute('aria-hidden', 'true');
+  button.append(icon(id), label, number);
+  button.onclick = () => {
+    const i = draft.indexOf(id);
+    if (i < 0) draft.push(id);
+    else draft.splice(i, 1);
+    showOrder();
+    if (i < 0 && orderList.scrollHeight > orderList.clientHeight) orderList.scrollTop = orderList.scrollHeight;
+  };
+  catalog.append(button);
+}
+function showOrder() {
+  const total = draft.reduce((time, id) => time + sceneDuration(id), 0);
+  el('summary').textContent = draft.length + ' 段 · 原速 ' + clock(total);
+  el('empty').hidden = draft.length > 0;
+  el('clear-order').disabled = el('begin').disabled = !draft.length;
+  el('select-all').disabled = draft.length === catalog.children.length;
+  for (const button of catalog.children) {
+    const i = draft.indexOf(button.value);
+    button.setAttribute('aria-pressed', i >= 0);
+    button.lastElementChild.textContent = i < 0 ? '' : i + 1;
+  }
+  orderList.replaceChildren();
+  draft.forEach((id, i) => {
+    const row = document.createElement('li');
+    const length = document.createElement('small');
+    length.textContent = (sceneDuration(id)/1000).toFixed(1) + 's';
+    row.append(names[id], length);
+    for (const [action, label, delta] of [['up','上移',-1], ['down','下移',1], ['remove','移除',0]]) {
+      const button = document.createElement('button');
+      button.value = action;
+      button.title = label + names[id];
+      button.setAttribute('aria-label', button.title + '，第' + (i+1) + '段');
+      button.disabled = !draft[i + delta];
+      button.append(icon(action));
+      button.onclick = () => {
+        draft.splice(i, 1);
+        if (delta) draft.splice(i + delta, 0, id);
+        showOrder();
+        // Retain keyboard control of the moved item, even at either end.
+        const next = orderList.children[Math.min(i + delta, draft.length - 1)];
+        const target = next?.querySelector('[value=' + action + ']:enabled') ||
+          next?.querySelector('button:enabled') || catalog.querySelector('[value=' + id + ']');
+        target.focus();
+      };
+      row.append(button);
+    }
+    orderList.append(row);
+  });
+}
+el('edit').onclick = () => {
+  resumeAfterEdit = playing;
+  if (playing) play.click();
+  draft = playlist.slice();
+  showOrder();
+  editor.showModal();
+  orderList.scrollTop = el('arrange').scrollTop = 0;
+};
+el('select-all').onclick = () => {
+  for (const id of Object.keys(names)) if (!draft.includes(id)) draft.push(id);
+  showOrder();
+  el('clear-order').focus();
+};
+el('clear-order').onclick = () => {
+  draft = [];
+  showOrder();
+  catalog.firstElementChild.focus();
+};
+el('begin').onclick = () => {
+  if (!draft.length || play.disabled) return;
+  playlist = draft.slice();
+  editor.close();
+  program = makeProgram(playlist);
+  key = playlist[0];
+  load();
+};
+editor.oncancel = el('cancel-order').onclick = event => {
+  event.preventDefault();
+  editor.close();
+  if (resumeAfterEdit && !play.disabled && elapsed < duration) play.click();
 };
 function skip(delta) {
   const next = program[program.findIndex(item => item.id === key) + delta];
@@ -780,6 +932,7 @@ reduced.addEventListener('change', e => {
   mode.disabled = e.matches;
   if (!e.matches) return;
   exporting?.controller.abort();
+  if (editor.open) editor.close();
   program = null;
   const at = elapsed;
   clearTimeout(timer);

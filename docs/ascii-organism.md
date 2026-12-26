@@ -192,19 +192,29 @@ The loop button normally repeats the current clip. Moving the page to the
 background holds the current frame until the page is visible again.
 
 Select **连播全部** to play each expression once, starting with the selected
-one and wrapping around the list. Loop then repeats the full program.
-Use the previous and next scene buttons or Page Up and Page Down with focus
+one and wrapping around the list. At 1×, all twelve take 60.5 seconds.
+
+For a shorter program, open **节目单**. Select one or more expressions in
+the order you want. Each can appear once. Move entries up or down, remove
+them or select all remaining scenes. The header shows the duration at 1×.
+Choose **开始连播** to start at the first selected scene. Reopen the editor
+to revise the last custom order. The page keeps it in memory until reload.
+**取消** or Esc discards edits and resumes the previous playback state.
+Selecting an expression outside the active program ends continuous playback.
+
+Loop repeats the current program. Use the previous and next scene buttons or Page Up and Page Down with focus
 on the stage to skip a scene. A skip while paused stays paused. **结束连播**
 keeps the current clip and position. Changing tabs or enabling static motion
 exits the program. The upper scrubber moves within the current clip.
-Drag **全程** to pause anywhere in the 60.5-second program, including
+Drag **全程** to pause anywhere in the program, including
 across scene boundaries. The program clock shows the position at 1× speed.
 
 High contrast changes only colors. **TXT** saves the grid with spaces and line
 breaks intact. **PNG** exports a fixed-cell image of the current layout and
 palette. **导出动图** (labeled **导出本段动图** during continuous playback)
-saves the current clip from its first frame. **导出整场动图** saves all twelve
-clips from the original starting scene, even when paused in another scene.
+saves the current clip from its first frame. **导出整场动图** saves every
+scene in the active program in order, starting with its first scene even
+when paused in another scene.
 Both produce an animated PNG with the `.png` extension. Changes to the
 preview during export leave the captured skin, motion, layout, colors, speed
 and loop setting intact. The encoder merges identical consecutive grids,

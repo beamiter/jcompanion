@@ -45,10 +45,11 @@ reduced motion. Select an expression on the Eva work card
 to play it once. Press **Esc** to return early. Generate a standalone preview
 of all eight skins and three motion settings with this command. The preview
 includes Moon boat and Snow day. Select **连播全部** to watch all twelve
-performances from the current selection. The player supports frame stepping,
-looping and 0.5× to 2× playback. Scrub across the full 60.5-second program
-or within a single scene. Save a frame as PNG or plain text, or export a
-clip or all twelve scenes as an animated PNG (APNG).
+performances from the current selection, or open **节目单** to pick and
+reorder a subset. The player supports frame stepping, looping and 0.5× to
+2× playback. Scrub across the program or within a single scene. Save a
+frame as PNG or plain text, or export a clip or the chosen program as an
+animated PNG (APNG).
 All rendering and export happen offline.
 
 ```sh

@@ -153,7 +153,7 @@ function updateAnimationButton() {
     button.disabled = exporting ? !active : !window.CompressionStream || (whole ? !program : still);
     button.textContent = active ? '取消导出' : whole ? '导出整场动图' : program ? '导出本段动图' : '导出动图';
     button.title = active ? '停止本次导出' : !window.CompressionStream ? '此浏览器不支持动图导出' :
-      whole ? '从连播起点导出全部表情，使用当前速度和循环设置' :
+      whole ? '按连播顺序导出整场，使用当前速度和循环设置' :
       still ? '当前布局为静态，请尝试其他动作或尺寸' : '按当前速度和循环设置导出整段 APNG';
   }
 }

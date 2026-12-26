@@ -24,7 +24,7 @@ try {
         option.click();
         check(track.key === option.value && track.mode === speed && track.skin === name, 'selection');
         check(el('stage-choices').hidden === (tab !== 'show'), 'program visibility');
-        check(all.disabled === (daily || play.disabled), 'program availability');
+        check(all.disabled === (daily || play.disabled) && el('edit').disabled === all.disabled, 'program availability');
         if (playing) play.click();
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
@@ -175,6 +175,65 @@ try {
   all.click();
   check(!program && el('program').hidden && programExport.hidden && key === 'snow_day' && elapsed === 210 && playing,
     'leave program without restarting scene');
+  // The draft is isolated from playback. Empty, one-scene and reordered
+  // programs use exactly the same controls as the twelve-scene program.
+  const edit = el('edit'), begin = el('begin');
+  const pick = id => catalog.querySelector('[value=' + id + ']').click();
+  const move = (index, action) => orderList.children[index].querySelector('[value=' + action + ']').click();
+  fitInside(edit, el('program-head'));
+  edit.click();
+  check(editor.open && !playing && begin.disabled && !el('empty').hidden, 'empty playlist');
+  el('select-all').click();
+  check(el('select-all').disabled && el('summary').textContent.includes('1:00.5'), 'select all');
+  check(editor.scrollWidth === editor.clientWidth && el('arrange').scrollWidth === el('arrange').clientWidth,
+    'playlist overflow');
+  fitInside(begin, editor);
+  fitInside(el('summary'), editor);
+  el('clear-order').click();
+  pick('angry');
+  pick('angry');
+  check(begin.disabled && orderList.children.length === 0, 'deselect last scene');
+  pick('happy');
+  begin.click();
+  check(!editor.open && playing && program.length === 1 && key === 'happy' &&
+    el('earlier').disabled && el('later').disabled, 'solo program');
+  advanceProgram(duration);
+  check(!playing && elapsed === duration, 'solo end');
+  play.click();
+  edit.click();
+  check(!playing && draft.join() === 'happy', 'resume editing');
+  pick('moon_boat');
+  pick('quiet');
+  pick('curious');
+  move(1,'up');
+  check(document.activeElement.parentElement === orderList.firstElementChild, 'focus after moving up');
+  move(1,'down');
+  move(2,'remove');
+  check(draft.join() === 'moon_boat,quiet,curious' &&
+    el('summary').textContent.includes('0:15.7'), 'reorder and remove');
+  begin.click();
+  check(playing && key === 'moon_boat' && program.length === 3 && programScrub.max === '15700', 'custom start');
+  seekAll(6400);
+  check(!playing && key === 'quiet' && elapsed === 0, 'custom boundary');
+  edit.click();
+  el('clear-order').click();
+  el('cancel-order').click();
+  check(!editor.open && !playing && key === 'quiet' && program.length === 3 && elapsed === 0,
+    'cancel while paused');
+  press(stage, 'PageDown');
+  check(!playing && key === 'curious', 'custom skip');
+  choose('moon_boat');
+  check(playing && program.length === 3, 'jump inside custom program');
+  loop.click();
+  advanceProgram(15700 + 6500);
+  check(key === 'quiet' && elapsed === 100 && playing, 'custom loop');
+  loop.click();
+  edit.click();
+  check(draft.join() === 'moon_boat,quiet,curious', 'discard cancelled draft');
+  el('cancel-order').click();
+  check(playing && key === 'quiet', 'cancel restores playback');
+  choose('snow_day');
+  check(!program && programExport.hidden && playing, 'jump outside custom program');
   all.click();
   start = performance.now() - duration - 45;
   speed.value = '2';
