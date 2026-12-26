@@ -57,6 +57,12 @@ break ties in that order.
 If nothing matches, the same confidence and recency order supplies a fallback.
 Literal search keeps all words, including those skipped for questions.
 
+A CJK-only question scans the original values. When the other terms are
+ASCII words, recall folds ASCII in a single reusable buffer. The two
+Unicode exceptions `İ` and `K` trigger full lowercase conversion, as do
+non-ASCII words that require it. A whole-word match still checks both
+boundaries. The buffer lives for one query and adds no stored index.
+
 Updates and deletes require a matching revision. All changes advance the store
 generation and invalidate outstanding reviews. Deletion and edits clear local
 derived rows. Clearing is reviewed and scoped; deleting global preferences does
@@ -155,5 +161,19 @@ These are database/API tests, not native UI or live model validation.
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
 the actual CLI, including unnegotiated clients, corrections, cancellation,
 restart, project isolation and retrieval revocation.
+
+### Measuring full-scope recall
+
+```sh
+cargo run --locked --release -p companion-memory --example recall_bench
+```
+
+The benchmark creates a fresh in-memory project with 4,096 synthetic
+entries. Each contains 8,084 bytes of bilingual text. Only the oldest
+entry includes the target phrase. Each of five questions runs nine times
+with a result limit of four. The example checks the result count and
+first ID, then prints median wall time for each question. Setup and
+insertion are outside the timed interval. Compare the same example on
+the same machine with a similar workload. No real profile is opened.
 
 Dependency API: <https://docs.rs/rusqlite/0.41.1/rusqlite/>.

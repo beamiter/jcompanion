@@ -836,9 +836,7 @@ impl Store {
         let mut rows =
             statement.query(params![scope.key()?, now as i64, literal_query, scan_limit])?;
         // One buffer for the entire scan, only if the query has non-CJK words.
-        let mut scratch = terms
-            .filter(|terms| terms.iter().any(|term| !term.starts_with(cjk_character)))
-            .map(|_| String::new());
+        let mut scratch = terms.and_then(FoldedFields::for_terms);
         let mut matched = false;
         let mut ranked = Vec::with_capacity(limit + 1);
         while let Some(row) = rows.next()? {
@@ -1191,6 +1189,11 @@ fn word_boundary(c: char) -> bool {
 }
 
 fn word_start(text: &str, word: &str) -> Option<usize> {
+    // For long notes and rare terms, str::contains can reject absent words
+    // with a vectorized search before doing the more expensive boundary walk.
+    if text.len() > 256 && word.len() <= 32 && !text.contains(word) {
+        return None;
+    }
     text.match_indices(word).find_map(|(start, _)| {
         (text[..start].chars().next_back().is_none_or(word_boundary)
             && text[start + word.len()..]
@@ -1306,37 +1309,63 @@ fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usiz
         .collect()
 }
 
-fn folded_fields<'a>(entry: &Entry, scratch: &'a mut String) -> &'a str {
-    // Keys are ASCII. A newline keeps phrases from crossing field boundaries.
-    scratch.clear();
-    scratch.push_str(&entry.key);
-    scratch.push('\n');
-    // CJK characters are uncased. Use in-place ASCII conversion when possible,
-    // falling back to the full string for expansions and contextual Greek sigma.
-    if entry.value.is_ascii()
-        || entry
-            .value
-            .chars()
-            .all(|c| c.is_ascii() || cjk_character(c) || c.to_lowercase().eq([c]))
-    {
-        scratch.push_str(&entry.value);
-        scratch.make_ascii_lowercase();
-    } else {
-        scratch.make_ascii_lowercase();
-        scratch.push_str(&entry.value.to_lowercase());
+struct FoldedFields {
+    scratch: String,
+    ascii_words: bool,
+}
+
+impl FoldedFields {
+    fn for_terms(terms: &[String]) -> Option<Self> {
+        let mut words = terms
+            .iter()
+            .filter(|term| !term.starts_with(cjk_character))
+            .peekable();
+        words.peek()?;
+        Some(Self {
+            scratch: String::new(),
+            ascii_words: words.all(|word| word.is_ascii()),
+        })
     }
-    scratch
+
+    fn text(&mut self, entry: &Entry) -> &str {
+        // Keys are ASCII. A newline keeps phrases from crossing field boundaries.
+        let scratch = &mut self.scratch;
+        scratch.clear();
+        scratch.push_str(&entry.key);
+        scratch.push('\n');
+        // For ASCII words mixed with uncased CJK terms only two non-ASCII
+        // letters can add an ASCII character or alter a word boundary when
+        // lowercased. Check those two without decoding every code point.
+        let ascii_suffices = if self.ascii_words {
+            !entry.value.contains('İ') && !entry.value.contains('K')
+        } else {
+            entry.value.is_ascii()
+                || entry
+                    .value
+                    .chars()
+                    .all(|c| c.is_ascii() || cjk_character(c) || c.to_lowercase().eq([c]))
+        };
+        if ascii_suffices {
+            scratch.push_str(&entry.value);
+            scratch.make_ascii_lowercase();
+        } else {
+            // Preserve expansions and contextual Greek sigma.
+            scratch.make_ascii_lowercase();
+            scratch.push_str(&entry.value.to_lowercase());
+        }
+        scratch
+    }
 }
 
 fn memory_relevance(
     terms: &[String],
     phrases: &[(usize, usize, Phrase<'_>)],
     entry: &Entry,
-    scratch: Option<&mut String>,
+    scratch: Option<&mut FoldedFields>,
 ) -> usize {
     // Search for the bounded set of distinct terms directly. Avoid building a
     // dictionary of every word in every row, even for a CJK-only question.
-    let text = scratch.map_or(entry.value.as_str(), |buf| folded_fields(entry, buf));
+    let text = scratch.map_or(entry.value.as_str(), |buf| buf.text(entry));
     let mut matched = [false; MAX_QUESTION_TERMS];
     let mut score = 0;
     for (i, term) in terms.iter().enumerate() {
@@ -1448,7 +1477,7 @@ mod tests {
         commit_change(&mut store, put(Scope::Global, "seed"), 1);
         let mut entry = store.get(1).unwrap().unwrap();
         entry.key = "Build-FLAGS".into();
-        let mut scratch = String::new();
+        let mut scratch = FoldedFields::for_terms(&question_terms("café")).unwrap();
         for value in [
             "Rust编译缓存；Cargo TEST。",
             "ΚΌΣΜΟΣ CAFÉ ẞ İ K",
@@ -1458,8 +1487,54 @@ mod tests {
         ] {
             entry.value = value.into();
             assert_eq!(
-                folded_fields(&entry, &mut scratch),
+                scratch.text(&entry),
                 format!("{}\n{}", entry.key, value).to_lowercase()
+            );
+        }
+    }
+
+    #[test]
+    fn ascii_word_shortcut_preserves_non_ascii_boundaries_and_cjk() {
+        // Keep the shortcut in sync with the Unicode tables of the toolchain.
+        // Full-string lowercase may also choose final sigma, a non-CJK letter
+        // with the same word-boundary behavior as either of the other sigmas.
+        for c in ('\u{80}'..=char::MAX).filter(|c| !matches!(c, 'İ' | 'K')) {
+            let mut folded = c.to_lowercase();
+            let lower = folded.next().unwrap();
+            assert!(folded.next().is_none() && !lower.is_ascii(), "{c:?}");
+            if c != lower {
+                assert!(!cjk_character(lower) && !cjk_character(c), "{c:?}");
+                assert_eq!(word_boundary(c), word_boundary(lower), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_question_scoring_agrees_with_full_lowercase_in_long_notes() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "seed"), 1);
+        let mut entry = store.get(1).unwrap().unwrap();
+        entry.key = "Build-FLAGS".into();
+        let terms = question_terms("build-flags Rust 编译 kit ai code");
+        let phrases = question_phrases("build-flags Rust 编译 kit ai code", &terms);
+        let mut fast = FoldedFields::for_terms(&terms).unwrap();
+        assert!(fast.ascii_words);
+        assert!(FoldedFields::for_terms(&question_terms("中文问题")).is_none());
+        let mut full = FoldedFields::for_terms(&question_terms("café")).unwrap();
+        for value in [
+            "RUST编译 KIT",
+            "编译 Aİcode",
+            "ΚΌΣΜΟΣRust 编译 KITÄ",
+            "RUSTING TRUST Rust　编译 Aİ",
+            "RUSTING TRUST Rust　编译",
+            "Kitten Σcode",
+            "中文、かな、한국어。🔧 FULL",
+        ] {
+            entry.value = format!("{} {value}", "测试内容 ".repeat(60));
+            assert_eq!(
+                memory_relevance(&terms, &phrases, &entry, Some(&mut fast)),
+                memory_relevance(&terms, &phrases, &entry, Some(&mut full)),
+                "{value}"
             );
         }
     }
