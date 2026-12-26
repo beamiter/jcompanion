@@ -46,8 +46,9 @@ to play it once. Press **Esc** to return early. Generate a standalone preview
 of all eight skins and three motion settings with this command. The preview
 includes Moon boat and Snow day. Select **连播全部** to watch all twelve
 performances from the current selection, or open **节目单** to pick and
-reorder a subset. The player supports frame stepping, looping and 0.5× to
-2× playback. Scrub across the program or within a single scene. Save a
+reorder a subset. Save the playlist to a local JSON file and import it
+later to edit or replay the same selection. The player supports frame
+stepping, looping and 0.5× to 2× playback. Scrub across the program or within a single scene. Save a
 frame as PNG or plain text, or export a clip or the chosen program as an
 animated PNG (APNG).
 All rendering and export happen offline.
@@ -55,6 +56,19 @@ All rendering and export happen offline.
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 ```
+
+## Find a saved memory
+
+With the local coordinator running, search one scope at a time. Enter
+the search phrase at the prompt. Keep the returned excerpts private.
+
+```sh
+./target/debug/jcompaniond --memory-search --scope global --limit 5
+```
+
+Use `--scope project:ID` or `--scope task:ID` for a [reviewed local
+search](docs/cards-and-consent.md#local-memory-search). The command
+can show expired entries and works while model retrieval is paused.
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.

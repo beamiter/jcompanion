@@ -37,10 +37,45 @@ After a successful move, choose **This pane** and **Load** in the destination's 
 
 Hosts that negotiate `provider_controls_v1` show the daemon's configured model roles, estimated Standard rates, local remaining budget and credential check status. Quick and Deep are per-turn choices. The saved Local, On demand, or Limited suggestions mode is shared across the profile. A local check sends nothing to the provider. The separately labeled live test sends a fixed probe and reserves up to one cent against the profile budget.
 
+## Local memory search
+
+Run `jcompaniond --memory-search --scope global|project:ID|task:ID` in
+the running coordinator's local session. Choose just one scope. Use
+`--socket PATH` for a custom socket. Enter the query on the first line
+of standard input to keep it out of the command line. It must contain
+non-whitespace text and fit in 256 UTF-8 bytes. Search is literal across
+keys and values with ASCII case folding. Percent signs and underscores
+have no wildcard meaning.
+
+For project and task scopes, review the named management scope and type
+`y` on the next line to continue. Cancellation produces no results.
+The grant lasts for this connection. It gives no model access. The
+command works while retrieval is paused and marks expired entries.
+
+Prompts go to standard error. Standard output contains one JSON report
+with the scope, pause state, entries and `next_before_id`. Each entry
+includes its key, matched fields, an excerpt and available metadata.
+The excerpt shows up to 32 characters on either side of the first match
+or the first 64 characters for a key-only match. Treat these as private
+data. Pages use descending IDs. The default limit is eight and
+`--limit` accepts 1 to 20. Repeat the search with the same query and
+`--before-id` set to the returned cursor until it is null. Each invocation
+reads the current state, so intervening edits may change results.
+
 ## Dialogue history
 History is a read-only page, never fetched until the user presses Load. A modern host includes `withdrawal_resume_v1` followed by `dialogue_history_v1` in its ordered feature list. The coordinator echoes the accepted list. A coordinator that predates history rejects the extended hello with `invalid_schema`. The host then reconnects with the base feature and shows "Update the Eva coordinator." Hosts that did not negotiate history never receive history replies.
 
 `DialogueHistory{request_id>0, context, scope, before}` must carry the host's exact current ContextRef. Scopes: `context` (same host/pane/task/project), `task` (same task within the same project, any host that legitimately holds that task), `project` (same project, any host) and `voice` (voice turns only). Task/project scopes need that identity in the current context; a host cannot name another project. Pages are newest first, at most 8 entries and 48 KiB of entries, below one frame. `before` is an opaque SHA-256 cursor of the last entry; an unknown cursor returns `history_cursor_stale` rather than a guessed position. The host view keeps at most 32 entries.
+
+The coordinator computes each cursor on first use and keeps it only in
+memory with its journal row. A page stops after finding enough visible
+rows to decide whether there is a next page. Every request checks scope,
+transfer eligibility and text visibility again. Reusing a turn ID after
+a restart produces a distinct cursor. Updates write the full metadata
+snapshot atomically. A failure before rename leaves the previous file in
+place. On a write error the journal restores the changed row in memory and
+the ledger disables further use. If directory sync fails after rename,
+durability remains unknown until recovery.
 
 Text is session-only. Entries from an earlier coordinator session show `earlier_session` and metadata only. Voice entries never carry transcripts; they show raw generated/confirmed-played sample counters (no sample rate or duration is inferred) and counts of recorded tool calls and latest operation receipts, where unsettled operations stay unknown and unsubmitted steps are not implied. A turn that used reviewed terminal text shows its dialogue text only to the exact original context; elsewhere it is `withheld_outside_origin`. Selection evidence and consent IDs are never part of a page.
 
