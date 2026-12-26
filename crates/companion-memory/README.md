@@ -32,6 +32,20 @@ expired entries and a stable descending-ID cursor, so all entries remain
 reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
+The page and metadata lookups reuse prepared statements. Each call binds
+the scope and other parameters again, so later pages see edits and deletions.
+The page query checks one extra matching row to establish the continuation
+cursor. That row must pass the same validation as the entries on the page.
+
+For literal body searches, the store registers a direct-only SQLite function
+on its own connection. It reuses a `memchr` searcher for the bound query
+during the scan. Queries without ASCII letters search the original bytes.
+Other queries use a bounded buffer to fold ASCII, with overlap for oversized
+records. SQLite still filters by scope and expiry before returning results.
+Only matching rows are decoded, preserving the original handling of malformed
+text. No search index, user-defined function or query text is saved in the
+database. Schema objects such as views cannot invoke the function.
+
 For a dialogue question, `retrieve_relevant_assessed` scores distinct whole
 words and adjacent CJK character pairs in the key and value. A question with
 just one Han character, such as “猫？”, searches for that character. Longer
@@ -168,7 +182,9 @@ approval, stale/cross-store approval, record CAS, DB-write failure, expiry,
 pause, literal keyword search, persistent reopening, concurrent-generation
 conflicts, deletion of derived records, pagination of expired records,
 confidence ranking, decay boundaries and future timestamps, body-revision
-invalidation and schema-2 compatibility.
+invalidation and schema-2 compatibility. Literal filtering is checked against
+SQLite's `instr(lower(value),lower(query))`, including embedded NULs, binary
+values and oversized rows. Tests also exercise both trusted schema settings.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and

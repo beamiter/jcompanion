@@ -1,6 +1,7 @@
 //! Local explicitly reviewed memory. No file scanning, automatic import or network.
 //! The host must call `approve` only from its real review UI, never model output.
 use memchr::memmem::Finder;
+use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,6 +11,7 @@ pub const MAX_VALUE_BYTES: usize = 8192;
 pub const MAX_ENTRIES: i64 = 4096;
 pub const MAX_SOURCE_REFS: usize = 8;
 pub const SCHEMA: i64 = 2;
+const MAX_LITERAL_BYTES: usize = 256;
 #[derive(Debug)]
 pub enum Error {
     Database(rusqlite::Error),
@@ -314,6 +316,15 @@ impl Store {
     }
     fn from_connection(db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_millis(250))?;
+        // Only direct queries can invoke this connection-local predicate.
+        db.create_scalar_function(
+            "memory_literal",
+            2,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            memory_literal,
+        )?;
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
    INSERT OR IGNORE INTO settings VALUES('schema',1),('generation',0),('paused',0);
@@ -807,7 +818,7 @@ impl Store {
         let query_bound = if terms.is_some() {
             MAX_VALUE_BYTES
         } else {
-            256
+            MAX_LITERAL_BYTES
         };
         if query.len() > query_bound
             || query.contains('\0')
@@ -838,7 +849,7 @@ impl Store {
              LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
              LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
              WHERE e.scope=?1 AND (e.expires IS NULL OR e.expires>?2)
-               AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR instr(lower(e.value),lower(?3))>0)
+               AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR memory_literal(CAST(e.value AS TEXT),?3))
              {order} LIMIT ?4",
         ))?;
         let scope_key = scope.key()?;
@@ -913,7 +924,7 @@ impl Store {
         before_id: Option<i64>,
         include_expired: bool,
     ) -> Result<Page> {
-        if query.len() > 256
+        if query.len() > MAX_LITERAL_BYTES
             || query.contains('\0')
             || now > i64::MAX as u64
             || limit == 0
@@ -926,10 +937,12 @@ impl Store {
         // A positive exclusive cursor has an exact inclusive predecessor.
         // Keep the index range usable even on the first page, including MAX.
         let upper_id = before_id.map_or(i64::MAX, |id| id - 1);
-        let mut stmt = self.db.prepare(
+        // The gateway advances one row per request. Reuse the statement,
+        // rebinding every parameter (including scope and cursor) each time.
+        let mut stmt = self.db.prepare_cached(
             "SELECT id,scope,key,value,source,revision,created,expires FROM entries
              WHERE scope=?1 AND id<=?5 AND (?3=1 OR expires IS NULL OR expires>?2)
-               AND (?4='' OR instr(lower(key),lower(?4))>0 OR instr(lower(value),lower(?4))>0)
+               AND (?4='' OR instr(lower(key),lower(?4))>0 OR memory_literal(CAST(value AS TEXT),?4))
              ORDER BY id DESC LIMIT ?6",
         )?;
         let raw = stmt
@@ -1014,14 +1027,15 @@ impl Store {
         if entry.id <= 0 || entry.revision == 0 || entry.revision > i64::MAX as u64 {
             return Err(Error::Invalid("memory identity"));
         }
-        let row = self
-            .db
-            .query_row(
-                "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated,c.permille,c.assessed,d.half_life_ms FROM entries e
+        let mut statement = self.db.prepare_cached(
+            "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated,c.permille,c.assessed,d.half_life_ms FROM entries e
              LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
              LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
              LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
              WHERE e.id=?1 AND e.scope=?2 AND e.revision=?3",
+        )?;
+        let row = statement
+            .query_row(
                 params![entry.id, entry.scope.key()?, entry.revision as i64],
                 |r| {
                     Ok((
@@ -1055,6 +1069,47 @@ impl Store {
         }))
     }
 }
+
+// SQLite's built-in lower() folds only ASCII. A valid UTF-8 query cannot
+// start on a continuation byte, so a byte search has the same hit set as
+// instr(lower(value), lower(query)). Leave decoding to the selected rows,
+// including the lookahead row used to decide if another page exists.
+fn memory_literal(ctx: &Context<'_>) -> rusqlite::Result<bool> {
+    // SQLite scopes auxiliary data to this statement and bound argument.
+    let pattern = ctx.get_or_create_aux(1, |arg| {
+        arg.as_bytes().map(|query| {
+            let fold_ascii = query.iter().any(u8::is_ascii_alphabetic);
+            let finder = Finder::new(&query.to_ascii_lowercase()).into_owned();
+            (finder, fold_ascii)
+        })
+    })?;
+    let (finder, fold_ascii) = pattern.as_ref();
+    let rusqlite::types::ValueRef::Text(mut text) = ctx.get_raw(0) else {
+        return Ok(false); // CAST(... AS TEXT) returned NULL.
+    };
+    if !fold_ascii {
+        return Ok(finder.find(text).is_some());
+    }
+    if finder.needle().len() > MAX_LITERAL_BYTES {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    let mut scratch = [0; MAX_VALUE_BYTES];
+    loop {
+        let n = text.len().min(scratch.len());
+        scratch[..n].copy_from_slice(&text[..n]);
+        scratch[..n].make_ascii_lowercase();
+        if finder.find(&scratch[..n]).is_some() {
+            return Ok(true);
+        }
+        if n == text.len() {
+            return Ok(false);
+        }
+        // Oversized corrupt rows still need accurate filtering before
+        // validation. Overlap blocks to retain matches across the split.
+        text = &text[n - (finder.needle().len() - 1)..];
+    }
+}
+
 fn row_text<'a>(row: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<&'a str> {
     let field = row.get_ref(i)?;
     // Borrow SQLite's text for this row and keep Row::get's error categories.
@@ -3169,6 +3224,110 @@ mod tests {
             .is_empty());
         assert!(s.search(&Scope::Global, &"x".repeat(257), 10, 10).is_err());
     }
+
+    #[test]
+    fn literal_filter_agrees_with_sqlite_for_unicode_binary_and_oversized_values() {
+        use rusqlite::types::Value;
+        let store = Store::in_memory().unwrap();
+        let mut stmt = store
+            .db
+            .prepare(
+                "SELECT coalesce(instr(lower(?1),lower(?2))>0,0),
+                        memory_literal(CAST(?1 AS TEXT),?2)",
+            )
+            .unwrap();
+        let longest = "a".repeat(MAX_LITERAL_BYTES);
+        let oversized = format!(
+            "{}Rust编译{}",
+            "x".repeat(MAX_VALUE_BYTES - 2),
+            longest.to_ascii_uppercase()
+        );
+        for value in [
+            Value::Text("Aİcode KIT café 中文𠮷 %_ RuST\0after".into()),
+            Value::Blob(b"\xff\x80\x00rUsT\xff".to_vec()),
+            Value::Text(oversized),
+            Value::Integer(1234),
+            Value::Real(-5.25),
+            Value::Null,
+        ] {
+            for query in [
+                "rust",
+                "Rust编译",
+                "编译",
+                "é",
+                "É",
+                "KIT",
+                "Kit",
+                "Aİ",
+                "𠮷",
+                "%_",
+                "AFTER",
+                "123",
+                ".25",
+                &longest,
+            ] {
+                let (sql, actual): (bool, bool) = stmt
+                    .query_row(params![value, query], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap();
+                assert_eq!(actual, sql, "{query:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn literal_pages_validate_matching_lookahead_but_skip_unrelated_corruption() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created) VALUES
+             (1,'global','bad',CAST(x'FF0052757374' AS TEXT),'user',1,1),
+             (2,'global','good','Rust 编译','user',1,2);",
+            )
+            .unwrap();
+        let page = |query| store.list_page(&Scope::Global, query, 3, 1, None, true);
+        assert_eq!(page("编译").unwrap().next_cursor, None);
+        assert!(matches!(
+            page("RUST"),
+            Err(Error::Database(rusqlite::Error::Utf8Error(3, _)))
+        ));
+        store
+            .db
+            .execute("UPDATE entries SET value=x'52757374' WHERE id=1", [])
+            .unwrap();
+        assert!(matches!(
+            page("rust"),
+            Err(Error::Database(rusqlite::Error::InvalidColumnType(3, _, _)))
+        ));
+        assert_eq!(page("编译").unwrap().entries[0].id, 2);
+        store
+            .db
+            .execute("UPDATE entries SET value='other' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(page("rust").unwrap().next_cursor, None);
+        assert_eq!(page("OTHER").unwrap().entries[0].id, 1);
+    }
+
+    #[test]
+    fn literal_filter_is_available_only_to_direct_statements() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "Rust 编译"));
+        store
+            .db
+            .execute_batch(
+                "CREATE VIEW indirect_search AS SELECT memory_literal(value,'rust') FROM entries;",
+            )
+            .unwrap();
+        for trusted in [true, false] {
+            store
+                .db
+                .pragma_update(None, "trusted_schema", trusted)
+                .unwrap();
+            assert!(store.db.prepare("SELECT * FROM indirect_search").is_err());
+            assert_eq!(store.search(&Scope::Global, "RUST", 3, 1).unwrap().len(), 1);
+        }
+    }
+
     #[test]
     fn persistent_reopen_and_cross_connection_conflicts() {
         use std::os::unix::fs::DirBuilderExt;
