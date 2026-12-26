@@ -1,18 +1,21 @@
 // Offline animated PNG export. Hold at most one uncompressed frame between
 // writes. All playback settings are captured before the first asynchronous step.
-const animation = el('animation');
+const animation = el('animation'), programExport = el('program-export');
 const exportMessage = el('export-message');
 let exporting = null;
 
-function animationPlan(frames, grid) {
+function animationPlan(clips, grid, highContrast) {
   const plan = [];
-  let previous = 0;
-  for (const frame of frames) {
-    const id = frame[grid], delay = frame[0] - previous;
-    // A beat can change the wide layout while leaving the compact one still.
-    if (plan.at(-1)?.id === id) plan.at(-1).delay += delay;
-    else plan.push({id, delay});
-    previous = frame[0];
+  for (const clip of clips) {
+    const background = highContrast ? '#000' : rgb(clip.bg);
+    let previous = 0;
+    for (const frame of clip.frames) {
+      const id = frame[grid], delay = frame[0] - previous, last = plan.at(-1);
+      // A beat can change the wide layout while leaving the compact one still.
+      if (last?.id === id && last.background === background) last.delay += delay;
+      else plan.push({id, delay, background});
+      previous = frame[0];
+    }
   }
   return plan;
 }
@@ -101,7 +104,11 @@ async function animatedPng(plan, style, speed, repeat, signal) {
     }
     signal.throwIfAborted();
     exportMessage.textContent = '正在导出 ' + (i+1) + ' / ' + plan.length;
-    drawGrid(canvas, grids[frame.id], style);
+    // Repaint only changed rows on the retained canvas. A scene with a
+    // different background must also replace every pixel in the margins.
+    const current = grids[frame.id];
+    const prior = i && plan[i-1].background === frame.background ? grids[plan[i-1].id] : null;
+    drawGrid(canvas, current, {...style, background: frame.background}, prior);
     if (!i) {
       chunks.push(pngChunk('IHDR', uint32(canvas.width, canvas.height), Uint8Array.of(8,6,0,0,0)));
       chunks.push(pngChunk('acTL', uint32(plan.length, repeat ? 0 : 1)));
@@ -115,15 +122,14 @@ async function animatedPng(plan, style, speed, repeat, signal) {
     // Limit canvas readback to rows with text or color changes, then crop to
     // the exact pixel bounds. The first frame always fills the canvas.
     let top = 0, band = canvas.height;
-    if (i) {
-      const current = grids[frame.id], prior = grids[plan[i-1].id];
+    if (prior) {
       const changed = (row, j) => row !== prior[j];
       const first = current.findIndex(changed), last = current.findLastIndex(changed);
       const line = style.cell * 2;
       top = (first+1) * line;
       band = (last-first+1) * line;
-      timing[5] = 1; // APNG_BLEND_OP_OVER
     }
+    if (i) timing[5] = 1; // APNG_BLEND_OP_OVER
     const pixels = ctx.getImageData(0, top, canvas.width, band).data;
     const packed = new Uint32Array(pixels.buffer);
     const [x, y, width, height] = previous ? pixelDelta(packed, previous, top, canvas.width)
@@ -140,26 +146,36 @@ async function animatedPng(plan, style, speed, repeat, signal) {
 function updateAnimationButton() {
   const grid = mini ? 3 : compact ? 2 : 1;
   const still = play.disabled || track.frames.every(frame => frame[grid] === track.frames[0][grid]);
-  animation.disabled = !exporting && (still || !window.CompressionStream);
-  animation.textContent = exporting ? '取消导出' : '导出动图';
-  animation.title = exporting ? '停止本次导出' : !window.CompressionStream ?
-    '此浏览器不支持动图导出' : still ? '当前布局为静态，请尝试其他动作或尺寸' : '按当前速度和循环设置导出整段 APNG';
+  // Keep the cancel button reachable after leaving the program or switching tabs.
+  programExport.hidden = !program && exporting?.button !== programExport;
+  for (const button of [animation, programExport]) {
+    const whole = button === programExport, active = exporting?.button === button;
+    button.disabled = exporting ? !active : !window.CompressionStream || (whole ? !program : still);
+    button.textContent = active ? '取消导出' : whole ? '导出整场动图' : program ? '导出本段动图' : '导出动图';
+    button.title = active ? '停止本次导出' : !window.CompressionStream ? '此浏览器不支持动图导出' :
+      whole ? '从连播起点导出全部表情，使用当前速度和循环设置' :
+      still ? '当前布局为静态，请尝试其他动作或尺寸' : '按当前速度和循环设置导出整段 APNG';
+  }
 }
 
-animation.onclick = async () => {
+animation.onclick = programExport.onclick = async ({currentTarget: button}) => {
   if (exporting) {
-    exporting.abort();
+    exporting.controller.abort();
     return;
   }
-  const plan = animationPlan(track.frames, mini ? 3 : compact ? 2 : 1);
+  const whole = button === programExport;
+  const clips = whole ? program.map(({id}) => tracks.find(t =>
+    t.key === id && t.skin === track.skin && t.mode === track.mode)) : [track];
+  const plan = animationPlan(clips, mini ? 3 : compact ? 2 : 1, high);
   const repeat = loop.getAttribute('aria-pressed') === 'true';
-  const name = ['eva',track.skin,key,mini?'mini':compact?'compact':'wide',rate+'x','animated'].join('-')+'.png';
-  exporting = new AbortController();
+  const scene = whole ? 'program-' + clips[0].key : key;
+  const name = ['eva',track.skin,scene,mini?'mini':compact?'compact':'wide',rate+'x','animated'].join('-')+'.png';
+  exporting = {button, controller: new AbortController()};
   // Announce the result once instead of reading every frame to screen readers.
   exportMessage.setAttribute('aria-busy', 'true');
   updateAnimationButton();
   try {
-    const blob = await animatedPng(plan, exportStyle(), rate, repeat, exporting.signal);
+    const blob = await animatedPng(plan, exportStyle(), rate, repeat, exporting.controller.signal);
     download(blob, name);
     exportMessage.textContent = '已生成 APNG 动图';
   } catch (error) {

@@ -62,7 +62,8 @@
   #all,#program button{padding:4px 8px;font-size:13px;gap:6px;white-space:nowrap}
   #all{color:var(--accent);border:0;background:none}
   #all[aria-pressed=true]{background:#1a3736}
-  #program{padding:9px 18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+  #program{flex-wrap:wrap;padding:9px 18px;border-top:1px solid var(--line);font-size:13px;color:var(--muted)}
+  #program .range{flex-basis:100%;display:flex;align-items:center;gap:8px}
   #program button{color:#f1f4fa}
   #part{color:var(--accent);font-variant-numeric:tabular-nums}
   #upcoming{margin-left:10px}
@@ -156,6 +157,11 @@
         <button id="earlier" title="上一段 (Page Up)">上一段</button>
         <div role="status"><span id="part"></span><span id="upcoming"></span></div>
         <button id="later" title="下一段 (Page Down)">下一段</button>
+        <div class="range">
+          <label for="program-scrub">全程</label>
+          <input id="program-scrub" type="range" min="0" step="1" aria-label="连播全程">
+          <output id="program-time" for="program-scrub" aria-live="off"></output>
+        </div>
       </div>
       <div id="steps" role="group" aria-label="按阶段查看" hidden></div>
     </article>
@@ -192,6 +198,7 @@
           <button id="contrast" aria-pressed="false">高对比度</button>
           <button id="animation">导出动图</button>
         </div>
+        <button id="program-export" hidden>导出整场动图</button>
         <div class="exports">
           <button id="save" title="保存当前帧，保留空格和换行" aria-label="保存当前帧 TXT">单帧 TXT</button>
           <button id="png" title="保存当前帧彩色图片" aria-label="保存当前帧 PNG">单帧 PNG</button>
@@ -320,7 +327,7 @@ function exportStyle() {
 function snapshot() {
   return drawGrid(document.createElement('canvas'), painted.map(row => row.id), exportStyle());
 }
-function drawGrid(canvas, indices, {cell, palette, background}) {
+function drawGrid(canvas, indices, {cell, palette, background}, prior) {
   const line = cell*2, padding = cell*2;
   const columns = rows[indices[0]].reduce((width, run) => width + runs[run][0].length, 0);
   const width = columns*cell + padding*2, height = indices.length*line + padding*2;
@@ -328,11 +335,16 @@ function drawGrid(canvas, indices, {cell, palette, background}) {
   if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext('2d');
   ctx.fillStyle = background;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!prior) ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.font = Math.floor(cell*1.6)+'px "DejaVu Sans Mono",Consolas,monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   for (const [i, row] of indices.entries()) {
+    if (prior) {
+      if (prior[i] === row) continue;
+      ctx.fillStyle = background;
+      ctx.fillRect(0, padding + i*line, width, line);
+    }
     let x = padding + cell/2;
     for (const run of rows[row]) {
       const [text, color] = runs[run];
@@ -484,9 +496,9 @@ function draw() {
 }
 const loop = el('loop'), speed = el('speed');
 let rate = 1;
-// The scrubber and exports always address one performance. The program
-// starts at the current selection and returns to it only when looping.
-const all = el('all');
+// The main scrubber stays clip-local. The program has its own absolute
+// timeline, starting with the expression selected at the time of launch.
+const all = el('all'), programScrub = el('program-scrub');
 let program = null;
 function makeProgram() {
   const order = Object.keys(names);
@@ -509,6 +521,7 @@ function updateProgram() {
   loop.title = active ? '循环整场表演' : '循环播放';
   loop.setAttribute('aria-label', loop.title);
   if (!active) return;
+  programScrub.max = program.at(-1).end;
   const index = program.findIndex(item => item.id === key);
   const next = program[index+1];
   el('earlier').disabled = index === 0;
@@ -521,6 +534,7 @@ all.onclick = () => {
     program = null;
     updateProgram();
     updateHelp();
+    updateAnimationButton();
   } else {
     program = makeProgram();
     load();
@@ -550,9 +564,25 @@ function advanceProgram(at, resume = true) {
   const total = program.at(-1).end;
   const absolute = program.find(item => item.id === key).start + at;
   const cursor = loop.getAttribute('aria-pressed') === 'true' ? absolute % total : Math.min(absolute, total);
+  seekProgram(cursor, resume && cursor < total);
+}
+function seekProgram(cursor, resume) {
   const clip = program.find(item => cursor < item.end) || program.at(-1);
   key = clip.id;
-  load(cursor - clip.start, resume && cursor < total);
+  load(cursor - clip.start, resume);
+}
+programScrub.oninput = () => {
+  const at = Number(programScrub.value);
+  const clip = program.find(item => item.id === key);
+  // Avoid rebuilding the controls and announcing the same scene on each drag event.
+  if (at < clip.start || at >= clip.end) return seekProgram(at, false);
+  scrub.value = at - clip.start;
+  scrub.oninput();
+};
+function clock(ms) {
+  const tenths = Math.floor(ms/100);
+  const seconds = String(Math.floor(tenths/10) % 60).padStart(2, '0');
+  return Math.floor(tenths/600) + ':' + seconds + '.' + tenths % 10;
 }
 function position(now) {
   const at = (now - start) * rate;
@@ -578,6 +608,13 @@ function render() {
   loop.disabled = speed.disabled = play.disabled;
   el('prev').disabled = el('next').disabled = scrub.disabled;
   play.textContent = play.disabled ? '静态' : playing ? '暂停' : elapsed >= duration ? '重播' : '播放';
+  if (program) {
+    const at = program.find(item => item.id === key).start + elapsed;
+    programScrub.value = at;
+    const time = clock(at) + ' / ' + clock(program.at(-1).end);
+    el('program-time').textContent = time;
+    programScrub.setAttribute('aria-valuetext', title() + '，' + time);
+  }
   if (lineup.open) {
     comparison.max = duration;
     comparison.value = elapsed;
@@ -602,7 +639,7 @@ function updateHelp() {
     '按左右方向键切换画面' : '按空格播放或暂停，按左右方向键切换画面';
   stage.setAttribute('aria-label', 'Eva 舞台，' + controls);
   const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + controls + '。';
-  el('help').textContent = hint + (program ? '按 Page Up 或 Page Down 换段。动图仅导出当前表情。' : '') + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
+  el('help').textContent = hint + (program ? '按 Page Up 或 Page Down 换段，拖动全程进度条可跨段定位。' : '') + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
 }
 function load(at = 0, resume = true) {
   clearTimeout(timer);
@@ -742,7 +779,7 @@ if (reduced.matches) mode.value = 'Static';
 reduced.addEventListener('change', e => {
   mode.disabled = e.matches;
   if (!e.matches) return;
-  exporting?.abort();
+  exporting?.controller.abort();
   program = null;
   const at = elapsed;
   clearTimeout(timer);

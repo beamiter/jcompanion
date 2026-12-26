@@ -37,7 +37,7 @@ try {
           if (button.hidden) continue;
           button.click();
           check(at === elapsed, 'resize restarted the clock');
-          const plan = animationPlan(track.frames, mini ? 3 : compact ? 2 : 1);
+          const plan = animationPlan([track], mini ? 3 : compact ? 2 : 1, high);
           check(plan.reduce((n, f) => n + f.delay, 0) === track.frames.at(-1)[0] &&
             plan.every((f, i) => f.delay > 0 && f.delay <= 65535 && f.id !== plan[i-1]?.id),
             'animation timing or duplicate frame ' + key + ' / ' + layout);
@@ -118,8 +118,30 @@ try {
     !el('program').hidden && el('earlier').disabled && !el('later').disabled, 'start program');
   check(duration === 6400 && program[0].id === key, 'program origin');
   const total = program.at(-1).end;
+  check(!programExport.hidden && programExport.disabled === !window.CompressionStream &&
+    Number(programScrub.max) === total && Number(programScrub.value) === 0, 'program controls');
+  fitInside(programScrub, el('program'));
+  fitInside(el('program-time'), el('program'));
+  fitInside(programExport, el('actions'));
+  check(programScrub.clientWidth >= 90, 'program scrubber too small');
+  const seekAll = ms => { programScrub.value = ms; programScrub.oninput(); };
+  seekAll(program[6].start);
+  check(key === program[6].id && !playing && elapsed === 0 && scrub.value === '0', 'seek to cut');
+  seek(317);
+  check(Number(programScrub.value) === program[6].start + 317, 'local seek updates program');
+  loop.click();
+  seekAll(total);
+  check(key === program.at(-1).id && !playing && elapsed === duration, 'seek last frame while looping');
+  loop.click();
+  seekAll(5120);
+  check(key === 'moon_boat' && !playing && elapsed === 5120, 'backward program seek');
+  seekAll(6060);
+  check(!playing && elapsed === 6060 && el('program-time').textContent === '0:06.0 / 1:00.5',
+    'program clock while dragging');
+  seekAll(0);
   advanceProgram(duration + 230);
-  check(key === 'snow_day' && duration === 6000 && elapsed === 230 && playing, 'program time carry');
+  check(key === 'snow_day' && duration === 6000 && elapsed === 230 && playing &&
+    Number(programScrub.value) === 6630, 'program time carry');
   seek(420);
   mode.value = 'Calm';
   mode.onchange();
@@ -151,7 +173,7 @@ try {
   check(key === 'snow_day' && elapsed === 210 && playing, 'whole program loop');
   loop.click();
   all.click();
-  check(!program && el('program').hidden && key === 'snow_day' && elapsed === 210 && playing,
+  check(!program && el('program').hidden && programExport.hidden && key === 'snow_day' && elapsed === 210 && playing,
     'leave program without restarting scene');
   all.click();
   start = performance.now() - duration - 45;
@@ -197,7 +219,7 @@ try {
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
-  check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && play.disabled && speed.disabled && loop.disabled &&
+  check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && art.textContent === tiles[1].drawing.textContent, 'motion freeze');
   check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),

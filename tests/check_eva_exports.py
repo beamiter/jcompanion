@@ -17,12 +17,24 @@ def download(page, selector):
     return pending.value.path().read_bytes()
 
 
-def verify_animation(page, duration, repeat):
-    raw = download(page, "#animation")
-    assert page.evaluate("!playing && elapsed === 0"), "export moved playback"
-    rate, timeline = page.evaluate("""() => [
-        rate, track.frames.map(frame => [frame[0], frame[mini ? 3 : compact ? 2 : 1]])
-    ]""")
+def verify_animation(page, duration, repeat, whole=False):
+    state = "() => [key, elapsed, playing]"
+    before = page.evaluate(state)
+    raw = download(page, "#program-export" if whole else "#animation")
+    assert page.evaluate(state) == before, "export moved playback"
+    rate, timeline = page.evaluate("""whole => {
+        const order = whole ? program.map(({id}) => tracks.find(t =>
+            t.key === id && t.skin === skin.value && t.mode === mode.value)) : [track];
+        let offset = 0;
+        const timeline = [];
+        for (const clip of order) {
+            for (const frame of clip.frames) {
+                timeline.push([offset + frame[0], [frame[mini ? 3 : compact ? 2 : 1], high ? 0 : clip.bg]]);
+            }
+            offset += clip.frames.at(-1)[0];
+        }
+        return [rate, timeline];
+    }""", whole)
     # Only consecutive holds of the same grid may share a delay.
     ends = [end for i, (end, grid) in enumerate(timeline)
             if i + 1 == len(timeline) or timeline[i + 1][1] != grid]
@@ -36,11 +48,12 @@ def verify_animation(page, duration, repeat):
             image.seek(i)
             # An independent seek must match every composited frame, including
             # old glyphs erased between two disjoint areas of motion.
-            url = page.evaluate("""time => {
-              scrub.value = time;
-              scrub.oninput();
+            url = page.evaluate("""([whole, time]) => {
+              const slider = whole ? programScrub : scrub;
+              slider.value = time;
+              slider.oninput();
               return snapshot().toDataURL();
-            }""", ends[i - 1] if i else 0)
+            }""", [whole, ends[i - 1] if i else 0])
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
                 assert image.size == still.size
                 assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
@@ -103,8 +116,31 @@ def verify(page):
         }""")
     assert pending.value.path().read_bytes() == reference, "preview changes affected export"
 
+    # The program starts at the selected scene and wraps once. Export from
+    # another scene, including the changing background and opaque margins.
+    page.click('#layout button[value="compact"]')
+    page.click("#contrast")
+    page.select_option("#mode", "Calm")
+    page.click('#choices button[value="moon_boat"]')
+    page.click("#all")
+    page.evaluate("programScrub.value = 10450; programScrub.oninput()")
+    assert page.evaluate("key === 'snow_day' && elapsed === 4050 && !playing")
+    verify_animation(page, 30250, 0, whole=True)
+
     unexpected = []
     page.on("download", lambda item: unexpected.append(item.suggested_filename))
+    page.evaluate("""() => {
+        programExport.click();
+        el('daily').click();
+        if (programExport.hidden || programExport.disabled || !animation.disabled)
+            throw Error('lost program cancellation');
+        programExport.click();
+    }""")
+    page.wait_for_function("!exporting && programExport.hidden")
+    assert "取消" in page.locator("#export-message").text_content()
+    page.click("#show")
+    page.select_option("#mode", "Full")
+    page.click('#layout button[value="wide"]')
     page.evaluate("animation.click(); animation.click()")
     page.wait_for_function("!exporting")
     assert "取消" in page.locator("#export-message").text_content()

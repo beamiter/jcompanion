@@ -187,15 +187,20 @@ one and wrapping around the list. Loop then repeats the full program.
 Use the previous and next scene buttons or Page Up and Page Down with focus
 on the stage to skip a scene. A skip while paused stays paused. **结束连播**
 keeps the current clip and position. Changing tabs or enabling static motion
-exits the program. The scrubber and exports always refer to the current clip.
+exits the program. The upper scrubber moves within the current clip.
+Drag **全程** to pause anywhere in the 60.5-second program, including
+across scene boundaries. The program clock shows the position at 1× speed.
 
 High contrast changes only colors. **TXT** saves the grid with spaces and line
 breaks intact. **PNG** exports a fixed-cell image of the current layout and
-palette. **导出动图** saves the whole selected clip as an animated PNG with
-the current skin, layout, colors, speed and loop setting. Its file extension
-is `.png`. The export starts at the first frame even when the preview is
-paused mid-clip. It merges identical consecutive grids and encodes the
-smallest rectangle containing the changed pixels. Transparent pixels retain
+palette. **导出动图** (labeled **导出本段动图** during continuous playback)
+saves the current clip from its first frame. **导出整场动图** saves all twelve
+clips from the original starting scene, even when paused in another scene.
+Both produce an animated PNG with the `.png` extension. Changes to the
+preview during export leave the captured skin, motion, layout, colors, speed
+and loop setting intact. The encoder merges identical consecutive grids,
+redraws only changed rows when the background stays the same and encodes
+the smallest rectangle containing the changed pixels. Transparent pixels retain
 unchanged areas while erased glyphs restore the opaque background. Select **取消导出** to cancel. Enabling
 reduced motion also cancels an active export. Static clips, layouts with
 only one distinct frame and browsers without `CompressionStream` keep the
