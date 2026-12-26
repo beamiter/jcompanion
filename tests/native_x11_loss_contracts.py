@@ -103,7 +103,9 @@ class NativeLossContracts(ipc.DaemonContracts):
         (self.profile / 'residence.json').write_text(json.dumps(checkpoint))
         self.start()
 
-        recovered = self.journal()
+        # The socket can accept connections while the previous journal
+        # is still on disk. Wait for the new boot's first checkpoint.
+        recovered = self.journal(lambda state: state['boot_id'] != previous_boot)
         self.assertEqual(recovered['phase'], 'suppressed')
         self.assertEqual(recovered['session_id'], checkpoint['session_id'])
         self.assertEqual(recovered['companion_id'], checkpoint['companion_id'])
