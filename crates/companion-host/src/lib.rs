@@ -400,12 +400,13 @@ impl HostGate {
         }
     }
     fn next_control(&mut self) -> Option<Request> {
-        let nonce = self.connection_nonce.clone()?;
+        // Every frame checks for work. Own a nonce only for an actual message.
+        let nonce = self.connection_nonce.as_ref()?;
         if let Some(withdrawal) = self.withdrawal.as_mut() {
             if !withdrawal.sent {
                 withdrawal.sent = true;
                 return Some(Request::WithdrawIntent {
-                    connection_nonce: nonce,
+                    connection_nonce: nonce.clone(),
                     intent: withdrawal.intent,
                     previous_token: withdrawal.previous_token.clone(),
                 });
@@ -413,7 +414,7 @@ impl HostGate {
             if withdrawal.ready && withdrawal.resume_requested && !withdrawal.resume_sent {
                 withdrawal.resume_sent = true;
                 return Some(Request::ResumeWithdrawal {
-                    connection_nonce: nonce,
+                    connection_nonce: nonce.clone(),
                     intent: withdrawal.intent,
                 });
             }
@@ -425,7 +426,7 @@ impl HostGate {
         {
             self.activation_sent = true;
             return Some(Request::ActivateHost {
-                connection_nonce: nonce,
+                connection_nonce: nonce.clone(),
             });
         }
         None
@@ -571,8 +572,17 @@ impl HostGate {
         self.token() == Some(t) && self.boot.as_deref() == Some(t.boot_id.as_str())
     }
     pub fn body_submitted(&mut self, serial: u64) {
-        if let Some(token) = self.token.clone() {
-            self.drawn = Some((token, serial));
+        let Some(token) = &self.token else {
+            return;
+        };
+        // Terminal traffic may redraw an unchanged body on every native frame.
+        // Track only the newest submission until this exact grant is presented.
+        if self.presented.as_ref() == Some(token) {
+            self.drawn = None;
+        } else if let Some((_, at)) = self.drawn.as_mut().filter(|(drawn, _)| drawn == token) {
+            *at = serial;
+        } else {
+            self.drawn = Some((token.clone(), serial));
         }
     }
     /// The admitted body still needs a native presentation receipt. This is
@@ -979,7 +989,7 @@ impl HostGate {
                 && self.accepts_callback(token)
                 && self.presented.as_ref() != Some(token)
             {
-                let token = token.clone();
+                let (token, _) = self.drawn.take()?;
                 self.presented = Some(token.clone());
                 return Some(Request::Presented { token });
             }
@@ -2559,6 +2569,67 @@ mod tests {
             revision: 2,
         });
         assert!(g.body_presentation_pending());
+    }
+
+    #[test]
+    fn repeated_draws_reuse_one_pending_token_and_wait_for_the_latest_submission() {
+        let mut g = active();
+        g.body_submitted(1);
+        let pending = g.drawn.as_ref().unwrap().0.boot_id.as_ptr();
+        for serial in 2..=32 {
+            g.begin_frame(serial);
+            g.body_submitted(serial);
+            assert_eq!(g.drawn.as_ref().unwrap().0.boot_id.as_ptr(), pending);
+            assert!(g.frame_presented(serial - 1).is_none());
+            assert!(g.body_presentation_pending());
+        }
+        assert_eq!(
+            g.frame_presented(32),
+            Some(Request::Presented { token: token() })
+        );
+        g.receive(Reply::Grant {
+            token: token(),
+            revision: 2,
+        });
+        for serial in 33..=64 {
+            g.begin_frame(serial);
+            g.body_submitted(serial);
+            assert!(g.drawn.is_none());
+            assert!(g.frame_presented(serial).is_none());
+            assert!(!g.body_presentation_pending());
+        }
+        g.receive(Reply::Revoke { token: token() });
+        assert!(g.frame_presented(64).is_none());
+        assert_eq!(
+            g.frame_presented(65),
+            Some(Request::Retired {
+                token: token(),
+                presentation_serial: 65,
+            })
+        );
+    }
+
+    #[test]
+    fn a_queued_draw_cannot_confirm_a_different_grant() {
+        let mut g = active();
+        g.body_submitted(10);
+        let next = Token {
+            epoch: 2,
+            ..token()
+        };
+        g.receive(Reply::Grant {
+            token: next.clone(),
+            revision: 2,
+        });
+        assert!(g.frame_presented(10).is_none());
+        assert!(g.body_presentation_pending());
+        g.body_submitted(11);
+        assert!(g.frame_presented(10).is_none());
+        assert_eq!(
+            g.frame_presented(11),
+            Some(Request::Presented { token: next })
+        );
+        assert!(g.frame_presented(12).is_none());
     }
     #[test]
     fn duplicate_old_grant_cannot_resurrect_retired_body() {
