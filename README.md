@@ -19,7 +19,9 @@ export EVA_COMPANION_MODE=shared
 
 Add `--zh` after the profile path in the doctor command for a Chinese summary.
 The default output is redacted JSON. The check runs offline and leaves the
-profile unchanged.
+profile unchanged. After startup, use `--doctor PROFILE --probe` to check
+that the local socket answers with the session and boot ID recorded in
+this profile. Add `--zh` for the same check in Chinese.
 
 The default socket is `$XDG_RUNTIME_DIR/jcompanion/eva.sock`, falling back to
 `PROFILE/companion.sock` without a runtime directory. `EVA_COMPANION_SOCKET`
@@ -44,8 +46,9 @@ to play it once. Press **Esc** to return early. Generate a standalone preview
 of all eight skins and three motion settings with this command. The preview
 includes Moon boat and Snow day. Select **连播全部** to watch all twelve
 performances from the current selection. The player supports frame stepping,
-looping and 0.5× to 2× playback. Save a frame as
-PNG or plain text, or export the entire clip as an animated PNG (APNG).
+looping and 0.5× to 2× playback. Scrub across the full 60.5-second program
+or within a single scene. Save a frame as PNG or plain text, or export a
+clip or all twelve scenes as an animated PNG (APNG).
 All rendering and export happen offline.
 
 ```sh
@@ -54,7 +57,7 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
-- `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including long Chinese questions and mixed phrases such as “Rust 编译”.
+- `companion-memory` supports [reviewed, scoped recall](crates/companion-memory/README.md), including Chinese phrases with optional spaces, mixed phrases such as “Rust 编译” and code identifiers like `EVA_COMPANION_SOCKET`.
 - `companion-protocol`: strict bounded versioned JSON, identities, roles, no arbitrary execution messages.
 - `companion-core`: pure staged residence transitions, geometry and virtual-clock behavior.
 - `companion-client`: nonblocking bounded Unix transport with batched writes, passive geometry/focus coalescing, peer/path checks.
