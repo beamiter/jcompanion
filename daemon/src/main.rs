@@ -72,6 +72,10 @@ use std::{
     time::{Duration, Instant},
 };
 use storage::{random_id, Store};
+const MAX_PEERS: usize = 32;
+// Applies only to connections that have never registered a role.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct Peer {
     withdrawing: bool,
     admission: host_admission::Admission,
@@ -315,6 +319,35 @@ fn plan_report_action_result(
 }
 
 impl Peer {
+    fn registered(&self) -> bool {
+        self.host.is_some()
+            || self.eva.is_some()
+            || self.desktop.is_some()
+            || self.operator.is_some()
+    }
+
+    fn transfer_participant(
+        &self,
+        peer: u64,
+        dead: &[u64],
+        authority: &task_authority::Authority,
+    ) -> Option<plan_transfer::Participant> {
+        let host = self.host.as_ref()?;
+        let context = self.context.as_ref()?;
+        (self.admission.admitted
+            && !self.withdrawing
+            && !self.delivery_failed
+            && self.proposals
+            && self.delegation
+            && !dead.contains(&peer)
+            && conversation_task_visible(authority, host, context))
+        .then(|| plan_transfer::Participant {
+            peer,
+            host: host.clone(),
+            context: context.clone(),
+        })
+    }
+
     fn memory_sources(&self, now: Instant) -> &[MemoryScope] {
         if self.memory_grant_until.is_none_or(|until| until <= now) {
             &[]
@@ -351,6 +384,13 @@ impl Peer {
         }
         Ok(())
     }
+}
+
+fn voice_text_peer(peers: &HashMap<u64, Peer>) -> Option<(u64, &str)> {
+    peers
+        .iter()
+        .find(|(_, p)| p.voice_text)
+        .and_then(|(&id, p)| Some((id, p.eva.as_deref()?)))
 }
 
 fn withdraw_voice_review(
@@ -949,11 +989,15 @@ fn start(
                 })?;
             }
         }
-        // Drain the listening socket to WouldBlock only when it is ready.
-        while listener_interest.readable(&ready_sockets) {
+        // Limit accept work per turn. A still-readable listener wakes poll
+        // immediately, after existing peers and due timers get their turn.
+        for _ in 0..MAX_PEERS {
+            if !listener_interest.readable(&ready_sockets) {
+                break;
+            }
             match listener.accept() {
                 Ok((s, _)) => {
-                    if peers.len() >= 32 {
+                    if peers.len() >= MAX_PEERS {
                         continue;
                     }
                     let (executable, pid) = match peer_session(&s, &session) {
@@ -1047,6 +1091,7 @@ fn start(
                     );
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -1066,10 +1111,15 @@ fn start(
                 dead.push(id);
                 continue;
             }
-            if !p.socket.readable(&ready_sockets) {
+            // Until the first complete request, the rate window still
+            // starts at accept. Partial headers and payloads do not reset it.
+            // Drain a queued hello first if the daemon itself was delayed.
+            let expired = !p.registered() && p.window.elapsed() >= HELLO_TIMEOUT;
+            if !p.socket.readable(&ready_sockets) && !expired {
                 continue;
             }
             match p.io.read() {
+                Ok(frames) if expired && frames.is_empty() => dead.push(id),
                 Ok(frames) => {
                     for b in frames {
                         incoming.push((id, b))
@@ -1087,60 +1137,33 @@ fn start(
         let mut transferred_pushes = Vec::new();
         let mut report_releases = Vec::new();
         for (id, bytes) in incoming {
-            let plan_participants: HashMap<_, _> = peers
-                .iter()
-                .filter_map(|(peer, candidate)| {
-                    let host = candidate.host.as_ref()?;
-                    let context = candidate.context.as_ref()?;
-                    (candidate.admission.admitted
-                        && !candidate.withdrawing
-                        && !candidate.delivery_failed
-                        && candidate.proposals
-                        && candidate.delegation
-                        && !dead.contains(peer)
-                        && conversation_task_visible(&task_authority, host, context))
-                    .then(|| {
-                        (
-                            *peer,
-                            plan_transfer::Participant {
-                                peer: *peer,
-                                host: host.clone(),
-                                context: context.clone(),
-                            },
-                        )
-                    })
-                })
-                .collect();
-            let live_hosts: Vec<Host> = peers.values().filter_map(|p| p.host.clone()).collect();
-            let voice_peer = peers
-                .iter()
-                .find(|(_, p)| p.voice_text)
-                .and_then(|(id, p)| p.eva.clone().map(|source| (*id, source)));
-            if dead.contains(&id) || peers.get(&id).is_some_and(|p| p.delivery_failed) {
+            let Some(peer) = peers.get_mut(&id) else {
+                continue;
+            };
+            if dead.contains(&id) || peer.delivery_failed {
                 continue;
             }
-            let result = companion_voice::decode(&bytes);
-            let mut rejection = None;
-            if let Some(p) = peers.get_mut(&id) {
-                if p.window.elapsed() >= Duration::from_secs(1) {
-                    p.window = Instant::now();
-                    p.count = 0;
-                }
-                p.count += 1;
-                if p.count > 200 {
-                    dead.push(id);
-                    continue;
-                }
+            if peer.window.elapsed() >= Duration::from_secs(1) {
+                peer.window = Instant::now();
+                peer.count = 0;
             }
+            peer.count += 1;
+            if peer.count > 200 {
+                dead.push(id);
+                continue;
+            }
+            // Only an initial handshake or the bound Eva role can carry
+            // voice extensions. Ordinary host frames need one strict parse.
+            let result = if !peer.registered() || peer.eva.is_some() {
+                companion_voice::decode(&bytes)
+            } else {
+                companion_protocol::decode(&bytes).map(|envelope| (envelope, None))
+            };
+            let mut rejection = None;
             match result {
                 Err(e) => {
-                    if let Some(p) = peers.get_mut(&id).filter(|p| {
-                        p.host.is_some()
-                            || p.eva.is_some()
-                            || p.desktop.is_some()
-                            || p.operator.is_some()
-                    }) {
-                        p.queue(&Reply::OperationError {
+                    if peer.registered() {
+                        peer.queue(&Reply::OperationError {
                             operation: "invalid_request".into(),
                             reason: e,
                         })?;
@@ -1167,12 +1190,7 @@ fn start(
                     {
                         rejection = Some("session_or_replay_reconnect_required".into())
                     } else if matches!(e.body, Request::OperatorHello) {
-                        if p.host.is_some()
-                            || p.eva.is_some()
-                            || p.desktop.is_some()
-                            || p.operator.is_some()
-                            || !e.boot_id.is_empty()
-                        {
+                        if p.registered() || !e.boot_id.is_empty() {
                             rejection = Some("duplicate_hello".into());
                         } else {
                             p.seq = e.source_seq;
@@ -1184,10 +1202,7 @@ fn start(
                             })?;
                         }
                     } else if matches!(e.body, Request::DesktopHello) {
-                        if p.host.is_some()
-                            || p.eva.is_some()
-                            || p.desktop.is_some()
-                            || p.operator.is_some()
+                        if p.registered()
                             || !p.desktop_authorized
                             || !e.boot_id.is_empty()
                             || peers.values().any(|p| p.desktop.is_some())
@@ -1223,10 +1238,7 @@ fn start(
                         let clocked = dialogue
                             || matches!(extension, Some(companion_voice::Extension::Hello));
                         let clock = companion_voice::boottime_ns();
-                        if p.host.is_some()
-                            || p.eva.is_some()
-                            || p.desktop.is_some()
-                            || p.operator.is_some()
+                        if p.registered()
                             || (clocked && clock.is_none())
                             || !e.boot_id.is_empty()
                             || peers.values().any(|p| p.eva.is_some())
@@ -1261,15 +1273,10 @@ fn start(
                         }
                     } else if let Request::Hello { host }
                     | Request::CompositorHello { host }
-                    | Request::HelloWithFeatures { host, .. } = e.body.clone()
+                    | Request::HelloWithFeatures { host, .. } = &e.body
                     {
                         let compositor = matches!(e.body, Request::CompositorHello { .. });
-                        if p.host.is_some()
-                            || p.eva.is_some()
-                            || p.desktop.is_some()
-                            || p.operator.is_some()
-                            || !e.boot_id.is_empty()
-                        {
+                        if p.registered() || !e.boot_id.is_empty() {
                             rejection = Some("duplicate_hello".into())
                         } else if compositor
                             && (!p.desktop_authorized
@@ -1428,7 +1435,7 @@ fn start(
                             }) {
                                 p.queue(&Reply::RetirementAccepted { token: t.clone() })?;
                             }
-                            if let Some(r) = state.reconciliation(&host) {
+                            if let Some(r) = state.reconciliation(host) {
                                 p.queue(&r)?
                             }
                         }
@@ -2896,7 +2903,7 @@ fn start(
                                 } else {
                                     None
                                 };
-                                let status = match (refused, voice_peer.as_ref()) {
+                                let status = match (refused, voice_text_peer(&peers)) {
                                     (Some(reason), _) => reason,
                                     (None, None) => "voice_text_eva_unavailable",
                                     (None, Some((eva, source))) => {
@@ -2905,7 +2912,7 @@ fn start(
                                             Some((voice_session_id, turn_id, digests)) => {
                                                 voice_ids += 1;
                                                 voice_pushes.push((
-                                                    *eva,
+                                                    eva,
                                                     voice_ids,
                                                     companion_voice::text::Push::Request {
                                                         request_id: voice_ids,
@@ -2918,7 +2925,7 @@ fn start(
                                                     host: id,
                                                     host_request: request_id,
                                                     context,
-                                                    eva: *eva,
+                                                    eva,
                                                     kind: voice_text::Kind::Review {
                                                         scope,
                                                         voice_session_id,
@@ -2932,7 +2939,7 @@ fn start(
                                         }
                                     }
                                 };
-                                p.queue(&Reply::VoiceText {
+                                peers.get_mut(&id).unwrap().queue(&Reply::VoiceText {
                                     request_id,
                                     status: status.into(),
                                 })?;
@@ -2949,10 +2956,10 @@ fn start(
                                     "stale_context"
                                 } else if voice_pending.is_some() {
                                     "voice_text_busy"
-                                } else if let Some((eva, _)) = voice_peer.as_ref() {
+                                } else if let Some((eva, _)) = voice_text_peer(&peers) {
                                     voice_ids += 1;
                                     voice_pushes.push((
-                                        *eva,
+                                        eva,
                                         voice_ids,
                                         companion_voice::text::Push::Forget {
                                             request_id: voice_ids,
@@ -2963,7 +2970,7 @@ fn start(
                                         host: id,
                                         host_request: request_id,
                                         context,
-                                        eva: *eva,
+                                        eva,
                                         kind: voice_text::Kind::Forget,
                                         deadline: Instant::now() + voice_text::DEADLINE,
                                     });
@@ -2971,7 +2978,7 @@ fn start(
                                 } else {
                                     "voice_text_eva_unavailable"
                                 };
-                                p.queue(&Reply::VoiceText {
+                                peers.get_mut(&id).unwrap().queue(&Reply::VoiceText {
                                     request_id,
                                     status: status.into(),
                                 })?;
@@ -3570,8 +3577,10 @@ fn start(
                                 task_id,
                                 target_host_id,
                             } => {
-                                let result = live_hosts
-                                    .iter()
+                                let p = &peers[&id];
+                                let result = peers
+                                    .values()
+                                    .filter_map(|peer| peer.host.as_ref())
                                     .find(|h| h.id == target_host_id)
                                     .ok_or_else(|| "target_host_not_live".to_owned())
                                     .and_then(|target| {
@@ -3583,17 +3592,21 @@ fn start(
                                             target,
                                         )
                                     });
-                                p.queue(&result.unwrap_or_else(|reason| Reply::OperationError {
-                                    operation: "task_share".into(),
-                                    reason,
-                                }))?;
+                                peers.get_mut(&id).unwrap().queue(&result.unwrap_or_else(
+                                    |reason| Reply::OperationError {
+                                        operation: "task_share".into(),
+                                        reason,
+                                    },
+                                ))?;
                                 None
                             }
                             Request::TaskShareApprove { review_id, digest } => {
-                                let live = live_hosts
-                                    .iter()
+                                let live = peers
+                                    .values()
+                                    .filter_map(|peer| peer.host.as_ref())
                                     .map(|h| (h.id.clone(), h.incarnation))
                                     .collect::<Vec<_>>();
+                                let p = peers.get_mut(&id).unwrap();
                                 p.queue(
                                     &task_authority
                                         .approve(id, p.context.as_ref(), &review_id, &digest, &live)
@@ -5110,6 +5123,7 @@ fn start(
                                 evidence_digest,
                                 receiver,
                             } => {
+                                let p = &peers[&id];
                                 let result = (|| {
                                     if !p.proposals || !p.delegation {
                                         return Err("delegation_not_negotiated");
@@ -5124,13 +5138,15 @@ fn start(
                                     {
                                         return Err("desktop_locked_or_unknown");
                                     }
-                                    let source = plan_participants
-                                        .get(&id)
-                                        .filter(|source| source.context == context)
+                                    let source = p
+                                        .transfer_participant(id, &dead, &task_authority)
                                         .ok_or("plan_transfer_source_unavailable")?;
-                                    let receiver_peer = plan_participants
-                                        .values()
-                                        .find(|candidate| candidate.context == receiver)
+                                    let receiver_peer = peers
+                                        .iter()
+                                        .find(|(_, peer)| peer.context.as_ref() == Some(&receiver))
+                                        .and_then(|(&key, peer)| {
+                                            peer.transfer_participant(key, &dead, &task_authority)
+                                        })
                                         .ok_or("plan_transfer_receiver_unavailable")?;
                                     if context.project_id.is_none()
                                         || context.project_id != receiver.project_id
@@ -5147,33 +5163,37 @@ fn start(
                                         return Err("plan_evidence_stale");
                                     }
                                     plan_transfers.issue(
-                                        source.clone(),
-                                        receiver_peer.clone(),
+                                        source,
+                                        receiver_peer,
                                         plan_id.clone(),
                                         evidence_digest,
                                         revision,
                                         Instant::now(),
                                     )
                                 })();
-                                p.queue(&Reply::PlanTransferOffer {
-                                    context,
-                                    plan_id,
-                                    receiver,
-                                    code: result.as_ref().ok().cloned(),
-                                    expires_in_ms: if result.is_ok() {
-                                        plan_transfer::LIFETIME_MS
-                                    } else {
-                                        0
-                                    },
-                                    status: result
-                                        .map(|_| "plan_transfer_offered")
-                                        .unwrap_or_else(|error| error)
-                                        .into(),
-                                })?;
+                                peers
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .queue(&Reply::PlanTransferOffer {
+                                        context,
+                                        plan_id,
+                                        receiver,
+                                        code: result.as_ref().ok().cloned(),
+                                        expires_in_ms: if result.is_ok() {
+                                            plan_transfer::LIFETIME_MS
+                                        } else {
+                                            0
+                                        },
+                                        status: result
+                                            .map(|_| "plan_transfer_offered")
+                                            .unwrap_or_else(|error| error)
+                                            .into(),
+                                    })?;
                                 None
                             }
                             Request::PlanTransferClaim { context, code } => {
                                 let mut claimed = None;
+                                let p = &peers[&id];
                                 let result = (|| {
                                     if !p.proposals || !p.delegation {
                                         return Err("delegation_not_negotiated");
@@ -5192,13 +5212,22 @@ fn start(
                                         .get(&code, Instant::now())
                                         .cloned()
                                         .ok_or("plan_transfer_unavailable")?;
-                                    let actual_receiver = plan_participants
-                                        .get(&id)
+                                    let actual_receiver = p
+                                        .transfer_participant(id, &dead, &task_authority)
                                         .ok_or("plan_transfer_receiver_unavailable")?;
-                                    if actual_receiver != &offer.receiver {
+                                    if actual_receiver != offer.receiver {
                                         return Err("plan_transfer_receiver_mismatch");
                                     }
-                                    if plan_participants.get(&offer.source.peer)
+                                    if peers
+                                        .get(&offer.source.peer)
+                                        .and_then(|peer| {
+                                            peer.transfer_participant(
+                                                offer.source.peer,
+                                                &dead,
+                                                &task_authority,
+                                            )
+                                        })
+                                        .as_ref()
                                         != Some(&offer.source)
                                     {
                                         return Err("plan_transfer_source_unavailable");
@@ -5224,15 +5253,18 @@ fn start(
                                     claimed = Some(offer.plan_id);
                                     Ok(())
                                 })();
-                                p.queue(&Reply::PlanTransferResult {
-                                    context,
-                                    code,
-                                    plan_id: claimed,
-                                    status: result
-                                        .map(|_| "plan_transfer_claimed")
-                                        .unwrap_or_else(|error| error)
-                                        .into(),
-                                })?;
+                                peers
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .queue(&Reply::PlanTransferResult {
+                                        context,
+                                        code,
+                                        plan_id: claimed,
+                                        status: result
+                                            .map(|_| "plan_transfer_claimed")
+                                            .unwrap_or_else(|error| error)
+                                            .into(),
+                                    })?;
                                 None
                             }
                             Request::PlanSelectReviewed { .. } => {

@@ -9,6 +9,20 @@ Both client and server verify same-UID peer credentials. Server additionally com
 
 Roles are explicit Hello (native), CompositorHello (scene, only in persisted scene mode), EvaHello (one observation-only audio owner). Eva cannot request a body. Native hosts cannot acquire a body in compositor-only mode. The role is bound at registration, not inferred from a host-name prefix.
 
+The coordinator accepts up to 32 new connections per event-loop turn before
+servicing existing peers and timers. A connection that has never registered a
+role gets five seconds to supply its first complete frame. At expiry the
+coordinator checks for an already queued frame before dropping an incomplete
+connection. Partial bytes do not reset the interval. Registered peers can
+remain quiet indefinitely. This timer cannot retire a body or authorize a
+replacement.
+
+After registration, only the Eva role uses the voice extension decoder.
+Other roles receive an invalid-request error for voice extension frames.
+Plan transfers resolve the source and receiver when issuing and claiming an
+offer. A transfer still requires the exact admitted peers, current contexts,
+task visibility and matching plan evidence.
+
 ## Render handoff
 1. Request a target after stable focus (200 ms, minimum dwell 2 s) or explicit Recall (bypasses cooldown). Stay Here pins the current body. After its retirement is confirmed, a focused eligible host can place it again in Stay Here mode.
 2. Prepare carries next epoch; Prepared means readiness only, **never permission to draw**.

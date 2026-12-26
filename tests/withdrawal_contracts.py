@@ -70,6 +70,51 @@ class WithdrawalContracts(legacy.DaemonContracts):
     def modern(self,name,*,work_pose=False,local_calm_idle=False):
         peer=ModernPeer(self.path,name,work_pose=work_pose,local_calm_idle=local_calm_idle);self.peers.append(peer);return peer
 
+    def test_incomplete_hello_expires_without_retiring_an_idle_registered_host(self):
+        owner = self.modern("quiet-owner")
+        owner.activate()
+        token = owner.acquire()
+        owner.send(dict(type="presented", token=token))
+        owner.pending.clear()
+        with socket.socket(socket.AF_UNIX) as idle, socket.socket(socket.AF_UNIX) as partial:
+            for peer in [idle, partial]:
+                peer.settimeout(8)
+                peer.connect(str(self.path))
+            partial.sendall(b"\x00\x00")
+            # Completing only the length header cannot extend the handshake.
+            time.sleep(2)
+            partial.sendall(b"\x00\x40{")
+            started = time.monotonic()
+            self.assertEqual(idle.recv(1), b"")
+            self.assertGreater(time.monotonic() - started, 1)
+            partial.settimeout(1)
+            self.assertEqual(partial.recv(1), b"")
+        owner.send(dict(type="resync"))
+        owner.until("snapshot", lambda r: r.get("token") == token)
+        self.assertEqual(self.journal()["possible_body"], token)
+        another = self.modern("after-timeout")
+        another.activate()
+        self.assertEqual(another.boot, owner.boot)
+        owner.withdraw(1, token)
+        self.assertEqual(owner.until("revoke")["token"], token)
+        owner.retire(token)
+        owner.ready(1)
+
+    def test_voice_extension_is_not_a_resync_on_a_host_connection(self):
+        host = self.modern("ordinary-host")
+        host.activate()
+        host.pending.clear()
+        for body in [
+            dict(type="voice_text_unavailable", request_id=1, reason="not_retained"),
+            dict(type="eva_hello_dialogue", clock="linux_boottime_ns_v1", dialogue_version=3),
+        ]:
+            host.send(body)
+            failure = host.until("operation_error")
+            self.assertEqual(failure["operation"], "invalid_request")
+        host.pending.clear()
+        host.send(dict(type="resync"))
+        host.until("snapshot")
+
     def test_switching_skin_exits_night_on_all_hosts_and_preserves_quiet(self):
         owner = self.modern("appearance-owner", work_pose=True, local_calm_idle=True)
         owner.activate()

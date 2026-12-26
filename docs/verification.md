@@ -1,5 +1,27 @@
 # Verification scope
 
+## Coordinator dispatch benchmark
+
+Build each revision with the same release toolchain. Keep the earlier
+binary in a separate location and pass its path as an optional second
+argument. The benchmark alternates binary order across seven runs.
+
+```sh
+cargo build --release --locked -p jcompaniond
+env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
+  python3 tests/bench_daemon_dispatch.py target/release/jcompaniond
+```
+
+Each run starts an isolated offline daemon and admits 24 synthetic hosts
+with delegation enabled. All hosts stay connected and take turns sending
+bursts. Each host sends 96 resync requests and requests a goal list to
+mark completion before the next host starts. The benchmark counts replies
+and divides the main thread's Linux schedstat CPU time by the number of
+resync requests. This includes the completion messages and any scheduler
+work during the bursts. Registration and teardown are outside the measured
+interval. The result measures daemon CPU per request in microseconds.
+It does not measure interactive latency or display performance.
+
 ## Native GTK clock and surface identity (2026-10-31)
 
 Monotonic per-GUI before-paint stamps are separate from native clock counters. Rebinding invalidates old clock/surface generations and disconnects old handlers; actual complete positive presentation time remains mandatory. A new surface cannot clear a body on an unretired old surface. The raw-counter regression is preserved as an expected failure.
