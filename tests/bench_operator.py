@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Compare command wall times against one isolated, offline coordinator."""
+import argparse
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import time
+
+import ipc_contracts as ipc
+from memory_confidence_contracts import Confidence
+
+
+def measure(fixture, binaries, runs):
+    host = fixture.host("operator-bench")
+    context = host.context(project="alpha")
+    for i in range(20):
+        fixture.put(host, context, f"note-{i:02d}", f"Rust 编译记录 {i}")
+    # Input includes an explicit, simulated review of the synthetic project.
+    # Keep the same server and records for every CLI process.
+    cases = {
+        "probe": (["--doctor", str(fixture.profile), "--probe"], ""),
+        **{f"search_{n}": (["--memory-search", "--scope", "project:alpha", "--limit", str(n)],
+                           "编译记录\ny\n") for n in (1, 8, 20)},
+    }
+    samples = {path: {name: [] for name in cases} for path in binaries}
+    reference = {}
+    for i in range(runs + 1):
+        for path in (reversed(samples) if i % 2 else samples):
+            for name, (options, prompt) in cases.items():
+                start = time.perf_counter_ns()
+                result = subprocess.run(
+                    [str(path), *options], env=fixture.env, input=prompt,
+                    text=True, capture_output=True, timeout=15, check=True,
+                )
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                report = json.loads(result.stdout)
+                if name == "probe":
+                    assert report["probe"] == "matched"
+                else:
+                    count = int(options[-1])
+                    assert [e["key"] for e in report["entries"]] == [
+                        f"note-{19-j:02d}" for j in range(count)
+                    ]
+                    assert (report["next_before_id"] is None) == (count == 20)
+                assert report == reference.setdefault(name, report)
+                if i:  # Skip the warmup round.
+                    samples[path][name].append(elapsed)
+    assert not fixture.requests()
+    for path, cases in samples.items():
+        print(json.dumps(dict(binary=str(path), runs=runs,
+                              median_ms={k: statistics.median(v) for k, v in cases.items()},
+                              samples_ms=cases)))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binaries", nargs="+", type=Path,
+                        help="first binary also serves as the coordinator for all commands")
+    parser.add_argument("--runs", type=int, default=11)
+    args = parser.parse_args()
+    if os.environ.get("XDG_SESSION_ID") != ipc.SESSION or args.runs < 1:
+        parser.error("use XDG_SESSION_ID=" + ipc.SESSION + " and a positive run count")
+    paths = [p.resolve(strict=True) for p in args.binaries]
+    ipc.BINARY = paths[0]
+    isolated = Confidence()
+    try:
+        isolated.setUp()
+        measure(isolated, paths, args.runs)
+    finally:
+        isolated.doCleanups()

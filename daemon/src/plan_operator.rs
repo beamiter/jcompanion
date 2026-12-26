@@ -134,7 +134,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 "plan review timed out",
             ));
         }
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -142,7 +142,6 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 client.send(next)?;
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
     let retention = if retain_report {
         client.send(companion_protocol::Request::PlanReportRetentionPreview {
@@ -158,7 +157,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 ));
             }
             let mut observed = None;
-            for reply in client.poll()? {
+            for reply in client.poll_until(deadline)? {
                 if let Some(error) = service_error(&reply) {
                     return Err(error);
                 }
@@ -179,7 +178,6 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
             if let Some(review) = observed {
                 break review;
             }
-            std::thread::sleep(Duration::from_millis(5));
         };
         Some(review)
     } else {
@@ -225,7 +223,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 "retirement outcome unknown; inspect the same plan before any retry",
             ));
         }
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -249,7 +247,6 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 return Ok(());
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -316,7 +313,7 @@ pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> 
             ));
         }
         let mut completed = false;
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -359,7 +356,6 @@ pub fn run_report(seal: bool, mut arguments: impl Iterator<Item = OsString>) -> 
             stdout.write_all(b"\n")?;
             return stdout.flush();
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -396,7 +392,7 @@ pub fn run_report_catalog(mut arguments: impl Iterator<Item = OsString>) -> io::
             ));
         }
         let mut completed = false;
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -430,7 +426,6 @@ pub fn run_report_catalog(mut arguments: impl Iterator<Item = OsString>) -> io::
             writeln!(stdout, "{}", companion_client::terminal_safe_json(&value))?;
             return stdout.flush();
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -507,7 +502,7 @@ pub fn run_report_release(mut arguments: impl Iterator<Item = OsString>) -> io::
             ));
         }
         let mut observed = None;
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -528,7 +523,6 @@ pub fn run_report_release(mut arguments: impl Iterator<Item = OsString>) -> io::
         if let Some(review) = observed {
             break review;
         }
-        std::thread::sleep(Duration::from_millis(5));
     };
     let value = serde_json::json!({
         "context": context,
@@ -560,7 +554,7 @@ pub fn run_report_release(mut arguments: impl Iterator<Item = OsString>) -> io::
                 "report access release outcome unknown; list retained reports in the same context before retrying",
             ));
         }
-        for reply in client.poll()? {
+        for reply in client.poll_until(deadline)? {
             if let Some(error) = service_error(&reply) {
                 return Err(error);
             }
@@ -585,7 +579,6 @@ pub fn run_report_release(mut arguments: impl Iterator<Item = OsString>) -> io::
                 _ => {}
             }
         }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

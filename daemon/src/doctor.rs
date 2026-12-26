@@ -171,46 +171,39 @@ fn probe(socket: &Path, session: &str, boot: &str) -> Result<(), (Text, Text)> {
             ));
         }
     };
-    loop {
-        if Instant::now() >= deadline {
-            return Err((
-                text("timeout", "等待超时"),
-                text(
-                    "No handshake within one second. Check coordinator load and retry.",
-                    "一秒内未收到握手回复。请检查协调器负载后重试。",
-                ),
-            ));
-        }
-        match client.poll().as_deref() {
-            Ok([]) => std::thread::sleep(Duration::from_millis(5)),
-            Ok(
-                [Reply::OperatorAccepted {
-                    boot_id,
-                    session_id,
-                }],
-            ) if session_id == session => {
-                return if boot_id == boot {
-                    Ok(())
-                } else {
-                    Err((
-                        text("boot_mismatch", "启动记录不匹配"),
-                        text(
-                            "The peer and checkpoint have different boot IDs. Check the profile and socket, then retry after any restart.",
-                            "套接字对端与状态记录的启动标识不同。请核对配置目录和套接字，若正在重启请稍后重试。",
-                        ),
-                    ))
-                };
-            }
-            _ => {
-                return Err((
-                    text("handshake_failed", "握手失败"),
+    match client.poll_until(deadline).as_deref() {
+        Ok([]) => Err((
+            text("timeout", "等待超时"),
+            text(
+                "No handshake within one second. Check coordinator load and retry.",
+                "一秒内未收到握手回复。请检查协调器负载后重试。",
+            ),
+        )),
+        Ok(
+            [Reply::OperatorAccepted {
+                boot_id,
+                session_id,
+            }],
+        ) if session_id == session => {
+            if boot_id == boot {
+                Ok(())
+            } else {
+                Err((
+                    text("boot_mismatch", "启动记录不匹配"),
                     text(
-                        "Check that the socket serves a compatible coordinator in this session.",
-                        "请确认套接字属于本会话中版本兼容的协调器。",
+                        "The peer and checkpoint have different boot IDs. Check the profile and socket, then retry after any restart.",
+                        "套接字对端与状态记录的启动标识不同。请核对配置目录和套接字，若正在重启请稍后重试。",
                     ),
                 ))
             }
         }
+        _ => Err((
+            text("handshake_failed", "握手失败"),
+            text(
+                "Check that the socket serves a compatible coordinator in this session.",
+                "请确认套接字属于本会话中版本兼容的协调器。",
+            ),
+        )),
     }
 }
 

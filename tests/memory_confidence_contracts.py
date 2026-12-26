@@ -413,6 +413,58 @@ class Confidence(CognitionContracts):
             {"test": self._testMethodName, "confidence": 875, "read_only_tool": True}
         )
 
+    def scope_cli(self, *options):
+        return subprocess.run(
+            [str(ipc.BINARY), "--memory-scopes", "--socket", str(self.path), *options],
+            env=self.env, input="", text=True, capture_output=True, timeout=15, check=False,
+        )
+
+    def test_scope_cli_lists_names_only_and_requires_an_explicit_next_page(self):
+        self.assertEqual(
+            json.loads(self.scope_cli().stdout), {"scopes": [], "next_after": None}
+        )
+        host = self.host("scope-list")
+        context = host.context(project="alpha", task="t1")
+        for key in ("key-one", "key-two"):
+            self.put(host, context, key, "private-note")
+        self.put(host, context, "global-key", "hidden", scope={"kind": "global"})
+        self.put(host, context, "task-key", "private-note", scope={"kind": "task", "id": "t1"})
+        projects = [f"sample:{i:02d}" for i in range(16)]
+        for i, project in enumerate(projects):
+            context = host.context(project=project, revision=i + 2)
+            self.put(
+                host, context, "project-key", "private-note",
+                scope={"kind": "project", "id": project},
+            )
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        before = db.read_bytes()
+        expected = ["global", "project:alpha"] + ["project:" + p for p in projects] + ["task:t1"]
+        first = self.scope_cli()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stderr, "")
+        self.assertEqual(
+            json.loads(first.stdout), {"scopes": expected[:16], "next_after": expected[15]}
+        )
+        last = self.scope_cli("--after", expected[15])
+        self.assertEqual(json.loads(last.stdout), {"scopes": expected[16:], "next_after": None})
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(self.requests(), [])
+        for flags in [("--after",), ("--after", "project:"), ("--after", "bad id"),
+                      ("--scope", "global"), ("--after", "global", "--after", "global")]:
+            bad = self.scope_cli(*flags)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        desktop = history_contracts.DesktopPeer(self.path, "scope-cli-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        locked = self.scope_cli()
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertEqual(locked.stdout, "")
+        self.assertIn("desktop_locked_or_unknown", locked.stderr)
+
     def search_cli(self, text, scope="project:alpha", *options):
         command = [str(ipc.BINARY), "--memory-search", "--socket", str(self.path)]
         if scope is not None:

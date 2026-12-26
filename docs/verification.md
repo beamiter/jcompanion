@@ -1,5 +1,29 @@
 # Verification scope
 
+## Local command and conversation benchmarks
+
+```sh
+cargo build --release --locked -p jcompaniond
+env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
+  python3 tests/bench_operator.py --runs 15 target/release/jcompaniond
+cargo test --locked --release -p companion-openai --lib benchmark_compaction -- --ignored --nocapture --test-threads=1
+```
+
+The first binary passed to `bench_operator.py` also runs the isolated
+offline coordinator. Append another release binary to compare two CLI
+versions against the same server. After one warmup, the script alternates
+binary order, verifies identical JSON and reports median wall time in
+milliseconds. Timings include process launch, IPC, simulated confirmation
+and output collection. Each search reads 1, 8 or 20 of the same 20
+synthetic project entries. The probe checks the local handshake.
+
+The Rust benchmark uses 64 prebuilt user and assistant pairs. It times
+excerpt admission and byte accounting in isolation. It compares
+whole-message sizing with incremental sizing for short, multilingual and
+escaped input. Each result is the median of nine batches of 20. The
+ordinary unit tests check that both methods produce identical messages.
+No benchmark sends a provider request.
+
 ## Dialogue history benchmark
 
 Build each revision in release mode with the same toolchain. Pass one or

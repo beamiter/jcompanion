@@ -39,9 +39,18 @@ Hosts that negotiate `provider_controls_v1` show the daemon's configured model r
 
 ## Local memory search
 
+Run `jcompaniond --memory-scopes` to see which scopes contain entries,
+including expired ones. It requests one page of names through
+`MemoryScopes`. It never requests a scope grant, entry contents or model
+access. The JSON array `scopes` holds up to 16 distinct names in ascending
+order. Pass any one of them to `--scope`. To continue, pass the non-null
+`next_after` string to `--memory-scopes --after`. A null cursor ends the
+list. You can add `--socket PATH` to either command. Keep names private.
+Both commands stop on desktop lock or loss of the desktop observer.
+
 Run `jcompaniond --memory-search --scope global|project:ID|task:ID` in
-the running coordinator's local session. Choose just one scope. Use
-`--socket PATH` for a custom socket. Enter the query on the first line
+the running coordinator's local session. Choose just one scope.
+Enter the query on the first line
 of standard input to keep it out of the command line. It must contain
 non-whitespace text and fit in 256 UTF-8 bytes. Search is literal across
 keys and values with ASCII case folding. Percent signs and underscores

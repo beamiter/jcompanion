@@ -15,7 +15,7 @@ fn usage() -> io::Error {
 #[derive(Clone, Copy)]
 enum Action {
     Confidence(i64),
-    Search,
+    ReadOnly,
 }
 
 impl Action {
@@ -30,11 +30,11 @@ impl Action {
         matches: impl Fn(&Reply) -> bool,
     ) -> io::Result<Reply> {
         loop {
-            let replies = client.poll()?;
-            // A search must discard the whole page after any lock, even if
+            let replies = client.poll_until(deadline)?;
+            // A read must discard the whole page after any lock, even if
             // the desktop has since unlocked. A pending confidence write
             // must still receive its actual commit or rejection receipt.
-            if matches!(self, Action::Search)
+            if matches!(self, Action::ReadOnly)
                 && replies
                     .iter()
                     .any(|r| matches!(r, Reply::DialogueHistoryWithdrawn { .. }))
@@ -70,7 +70,6 @@ impl Action {
                     "memory outcome unknown; inspect the same entry before retrying",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }
@@ -220,12 +219,11 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 // A separate, non-rendering host has no ambient project or task access.
-// Non-global scopes always need a management-only review on this connection.
-fn management_client(
+fn connect_management(
     socket: Option<PathBuf>,
-    scope: &MemoryScope,
     action: Action,
-) -> io::Result<Option<(Client, ContextRef)>> {
+    include_metadata: bool,
+) -> io::Result<(Client, ContextRef)> {
     let socket = socket
         .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
         .or_else(|| {
@@ -247,6 +245,20 @@ fn management_client(
         project_id: None,
         revision: 1,
     };
+    // Scope discovery needs withdrawal and lock notifications only.
+    let mut requested = vec![
+        HostFeature::WithdrawalResumeV1,
+        HostFeature::DialogueHistoryV1,
+    ];
+    if include_metadata {
+        requested.extend([
+            HostFeature::VoiceTextV1,
+            HostFeature::CognitionNoticeV1,
+            HostFeature::CognitionProposalV1,
+            HostFeature::MemoryManagementMetadataV1,
+            HostFeature::MemoryConfidenceV1,
+        ]);
+    }
     let mut client = Client::connect_with_features(
         socket,
         session,
@@ -256,15 +268,7 @@ fn management_client(
             surface_id: "local-memory-cli".into(),
             retirement: RetirementCapability::None,
         },
-        vec![
-            HostFeature::WithdrawalResumeV1,
-            HostFeature::DialogueHistoryV1,
-            HostFeature::VoiceTextV1,
-            HostFeature::CognitionNoticeV1,
-            HostFeature::CognitionProposalV1,
-            HostFeature::MemoryManagementMetadataV1,
-            HostFeature::MemoryConfidenceV1,
-        ],
+        requested.clone(),
     )?;
     let Reply::HostAccepted {
         features,
@@ -274,8 +278,8 @@ fn management_client(
     else {
         unreachable!()
     };
-    if !features.contains(&HostFeature::MemoryConfidenceV1) {
-        return Err(io::Error::other("memory confidence is unavailable"));
+    if features != requested {
+        return Err(io::Error::other("memory management features unavailable"));
     }
     client.send(Request::ActivateHost {
         connection_nonce: connection_nonce.clone(),
@@ -293,6 +297,16 @@ fn management_client(
             context: context.clone(),
         },
     })?;
+    Ok((client, context))
+}
+
+// Non-global scopes always need a management-only review on this connection.
+fn management_client(
+    socket: Option<PathBuf>,
+    scope: &MemoryScope,
+    action: Action,
+) -> io::Result<Option<(Client, ContextRef)>> {
+    let (mut client, context) = connect_management(socket, action, true)?;
     if *scope != MemoryScope::Global {
         client.send(Request::MemoryScopeReviewRequested {
             context: context.clone(),
@@ -319,7 +333,7 @@ fn management_client(
                     "management_scope":scope,"model_retrieval_granted":false,"entry_id":id
                 }),
             )?,
-            Action::Search => confirm_on(
+            Action::ReadOnly => confirm_on(
                 io::stderr(),
                 serde_json::json!({
                     "management_scope":scope, "model_retrieval_granted":false, "action":"search"
@@ -344,6 +358,75 @@ fn management_client(
         }
     }
     Ok(Some((client, context)))
+}
+
+fn scopes_usage() -> io::Error {
+    io::Error::other(
+        "usage: jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]",
+    )
+}
+
+/// Use the existing name-only discovery request. Do not open a scope
+/// review, read entries, or collect multiple pages without the user's input.
+pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (mut after, mut socket) = (None, None);
+    while let Some(flag) = arguments.next() {
+        let argument = arguments.next().ok_or_else(scopes_usage)?;
+        match flag.to_str() {
+            Some("--after") if after.is_none() => {
+                let name = argument.into_string().map_err(|_| scopes_usage())?;
+                parse_scope(&name).ok_or_else(scopes_usage)?;
+                after = Some(name);
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
+            _ => return Err(scopes_usage()),
+        }
+    }
+    let (mut client, _) =
+        connect_management(socket, Action::ReadOnly, false).map_err(read_error)?;
+    client
+        .send(Request::MemoryScopes {
+            after: after.clone(),
+        })
+        .map_err(read_error)?;
+    let Reply::MemoryScopes { scopes, next_after } = Action::ReadOnly
+        .wait(&mut client, |r| matches!(r, Reply::MemoryScopes { .. }))
+        .map_err(read_error)?
+    else {
+        unreachable!()
+    };
+    let names = scope_names(&scopes, after.as_deref(), next_after.as_deref())?;
+    let report = serde_json::json!({"scopes": names, "next_after": next_after});
+    writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
+}
+
+// Emit only canonical --scope arguments, with a strictly advancing cursor.
+fn scope_names(
+    scopes: &[MemoryScope],
+    after: Option<&str>,
+    next: Option<&str>,
+) -> io::Result<Vec<String>> {
+    let invalid = || io::Error::other("invalid memory scope page");
+    if scopes.len() > 16 || !scopes.iter().all(valid_scope) {
+        return Err(invalid());
+    }
+    let names: Vec<_> = scopes
+        .iter()
+        .map(|scope| match scope {
+            MemoryScope::Global => "global".to_owned(),
+            MemoryScope::Project(id) => format!("project:{id}"),
+            MemoryScope::Task(id) => format!("task:{id}"),
+        })
+        .collect();
+    if names.windows(2).any(|pair| pair[0] >= pair[1])
+        || after
+            .zip(names.first())
+            .is_some_and(|(cursor, first)| first.as_str() <= cursor)
+        || next.is_some() && next != names.last().map(String::as_str)
+    {
+        return Err(invalid());
+    }
+    Ok(names)
 }
 
 fn search_usage() -> io::Error {
@@ -413,7 +496,7 @@ pub fn search(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     )?;
     let query = read_query(io::stdin().lock())?;
     let Some((mut client, context)) =
-        management_client(socket, &scope, Action::Search).map_err(search_error)?
+        management_client(socket, &scope, Action::ReadOnly).map_err(read_error)?
     else {
         return Ok(());
     };
@@ -425,16 +508,16 @@ pub fn search(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         before,
         limit.unwrap_or(8),
     )
-    .map_err(search_error)?;
+    .map_err(read_error)?;
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
 
-fn search_error(error: io::Error) -> io::Error {
+fn read_error(error: io::Error) -> io::Error {
     // Never print arbitrary strings from an unexpected or rejecting peer.
     let message = match error.kind() {
-        io::ErrorKind::TimedOut => "local memory search timed out",
+        io::ErrorKind::TimedOut => "local memory read timed out",
         _ if error.to_string() == "desktop_locked_or_unknown" => "desktop_locked_or_unknown",
-        _ => "local memory search failed; check the session, socket and memory permissions",
+        _ => "local memory read failed; check the session, socket and memory permissions",
     };
     io::Error::new(error.kind(), message)
 }
@@ -466,7 +549,7 @@ fn search_page(
             scope: listed_scope,
             next_before_id,
             paused: state,
-        } = Action::Search.wait_until(client, deadline, |r| {
+        } = Action::ReadOnly.wait_until(client, deadline, |r| {
             matches!(r, Reply::MemoryListWithMetadata { .. })
         })?
         else {
@@ -551,6 +634,25 @@ fn search_result(row: &MemoryManagementEntry, needle: &str) -> io::Result<serde_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_only_accepts_ordered_reusable_scope_names() {
+        use MemoryScope::{Global, Project, Task};
+        let scopes = [Global, Project("web:docs".into()), Task("build-1".into())];
+        let names = scope_names(&scopes, None, Some("task:build-1")).unwrap();
+        for (name, scope) in names.iter().zip(&scopes) {
+            assert_eq!(parse_scope(name).as_ref(), Some(scope));
+        }
+        assert!(scope_names(&scopes, Some("global"), None).is_err());
+        assert!(scope_names(&scopes, None, Some("project:web:docs")).is_err());
+        assert!(scope_names(&[], None, Some("global")).is_err());
+        assert!(scope_names(&[Global, Global], None, None).is_err());
+        assert!(scope_names(&[Task("t".into()), Global], None, None).is_err());
+        assert!(scope_names(&[Project("invalid id".into())], None, None).is_err());
+        assert!(scope_names(&[], Some("project:missing"), None)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn query_limit_counts_utf8_bytes_without_consuming_approval() {

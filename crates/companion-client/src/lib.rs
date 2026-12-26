@@ -9,6 +9,7 @@ use std::{
     os::fd::{AsRawFd, BorrowedFd},
     os::unix::net::UnixStream,
     path::Path,
+    time::Instant,
 };
 
 /// Render reviewed data as JSON while escaping Unicode terminal controls.
@@ -549,10 +550,33 @@ impl Client {
         self.connected
     }
 
+    /// Poll until at least one complete reply arrives or the deadline expires.
+    /// A timeout returns an empty batch and keeps partial frames and the
+    /// connection intact. This is for blocking operator commands. Renderers
+    /// should keep using the nonblocking `poll` and their own wake sources.
+    pub fn poll_until(&mut self, deadline: Instant) -> io::Result<Vec<Reply>> {
+        while Instant::now() < deadline {
+            let batch = self.poll()?;
+            if !batch.is_empty() {
+                return Ok(batch);
+            }
+            self.wait_ready(None, Some(deadline))?;
+        }
+        Ok(Vec::new())
+    }
+
     /// Wait for coordinator input, blocked output, or the host's control wake.
     /// A closed socket also wakes the caller so `poll` can drain a final receipt
     /// before reporting EOF. No IPC envelope is read by this wait.
     pub fn wait_for_activity(&self, control: BorrowedFd<'_>) -> io::Result<()> {
+        self.wait_ready(Some(control), None)
+    }
+
+    fn wait_ready(
+        &self,
+        control: Option<BorrowedFd<'_>>,
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
         let mut fds = [
             libc::pollfd {
                 fd: self.io.stream.as_raw_fd(),
@@ -565,15 +589,30 @@ impl Client {
                 revents: 0,
             },
             libc::pollfd {
-                fd: control.as_raw_fd(),
+                fd: control.map_or(-1, |fd| fd.as_raw_fd()),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
         loop {
-            // Both fds stay borrowed during poll, so neither may be reused.
-            // The caller observes HUP/ERR through the normal framed I/O path.
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } >= 0 {
+            // Recompute after interruptions. Round a positive remainder up
+            // so the last fraction of a millisecond cannot busy-loop.
+            let timeout = match deadline {
+                None => -1,
+                Some(end) => {
+                    let remaining = end.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    remaining
+                        .as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(libc::c_int::MAX as u128) as libc::c_int
+                }
+            };
+            // Both descriptors stay borrowed. poll ignores the absent control
+            // fd (-1). Framed I/O drains final receipts on HUP/ERR.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } >= 0 {
                 return Ok(());
             }
             let error = io::Error::last_os_error();
@@ -878,6 +917,79 @@ mod handshake_tests {
     }
 
     #[test]
+    fn timed_poll_retains_partial_reply_and_drains_final_receipt_before_eof() {
+        use std::time::Duration;
+        let (mut client, mut server) = start_handshake();
+        server.flush().unwrap();
+        let later = || Instant::now() + Duration::from_secs(2);
+        // An already expired deadline consumes nothing.
+        assert!(client.poll_until(Instant::now()).unwrap().is_empty());
+        assert!(matches!(
+            client.poll_until(later()).unwrap().as_slice(),
+            [Reply::Accepted { .. }]
+        ));
+        let bytes = serde_json::to_vec(&Reply::Ack).unwrap();
+        server
+            .stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .unwrap();
+        server.stream.write_all(&bytes[..1]).unwrap();
+        let end = Instant::now() + Duration::from_millis(10);
+        assert!(client.poll_until(end).unwrap().is_empty());
+        assert!(Instant::now() >= end && client.connected());
+        server.stream.write_all(&bytes[1..]).unwrap();
+        server.stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(client.poll_until(later()).unwrap(), [Reply::Ack]);
+        assert_eq!(
+            client.poll_until(later()).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(!client.connected());
+    }
+
+    fn saturate_send_buffer(client: &mut Client) -> usize {
+        let mut padding = 0;
+        loop {
+            match client.io.stream.write(&[0; 8192]) {
+                Ok(0) => panic!("closed socket"),
+                Ok(n) => padding += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return padding,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn timed_poll_flushes_queued_request_when_socket_becomes_writable() {
+        use std::time::Duration;
+        let (mut client, mut server) = start_handshake();
+        server.flush().unwrap();
+        client.poll().unwrap();
+        let padding = saturate_send_buffer(&mut client);
+        client.send(Request::Resync).unwrap();
+        assert_eq!(client.io.pending(), 1);
+        let reader = std::thread::spawn(move || {
+            server.stream.set_nonblocking(false).unwrap();
+            server
+                .stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            server.stream.read_exact(&mut vec![0; padding]).unwrap();
+            let mut header = [0; 4];
+            server.stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u32::from_be_bytes(header) as usize];
+            server.stream.read_exact(&mut payload).unwrap();
+            assert_eq!(decode(&payload).unwrap().body, Request::Resync);
+            server.queue(&Reply::Ack).unwrap();
+            server.flush().unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_eq!(client.poll_until(deadline).unwrap(), [Reply::Ack]);
+        assert_eq!(client.io.pending(), 0);
+        reader.join().unwrap();
+    }
+
+    #[test]
     fn early_controls_wait_for_accepted_boot() {
         let (mut c, mut server) = start_handshake();
         c.send(Request::Input {
@@ -917,15 +1029,7 @@ mod handshake_tests {
             client.send(request(n)).unwrap();
         }
         // Fill only the outgoing socket buffer. The server can still reply.
-        let mut padding = 0;
-        loop {
-            match client.io.stream.write(&[0; 8192]) {
-                Ok(0) => panic!("unexpected closed socket"),
-                Ok(n) => padding += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => panic!("{e}"),
-            }
-        }
+        let padding = saturate_send_buffer(&mut client);
         server.flush().unwrap();
         assert!(matches!(
             client.poll().unwrap().as_slice(),
