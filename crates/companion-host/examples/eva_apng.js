@@ -3,24 +3,94 @@
 const animation = el('animation'), programExport = el('program-export');
 const compareAnimation = el('compare-animation');
 const pauseExport = el('pause-export'), comparePause = el('compare-pause');
+const cutExport = el('cut-export'), cutStart = el('cut-start'), cutEnd = el('cut-end');
+const cutPause = el('cut-pause'), cutProgress = el('cut-progress');
+const markStart = el('mark-start'), markEnd = el('mark-end'), cutClear = el('cut-clear');
 const exportMessage = el('export-message');
 let exporting = null;
 
-function animationPlan(clips, grid, highContrast) {
+function animationPlan(clips, grid, highContrast, from = 0, until = Infinity) {
   const plan = [];
+  let offset = 0;
   for (const clip of clips) {
     const background = highContrast ? '#000' : rgb(clip.bg);
-    let previous = 0;
+    let previous = offset;
     for (const frame of clip.frames) {
-      const id = frame[grid], delay = frame[0] - previous, last = plan.at(-1);
+      // Intersect this hold with [from, until) on the original timeline.
+      // Preserve integer milliseconds until the encoder applies the rate.
+      const end = offset + frame[0];
+      const delay = Math.min(end, until) - Math.max(previous, from);
+      previous = end;
+      if (delay <= 0) continue;
+      const id = frame[grid], last = plan.at(-1);
       // A beat can change the wide layout while leaving the compact one still.
       if (last?.id === id && last.background === background) last.delay += delay;
       else plan.push({id, delay, background});
-      previous = frame[0];
     }
+    offset = previous;
   }
   return plan;
 }
+
+function programClips() {
+  return program.map(({id}) => tracks.find(t =>
+    t.key === id && t.skin === track.skin && t.mode === track.mode));
+}
+
+// A selection belongs to one timeline, not the currently visible frame.
+// Keep marks across seeks and program transitions, including loop wrap.
+let cutSource, cutLength;
+function updateCut(grid) {
+  const source = program || group + '/' + key;
+  const length = program ? program.at(-1).end : track.frames.at(-1)[0];
+  const seconds = ms => (ms/1000).toFixed(3);
+  if (source !== cutSource || length !== cutLength || play.disabled) {
+    cutSource = source;
+    cutLength = length;
+    cutStart.value = cutEnd.value = '';
+    cutStart.max = cutEnd.max = cutEnd.placeholder = seconds(length);
+  }
+  cutStart.disabled = cutEnd.disabled = markStart.disabled = markEnd.disabled = play.disabled;
+  const invalid = !cutStart.validity.valid || !cutEnd.validity.valid;
+  const empty = !invalid && !cutStart.value && !cutEnd.value;
+  cutClear.disabled = empty;
+  const from = cutStart.value ? Math.round(cutStart.valueAsNumber*1000) : 0;
+  const until = cutEnd.value ? Math.round(cutEnd.valueAsNumber*1000) : length;
+  const selected = !invalid && !empty && until > from;
+  const band = el('cut-band').firstElementChild;
+  band.style.marginLeft = selected ? (100*from/length)+'%' : '0';
+  band.style.width = selected ? (100*(until-from)/length)+'%' : '0';
+  el('cut-scope').textContent = (program ? '全程' : '本段') + ' · ' +
+    (selected ? seconds(from) + ' – ' + seconds(until) : seconds(length)) + ' 秒';
+  let warning = '', plan;
+  if (play.disabled) warning = '静态画面无法导出动图。';
+  else if (!window.CompressionStream) warning = '此浏览器不支持动图导出。';
+  else if (invalid) warning = '请输入 0 至 ' + seconds(length) + ' 秒，最多三位小数。';
+  else if (until <= from) warning = '终点必须晚于起点。';
+  else if (selected) {
+    plan = animationPlan(program ? programClips() : [track], grid, high, from, until);
+    if (plan.length < 2) warning = '选段画面没有变化，请扩大范围或切换布局。';
+  }
+  const message = el('cut-message');
+  message.classList.toggle('error', !!warning && !empty);
+  const hint = warning || (empty ? '标记当前位置或输入秒数。未填的一端默认片头或片尾。' :
+    rate + '× · 导出时长 ' + seconds((until-from)/rate) + ' 秒');
+  if (message.textContent !== hint) message.textContent = hint;
+  return selected && !warning ? {from, until, plan} : null;
+}
+for (const [button, input] of [[markStart, cutStart], [markEnd, cutEnd]]) {
+  button.onclick = () => {
+    if (playing) play.click();
+    input.value = (Number((program ? programScrub : scrub).value)/1000).toFixed(3);
+    updateAnimationButton();
+  };
+  input.oninput = updateAnimationButton;
+}
+cutClear.onclick = () => {
+  cutStart.value = cutEnd.value = '';
+  updateAnimationButton();
+  cutStart.focus();
+};
 
 // Merge timestamps, not frame numbers. Each shorter gesture holds its
 // final pose until the last skin finishes. The plan references existing
@@ -179,6 +249,7 @@ async function animatedPng(plan, lineupClips, speed, repeat, job) {
 }
 
 function showExportStatus(text, busy = false) {
+  if (exporting?.button === cutExport) cutProgress.textContent = text;
   // Announce a pause or result once instead of reading every frame.
   for (const message of [exportMessage, compareStatus]) {
     message.setAttribute('aria-busy', busy);
@@ -188,10 +259,18 @@ function showExportStatus(text, busy = false) {
 
 function updateAnimationButton() {
   const grid = mini ? 3 : compact ? 2 : 1;
+  const selection = updateCut(grid);
   const still = clip => clip.frames.every(frame => frame[grid] === clip.frames[0][grid]);
   const stillClip = play.disabled || still(track);
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
   const busy = comparePNG.hasAttribute('aria-disabled');
+  const cutting = exporting?.button === cutExport;
+  cutPause.hidden = cutProgress.hidden = !cutting;
+  cutClear.hidden = el('cut-message').hidden = cutting;
+  cutPause.textContent = exporting?.paused ? '继续选段导出' : '暂停选段导出';
+  cutExport.disabled = exporting ? !cutting : busy || !selection;
+  cutExport.textContent = cutting ? '取消选段导出' : '导出选段动图';
+  cutExport.title = cutting ? '停止本次导出' : '只导出当前皮肤的选段，不影响其他导出';
   // There is one encoder. Its controls stay reachable when entering or
   // leaving comparison, changing tabs, or ending continuous playback.
   programExport.hidden = !program && exporting?.button !== programExport;
@@ -203,7 +282,7 @@ function updateAnimationButton() {
   for (const button of [animation, programExport, compareAnimation]) {
     const whole = button === programExport, compare = button === compareAnimation;
     const active = exporting && (compare || exporting.button === button ||
-      (exporting.button === compareAnimation && button === animation));
+      ((exporting.button === compareAnimation || cutting) && button === animation));
     const disabled = whole ? !program : compare ? stillLineup : stillClip;
     button.disabled = exporting ? !active : busy || !window.CompressionStream || disabled;
     button.textContent = active ? '取消导出' : compare ? '导出对照动图' :
@@ -216,7 +295,7 @@ function updateAnimationButton() {
   }
 }
 
-pauseExport.onclick = comparePause.onclick = () => {
+pauseExport.onclick = comparePause.onclick = cutPause.onclick = () => {
   const job = exporting;
   if (!job || job.controller.signal.aborted) return;
   if (job.paused) {
@@ -230,19 +309,21 @@ pauseExport.onclick = comparePause.onclick = () => {
   updateAnimationButton();
 };
 
-animation.onclick = programExport.onclick = compareAnimation.onclick = async ({currentTarget: button}) => {
+animation.onclick = programExport.onclick = compareAnimation.onclick = cutExport.onclick = async ({currentTarget: button}) => {
   if (exporting) {
     exporting.controller.abort();
     return;
   }
   const whole = button === programExport, compare = button === compareAnimation;
   if (compare && !lineup.open) return;
-  const clips = compare ? tiles.map(t => t.clip) : whole ? program.map(({id}) => tracks.find(t =>
-    t.key === id && t.skin === track.skin && t.mode === track.mode)) : [track];
   const grid = mini ? 3 : compact ? 2 : 1;
-  const plan = compare ? lineupPlan(clips, grid) : animationPlan(clips, grid, high);
+  const selection = button === cutExport ? updateCut(grid) : null;
+  if (button === cutExport && !selection) return;
+  const clips = compare ? tiles.map(t => t.clip) : whole ? programClips() : [track];
+  const plan = selection?.plan ?? (compare ? lineupPlan(clips, grid) : animationPlan(clips, grid, high));
   const repeat = loop.getAttribute('aria-pressed') === 'true';
-  const scene = whole ? 'program-' + clips[0].key : key;
+  let scene = whole || (selection && program) ? 'program-' + program[0].id : key;
+  if (selection) scene += '-' + selection.from + '-' + selection.until + 'ms';
   const name = ['eva',compare?'8-skins':track.skin,scene,mini?'mini':compact?'compact':'wide',rate+'x','animated'].join('-')+'.png';
   const job = {button, controller:new AbortController()};
   job.controller.signal.addEventListener('abort', () => job.resume?.(), {once:true});
@@ -258,5 +339,9 @@ animation.onclick = programExport.onclick = compareAnimation.onclick = async ({c
   } finally {
     exporting = null;
     updateAnimationButton();
+    if (button === cutExport) {
+      const message = el('cut-message');
+      message.textContent = exportMessage.textContent + ' · ' + message.textContent;
+    }
   }
 };

@@ -122,11 +122,11 @@ def verify_lineup(page):
     print("eight-skin PNG pixels, labels, keyboard, playback, held poses and static steps passed", flush=True)
 
 
-def verify_animation(page, duration, repeat, whole=False, comparison=False):
+def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None):
     state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate]"
     before = page.evaluate(state)
     selector = "#compare-animation" if comparison else "#program-export" if whole else "#animation"
-    raw = download(page, selector)
+    raw = download(page, "#cut-export" if selection else selector)
     assert page.evaluate(state) == before, "export moved playback"
     rate, timeline = page.evaluate("""([whole, comparison]) => {
         const column = mini ? 3 : compact ? 2 : 1;
@@ -155,6 +155,10 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False):
     # Only consecutive holds of the same grid may share a delay.
     ends = [end for i, (end, grid) in enumerate(timeline)
             if i + 1 == len(timeline) or timeline[i + 1][1] != grid]
+    # Keep only actual presentation changes inside the range. Seek from
+    # the original clock so a partial first frame is checked independently.
+    first, last = selection or (0, ends[-1])
+    ends = [end for end in ends if first < end < last] + [last]
     with Image.open(io.BytesIO(raw)) as image:
         assert image.format == "PNG" and image.is_animated
         assert image.info["loop"] == repeat
@@ -172,7 +176,7 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False):
               slider.value = time;
               slider.oninput();
               return (sheet ? lineupSnapshot(true) : snapshot()).toDataURL();
-            }""", [whole, comparison, ends[i - 1] if i else 0])
+            }""", [whole, comparison, ends[i - 1] if i else first])
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
                 assert image.size == still.size
                 assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
@@ -186,10 +190,91 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False):
                     assert (right - x, bottom - y) == (1, 1)
             previous = current
             elapsed += image.info["duration"]
-            assert abs(elapsed - end / rate) < 0.01, (i, elapsed, end / rate)
+            assert abs(elapsed - (end-first) / rate) < 0.01, (i, elapsed, (end-first) / rate)
         assert abs(elapsed - duration) < 0.01
         print(f"{image.n_frames} frames, {duration} ms, {len(raw)} bytes", flush=True)
     return raw
+
+
+def verify_selection(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.click("#cut summary")
+    page.click("#mark-start")
+    assert page.evaluate("!playing && +scrub.value === Math.round(cutStart.valueAsNumber*1000)")
+    page.click("#cut-clear")
+    for start, end in [("-1", "1"), ("1.0001", "2"), ("1", "6.001"), ("1", "1"), ("3", "2")]:
+        page.fill("#cut-start", start)
+        page.fill("#cut-end", end)
+        assert page.evaluate("cutExport.disabled && !animation.disabled && !cutClear.disabled")
+    page.fill("#cut-start", "0.017")
+    page.fill("#cut-end", "0.481")
+    page.select_option("#speed", "1.5")
+    page.click("#loop")
+    verify_animation(page, 464/1.5, 0, selection=(17, 481))
+
+    def mark(start, end):
+        for ms, button in [(start, "#mark-start"), (end, "#mark-end")]:
+            page.evaluate("""ms => {
+                const slider = program ? programScrub : scrub;
+                slider.value = ms;
+                slider.oninput();
+            }""", ms)
+            page.locator(button).press("Enter")
+        assert page.evaluate("!playing && !cutExport.disabled")
+
+    page.click("#story")
+    assert page.evaluate("cutClear.disabled && cutExport.disabled")
+    page.click("#tiny")
+    page.click("#contrast")
+    page.click('#stories [value="retry"]')
+    page.select_option("#speed", "2")
+    page.click("#loop")
+    mark(1799, 4131)
+    verify_animation(page, 1166, 1, selection=(1799, 4131))
+
+    page.click("#motion")
+    page.select_option("#skin", index=6)
+    page.select_option("#speed", "0.5")
+    page.click('#layout [value="compact"]')
+    mark(19, 1941)
+    verify_animation(page, 3844, 1, selection=(19, 1941))
+
+    page.click("#show")
+    page.click("#contrast")
+    page.select_option("#skin", index=0)
+    page.select_option("#speed", "1")
+    page.click('#layout [value="wide"]')
+    page.click('#choices [value="moon_boat"]')
+    page.click("#all")
+    mark(4357, 8071)
+    assert page.evaluate("key === 'snow_day' && elapsed === 1671 && !programExport.disabled")
+    raw = verify_animation(page, 3714, 1, whole=True, selection=(4357, 8071))
+
+    # Capture the range before the first asynchronous write. A source
+    # change clears the editor, but must not change a paused export.
+    with page.expect_download(timeout=90_000) as pending:
+        page.evaluate("cutExport.click(); cutPause.click()")
+        assert page.evaluate("!!exporting.paused && !cutPause.hidden && el('cut').scrollWidth === el('cut').clientWidth")
+        page.click("#daily")
+        page.click("#contrast")
+        assert page.evaluate("cutClear.disabled && !cutExport.disabled")
+        page.locator("#cut-pause").press("Enter")
+    assert "4357-8071ms" in pending.value.suggested_filename
+    assert pending.value.path().read_bytes() == raw
+
+    page.click("#show")
+    mark(251, 3901)
+    unexpected = []
+    page.on("download", lambda item: unexpected.append(item.suggested_filename))
+    page.evaluate("cutExport.click(); cutPause.click(); cutExport.click()")
+    page.wait_for_function("!exporting && !cutExport.disabled")
+    assert "取消" in page.locator("#export-message").inner_text()
+    assert "取消" in page.locator("#cut-message").inner_text()
+    page.evaluate("cutExport.click(); cutPause.click()")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("!exporting && mode.disabled && cutExport.disabled && cutClear.disabled")
+    assert not unexpected
+    print("cuts, partial frame timing, multi-scene seek, settings, pause and cancellation passed", flush=True)
 
 
 def verify_lineup_animation(page):
@@ -198,6 +283,10 @@ def verify_lineup_animation(page):
     page.click('#layout [value="wide"]')
     page.select_option("#skin", index=6)
     page.click('#choices [value="moon_boat"]')
+    # A main-player selection does not shorten the comparison.
+    page.click("#cut summary")
+    page.fill("#cut-end", "3.2")
+    assert page.evaluate("!cutExport.disabled")
     page.click("#compare")
     page.evaluate("comparison.value = 3120; comparison.oninput()")
     reference = verify_animation(page, 6400, 0, comparison=True)
@@ -324,6 +413,9 @@ def verify(page):
         assert image.size == (1368, 1044)
         image.verify()
     page.click("#loop")
+    # The original whole-clip action ignores the marked range.
+    page.click("#cut summary")
+    page.fill("#cut-start", "1.125")
     verify_animation(page, 6000, 0)
 
     page.click("#loop")
@@ -431,7 +523,7 @@ if __name__ == "__main__":
         chromium = api.chromium.launch(executable_path=browser)
         try:
             preview = args.preview.read_text(encoding="utf-8")
-            for check in [verify, verify_lineup, verify_lineup_animation]:
+            for check in [verify, verify_lineup, verify_lineup_animation, verify_selection]:
                 page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
                 page.set_content(preview)
                 check(page)

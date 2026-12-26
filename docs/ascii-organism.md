@@ -238,6 +238,33 @@ redraws only changed rows when the background stays the same and encodes
 the smallest rectangle containing the changed pixels. Transparent pixels retain
 unchanged areas while erased glyphs restore the opaque background.
 
+Open **选段导出** below the timeline to save part of an expression,
+resident state, gesture or task. During a program, use **全程** to choose
+an interval across scenes. The times are measured from the beginning of
+the program at 1×. Otherwise they refer to the current clip at 1×.
+
+1. Seek to the first frame you want and choose **设为起点**. Seek to the
+   end and choose **设为终点**. Marking a position pauses playback.
+2. For finer control, type seconds to three decimal places. A blank start
+   uses the beginning and a blank end uses the full duration. Set at
+   least one endpoint. The end must follow the start and the range must
+   include a change of frame in the selected layout.
+3. Choose **导出选段动图** to download an APNG of the selected skin.
+   The regular clip, program and eight-skin buttons keep their full ranges.
+   **清除选段** removes the marks without moving playback.
+
+The file includes the start and stops just before the end. A cut inside
+a frame saves only the portion within the selection. For example, start
+**连播全部** at **月下泛舟** and select 4.357 to 8.071 seconds. The
+3.714-second animation crosses into **初雪** and lasts 1.857 seconds at
+2×. Some viewers round very short frame delays. The filename includes
+the original start and end in milliseconds.
+
+Seeking and moving between scenes in the same program preserve marks.
+Changing the source clip, program or duration, or switching to static
+motion, clears them. The open panel provides **暂停选段导出**,
+**继续选段导出** and **取消选段导出** while encoding.
+
 During any animation export, use **暂停导出** and **继续导出** to pause
 and resume the encoder independently of playback. **取消导出** discards
 the unfinished animation, including while paused. These controls follow
@@ -296,7 +323,8 @@ For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check reloads a downloaded playlist
 and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
-in the downloaded animations. The comparison checks verify skin labels
+in the downloaded animations, including partial frame delays and cuts
+across scene boundaries. The comparison checks verify skin labels
 and compare all eight portraits pixel by pixel against their respective
 frames in the still and animation. They also cover pausing, resuming,
 cancelling and changing settings during export.

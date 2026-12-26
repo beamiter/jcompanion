@@ -27,6 +27,8 @@ try {
         check(all.disabled === (daily || play.disabled) && el('edit').disabled === all.disabled, 'program availability');
         if (playing) play.click();
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
+        check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
+          cutExport.disabled && cutClear.disabled, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -107,7 +109,7 @@ try {
   try {
     window.CompressionStream = undefined;
     updateAnimationButton();
-    check(compareAnimation.disabled && animation.disabled && !comparePNG.disabled, 'no compression');
+    check(compareAnimation.disabled && animation.disabled && cutExport.disabled && !comparePNG.disabled, 'no compression');
   } finally {
     window.CompressionStream = compressor;
     updateAnimationButton();
@@ -130,10 +132,29 @@ try {
   check(position(start + duration) === duration, 'play once');
   speed.value = '1';
   speed.onchange();
+  el('cut').open = true;
+  for (const control of [cutStart, cutEnd, markStart, markEnd, cutClear, cutExport]) fitInside(control, el('cut'));
+  seek(120);
+  markStart.click();
+  check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
+  seek(240);
+  markEnd.click();
+  check(cutExport.disabled, 'exclusive end includes only one frame');
+  seek(119);
+  markEnd.click();
+  check(cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
+  seek(241);
+  markEnd.click();
+  check(cutExport.disabled === !window.CompressionStream, 'one millisecond of the next frame');
+  cutClear.click();
+  check(!cutStart.value && !cutEnd.value && cutExport.disabled && elapsed === 241, 'clear without seeking');
+  markEnd.click();
+  check(!cutStart.value && cutEnd.value === '0.241', 'open start');
   // Begin in the middle of the picker. A single program visits every
   // performance exactly once without letting a late timer drift the clock.
   const choose = name => el('choices').querySelector('[value="' + name + '"]').click();
   choose('moon_boat');
+  check(!cutEnd.value && cutExport.disabled, 'new clip clears selection');
   all.click();
   check(playing && program.length === 12 && new Set(program.map(t => t.id)).size === 12 &&
     !el('program').hidden && el('earlier').disabled && !el('later').disabled, 'start program');
@@ -146,6 +167,17 @@ try {
   fitInside(programExport, el('actions'));
   check(programScrub.clientWidth >= 90, 'program scrubber too small');
   const seekAll = ms => { programScrub.value = ms; programScrub.oninput(); };
+  seekAll(4357);
+  markStart.click();
+  seekAll(8071);
+  markEnd.click();
+  check(cutStart.value === '4.357' && cutEnd.value === '8.071' &&
+    cutExport.disabled === !window.CompressionStream && !playing, 'cross-scene cut');
+  const crop = animationPlan(programClips(), 1, false, 4357, 8071);
+  check(crop[0].delay === 123 && crop.at(-1).delay === 21 &&
+    crop.reduce((ms, frame) => ms + frame.delay, 0) === 3714, 'partial first and last frames');
+  check(el('cut').scrollWidth === el('cut').clientWidth, 'cut controls overflow');
+  el('cut').open = false;
   seekAll(program[6].start);
   check(key === program[6].id && !playing && elapsed === 0 && scrub.value === '0', 'seek to cut');
   seek(317);
@@ -153,6 +185,7 @@ try {
   loop.click();
   seekAll(total);
   check(key === program.at(-1).id && !playing && elapsed === duration, 'seek last frame while looping');
+  check(cutStart.value === '4.357' && cutEnd.value === '8.071', 'program seek preserves cut');
   loop.click();
   seekAll(5120);
   check(key === 'moon_boat' && !playing && elapsed === 5120, 'backward program seek');
