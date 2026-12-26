@@ -335,6 +335,9 @@ impl Store {
         } else if schema != SCHEMA {
             return Err(Error::Invalid("unsupported memory schema"));
         }
+        // A management page can seek directly into one scope in ID order.
+        // The unique (scope, key) index would require sorting the matches.
+        db.execute_batch("CREATE INDEX IF NOT EXISTS entries_scope_id ON entries(scope,id);")?;
         // Keep schema-2 entries readable by older clients and coordinators.
         // A matching revision is required so an older writer cannot leave a stale date.
         db.execute_batch(
@@ -899,7 +902,15 @@ impl Store {
             return Err(Error::Invalid("retrieval bounds"));
         }
         let key = scope.key()?;
-        let mut stmt=self.db.prepare("SELECT id,scope,key,value,source,revision,created,expires FROM entries WHERE scope=?1 AND (?3=1 OR expires IS NULL OR expires>?2) AND (?4='' OR instr(lower(key),lower(?4))>0 OR instr(lower(value),lower(?4))>0) AND (?5 IS NULL OR id<?5) ORDER BY id DESC LIMIT ?6")?;
+        // A positive exclusive cursor has an exact inclusive predecessor.
+        // Keep the index range usable even on the first page, including MAX.
+        let upper_id = before_id.map_or(i64::MAX, |id| id - 1);
+        let mut stmt = self.db.prepare(
+            "SELECT id,scope,key,value,source,revision,created,expires FROM entries
+             WHERE scope=?1 AND id<=?5 AND (?3=1 OR expires IS NULL OR expires>?2)
+               AND (?4='' OR instr(lower(key),lower(?4))>0 OR instr(lower(value),lower(?4))>0)
+             ORDER BY id DESC LIMIT ?6",
+        )?;
         let raw = stmt
             .query_map(
                 params![
@@ -907,7 +918,7 @@ impl Store {
                     now as i64,
                     include_expired as i64,
                     query,
-                    before_id,
+                    upper_id,
                     (limit + 1) as i64
                 ],
                 decode_row,
@@ -2942,6 +2953,75 @@ mod tests {
         drop(next);
         drop(observer);
         std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn schema_two_adds_the_page_index_without_rewriting_reviewed_memory() {
+        let mut original = Store::in_memory().unwrap();
+        save(&mut original, put(Scope::Global, "existing note"));
+        original.set_paused(true).unwrap();
+        let entry = original.get(1).unwrap().unwrap();
+        let generation = original.generation;
+        // Simulate a schema-2 file from before indexed management paging.
+        original
+            .db
+            .execute_batch("DROP INDEX entries_scope_id")
+            .unwrap();
+        let store = Store::from_connection(original.db).unwrap();
+        let columns = store
+            .db
+            .prepare("PRAGMA index_info(entries_scope_id)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(columns, ["scope", "id"]);
+        assert_eq!(store.generation, generation);
+        assert!(store.paused());
+        assert_eq!(store.list(&Scope::Global, 10, 1).unwrap(), [entry]);
+    }
+
+    #[test]
+    fn page_cursor_is_exclusive_across_id_extremes_gaps_and_filtered_rows() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+              (1,'global','old','match%','user',1,1,NULL),
+              (2,'project:elsewhere','other','match%','user',1,1,NULL),
+              (3,'global','expired','match%','user',1,1,10),
+              (4,'global','skip','matchX','user',1,1,NULL),
+              (5,'global','middle','MATCH%','user',1,1,NULL),
+              (9223372036854775807,'global','new','Match%','user',1,1,NULL);",
+            )
+            .unwrap();
+        let page = |before, expired| {
+            let page = store
+                .list_page(&Scope::Global, "match%", 10, 1, before, expired)
+                .unwrap();
+            (
+                page.entries
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>(),
+                page.next_cursor,
+            )
+        };
+        assert_eq!(page(None, false), (vec![i64::MAX], Some(i64::MAX)));
+        assert_eq!(page(Some(i64::MAX), false), (vec![5], Some(5)));
+        assert_eq!(page(Some(6), false), (vec![5], Some(5)));
+        assert_eq!(page(Some(5), false), (vec![1], None));
+        assert_eq!(page(Some(5), true), (vec![3], Some(3)));
+        assert_eq!(page(Some(3), true), (vec![1], None));
+        assert_eq!(page(Some(1), true), (vec![], None));
+        for id in [0, i64::MIN] {
+            assert!(matches!(
+                store.list_page(&Scope::Global, "", 10, 1, Some(id), true),
+                Err(Error::Invalid("retrieval bounds"))
+            ));
+        }
     }
 
     #[test]
