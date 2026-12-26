@@ -209,6 +209,34 @@ class HistoryContracts(legacy.DaemonContracts):
         self.record('lock', withdrawn=withdrawn['reason'], locked=locked['status'],
                     unknown=unknown['status'])
 
+    def test_unlock_in_the_same_write_cannot_skip_history_withdrawal(self):
+        host = self.host('burst-host')
+        context = host.context(project='p')
+        desktop = DesktopPeer(self.path, 'burst-desktop')
+        self.peers.append(desktop)
+        # Consume the independent withdrawal for the initial unknown state.
+        host.until('dialogue_history_withdrawn')
+        desktop.lock(False)
+
+        def wait_for_unlocked():
+            deadline = time.monotonic() + 3
+            while host.history(context, 'context')['status'] != 'ok':
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+
+        wait_for_unlocked()
+        host.say('visible-turn', context)
+        self.assertEqual(ids(host.history(context, 'context')), ['visible-turn'])
+        desktop.socket.sendall(
+            desktop.frame(dict(type='session_lock', locked=True)) +
+            desktop.frame(dict(type='session_lock', locked=False))
+        )
+        revoked = host.until('dialogue_history_withdrawn')
+        self.assertEqual(revoked['reason'], 'desktop_locked_or_unknown')
+        wait_for_unlocked()
+        self.assertEqual(ids(host.history(context, 'context')), ['visible-turn'])
+        self.record('lock_burst', withdrawn=revoked['reason'])
+
     def test_pages_are_bounded_newest_first_and_stale_cursors_refused(self):
         host = self.host('pager')
         context = host.context(project='p')

@@ -941,60 +941,68 @@ fn start(
     let mut voice_ids = 0u64;
     let mut listener_interest = socket_poll::Interest::new(&listener);
     let mut ready_sockets = Vec::new();
+    // A single read can contain both a lock and an unlock. Apply each
+    // transition before accepting another frame, even if the final desktop
+    // state is unchanged. Keep these borrows local to each call so the rest
+    // of the event loop can use the same peers, workers and pending reviews.
+    macro_rules! sync_desktop_access {
+        () => {{
+            let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
+            if withheld && !history_withheld {
+                if let Some((host, reply)) =
+                    withdraw_voice_review(&mut voice_pending, "desktop_locked_or_unknown")
+                {
+                    if let Some(peer) = peers.get_mut(&host) {
+                        peer.queue(&reply)?;
+                    }
+                }
+                for peer in peers.values_mut() {
+                    peer.workspace_context = None;
+                }
+                plan_transfers.clear();
+                if let Some(probe) = &provider_probe {
+                    probe.cancel(None);
+                }
+                conversation_transfers.clear();
+                for p in peers.values_mut().filter(|p| p.history) {
+                    p.queue(&Reply::DialogueHistoryWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    })?;
+                }
+                for p in peers.values_mut().filter(|p| p.notices) {
+                    p.queue(&Reply::CognitionNoticeWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    })?;
+                }
+                delivered.clear();
+                wakes.clear();
+                for (turn, _) in background_turns.drain() {
+                    cancel_context_turn(&mut provider, &mut cognition, Some(turn));
+                }
+                for (_, pp) in proposals.drain() {
+                    if let ProposalAction::Remember { review_id, .. } = pp.action {
+                        memories.cancel_candidate(pp.peer, review_id);
+                    }
+                }
+            }
+            proactivity_dirty |= history_withheld != withheld;
+            history_withheld = withheld;
+            // Eva may hold recent spoken text only while memory accepts writes
+            // and the desktop is unlocked and known; otherwise it keeps nothing.
+            // Only the negotiated voice peer needs this live SQLite setting.
+            for p in peers.values_mut().filter(|p| p.voice_text) {
+                let retention = !withheld && !memories.paused();
+                if p.voice_retention != Some(retention) {
+                    p.queue(&companion_voice::text::Push::Retention { enabled: retention })?;
+                    p.voice_retention = Some(retention);
+                }
+            }
+        }};
+    }
     loop {
-        // Every path that locks the desktop or loses its observer converges
-        // here; negotiated hosts clear any history page they show.
         plan_selections.prune(&proposals);
-        let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
-        if withheld && !history_withheld {
-            if let Some((host, reply)) =
-                withdraw_voice_review(&mut voice_pending, "desktop_locked_or_unknown")
-            {
-                if let Some(peer) = peers.get_mut(&host) {
-                    peer.queue(&reply)?;
-                }
-            }
-            for peer in peers.values_mut() {
-                peer.workspace_context = None;
-            }
-            plan_transfers.clear();
-            if let Some(probe) = &provider_probe {
-                probe.cancel(None);
-            }
-            conversation_transfers.clear();
-            for p in peers.values_mut().filter(|p| p.history) {
-                p.queue(&Reply::DialogueHistoryWithdrawn {
-                    reason: "desktop_locked_or_unknown".into(),
-                })?;
-            }
-            for p in peers.values_mut().filter(|p| p.notices) {
-                p.queue(&Reply::CognitionNoticeWithdrawn {
-                    reason: "desktop_locked_or_unknown".into(),
-                })?;
-            }
-            delivered.clear();
-            wakes.clear();
-            for (turn, _) in background_turns.drain() {
-                cancel_context_turn(&mut provider, &mut cognition, Some(turn));
-            }
-            for (_, pp) in proposals.drain() {
-                if let ProposalAction::Remember { review_id, .. } = pp.action {
-                    memories.cancel_candidate(pp.peer, review_id);
-                }
-            }
-        }
-        proactivity_dirty |= history_withheld != withheld;
-        history_withheld = withheld;
-        // Eva may hold recent spoken text only while memory accepts writes
-        // and the desktop is unlocked and known; otherwise it keeps nothing.
-        // Only the negotiated voice peer needs this live SQLite setting.
-        for p in peers.values_mut().filter(|p| p.voice_text) {
-            let retention = !withheld && !memories.paused();
-            if p.voice_retention != Some(retention) {
-                p.queue(&companion_voice::text::Push::Retention { enabled: retention })?;
-                p.voice_retention = Some(retention);
-            }
-        }
+        // Also covers startup, observer loss and changes to memory pause.
+        sync_desktop_access!();
         if voice_pending
             .as_ref()
             .is_some_and(|v| Instant::now() >= v.deadline)
@@ -1244,6 +1252,7 @@ fn start(
                             ));
                             let change = state.desktop_status(state.locked, false);
                             commit(&store, &mut state, change, &mut peers, &mut native_loss)?;
+                            sync_desktop_access!();
                         }
                     } else if matches!(e.body, Request::EvaHello) {
                         let dialogue_version = match extension.as_ref() {
@@ -1766,6 +1775,7 @@ fn start(
                                         &mut peers,
                                         &mut native_loss,
                                     )?;
+                                    sync_desktop_access!();
                                 }
                                 Request::Resume => {
                                     let now = start.elapsed().as_millis() as u64;

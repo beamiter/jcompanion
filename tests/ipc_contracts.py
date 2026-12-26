@@ -50,6 +50,10 @@ class Peer:
         self.socket.close()
 
     def send(self, body):
+        self.socket.sendall(self.frame(body))
+
+    def frame(self, body):
+        """Encode one ordered frame, so tests can send a burst in one write."""
         if self.clocked and body.get("type") == "audio":
             body = dict(body, type="audio_clocked", observed_at_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME))
         self.seq += 1
@@ -59,7 +63,7 @@ class Peer:
             "session_id": SESSION, "body": body,
         }
         raw = json.dumps(envelope).encode()
-        self.socket.sendall(struct.pack(">I", len(raw)) + raw)
+        return struct.pack(">I", len(raw)) + raw
 
     def read(self, deadline):
         def exact(size):

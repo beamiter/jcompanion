@@ -61,6 +61,10 @@ pause flag, descending ID cursor and limit options as a search.
 
 ### Inspect one value
 
+Upgrade the running coordinator as well as the CLI. Earlier coordinators
+can miss a withdrawal if lock and unlock arrive in the same socket read.
+The updated coordinator processes each transition before the next frame.
+
 Run `jcompaniond --memory-show ID --scope global|project:ID|task:ID`.
 Pass `--revision N` from a list or search to reject a version mismatch.
 IDs can be reused after deletion. Check the scope, key, creation time and

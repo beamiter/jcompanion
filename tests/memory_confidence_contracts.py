@@ -578,16 +578,23 @@ class Confidence(CognitionContracts):
             self.assertNotIn("global-secret", result.stderr)
         self.assertFalse(self.requests())
 
+    def wait_for_lock(self, host, context, locked):
+        # Each history request has a fresh ID. A withdrawal alone may refer
+        # to the initial unknown state when the desktop first connected.
+        expected = "desktop_locked_or_unknown" if locked else "ok"
+        deadline = time.monotonic() + 3
+        while host.history(context, "context")["status"] != expected:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
     def test_show_cli_rechecks_edits_reused_ids_and_lock_during_confirmation(self):
         host = self.host("show-race")
         context = host.context(project="alpha")
         desktop = history_contracts.DesktopPeer(self.path, "show-desktop")
         self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")  # desktop initially unknown
         desktop.lock(False)
-        deadline = time.monotonic() + 3
-        while host.history(context, "context")["status"] != "ok":
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.01)
+        self.wait_for_lock(host, context, False)
         row = self.put(host, context, "race-key", "secret-original")["entry"]
         entry_id = row["id"]
         for event in ["reuse", "edit", "lock"]:
@@ -615,8 +622,10 @@ class Confidence(CognitionContracts):
                     self.put(host, context, "race-key", "secret-edited", expected=1)
                 else:
                     desktop.lock(True)
+                    self.wait_for_lock(host, context, True)
                     host.until("dialogue_history_withdrawn")
                     desktop.lock(False)
+                    self.wait_for_lock(host, context, False)
                 out, err = cli.communicate(b"y\n", timeout=5)
                 self.assertNotEqual(cli.returncode, 0, event)
                 self.assertEqual(out, b"")
@@ -751,11 +760,7 @@ class Confidence(CognitionContracts):
 
         def set_lock(locked):
             desktop.lock(locked)
-            expected = "desktop_locked_or_unknown" if locked else "ok"
-            deadline = time.monotonic() + 3
-            while host.history(context, "context")["status"] != expected:
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(0.01)
+            self.wait_for_lock(host, context, locked)
 
         def interrupt_review(args, search):
             with subprocess.Popen(
