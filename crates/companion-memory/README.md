@@ -44,8 +44,13 @@ if a client repeats a scope in its request. The store scans the unexpired entrie
 of the granted scope in one SQLite snapshot and retains only the top results.
 Each matching term scores one point. Adjacent terms earn one extra point
 when joined in both the question and the same memory field. For example,
-“窗口渲染” earns more than scattered pairs, and “Rust 编译” matches
-“Rust编译”. Each new term can link to its immediate predecessor, so
+“窗口渲染” earns more than scattered pairs. A question that separates
+“窗口 渲染” or “Rust 编译” with spaces, tabs or full-width spaces also
+rewards “窗口渲染” or “Rust编译” in the same order.
+For ASCII names like `EVA_COMPANION_SOCKET`, `companion-memory`,
+`Cargo.toml`, `task:build` and `std::env`, the bonus requires the same
+connector between the two terms. Separate words still score individually.
+Each new term can link to its immediate predecessor, so
 “cargo test cargo build” rewards both commands. At most 15 such pairs are
 checked. Repeating a phrase adds no points. Confidence, review time and ID
 break ties in that order.

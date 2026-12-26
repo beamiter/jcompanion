@@ -1201,14 +1201,16 @@ fn word_start(text: &str, word: &str) -> Option<usize> {
     })
 }
 
+const PHRASE_SPACES: [char; 3] = [' ', '\t', '\u{3000}'];
+
 // Check from the right so the last pair in 哈哈哈Rust can overlap the first.
 fn precedes(before: &str, first: &str, right_cjk: bool) -> bool {
-    let left = before.trim_end_matches([' ', '\t']);
+    let left = before.trim_end_matches(PHRASE_SPACES);
     let Some(prefix) = left.strip_suffix(first) else {
         return false;
     };
     if first.starts_with(cjk_character) {
-        return !right_cjk;
+        return true;
     }
     // Allow Rust编译 and Rust 编译, but keep Latin words separate.
     (right_cjk || left.len() < before.len()) && prefix.chars().next_back().is_none_or(word_boundary)
@@ -1216,6 +1218,7 @@ fn precedes(before: &str, first: &str, right_cjk: bool) -> bool {
 
 enum Phrase<'a> {
     Triple(String),
+    Identifier(String),
     Neighbors(&'a str, &'a str),
 }
 
@@ -1223,8 +1226,17 @@ impl Phrase<'_> {
     fn matches(&self, text: &str) -> bool {
         match self {
             Self::Triple(subject) => text.contains(subject),
+            Self::Identifier(name) => word_start(text, name).is_some(),
             Self::Neighbors(first, second) => {
-                let right_cjk = second.starts_with(cjk_character);
+                let cjk_head = second.chars().next().filter(|&c| cjk_character(c));
+                if let Some(head) = cjk_head.filter(|_| first.starts_with(cjk_character)) {
+                    // The second pair in "嘻哈 哈哈" may start inside another
+                    // occurrence in "嘻哈哈哈". Check overlapping starts too.
+                    return text.match_indices(head).any(|(start, _)| {
+                        text[start..].starts_with(*second) && precedes(&text[..start], first, true)
+                    });
+                }
+                let right_cjk = cjk_head.is_some();
                 text.match_indices(*second).any(|(start, _)| {
                     (right_cjk
                         || text[start + second.len()..]
@@ -1257,8 +1269,15 @@ fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usiz
                 word_start(&normalized, right)?
             };
             let before = &normalized[..start];
+            // A connector written in an identifier must also appear in the
+            // memory. Do not join across sentence gaps or mixed scripts.
+            let stem = before.trim_end_matches(['_', '-', '.', ':']);
+            let connector = &before[stem.len()..];
             terms[..j].iter().enumerate().find_map(|(i, left)| {
-                let phrase = if right_cjk && left.starts_with(cjk_character) {
+                let phrase = if right_cjk
+                    && left.starts_with(cjk_character)
+                    && !before.ends_with(PHRASE_SPACES)
+                {
                     // Consecutive CJK pairs share their middle character.
                     let suffix = right.strip_prefix(left.chars().next_back()?)?;
                     let first = left.chars().next()?;
@@ -1266,6 +1285,16 @@ fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usiz
                         return None;
                     }
                     Phrase::Triple(format!("{left}{suffix}"))
+                } else if matches!(connector, "_" | "-" | "." | ":" | "::")
+                    && left.is_ascii()
+                    && right.is_ascii()
+                    && stem
+                        .strip_suffix(left)?
+                        .chars()
+                        .next_back()
+                        .is_none_or(word_boundary)
+                {
+                    Phrase::Identifier(format!("{left}{connector}{right}"))
                 } else if precedes(before, left, right_cjk) {
                     Phrase::Neighbors(left, right)
                 } else {
@@ -1608,6 +1637,92 @@ mod tests {
         let terms = question_terms(long);
         // The two eight-term windows keep seven links each, with no bridge.
         assert_eq!(question_phrases(long, &terms).len(), 14);
+    }
+
+    #[test]
+    fn dialogue_recognizes_identifier_connectors_in_keys_and_prose() {
+        let mut store = Store::in_memory().unwrap();
+        for (key, value) in [
+            (
+                "EVA_COMPANION_SOCKET",
+                "在 companion-memory 中查看 Cargo.toml。",
+            ),
+            (
+                "other",
+                "eva companion socket, companion_memory, Cargo:toml",
+            ),
+            (
+                "split",
+                "Socket for Eva companion. Memory companion uses TOML with Cargo.",
+            ),
+        ] {
+            let mut change = put(Scope::Global, value);
+            if let Change::Put { key: target, .. } = &mut change {
+                *target = key.into();
+            }
+            commit_change(&mut store, change, 1);
+        }
+        for question in [
+            "请问，eva_companion_socket？",
+            "companion-memory",
+            "Where is CARGO.TOML?",
+        ] {
+            let rows = store
+                .retrieve_relevant_assessed(&Scope::Global, question, 10, 4)
+                .unwrap();
+            assert_eq!(rows[0].0.id, 1, "{question}");
+            assert_eq!(rows.len(), 3); // Separate term matches remain eligible.
+        }
+        for query in [
+            "cargo.toml",
+            "companion-host",
+            "eva_socket",
+            "std::env",
+            "task:build",
+        ] {
+            let terms = question_terms(query);
+            let phrases = question_phrases(query, &terms);
+            assert_eq!(phrases.len(), 1);
+            assert!(phrases[0].2.matches(&format!("Use {query}.")));
+            assert!(!phrases[0].2.matches(&format!("my{query}")));
+            assert!(!phrases[0].2.matches(&format!("{query}x")));
+        }
+        for query in [
+            "cargo. Toml",
+            "rust: 编译",
+            "rust.编译",
+            "cargo--test",
+            "cargo/test",
+        ] {
+            assert!(
+                question_phrases(query, &question_terms(query)).is_empty(),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn segmented_cjk_queries_reward_compact_or_spaced_neighbors_only() {
+        for query in ["窗口 渲染", "窗口　渲染", "窗口\t渲染"] {
+            let terms = question_terms(query);
+            let phrases = question_phrases(query, &terms);
+            assert_eq!(phrases.len(), 1);
+            for text in ["窗口渲染", "窗口   渲染", "窗口　渲染效果"] {
+                assert!(phrases[0].2.matches(text));
+            }
+            for text in ["渲染窗口", "窗口。渲染", "窗口\n渲染", "窗口的渲染"] {
+                assert!(!phrases[0].2.matches(text));
+            }
+        }
+        let query = "哈哈 哈哈声";
+        let terms = question_terms(query);
+        // Repeated pairs still count just once.
+        assert_eq!(question_phrases(query, &terms).len(), 1);
+        let query = "嘻哈 哈哈";
+        let terms = question_terms(query);
+        let phrases = question_phrases(query, &terms);
+        assert!(!phrases[0].2.matches("嘻哈哈"));
+        assert!(phrases[0].2.matches("嘻哈哈哈"));
     }
 
     #[test]
