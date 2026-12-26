@@ -52,7 +52,9 @@ stepping, looping and 0.5× to 2× playback. Scrub across the program or
 within a single scene. Save a frame as PNG or plain text, or export a
 clip or the chosen program as an animated PNG (APNG). Open **同时看 8 套皮肤**
 and choose **保存对照图 PNG** to capture the same instant across all eight
-skins in one labeled image. Rendering and export happen offline.
+skins in one labeled image. Choose **导出对照动图** to save the entire
+current clip with all eight skins moving together. You can pause, resume
+or cancel the export. Rendering and export happen offline.
 
 ```sh
 cargo run --locked -p companion-host --example eva_stage > eva-stage.html
@@ -62,12 +64,19 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 
 With the local coordinator running, list the names of scopes that have
 saved entries. Choose one of the names under `scopes` for `--scope`.
-Enter the search phrase at the prompt. Keep scope names and excerpts private.
+Use `--memory-list` to browse keys and metadata, or `--memory-search`
+to find a phrase and see excerpts. Enter the phrase at the prompt.
 
 ```sh
 ./target/debug/jcompaniond --memory-scopes
+./target/debug/jcompaniond --memory-list --scope global --limit 5
 ./target/debug/jcompaniond --memory-search --scope global --limit 5
 ```
+
+To read one full value, use the ID and revision from the same entry.
+For example, `./target/debug/jcompaniond --memory-show 12 --scope global --revision 3`
+asks you to confirm the key before it prints the value. Keep names, keys
+and command output private.
 
 Use `--scope project:ID` or `--scope task:ID` for a [reviewed local
 search](docs/cards-and-consent.md#local-memory-search). The command
