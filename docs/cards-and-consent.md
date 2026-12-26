@@ -45,8 +45,37 @@ including expired ones. It requests one page of names through
 access. The JSON array `scopes` holds up to 16 distinct names in ascending
 order. Pass any one of them to `--scope`. To continue, pass the non-null
 `next_after` string to `--memory-scopes --after`. A null cursor ends the
-list. You can add `--socket PATH` to either command. Keep names private.
-Both commands stop on desktop lock or loss of the desktop observer.
+list. All four read commands accept `--socket PATH` and stop on desktop
+lock or loss of the desktop observer. Keep scope names private.
+
+### Browse by key
+
+Run `jcompaniond --memory-list --scope global|project:ID|task:ID` to list
+entries without entering a phrase. Project and task scopes require a
+management review. The CLI uses the existing local management channel,
+which sends the full record to the local process. The CLI prints only
+keys, IDs, revisions, creation, update and expiry times, expiry status,
+kind, origin and available confidence metadata. Timestamps are Unix
+milliseconds. Missing data may be null. The result has the same scope,
+pause flag, descending ID cursor and limit options as a search.
+
+### Inspect one value
+
+Run `jcompaniond --memory-show ID --scope global|project:ID|task:ID`.
+Pass `--revision N` from a list or search to reject a version mismatch.
+IDs can be reused after deletion. Check the scope, key, creation time and
+revision shown in the prompt. A project or task requires an initial scope
+review. Every scope, including global, then asks for a separate `y`
+before printing the full value. Declining leaves standard output empty.
+
+The command re-reads that ID on the same connection after confirmation.
+If the entry differs, disappears or the desktop locks during review, it
+prints no value. On success, `entry.value` contains the complete text.
+Evidence references and source event IDs are excluded. Prompts use
+standard error. Treat both streams as private. These reads grant no
+model access and remain available while retrieval is paused.
+
+### Search for a phrase
 
 Run `jcompaniond --memory-search --scope global|project:ID|task:ID` in
 the running coordinator's local session. Choose just one scope.

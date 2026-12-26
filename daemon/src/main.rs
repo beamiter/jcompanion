@@ -699,7 +699,11 @@ fn main() {
         Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--memory-scopes") => memory_operator::scopes(arguments),
-        Some("--memory-search") => memory_operator::search(arguments),
+        Some("--memory-list") => memory_operator::read(memory_operator::ReadMode::List, arguments),
+        Some("--memory-search") => {
+            memory_operator::read(memory_operator::ReadMode::Search, arguments)
+        }
+        Some("--memory-show") => memory_operator::read(memory_operator::ReadMode::Show, arguments),
         Some("--retire-legacy-body") => retire_legacy_body(arguments),
         Some(flag) if flag.starts_with('-') => Err(io::Error::other(HELP)),
         _ => start(first, arguments),
@@ -713,6 +717,10 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
+       jcompaniond --memory-list --scope global|project:ID|task:ID
+                    [--limit 1..20] [--before-id ID] [--socket PATH]
+       jcompaniond --memory-show ID --scope global|project:ID|task:ID
+                    [--revision N] [--socket PATH]
        jcompaniond --memory-search --scope global|project:ID|task:ID
                     [--limit 1..20] [--before-id ID] [--socket PATH]
 
@@ -720,8 +728,10 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
 Add --probe to verify a running local coordinator against its checkpoint.
 --provider-check also checks credentials. Live requests require explicit opt-in.
 --memory-scopes lists names you can pass to --scope without reading entries.
---memory-search reads a literal query from stdin. Project and task scopes
-require confirmation. Results are local JSON excerpts, including expired entries.
+--memory-list prints keys and metadata without values.
+--memory-show asks before printing one full value. Use --revision to reject edits.
+--memory-search reads a literal query from stdin and prints matching excerpts.
+Project and task scopes require confirmation. Results include expired entries.
 
 Operator commands (run without arguments for usage):
   --plan-review, --plan-retire, --plan-report, --plan-report-read,

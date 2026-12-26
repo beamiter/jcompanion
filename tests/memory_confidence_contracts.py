@@ -479,6 +479,154 @@ class Confidence(CognitionContracts):
             check=False,
         )
 
+    def read_cli(self, *options, answer=""):
+        return subprocess.run(
+            [str(ipc.BINARY), *options, "--socket", str(self.path)],
+            env=self.env, input=answer, text=True, capture_output=True, timeout=15,
+        )
+
+    def test_list_cli_pages_keys_and_metadata_without_printing_values(self):
+        args = ["--memory-list", "--scope", "project:alpha"]
+        empty = self.read_cli(*args, answer="y\n")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(json.loads(empty.stdout)["entries"], [])
+        host = self.host("list-cli")
+        context = host.context(project="alpha")
+        first = self.put(host, context, "first", "first-secret")
+        last = self.put(host, context, "second", "second-secret")
+        last = self.assess(host, context, last, 875)
+        self.put(host, context, "elsewhere", "other-secret", scope={"kind": "global"})
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        before = db.read_bytes()
+        result = self.read_cli(*args, "--limit", "1", answer="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"action": "list"', result.stderr)
+        self.assertIn('"model_retrieval_granted": false', result.stderr)
+        page = json.loads(result.stdout)
+        self.assertTrue(page["paused"])
+        [row] = page["entries"]
+        self.assertEqual(row["id"], page["next_before_id"])
+        self.assertEqual(row["key"], "second")
+        self.assertEqual(row["revision"], last["entry"]["revision"])
+        self.assertEqual(row["confidence"]["permille"], 875)
+        self.assertEqual(row["created_at"], last["entry"]["created_at"])
+        self.assertEqual(row["updated_at"], last["metadata"]["updated_at"])
+        self.assertFalse(row["expired"])
+        self.assertIsNone(row["expires_at"])
+        rest = self.read_cli(*args, "--before-id", str(row["id"]), answer="y\n")
+        self.assertEqual(rest.returncode, 0, rest.stderr)
+        page = json.loads(rest.stdout)
+        self.assertIsNone(page["next_before_id"])
+        [row] = page["entries"]
+        self.assertEqual(row["id"], first["entry"]["id"])
+        for report in [result, rest]:
+            for private in ["secret", "elsewhere", "source_event_id", "source_refs",
+                            "explicit-confidence-fixture", '"value"', "excerpt"]:
+                self.assertNotIn(private, report.stdout + report.stderr)
+        declined = self.read_cli(*args, answer="n\n")
+        self.assertEqual((declined.returncode, declined.stdout), (0, ""))
+        self.assertEqual(db.read_bytes(), before)
+        self.assertFalse(self.requests())
+
+    def test_show_cli_requires_the_exact_entry_and_a_separate_value_review(self):
+        host = self.host("show-cli")
+        context = host.context(project="alpha")
+        text = "full-value\u202e" + "正文" * 128 + "\n尾部"
+        note = self.put(host, context, "show-key", text)["entry"]
+        other = self.put(host, context, "different", "global-secret",
+                         scope={"kind": "global"})["entry"]
+        args = ["--memory-show", str(note["id"]), "--scope", "project:alpha"]
+        for answer in ["n\n", "y\n", "y\nn\n"]:
+            declined = self.read_cli(*args, answer=answer)
+            self.assertEqual((declined.returncode, declined.stdout), (0, ""))
+            self.assertNotIn("full-value", declined.stderr)
+        shown = self.read_cli(*args, "--revision", str(note["revision"]), answer="y\ny\n")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(shown.stderr.count("[y/N]"), 2)
+        self.assertIn('"action": "show_full_value"', shown.stderr)
+        self.assertIn("show-key", shown.stderr)
+        self.assertNotIn("full-value", shown.stderr)
+        self.assertNotIn("\u202e", shown.stdout)
+        self.assertNotIn("explicit-confidence-fixture", shown.stdout + shown.stderr)
+        self.assertNotIn("global-secret", shown.stdout + shown.stderr)
+        report = json.loads(shown.stdout)
+        self.assertEqual(report["entry"]["value"], text)
+        self.assertEqual(report["scope"], note["scope"])
+        self.assertFalse(report["paused"])
+        global_args = ["--memory-show", str(other["id"]), "--scope", "global"]
+        declined = self.read_cli(*global_args, answer="n\n")
+        self.assertEqual((declined.returncode, declined.stdout), (0, ""))
+        self.assertNotIn("global-secret", declined.stderr)
+        shown = self.read_cli(*global_args, answer="y\n")
+        self.assertEqual(json.loads(shown.stdout)["entry"]["value"], "global-secret")
+        self.assertEqual(shown.stderr.count("[y/N]"), 1)
+        for invalid in [
+            [*args, "--revision", "2"], [*args, "--revision", "0"],
+            [*args, "--revision", "1", "--revision", "1"], [*args, "--limit", "1"],
+            [*args, "--before-id", "1"], ["--memory-show", "0", "--scope", "global"],
+            ["--memory-list", "--scope", "global", "--revision", "1"],
+            ["--memory-list", "--scope", "global", "--limit", "21"],
+            ["--memory-show", str(other["id"]), "--scope", "project:alpha"],
+            ["--memory-show", str(2**63 - 1), "--scope", "project:alpha"],
+        ]:
+            result = self.read_cli(*invalid, answer="y\ny\n")
+            self.assertNotEqual(result.returncode, 0, invalid)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("show-key", result.stderr)
+            self.assertNotIn("global-secret", result.stderr)
+        self.assertFalse(self.requests())
+
+    def test_show_cli_rechecks_edits_reused_ids_and_lock_during_confirmation(self):
+        host = self.host("show-race")
+        context = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "show-desktop")
+        self.peers.append(desktop)
+        desktop.lock(False)
+        deadline = time.monotonic() + 3
+        while host.history(context, "context")["status"] != "ok":
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        row = self.put(host, context, "race-key", "secret-original")["entry"]
+        entry_id = row["id"]
+        for event in ["reuse", "edit", "lock"]:
+            with subprocess.Popen(
+                [str(ipc.BINARY), "--memory-show", str(entry_id), "--scope", "project:alpha"],
+                env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as cli:
+                cli.stdin.write(b"y\n")
+                cli.stdin.flush()
+                prompts = b""
+                while prompts.count(b"[y/N] ") < 2:
+                    self.assertTrue(select.select([cli.stderr], [], [], 3)[0])
+                    chunk = os.read(cli.stderr.fileno(), 4096)
+                    self.assertTrue(chunk)
+                    prompts += chunk
+                self.assertNotIn(b"secret-", prompts)
+                if event == "reuse":
+                    review = self.propose(host, context, {
+                        "operation": "delete", "id": entry_id, "expected_revision": 1,
+                    })
+                    self.assertEqual(self.approve(host, context, review), "committed")
+                    row = self.put(host, context, "race-key", "secret-reused")["entry"]
+                    self.assertEqual((row["id"], row["revision"]), (entry_id, 1))
+                elif event == "edit":
+                    self.put(host, context, "race-key", "secret-edited", expected=1)
+                else:
+                    desktop.lock(True)
+                    host.until("dialogue_history_withdrawn")
+                    desktop.lock(False)
+                out, err = cli.communicate(b"y\n", timeout=5)
+                self.assertNotEqual(cli.returncode, 0, event)
+                self.assertEqual(out, b"")
+                self.assertNotIn(b"secret-", err)
+                if event == "lock":
+                    self.assertIn(b"desktop_locked_or_unknown", err)
+                else:
+                    self.assertIn(b"missing or changed", err)
+        self.assertFalse(self.requests())
+
     def test_search_cli_reviews_one_scope_pages_and_limits_visible_text(self):
         host = self.host("search-cli-observer")
         context = host.context(project="alpha", task="alpha")

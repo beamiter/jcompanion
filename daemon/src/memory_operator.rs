@@ -15,7 +15,7 @@ fn usage() -> io::Error {
 #[derive(Clone, Copy)]
 enum Action {
     Confidence(i64),
-    ReadOnly,
+    ReadOnly(&'static str),
 }
 
 impl Action {
@@ -34,7 +34,7 @@ impl Action {
             // A read must discard the whole page after any lock, even if
             // the desktop has since unlocked. A pending confidence write
             // must still receive its actual commit or rejection receipt.
-            if matches!(self, Action::ReadOnly)
+            if matches!(self, Action::ReadOnly(_))
                 && replies
                     .iter()
                     .any(|r| matches!(r, Reply::DialogueHistoryWithdrawn { .. }))
@@ -333,10 +333,10 @@ fn management_client(
                     "management_scope":scope,"model_retrieval_granted":false,"entry_id":id
                 }),
             )?,
-            Action::ReadOnly => confirm_on(
+            Action::ReadOnly(operation) => confirm_on(
                 io::stderr(),
                 serde_json::json!({
-                    "management_scope":scope, "model_retrieval_granted":false, "action":"search"
+                    "management_scope":scope, "model_retrieval_granted":false, "action":operation
                 }),
             )?,
         };
@@ -383,13 +383,13 @@ pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         }
     }
     let (mut client, _) =
-        connect_management(socket, Action::ReadOnly, false).map_err(read_error)?;
+        connect_management(socket, Action::ReadOnly("scopes"), false).map_err(read_error)?;
     client
         .send(Request::MemoryScopes {
             after: after.clone(),
         })
         .map_err(read_error)?;
-    let Reply::MemoryScopes { scopes, next_after } = Action::ReadOnly
+    let Reply::MemoryScopes { scopes, next_after } = Action::ReadOnly("scopes")
         .wait(&mut client, |r| matches!(r, Reply::MemoryScopes { .. }))
         .map_err(read_error)?
     else {
@@ -454,61 +454,95 @@ fn read_query(input: impl BufRead) -> io::Result<String> {
     Ok(query)
 }
 
-pub fn search(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (mut scope, mut socket, mut limit, mut before) = (None, None, None, None);
-    while let Some(flag) = arguments.next() {
-        let argument = arguments.next().ok_or_else(search_usage)?;
-        match flag.to_str() {
-            Some("--scope") if scope.is_none() => {
-                scope = Some(
-                    argument
-                        .to_str()
-                        .and_then(parse_scope)
-                        .ok_or_else(search_usage)?,
-                );
-            }
-            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
-            Some("--limit") if limit.is_none() => {
-                limit = Some(
-                    argument
-                        .to_str()
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .filter(|n| (1..=20).contains(n))
-                        .ok_or_else(search_usage)?,
-                );
-            }
-            Some("--before-id") if before.is_none() => {
-                before = Some(
-                    argument
-                        .to_str()
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .filter(|id| *id > 0)
-                        .ok_or_else(search_usage)?,
-                );
-            }
-            _ => return Err(search_usage()),
+#[derive(Clone, Copy)]
+pub enum ReadMode {
+    List,
+    Search,
+    Show,
+}
+
+impl ReadMode {
+    fn usage(self) -> io::Error {
+        match self {
+            Self::Search => search_usage(),
+            Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--socket PATH]"),
+            Self::Show => io::Error::other("usage: jcompaniond --memory-show ID --scope global|project:ID|task:ID [--revision N] [--socket PATH]"),
         }
     }
-    let scope = scope.ok_or_else(search_usage)?;
-    write!(
-        io::stderr(),
-        "Literal search in keys and values (ASCII case-insensitive, up to 256 bytes): "
-    )?;
-    let query = read_query(io::stdin().lock())?;
+}
+
+pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let usage = || mode.usage();
+    let positive = |argument: OsString| {
+        argument
+            .to_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(usage)
+    };
+    let id = if matches!(mode, ReadMode::Show) {
+        Some(positive(arguments.next().ok_or_else(usage)?)?)
+    } else {
+        None
+    };
+    let (mut scope, mut socket, mut limit, mut before, mut revision) =
+        (None, None, None, None, None);
+    while let Some(flag) = arguments.next() {
+        let argument = arguments.next().ok_or_else(usage)?;
+        match flag.to_str() {
+            Some("--scope") if scope.is_none() => {
+                scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
+            Some("--limit") if id.is_none() && limit.is_none() => {
+                let n = positive(argument)?;
+                if n > 20 {
+                    return Err(usage());
+                }
+                limit = Some(n as usize);
+            }
+            Some("--before-id") if id.is_none() && before.is_none() => {
+                before = Some(positive(argument)?);
+            }
+            Some("--revision") if id.is_some() && revision.is_none() => {
+                revision = Some(positive(argument)? as u64);
+            }
+            _ => return Err(usage()),
+        }
+    }
+    let scope = scope.ok_or_else(usage)?;
+    let (operation, query) = match mode {
+        ReadMode::List => ("list", String::new()),
+        ReadMode::Show => ("show", String::new()),
+        ReadMode::Search => {
+            write!(
+                io::stderr(),
+                "Literal search in keys and values (ASCII case-insensitive, up to 256 bytes): "
+            )?;
+            ("search", read_query(io::stdin().lock())?)
+        }
+    };
     let Some((mut client, context)) =
-        management_client(socket, &scope, Action::ReadOnly).map_err(read_error)?
+        management_client(socket, &scope, Action::ReadOnly(operation)).map_err(read_error)?
     else {
         return Ok(());
     };
-    let report = search_page(
-        &mut client,
-        context,
-        scope,
-        query,
-        before,
-        limit.unwrap_or(8),
-    )
-    .map_err(read_error)?;
+    let report = if let Some(id) = id {
+        let Some(report) = show(&mut client, &context, &scope, id, revision)? else {
+            return Ok(());
+        };
+        report
+    } else {
+        read_page(
+            &mut client,
+            context,
+            scope,
+            query,
+            before,
+            limit.unwrap_or(8),
+        )
+        .map_err(read_error)?
+    };
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
 
@@ -522,7 +556,65 @@ fn read_error(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), message)
 }
 
-fn search_page(
+struct Page {
+    row: Option<MemoryManagementEntry>,
+    next: Option<i64>,
+    paused: bool,
+}
+
+// Management IPC carries one entry per page. Validate the entire envelope
+// before displaying even the key or using its cursor in another request.
+fn fetch_page(
+    client: &mut Client,
+    context: &ContextRef,
+    scope: &MemoryScope,
+    query: &str,
+    before: Option<i64>,
+    deadline: Instant,
+) -> io::Result<Page> {
+    client.send(Request::MemoryList {
+        context: context.clone(),
+        scope: scope.clone(),
+        query: query.to_owned(),
+        before_id: before,
+    })?;
+    let Reply::MemoryListWithMetadata {
+        mut entries,
+        context: listed_context,
+        scope: listed_scope,
+        next_before_id,
+        paused,
+    } = Action::ReadOnly("list").wait_until(client, deadline, |r| {
+        matches!(r, Reply::MemoryListWithMetadata { .. })
+    })?
+    else {
+        unreachable!()
+    };
+    if &listed_context != context
+        || &listed_scope != scope
+        || entries.len() > 1
+        || next_before_id.is_some() && next_before_id != entries.first().map(|row| row.entry.id)
+    {
+        return Err(io::Error::other("memory page changed"));
+    }
+    let row = entries.pop();
+    if let Some(row) = &row {
+        if &row.entry.scope != scope
+            || row.entry.id <= 0
+            || row.entry.revision == 0
+            || before.is_some_and(|id| row.entry.id >= id)
+        {
+            return Err(io::Error::other("memory entry changed"));
+        }
+    }
+    Ok(Page {
+        row,
+        next: next_before_id,
+        paused,
+    })
+}
+
+fn read_page(
     client: &mut Client,
     context: ContextRef,
     scope: MemoryScope,
@@ -530,56 +622,93 @@ fn search_page(
     mut before: Option<i64>,
     limit: usize,
 ) -> io::Result<serde_json::Value> {
-    // One daemon management page currently carries one entry. Bound the
-    // entire walk, and print nothing if the scope is withdrawn along the way.
+    // A list uses the empty query. Searches reject empty input at the prompt.
+    // Bound the entire walk and print nothing after a withdrawal.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut results = Vec::with_capacity(limit);
     let needle = query.to_ascii_lowercase();
-    let mut paused;
-    loop {
-        client.send(Request::MemoryList {
-            context: context.clone(),
-            scope: scope.clone(),
-            query: query.clone(),
-            before_id: before,
-        })?;
-        let Reply::MemoryListWithMetadata {
-            entries,
-            context: listed_context,
-            scope: listed_scope,
-            next_before_id,
-            paused: state,
-        } = Action::ReadOnly.wait_until(client, deadline, |r| {
-            matches!(r, Reply::MemoryListWithMetadata { .. })
-        })?
-        else {
-            unreachable!()
-        };
-        if listed_context != context
-            || listed_scope != scope
-            || entries.len() > 1
-            || next_before_id.is_some() && next_before_id != entries.first().map(|row| row.entry.id)
-        {
-            return Err(io::Error::other("memory page changed"));
+    let paused = loop {
+        let page = fetch_page(client, &context, &scope, &query, before, deadline)?;
+        if let Some(row) = page.row {
+            results.push(if needle.is_empty() {
+                summary(&row)
+            } else {
+                search_result(&row, &needle)?
+            });
         }
-        paused = state;
-        if let Some(row) = entries.first() {
-            if row.entry.scope != scope
-                || row.entry.id <= 0
-                || before.is_some_and(|id| row.entry.id >= id)
-            {
-                return Err(io::Error::other("memory entry changed"));
-            }
-            results.push(search_result(row, &needle)?);
-        }
-        before = next_before_id;
+        before = page.next;
         if before.is_none() || results.len() == limit {
-            break;
+            break page.paused;
         }
-    }
+    };
     Ok(serde_json::json!({
         "scope": scope, "paused": paused, "entries": results, "next_before_id": before
     }))
+}
+
+// Only explicitly selected metadata may enter the list and review prompt.
+// Source event IDs, evidence references and values stay out of both.
+fn summary(row: &MemoryManagementEntry) -> serde_json::Value {
+    let entry = &row.entry;
+    let metadata = row.metadata.as_ref();
+    serde_json::json!({
+        "id": entry.id, "revision": entry.revision, "key": entry.key,
+        "created_at": entry.created_at, "expires_at": entry.expires_at,
+        "expired": entry.expires_at.is_some_and(|t| t <= crate::unix_millis()),
+        "updated_at": metadata.and_then(|m| m.updated_at),
+        "kind": metadata.map(|m| m.kind),
+        "origin": metadata.map(|m| m.origin),
+        "confidence": metadata.and_then(|m| m.confidence.as_ref()),
+    })
+}
+
+fn show(
+    client: &mut Client,
+    context: &ContextRef,
+    scope: &MemoryScope,
+    id: i64,
+    revision: Option<u64>,
+) -> io::Result<Option<serde_json::Value>> {
+    let changed = || io::Error::other("memory entry missing or changed; refresh --memory-list");
+    let mut exact = || {
+        // The first page also covers i64::MAX. A deleted ID may return the
+        // next older record, which must never be substituted for this one.
+        let page = fetch_page(
+            client,
+            context,
+            scope,
+            "",
+            id.checked_add(1),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .map_err(read_error)?;
+        let row = page
+            .row
+            .filter(|row| row.entry.id == id && revision.is_none_or(|r| row.entry.revision == r))
+            .ok_or_else(changed)?;
+        Ok::<_, io::Error>((row, page.paused))
+    };
+    let (reviewed, _) = exact()?;
+    if !confirm_on(
+        io::stderr(),
+        serde_json::json!({
+            "action": "show_full_value", "management_scope": scope,
+            "model_retrieval_granted": false, "entry": summary(&reviewed)
+        }),
+    )? {
+        return Ok(None);
+    }
+    // Re-read on the same connection after user input. This also observes
+    // withdrawals during the prompt and detects deleted/reused row IDs.
+    let (row, paused) = exact()?;
+    if row.entry != reviewed.entry {
+        return Err(changed());
+    }
+    let mut entry = summary(&row);
+    entry["value"] = serde_json::Value::String(row.entry.value);
+    Ok(Some(
+        serde_json::json!({"scope":scope, "paused":paused, "entry":entry}),
+    ))
 }
 
 fn search_result(row: &MemoryManagementEntry, needle: &str) -> io::Result<serde_json::Value> {
