@@ -123,7 +123,7 @@ def verify_lineup(page):
 
 
 def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None):
-    state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate]"
+    state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate, !!preview]"
     before = page.evaluate(state)
     selector = "#compare-animation" if comparison else "#program-export" if whole else "#animation"
     raw = download(page, "#cut-export" if selection else selector)
@@ -171,12 +171,12 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False, sele
             image.seek(i)
             # An independent seek must match every composited frame, including
             # old glyphs erased between two disjoint areas of motion.
-            url = page.evaluate("""([whole, sheet, time]) => {
-              const slider = sheet ? comparison : whole ? programScrub : scrub;
-              slider.value = time;
+            url = page.evaluate("""([whole, sheet, time, first]) => {
+              const slider = sheet ? comparison : whole && !preview ? programScrub : scrub;
+              slider.value = preview ? time - first : time;
               slider.oninput();
               return (sheet ? lineupSnapshot(true) : snapshot()).toDataURL();
-            }""", [whole, comparison, ends[i - 1] if i else first])
+            }""", [whole, comparison, ends[i - 1] if i else first, first])
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
                 assert image.size == still.size
                 assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
@@ -205,12 +205,16 @@ def verify_selection(page):
     for start, end in [("-1", "1"), ("1.0001", "2"), ("1", "6.001"), ("1", "1"), ("3", "2")]:
         page.fill("#cut-start", start)
         page.fill("#cut-end", end)
-        assert page.evaluate("cutExport.disabled && !animation.disabled && !cutClear.disabled")
+        assert page.evaluate("cutExport.disabled && cutPreview.disabled && !animation.disabled && !cutClear.disabled")
     page.fill("#cut-start", "0.017")
     page.fill("#cut-end", "0.481")
     page.select_option("#speed", "1.5")
     page.click("#loop")
+    page.locator("#cut-preview").press("Enter")
+    page.keyboard.press("End")
+    assert page.evaluate("!playing && elapsed === 480 && +scrub.value === 464")
     verify_animation(page, 464/1.5, 0, selection=(17, 481))
+    page.click("#exit-preview")
 
     def mark(start, end):
         for ms, button in [(start, "#mark-start"), (end, "#mark-end")]:
@@ -230,6 +234,9 @@ def verify_selection(page):
     page.select_option("#speed", "2")
     page.click("#loop")
     mark(1799, 4131)
+    page.click("#cut-preview")
+    page.keyboard.press("Home")
+    assert page.evaluate("!playing && elapsed === 1799 && +scrub.value === 0")
     verify_animation(page, 1166, 1, selection=(1799, 4131))
 
     page.click("#motion")
@@ -238,17 +245,32 @@ def verify_selection(page):
     page.click('#layout [value="compact"]')
     mark(19, 1941)
     verify_animation(page, 3844, 1, selection=(19, 1941))
+    page.click("#cut-preview")
+    page.keyboard.press("End")
+    page.select_option("#skin", index=0)
+    assert page.evaluate("!preview && !playing && cutPreview.disabled && elapsed === duration")
 
     page.click("#show")
     page.click("#contrast")
-    page.select_option("#skin", index=0)
     page.select_option("#speed", "1")
     page.click('#layout [value="wide"]')
     page.click('#choices [value="moon_boat"]')
     page.click("#all")
+    # Let the real clock run to a cut one millisecond into the next scene.
+    mark(6200, 6401)
+    page.click("#cut-preview")
+    page.wait_for_function("preview?.ended && !playing", timeout=5000)
+    assert page.evaluate("key === 'snow_day' && +programScrub.value === 6400 && elapsed === 0")
+    page.keyboard.press("Escape")
+    assert page.evaluate("!preview && !playing && elapsed === 1 && +programScrub.value === 6401")
     mark(4357, 8071)
     assert page.evaluate("key === 'snow_day' && elapsed === 1671 && !programExport.disabled")
+    page.click("#cut-preview")
+    page.keyboard.press("Home")
+    assert page.evaluate("preview && !playing && key === 'moon_boat' && elapsed === 4357")
     raw = verify_animation(page, 3714, 1, whole=True, selection=(4357, 8071))
+    page.click("#exit-preview")
+    assert page.evaluate("!preview && !playing && key === 'snow_day' && elapsed === 1671")
 
     # Capture the range before the first asynchronous write. A source
     # change clears the editor, but must not change a paused export.
@@ -270,11 +292,11 @@ def verify_selection(page):
     page.wait_for_function("!exporting && !cutExport.disabled")
     assert "取消" in page.locator("#export-message").inner_text()
     assert "取消" in page.locator("#cut-message").inner_text()
-    page.evaluate("cutExport.click(); cutPause.click()")
+    page.evaluate("cutPreview.click(); cutExport.click(); cutPause.click()")
     page.emulate_media(reduced_motion="reduce")
-    page.wait_for_function("!exporting && mode.disabled && cutExport.disabled && cutClear.disabled")
+    page.wait_for_function("!exporting && !preview && mode.disabled && cutPreview.disabled && cutExport.disabled && cutClear.disabled")
     assert not unexpected
-    print("cuts, partial frame timing, multi-scene seek, settings, pause and cancellation passed", flush=True)
+    print("cut previews, partial frame timing, multi-scene seek, settings, pause and cancellation passed", flush=True)
 
 
 def verify_lineup_animation(page):
@@ -524,7 +546,7 @@ if __name__ == "__main__":
         try:
             preview = args.preview.read_text(encoding="utf-8")
             for check in [verify, verify_lineup, verify_lineup_animation, verify_selection]:
-                page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
+                page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference", offline=True)
                 page.set_content(preview)
                 check(page)
                 page.close()

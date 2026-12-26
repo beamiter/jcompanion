@@ -4,6 +4,7 @@ const animation = el('animation'), programExport = el('program-export');
 const compareAnimation = el('compare-animation');
 const pauseExport = el('pause-export'), comparePause = el('compare-pause');
 const cutExport = el('cut-export'), cutStart = el('cut-start'), cutEnd = el('cut-end');
+const cutPreview = el('cut-preview');
 const cutPause = el('cut-pause'), cutProgress = el('cut-progress');
 const markStart = el('mark-start'), markEnd = el('mark-end'), cutClear = el('cut-clear');
 const exportMessage = el('export-message');
@@ -40,11 +41,17 @@ function programClips() {
 // A selection belongs to one timeline, not the currently visible frame.
 // Keep marks across seeks and program transitions, including loop wrap.
 let cutSource, cutLength;
+function cutBounds() {
+  const from = cutStart.value ? Math.round(cutStart.valueAsNumber*1000) : 0;
+  const until = cutEnd.value ? Math.round(cutEnd.valueAsNumber*1000) : cutLength;
+  return {from, until};
+}
 function updateCut(grid) {
   const source = program || group + '/' + key;
   const length = program ? program.at(-1).end : track.frames.at(-1)[0];
   const seconds = ms => (ms/1000).toFixed(3);
   if (source !== cutSource || length !== cutLength || play.disabled) {
+    preview = null;
     cutSource = source;
     cutLength = length;
     cutStart.value = cutEnd.value = '';
@@ -54,22 +61,23 @@ function updateCut(grid) {
   const invalid = !cutStart.validity.valid || !cutEnd.validity.valid;
   const empty = !invalid && !cutStart.value && !cutEnd.value;
   cutClear.disabled = empty;
-  const from = cutStart.value ? Math.round(cutStart.valueAsNumber*1000) : 0;
-  const until = cutEnd.value ? Math.round(cutEnd.valueAsNumber*1000) : length;
+  const {from, until} = cutBounds();
   const selected = !invalid && !empty && until > from;
+  cutPreview.disabled = play.disabled || !selected;
+  cutPreview.textContent = preview ? '重新预览' : '预览选段';
   const band = el('cut-band').firstElementChild;
   band.style.marginLeft = selected ? (100*from/length)+'%' : '0';
   band.style.width = selected ? (100*(until-from)/length)+'%' : '0';
   el('cut-scope').textContent = (program ? '全程' : '本段') + ' · ' +
     (selected ? seconds(from) + ' – ' + seconds(until) : seconds(length)) + ' 秒';
   let warning = '', plan;
-  if (play.disabled) warning = '静态画面无法导出动图。';
-  else if (!window.CompressionStream) warning = '此浏览器不支持动图导出。';
+  if (play.disabled) warning = '静态画面无法播放或导出动图。';
   else if (invalid) warning = '请输入 0 至 ' + seconds(length) + ' 秒，最多三位小数。';
   else if (until <= from) warning = '终点必须晚于起点。';
+  else if (!window.CompressionStream) warning = '此浏览器不支持动图导出。';
   else if (selected) {
     plan = animationPlan(program ? programClips() : [track], grid, high, from, until);
-    if (plan.length < 2) warning = '选段画面没有变化，请扩大范围或切换布局。';
+    if (plan.length < 2) warning = '选段画面没有变化，导出请扩大范围或切换布局。';
   }
   const message = el('cut-message');
   message.classList.toggle('error', !!warning && !empty);
@@ -81,12 +89,18 @@ function updateCut(grid) {
 for (const [button, input] of [[markStart, cutStart], [markEnd, cutEnd]]) {
   button.onclick = () => {
     if (playing) play.click();
-    input.value = (Number((program ? programScrub : scrub).value)/1000).toFixed(3);
+    const at = preview?.ended ? preview.until : sceneOffset() + elapsed;
+    leavePreviewAtPlayhead();
+    input.value = (Math.round(at)/1000).toFixed(3);
     updateAnimationButton();
   };
-  input.oninput = updateAnimationButton;
+  input.oninput = () => {
+    leavePreviewAtPlayhead();
+    updateAnimationButton();
+  };
 }
 cutClear.onclick = () => {
+  leavePreviewAtPlayhead();
   cutStart.value = cutEnd.value = '';
   updateAnimationButton();
   cutStart.focus();
@@ -266,7 +280,7 @@ function updateAnimationButton() {
   const busy = comparePNG.hasAttribute('aria-disabled');
   const cutting = exporting?.button === cutExport;
   cutPause.hidden = cutProgress.hidden = !cutting;
-  cutClear.hidden = el('cut-message').hidden = cutting;
+  cutPreview.hidden = cutClear.hidden = el('cut-message').hidden = cutting;
   cutPause.textContent = exporting?.paused ? '继续选段导出' : '暂停选段导出';
   cutExport.disabled = exporting ? !cutting : busy || !selection;
   cutExport.textContent = cutting ? '取消选段导出' : '导出选段动图';

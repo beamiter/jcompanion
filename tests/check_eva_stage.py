@@ -62,7 +62,7 @@ def check_playwright(browser, test):
         try:
             for width, height in SIZES:
                 # Each page has a private context and an exact CSS viewport.
-                page = chromium.new_page(viewport={"width": width, "height": height})
+                page = chromium.new_page(viewport={"width": width, "height": height}, offline=True)
                 errors = []
                 page.on("pageerror", lambda error: errors.append(error))
                 try:

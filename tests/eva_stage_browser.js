@@ -28,7 +28,7 @@ try {
         if (playing) play.click();
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
-          cutExport.disabled && cutClear.disabled, 'initial cut controls');
+          cutPreview.disabled && cutExport.disabled && cutClear.disabled, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -133,23 +133,54 @@ try {
   speed.value = '1';
   speed.onchange();
   el('cut').open = true;
-  for (const control of [cutStart, cutEnd, markStart, markEnd, cutClear, cutExport]) fitInside(control, el('cut'));
+  for (const control of [cutStart, cutEnd, markStart, markEnd, cutPreview, cutClear, cutExport]) fitInside(control, el('cut'));
   seek(120);
   markStart.click();
   check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
   seek(240);
   markEnd.click();
-  check(cutExport.disabled, 'exclusive end includes only one frame');
+  check(!cutPreview.disabled && cutExport.disabled, 'exclusive end includes only one frame');
   seek(119);
   markEnd.click();
-  check(cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
+  check(cutPreview.disabled && cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
   seek(241);
   markEnd.click();
   check(cutExport.disabled === !window.CompressionStream, 'one millisecond of the next frame');
+  try {
+    window.CompressionStream = undefined;
+    updateAnimationButton();
+    check(!cutPreview.disabled && cutExport.disabled, 'preview independent of compression');
+    cutPreview.click();
+    check(playing && document.activeElement === stage && elapsed === 120 &&
+      scrub.value === '0' && scrub.max === '121' && !el('preview').hidden, 'start preview');
+    fitInside(el('exit-preview'), el('preview'));
+    press(stage, 'ArrowRight');
+    check(!playing && elapsed === 240 && scrub.value === '120', 'step to final millisecond');
+    press(stage, 'End');
+    check(!playing && elapsed === 240 && scrub.value === '121' && play.textContent === '重播', 'preview end');
+    press(stage, ' ');
+    check(playing && elapsed === 120 && !preview.ended, 'replay selected range');
+    press(stage, 'Escape');
+    check(!preview && !playing && elapsed === 241 && scrub.max === '6000' &&
+      el('preview').hidden && cutEnd.value === '0.241', 'restore source timestamp');
+  } finally {
+    window.CompressionStream = compressor;
+    updateAnimationButton();
+  }
   cutClear.click();
   check(!cutStart.value && !cutEnd.value && cutExport.disabled && elapsed === 241, 'clear without seeking');
   markEnd.click();
   check(!cutStart.value && cutEnd.value === '0.241', 'open start');
+  cutPreview.click();
+  seek(51);
+  markStart.click();
+  check(!preview && !playing && elapsed === 51 && cutStart.value === '0.051', 'remark at source position');
+  cutPreview.click();
+  seek(20);
+  cutClear.click();
+  check(!preview && !playing && elapsed === 71 && scrub.value === '71' && cutPreview.disabled,
+    'clear without restoring bookmark');
+  markEnd.click();
   // Begin in the middle of the picker. A single program visits every
   // performance exactly once without letting a late timer drift the clock.
   const choose = name => el('choices').querySelector('[value="' + name + '"]').click();
@@ -176,6 +207,58 @@ try {
   const crop = animationPlan(programClips(), 1, false, 4357, 8071);
   check(crop[0].delay === 123 && crop.at(-1).delay === 21 &&
     crop.reduce((ms, frame) => ms + frame.delay, 0) === 3714, 'partial first and last frames');
+  // Use exact wall times so the browser test can cross multiple loops
+  // and interrupt a pending timer without relying on scheduler latency.
+  let now = performance.now();
+  performance.now = () => now;
+  const advance = ms => { now += ms; clearTimeout(timer); tick(); };
+  try {
+    seekAll(program[6].start + 123);
+    speed.value = '1.5';
+    speed.onchange();
+    cutPreview.click();
+    check(playing && key === 'moon_boat' && elapsed === 4357 && scrub.max === '3714' &&
+      programScrub.value === '4357' && loop.title.includes('选段'), 'preview across program');
+    advance(1362);
+    check(playing && key === 'snow_day' && elapsed === 0 && scrub.value === '2043' &&
+      el('later').disabled && !el('earlier').disabled, 'preview boundary at 1.5x');
+    press(stage, ' ');
+    press(stage, 'PageDown');
+    check(!playing && elapsed === 0 && key === 'snow_day', 'cannot skip beyond preview');
+    press(stage, 'ArrowLeft');
+    check(!playing && key === 'moon_boat' && elapsed < duration && elapsed > 4357, 'previous scene frame');
+    press(stage, 'Home');
+    check(elapsed === 4357 && !playing, 'preview home');
+    loop.click();
+    press(stage, ' ');
+    now += (3 * 3714 + 2043) / 1.5;
+    speed.value = '2';
+    speed.onchange();
+    check(playing && rate === 2 && key === 'snow_day' && elapsed === 0, 'late preview speed change');
+    advance(836);
+    check(key === 'moon_boat' && elapsed === 4358 && playing, 'one millisecond of preview overshoot');
+    loop.click();
+    advance(2000);
+    check(!playing && key === 'snow_day' && elapsed === 1670 && scrub.value === '3714' &&
+      play.textContent === '重播', 'stop on last included frame');
+    cutPreview.click();
+    seek(2044);
+    check(!playing && key === 'snow_day' && elapsed === 1, 'scrub relative to cut');
+    el('compare').click();
+    press(lineup, 'Home');
+    check(preview && key === 'moon_boat' && comparison.max === '3714' && elapsed === 4357,
+      'comparison shares preview clock');
+    press(lineup, 'Escape');
+    check(!!preview, 'modal escape preserves preview');
+    el('dismiss').click();
+    el('exit-preview').click();
+    check(!playing && !preview && key === program[6].id && elapsed === 123 && !el('later').disabled &&
+      loop.title.includes('整场'), 'restart preserves original bookmark');
+    speed.value = '1';
+    speed.onchange();
+  } finally {
+    delete performance.now;
+  }
   check(el('cut').scrollWidth === el('cut').clientWidth, 'cut controls overflow');
   el('cut').open = false;
   seekAll(program[6].start);
@@ -272,6 +355,17 @@ try {
   check(playing && key === 'moon_boat' && program.length === 3 && programScrub.max === '15700', 'custom start');
   seekAll(6400);
   check(!playing && key === 'quiet' && elapsed === 0, 'custom boundary');
+  markStart.click();
+  seekAll(program[2].start);
+  markEnd.click();
+  cutPreview.click();
+  press(stage, 'End');
+  check(!playing && key === 'quiet' && elapsed === duration-1 && el('earlier').disabled &&
+    el('later').disabled, 'custom single-scene range ends exactly at next scene');
+  seekAll(program[2].start);
+  check(!preview && key === 'curious' && elapsed === 0 && !cutClear.disabled, 'full seek leaves preview');
+  cutClear.click();
+  seekAll(6400);
   edit.click();
   el('clear-order').click();
   el('cancel-order').click();
@@ -344,10 +438,15 @@ try {
   check(playing && el('compare-play').textContent === play.textContent, 'shared play');
   all.click();
   check(program && playing, 'program before motion freeze');
+  cutEnd.value = '1';
+  cutEnd.oninput();
+  cutPreview.click();
+  check(preview && playing, 'preview before motion freeze');
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
-  check(mode.value === 'Static' && !playing && !program && all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
+  check(mode.value === 'Static' && !playing && !program && !preview && cutPreview.disabled && el('preview').hidden &&
+    all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && compareAnimation.disabled && !comparePNG.disabled &&
     art.textContent === tiles[1].drawing.textContent, 'motion freeze');

@@ -51,6 +51,9 @@
   #steps{border-top:1px solid var(--line);padding:12px;display:flex;flex-wrap:wrap;gap:6px}
   #steps button{font-size:13px;padding:5px 8px}
   #steps button span{font:11px monospace}
+  #preview{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:#1a3736;color:var(--accent);font-size:13px}
+  #preview button{padding:5px 10px;color:inherit;border-color:#377a69;background:transparent}
+  #preview:not([hidden]) + .bar{gap:6px}
   #cut{border-top:1px solid var(--line);font-size:13px;padding:0 16px}
   #cut summary{padding:12px 0;cursor:pointer}
   #cut-scope{float:right;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -69,7 +72,7 @@
     #cut{padding:0 12px}
     #cut-fields{grid-template-columns:1fr auto}
     #cut-message,#cut-progress{flex-basis:100%}
-    #cut-actions button{flex:1}
+    #cut-actions button{flex:1 0 auto;padding-inline:7px}
   }
   #hint{font-size:13px;margin:10px 0 0;color:var(--muted)}
   aside{display:grid;gap:18px;padding:19px}
@@ -220,6 +223,10 @@
     <article>
       <div class="toolbar"><span id="caption"></span><small id="grid"></small></div>
       <div id="screen" tabindex="0" role="group" aria-label="Eva 舞台"><pre id="art" role="img"></pre></div>
+      <div id="preview" hidden>
+        <span id="preview-status" role="status"></span>
+        <button id="exit-preview" title="回到预览前的位置并暂停">退出预览</button>
+      </div>
       <div class="bar">
         <button id="prev" title="上一帧" aria-label="上一帧"></button>
         <button id="play">暂停</button>
@@ -252,6 +259,7 @@
         <div id="cut-actions">
           <span id="cut-message" role="status"></span>
           <span id="cut-progress" hidden></span>
+          <button id="cut-preview" aria-controls="screen preview">预览选段</button>
           <button id="cut-clear">清除选段</button>
           <button id="cut-pause" hidden>暂停选段导出</button>
           <button id="cut-export">导出选段动图</button>
@@ -635,6 +643,7 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
     if (group === 'choices') button.prepend(icon(id));
     button.value = id;
     button.onclick = () => {
+      preview = null;
       if (program && !program.some(item => item.id === id)) program = null;
       key = id;
       load();
@@ -643,6 +652,7 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
   }
 }
 function selectGroup(next) {
+  preview = null;
   program = null;
   group = next;
   daily = group !== 'choices';
@@ -743,10 +753,13 @@ function draw() {
 }
 const loop = el('loop'), speed = el('speed');
 let rate = 1;
-// The main scrubber stays clip-local. The program has its own absolute
-// timeline, starting with the first scene in the chosen order.
+// The main scrubber is relative to the clip or preview. The program
+// always shows the original timeline, including during a preview.
 const all = el('all'), programScrub = el('program-scrub');
-let program = null;
+let program = null, preview = null;
+function sceneOffset() {
+  return program ? program.find(item => item.id === key).start : 0;
+}
 function sceneDuration(id) {
   const clip = tracks.find(t => t.key === id && t.mode === mode.value && t.skin === skin.value);
   return clip.frames.at(-1)[0];
@@ -766,18 +779,22 @@ function updateProgram() {
   all.lastElementChild.textContent = active ? '结束连播' : '连播全部';
   all.title = active ? '结束连播，保留当前表情' : '从当前表情开始，依次播放全部表情';
   el('program').hidden = !active;
-  loop.title = active ? '循环整场表演' : '循环播放';
+  el('preview').hidden = !preview;
+  scrub.setAttribute('aria-label', preview ? '选段播放位置' : '播放位置');
+  comparison.setAttribute('aria-label', preview ? '对照选段播放位置' : '对照播放位置');
+  loop.title = preview ? '循环播放选段' : active ? '循环整场表演' : '循环播放';
   loop.setAttribute('aria-label', loop.title);
   if (!active) return;
   programScrub.max = program.at(-1).end;
   const index = program.findIndex(item => item.id === key);
-  const next = program[index+1];
-  el('earlier').disabled = index === 0;
+  const next = adjacentScene(1);
+  el('earlier').disabled = !adjacentScene(-1);
   el('later').disabled = !next;
   el('part').textContent = '连播 ' + (index+1) + ' / ' + program.length;
-  el('upcoming').textContent = next ? '下一段 · ' + names[next.id] : '最后一段';
+  el('upcoming').textContent = next ? '下一段 · ' + names[next.id] : preview ? '选段末尾' : '最后一段';
 }
 all.onclick = () => {
+  leavePreviewAtPlayhead();
   if (program) {
     program = null;
     updateProgram();
@@ -933,9 +950,15 @@ editor.oncancel = el('cancel-order').onclick = event => {
   editor.close();
   if (resumeAfterEdit && !play.disabled && elapsed < duration) play.click();
 };
-function skip(delta) {
+function adjacentScene(delta) {
   const next = program[program.findIndex(item => item.id === key) + delta];
+  if (preview && next && (next.end <= preview.from || next.start >= preview.until)) return null;
+  return next;
+}
+function skip(delta) {
+  const next = adjacentScene(delta);
   if (next) {
+    if (preview) return seekPreview(Math.max(next.start, preview.from), playing);
     key = next.id;
     load(0, playing);
   }
@@ -943,12 +966,85 @@ function skip(delta) {
 el('earlier').onclick = () => skip(-1);
 el('later').onclick = () => skip(1);
 
+// Keep a bookmark in the source, even when the selected interval spans
+// several scenes. Replaying or looping never replaces this bookmark.
+cutPreview.onclick = () => {
+  if (playing) play.click();
+  const {from, until} = cutBounds();
+  const bookmark = preview?.bookmark ?? {key, elapsed};
+  preview = {from, until, bookmark, ended:false};
+  if (program) seekProgram(from, true);
+  else load(from, true);
+  stage.focus();
+};
+el('exit-preview').onclick = () => {
+  const bookmark = preview.bookmark;
+  preview = null;
+  key = bookmark.key;
+  load(bookmark.elapsed, false);
+  stage.focus();
+};
+document.addEventListener('keydown', e => {
+  if (!preview || e.key !== 'Escape' || e.defaultPrevented || e.isComposing ||
+      e.altKey || e.metaKey || e.ctrlKey || editor.open || lineup.open) return;
+  e.preventDefault();
+  el('exit-preview').click();
+});
+function leavePreviewAtPlayhead() {
+  if (!preview) return;
+  clearTimeout(timer);
+  preview = null;
+  playing = false;
+  updateProgram();
+  updateHelp();
+  updateAnimationButton();
+  render();
+}
+function seekPreview(cursor, resume, now = performance.now()) {
+  // The endpoint is exclusive. At rest, show the final included
+  // millisecond, even if a different scene begins exactly at the end.
+  preview.ended = cursor >= preview.until;
+  if (preview.ended) {
+    cursor = preview.until - 1;
+    resume = false;
+  }
+  const local = cursor - sceneOffset();
+  if (program && (local < 0 || local >= duration)) return seekProgram(cursor, resume, now);
+  clearTimeout(timer);
+  elapsed = local;
+  playing = resume;
+  start = now - elapsed/rate;
+  render();
+}
+function previewStatus() {
+  const message = '选段预览 · ' + (preview.ended ? '已播完' :
+    loop.getAttribute('aria-pressed') === 'true' ? '循环播放' : '播放一次');
+  const status = el('preview-status');
+  if (status.textContent !== message) status.textContent = message;
+}
+
+function sourceTime(now) {
+  // Undo floating-point error around frame boundaries. At 1.5x, for
+  // example, 6400 ms can come back as 6399.999999999999 after a seek.
+  return Math.round((now - start) * rate * 1000) / 1000;
+}
 // Resolve a delayed wake against the whole program, even if several
 // performances ended while the browser's event loop was busy.
 function advanceIfDue(now, resume = true, nextRate = rate) {
   // User input can arrive ahead of a timer delayed by a busy event loop.
-  const at = (now - start) * rate;
-  if (!program || !playing || at < duration) return false;
+  const at = sourceTime(now);
+  if (!playing) return false;
+  if (preview) {
+    let cursor = sceneOffset() + at;
+    if (at < duration && cursor < preview.until) return false;
+    if (cursor >= preview.until && loop.getAttribute('aria-pressed') === 'true') {
+      cursor = preview.from + (cursor - preview.from) % (preview.until - preview.from);
+    }
+    rate = nextRate;
+    seekPreview(cursor, resume, now);
+    return true;
+  }
+  if (!program || at < duration) return false;
   rate = nextRate;
   advanceProgram(at, resume);
   return true;
@@ -959,13 +1055,15 @@ function advanceProgram(at, resume = true) {
   const cursor = loop.getAttribute('aria-pressed') === 'true' ? absolute % total : Math.min(absolute, total);
   seekProgram(cursor, resume && cursor < total);
 }
-function seekProgram(cursor, resume) {
+function seekProgram(cursor, resume, now) {
   const clip = program.find(item => cursor < item.end) || program.at(-1);
   key = clip.id;
-  load(cursor - clip.start, resume);
+  load(cursor - clip.start, resume, now);
 }
 programScrub.oninput = () => {
   const at = Number(programScrub.value);
+  if (preview && at >= preview.from && at < preview.until) return seekPreview(at, false);
+  leavePreviewAtPlayhead();
   const clip = program.find(item => item.id === key);
   // Avoid rebuilding the controls and announcing the same scene on each drag event.
   if (at < clip.start || at >= clip.end) return seekProgram(at, false);
@@ -978,7 +1076,7 @@ function clock(ms) {
   return Math.floor(tenths/600) + ':' + seconds + '.' + tenths % 10;
 }
 function position(now) {
-  const at = (now - start) * rate;
+  const at = sourceTime(now);
   return !program && loop.getAttribute('aria-pressed') === 'true' ? at % duration : Math.min(at, duration);
 }
 function render() {
@@ -994,30 +1092,43 @@ function render() {
     el('caption').textContent = desc;
     art.setAttribute('aria-label', desc);
   }
-  scrub.value = elapsed;
-  scrub.setAttribute('aria-valuetext', (elapsed/1000).toFixed(2)+' 秒，共 '+(duration/1000).toFixed(2)+' 秒');
-  el('time').textContent = play.disabled && daily && !track.steps ? '保持当前姿势' : (elapsed/1000).toFixed(2) + ' / ' + (duration/1000).toFixed(2) + 's';
+  const absolute = sceneOffset() + elapsed;
+  const length = preview ? preview.until - preview.from : duration;
+  const ended = preview ? preview.ended : elapsed >= duration;
+  const cursor = preview ? ended ? length : absolute - preview.from : elapsed;
+  if (preview) {
+    end = Math.min(end, preview.until - sceneOffset());
+    previewStatus();
+  }
+  const seconds = ms => (ms/1000).toFixed(preview ? 3 : 2);
+  scrub.max = length;
+  scrub.value = cursor;
+  scrub.setAttribute('aria-valuetext', seconds(cursor)+' 秒，共 '+seconds(length)+' 秒');
+  el('time').textContent = play.disabled && daily && !track.steps ? '保持当前姿势' : seconds(cursor) + ' / ' + seconds(length) + 's';
   play.classList.toggle('playing', playing);
   loop.disabled = speed.disabled = play.disabled;
   el('prev').disabled = el('next').disabled = scrub.disabled;
-  play.textContent = play.disabled ? '静态' : playing ? '暂停' : elapsed >= duration ? '重播' : '播放';
+  play.textContent = play.disabled ? '静态' : playing ? '暂停' : ended ? '重播' : '播放';
   if (program) {
-    const at = program.find(item => item.id === key).start + elapsed;
-    programScrub.value = at;
-    const time = clock(at) + ' / ' + clock(program.at(-1).end);
+    programScrub.value = absolute;
+    const time = clock(absolute) + ' / ' + clock(program.at(-1).end);
     el('program-time').textContent = time;
     programScrub.setAttribute('aria-valuetext', title() + '，' + time);
   }
   if (lineup.open) {
-    comparison.max = duration;
-    comparison.value = elapsed;
+    comparison.max = length;
+    comparison.value = cursor;
     comparison.disabled = scrub.disabled;
     comparison.setAttribute('aria-valuetext', scrub.getAttribute('aria-valuetext'));
     el('compare-time').textContent = el('time').textContent;
     el('compare-play').textContent = play.textContent;
     el('compare-play').disabled = play.disabled;
   }
-  if (playing && !document.hidden) timer = setTimeout(tick, Math.max(1, Math.ceil(start + end/rate - performance.now())));
+  if (playing && !document.hidden) {
+    // Even a one-millisecond looping cut needn't repaint faster than the display.
+    const minimum = preview && length/rate < 16 && loop.getAttribute('aria-pressed') === 'true' ? 16 : 1;
+    timer = setTimeout(tick, Math.max(minimum, Math.ceil(start + end/rate - performance.now())));
+  }
 }
 function tick() {
   const now = performance.now();
@@ -1030,15 +1141,15 @@ function tick() {
 function updateHelp() {
   const controls = scrub.disabled ? '当前为静态画面' : play.disabled ?
     '按左右方向键切换画面' : '按空格播放或暂停，按左右方向键切换画面';
-  stage.setAttribute('aria-label', 'Eva 舞台，' + controls);
-  const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + controls + '。';
+  const keys = controls + (preview ? '。Home 和 End 定位选段首尾，Esc 退出预览' : '');
+  stage.setAttribute('aria-label', 'Eva 舞台，' + keys);
+  const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + keys + '。';
   el('help').textContent = hint + (program ? '按 Page Up 或 Page Down 换段，拖动全程进度条可跨段定位。' : '') + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
 }
-function load(at = 0, resume = true) {
+function load(at = 0, resume = true, now) {
   clearTimeout(timer);
   track = clips().find(t => t.key === key && t.skin === skin.value && t.mode === mode.value);
   duration = track.frames.at(-1)[0];
-  scrub.max = duration;
   el('steps').hidden = !track.steps;
   el('steps').replaceChildren();
   if (track.steps) {
@@ -1047,7 +1158,12 @@ function load(at = 0, resume = true) {
       const stamp = document.createElement('span');
       stamp.textContent = (t/1000).toFixed(1)+'s';
       button.append(stamp, label);
-      button.onclick = () => { scrub.value = t; scrub.oninput(); };
+      button.onclick = () => {
+        if (preview && t >= preview.from && t < preview.until) return seekPreview(t, false);
+        leavePreviewAtPlayhead();
+        scrub.value = t;
+        scrub.oninput();
+      };
       el('steps').append(button);
     }
     el('hint').textContent = hints[key];
@@ -1055,9 +1171,9 @@ function load(at = 0, resume = true) {
   scrub.disabled = track.frames.length === 1 && !track.steps;
   play.disabled = scrub.disabled || mode.value === 'Static';
   if (play.disabled) program = null;
+  updateAnimationButton();
   updateProgram();
   updateHelp();
-  updateAnimationButton();
   elapsed = Math.min(at, duration);
   playing = resume && !play.disabled && elapsed < duration;
   for (const b of el(group).children) b.setAttribute('aria-pressed', b.value === key);
@@ -1065,7 +1181,7 @@ function load(at = 0, resume = true) {
   stage.style.background = high ? '#000' : rgb(track.bg);
   el('art').setAttribute('aria-label', track.skin + ' · ' + title());
   el('caption').textContent = track.skin + ' · ' + title();
-  start = performance.now() - elapsed/rate;
+  start = (now ?? performance.now()) - elapsed/rate;
   if (lineup.open) {
     buildLineup();
     updateAnimationButton();
@@ -1079,7 +1195,6 @@ el('compare').onclick = () => {
   lineup.showModal();
   portraits.scrollTop = 0;
   duration = Math.max(...tiles.map(({clip}) => clip.frames.at(-1)[0]));
-  scrub.max = duration;
   updateAnimationButton();
   if (playing) tick();
   else render();
@@ -1091,9 +1206,8 @@ lineup.onclose = () => {
   portraits.replaceChildren();
   tiles = [];
   duration = track.frames.at(-1)[0];
-  scrub.max = duration;
-  if (playing && program) return tick();
-  if (playing) elapsed = (performance.now() - start)*rate;
+  if (playing && (program || preview)) return tick();
+  if (playing) elapsed = sourceTime(performance.now());
   elapsed = Math.min(elapsed, duration);
   playing = playing && elapsed < duration;
   render();
@@ -1102,11 +1216,12 @@ comparison.oninput = () => { scrub.value = comparison.value; scrub.oninput(); };
 el('compare-play').onclick = () => play.click();
 loop.onclick = () => {
   loop.setAttribute('aria-pressed', loop.getAttribute('aria-pressed') !== 'true');
+  if (preview) previewStatus();
 };
 speed.onchange = () => {
   clearTimeout(timer);
   const now = performance.now();
-  if (advanceIfDue(now, true, Number(speed.value))) return;
+  if (advanceIfDue(now, true, Number(speed.value))) return updateAnimationButton();
   if (playing) elapsed = position(now);
   rate = Number(speed.value);
   start = now - elapsed/rate;
@@ -1119,6 +1234,7 @@ play.onclick = () => {
   const now = performance.now();
   if (advanceIfDue(now, false)) return;
   if (playing) elapsed = position(now);
+  else if (preview?.ended) return seekPreview(preview.from, true);
   else if (elapsed >= duration) {
     if (program && key === program.at(-1).id) {
       key = program[0].id;
@@ -1130,7 +1246,13 @@ play.onclick = () => {
   start = performance.now() - elapsed/rate;
   render();
 };
-scrub.oninput = () => { clearTimeout(timer); playing = false; elapsed = Number(scrub.value); render(); };
+scrub.oninput = () => {
+  if (preview) return seekPreview(preview.from + Number(scrub.value), false);
+  clearTimeout(timer);
+  playing = false;
+  elapsed = Number(scrub.value);
+  render();
+};
 stage.onkeydown = e => {
   if (e.altKey || e.metaKey || e.ctrlKey) return;
   if (e.key === ' ') {
@@ -1150,12 +1272,18 @@ stage.onkeydown = e => {
 el('prev').onclick = () => step('ArrowLeft');
 el('next').onclick = () => step('ArrowRight');
 function step(direction) {
-  const active = lineup.open ? tiles.map(t => t.clip) : [track];
-  const points = [0, ...active.flatMap(t => t.frames.map(frame => frame[0]))
-    .filter(t => t < duration).sort((a,b) => a-b)];
-  const next = direction === 'Home' ? 0 : direction === 'End' ? duration :
-    direction === 'ArrowRight' ? points.find(t=>t>elapsed) ?? duration :
-    points.findLast(t=>t<elapsed) ?? 0;
+  const length = Number(scrub.max);
+  const from = preview?.from ?? 0;
+  const at = preview ? preview.ended ? length : sceneOffset() + elapsed - from : elapsed;
+  const scenes = preview && program ? program : [{id:key, start:0}];
+  const points = [0, ...scenes.flatMap(scene => {
+    const active = clips().filter(t => t.key === scene.id && t.mode === track.mode &&
+      (lineup.open || t.skin === track.skin));
+    return active.flatMap(t => t.frames.map(frame => scene.start + frame[0] - from));
+  }).filter(t => t > 0 && t < length).sort((a,b) => a-b)];
+  const next = direction === 'Home' ? 0 : direction === 'End' ? length :
+    direction === 'ArrowRight' ? points.find(t=>t>at) ?? length :
+    points.findLast(t=>t<at) ?? 0;
   scrub.value = next;
   scrub.oninput();
 }
@@ -1165,6 +1293,7 @@ lineup.onkeydown = e => {
 function reloadSelection() {
   const now = performance.now();
   if (!advanceIfDue(now)) load(playing ? position(now) : elapsed, playing);
+  else if (track.skin !== skin.value || track.mode !== mode.value) load(elapsed, playing);
 }
 skin.onchange = reloadSelection;
 mode.onchange = () => {
@@ -1181,6 +1310,7 @@ reduced.addEventListener('change', e => {
   if (!e.matches) return;
   exporting?.controller.abort();
   if (editor.open) editor.close();
+  preview = null;
   program = null;
   const at = elapsed;
   clearTimeout(timer);

@@ -238,7 +238,7 @@ redraws only changed rows when the background stays the same and encodes
 the smallest rectangle containing the changed pixels. Transparent pixels retain
 unchanged areas while erased glyphs restore the opaque background.
 
-Open **选段导出** below the timeline to save part of an expression,
+Open **选段导出** below the timeline to preview or save part of an expression,
 resident state, gesture or task. During a program, use **全程** to choose
 an interval across scenes. The times are measured from the beginning of
 the program at 1×. Otherwise they refer to the current clip at 1×.
@@ -247,13 +247,27 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
    end and choose **设为终点**. Marking a position pauses playback.
 2. For finer control, type seconds to three decimal places. A blank start
    uses the beginning and a blank end uses the full duration. Set at
-   least one endpoint. The end must follow the start and the range must
-   include a change of frame in the selected layout.
-3. Choose **导出选段动图** to download an APNG of the selected skin.
+   least one endpoint. The end must follow the start.
+3. Choose **预览选段** to play just the selected interval. The upper
+   scrubber now measures time from the start of the selection. **全程**
+   still shows your position in the full program. Change the speed or
+   turn on looping to repeat the selection. With focus on the stage,
+   Space pauses and resumes, the arrow keys step between frames and
+   Home and End jump to the first and last selected frames.
+4. Choose **导出选段动图** to download an APNG of the selected skin.
+   Export requires a change of frame in the current layout and browser
+   support for compression. Preview works without either.
    The regular clip, program and eight-skin buttons keep their full ranges.
-   **清除选段** removes the marks without moving playback.
 
-The file includes the start and stops just before the end. A cut inside
+Without looping, playback stops on the last included frame. **重新预览**
+starts the selection again. **退出预览** or Esc returns to the position
+before the first preview and pauses there with both marks intact.
+During a preview, Page Up and Page Down stay within the selected scenes.
+Seeking outside the selection on **全程** or choosing a task step outside
+the selection leaves the preview at the requested position. Editing a
+mark or choosing **清除选段** leaves the preview at the displayed frame.
+
+The preview and file include the start and stop just before the end. A cut inside
 a frame saves only the portion within the selection. For example, start
 **连播全部** at **月下泛舟** and select 4.357 to 8.071 seconds. The
 3.714-second animation crosses into **初雪** and lasts 1.857 seconds at
