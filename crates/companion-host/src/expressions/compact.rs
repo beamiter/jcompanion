@@ -101,7 +101,7 @@ fn tucked(skin: Skin) -> [&'static str; 5] {
     }
 }
 
-fn pose_phase(r: Request) -> (usize, Option<u64>) {
+pub(super) fn pose_phase(r: Request) -> (usize, Option<u64>) {
     if r.pose == Pose::LookAt || (r.pose == Pose::Retreat && r.motion == Motion::Calm) {
         return (0, None);
     }

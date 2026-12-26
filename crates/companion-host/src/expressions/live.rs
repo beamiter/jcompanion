@@ -360,12 +360,45 @@ fn update_idle_eyes(
     Some(changed)
 }
 
+// Listen and Speak have four timed beats alternating between two drawings
+// on all three grids. Keep only the differing cells from the first switch,
+// including a floating Ghost's outline and Stardust's seeded particles.
+fn update_voice(
+    frame: &mut Frame,
+    changes: &mut Vec<(usize, atlas::Cell)>,
+    request: Request,
+    grid: BodyGrid,
+) -> Option<bool> {
+    // Voice uses the same clock at every size. A skipped pair of beats
+    // still advances the index and deadline without touching the drawing.
+    let (index, next) = super::compact::pose_phase(request);
+    let switch = index % 2 != frame.frame_index % 2;
+    if switch {
+        if changes.is_empty() {
+            // Voice poses have neither a task badge nor a local idle blink.
+            let other = sample_grid(request, None, grid, false)?;
+            for (i, (old, new)) in frame.cells.iter().zip(other.cells).enumerate() {
+                if *old != new {
+                    changes.push((i, new));
+                }
+            }
+        }
+        for (i, cell) in changes.iter_mut() {
+            std::mem::swap(&mut frame.cells[*i], cell);
+        }
+    }
+    frame.frame_index = index;
+    frame.next_frame_in_ms = next;
+    Some(switch && !changes.is_empty())
+}
+
 /// One frame per live body for hosts that repaint on unrelated terminal traffic.
 /// Hosts still check residence and placement before every presentation.
 #[derive(Default)]
 pub struct LiveBody {
     current: Option<(Request, Option<crate::TaskStatus>, Frame)>,
     eyes: Option<IdleEyes>,
+    voice_changes: Vec<(usize, atlas::Cell)>,
     glyph_revision: u64,
     local_calm_idle: bool,
 }
@@ -373,6 +406,7 @@ pub struct LiveBody {
 impl LiveBody {
     pub fn clear(&mut self) {
         self.eyes = None;
+        self.voice_changes = Vec::new();
         if self.current.take().is_some() {
             self.glyph_revision = self.glyph_revision.wrapping_add(1);
         }
@@ -445,14 +479,17 @@ impl LiveBody {
                 }
                 // An acknowledged running task holds the actor completely
                 // still, even for Ghost and Stardust. Only the dots tick.
-                let in_place =
-                    if request.pose == Pose::LookAt && work == Some(crate::TaskStatus::Running) {
+                let in_place = match (request.pose, work) {
+                    (Pose::LookAt, Some(crate::TaskStatus::Running)) => {
                         let index = frame.frame_index;
                         super::work::paint_badge(request, crate::TaskStatus::Running, frame);
                         Some(frame.frame_index != index)
-                    } else {
-                        update_idle_eyes(frame, &mut self.eyes, request, local_calm_idle)
-                    };
+                    }
+                    (Pose::Listen | Pose::Speak, _) => {
+                        update_voice(frame, &mut self.voice_changes, request, grid)
+                    }
+                    _ => update_idle_eyes(frame, &mut self.eyes, request, local_calm_idle),
+                };
                 if let Some(changed) = in_place {
                     *previous = request;
                     if changed {
@@ -478,6 +515,7 @@ impl LiveBody {
             self.glyph_revision = self.glyph_revision.wrapping_add(1);
         }
         self.eyes = None;
+        self.voice_changes = Vec::new();
         self.current = Some((request, work, frame));
         glyphs_changed || label_changed
     }
@@ -486,6 +524,81 @@ impl LiveBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_voice_loop(mut request: Request, grid: BodyGrid) {
+        let mut body = LiveBody::default();
+        let storage = |f: &Frame| (f.cells.as_ptr(), f.accessible_label.as_ptr());
+        for _ in 0..2 * request.pose.durations().len() {
+            let expected = sample_grid(request, None, grid, false).unwrap();
+            let previous = body.frame().map(storage);
+            assert!(body.update_grid(request, None, grid, false));
+            let frame = body.frame().unwrap();
+            assert_eq!(frame, &expected, "{grid:?} {request:?}");
+            if let Some(previous) = previous {
+                assert_eq!(storage(frame), previous);
+            }
+            request.elapsed_ms += expected.next_frame_in_ms.unwrap();
+        }
+    }
+
+    #[test]
+    fn voice_loops_reuse_cells_and_match_every_authored_beat() {
+        for grid in BodyGrid::ALL {
+            for skin in Skin::ALL {
+                for pose in [Pose::Listen, Pose::Speak] {
+                    let mut request = Request::new(skin, pose);
+                    for motion in [Motion::Full, Motion::Calm] {
+                        request.motion = motion;
+                        for mood in Mood::ALL {
+                            request.mood = mood;
+                            for direction in [atlas::Direction::Left, atlas::Direction::Right] {
+                                request.direction = direction;
+                                for seed in 0..4 {
+                                    request.seed = seed;
+                                    check_voice_loop(request, grid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn voice_skips_preserve_deadlines_and_reset_on_scene_changes() {
+        let mut body = LiveBody::default();
+        for grid in BodyGrid::ALL {
+            for (skin, pose, motion, reduced_motion, seed) in [
+                (Skin::Ghost, Pose::Listen, Motion::Full, false, 0),
+                (Skin::Ghost, Pose::Speak, Motion::Full, false, 0),
+                (Skin::Stardust, Pose::Speak, Motion::Full, false, 0),
+                (Skin::Stardust, Pose::Speak, Motion::Full, false, 1),
+                (Skin::Stardust, Pose::Speak, Motion::Full, true, 1),
+                (Skin::Night, Pose::Listen, Motion::Static, false, 0),
+                (Skin::Night, Pose::Listen, Motion::Calm, false, 0),
+            ] {
+                let mut request = Request {
+                    motion,
+                    reduced_motion,
+                    seed,
+                    ..Request::new(skin, pose)
+                };
+                for ms in [450, 900, 1800, 1810, 3600, 9100, 0, 450, u64::MAX] {
+                    request.elapsed_ms = ms;
+                    let expected = sample_grid(request, None, grid, true).unwrap();
+                    let revision = body.glyph_revision();
+                    let different = body.frame().is_none_or(|old| old.cells != expected.cells);
+                    assert_eq!(body.update_grid(request, None, grid, true), different);
+                    assert_eq!(body.glyph_revision(), revision + u64::from(different));
+                    assert_eq!(body.frame(), Some(&expected), "{grid:?} {request:?}");
+                }
+            }
+        }
+        body.clear();
+        assert!(body.frame().is_none());
+        assert_eq!(body.voice_changes.capacity(), 0);
+    }
 
     #[test]
     fn idle_eye_beats_reuse_storage_and_match_fresh_samples_after_skips() {
