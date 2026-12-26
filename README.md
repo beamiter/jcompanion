@@ -53,7 +53,9 @@ within a single scene. Save a frame as PNG or plain text, or export a
 clip or the chosen program as an animated PNG (APNG). For a shorter
 animation, open **选段导出**, mark the start and end on the timeline or
 enter seconds to three decimal places, then choose **导出选段动图**.
-A selection can cross scene boundaries.
+A selection can cross scene boundaries. Choose **预览选段** to play
+just that range. Turn on looping to rehearse the cut. **退出预览** or
+**Esc** restores the position where you started the preview.
 
 Open **同时看 8 套皮肤**
 and choose **保存对照图 PNG** to capture the same instant across all eight
@@ -104,6 +106,23 @@ Confirm the project, then check the key before approving the full value.
 These [local reads](docs/cards-and-consent.md#local-memory-search)
 include expired entries and work while model retrieval is paused. Keep
 the results private.
+
+## Correct a saved memory
+
+To replace the value, use the same scope, ID and revision you just
+checked. For example, to keep a multi-line preference for seven days,
+replace `12` and `1` with the current values and run the following command.
+
+```sh
+./target/debug/jcompaniond --memory-edit 12 --scope project:alpha --revision 1 --multiline --expires-in 7d
+```
+
+Confirm the scope and key separately to see the old text. Enter the new
+lines and finish with a line containing only `.`. Check the new text and
+expiry, then type the displayed code to save. A correction clears the
+previous confidence and evidence. By default it keeps the kind and expiry.
+Both `--memory-add` and `--memory-edit` accept [multi-line input and
+expiry options](docs/cards-and-consent.md#correct-a-saved-memory).
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
