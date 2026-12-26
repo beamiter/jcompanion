@@ -698,6 +698,7 @@ fn main() {
         Some("--plan-report-list") => plan_operator::run_report_catalog(arguments),
         Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
+        Some("--memory-search") => memory_operator::search(arguments),
         Some("--retire-legacy-body") => retire_legacy_body(arguments),
         Some(flag) if flag.starts_with('-') => Err(io::Error::other(HELP)),
         _ => start(first, arguments),
@@ -710,10 +711,14 @@ fn main() {
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
        jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
+       jcompaniond --memory-search --scope global|project:ID|task:ID
+                    [--limit 1..20] [--before-id ID] [--socket PATH]
 
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
 Add --probe to verify a running local coordinator against its checkpoint.
 --provider-check also checks credentials. Live requests require explicit opt-in.
+--memory-search reads a literal query from stdin. Project and task scopes
+require confirmation. Results are local JSON excerpts, including expired entries.
 
 Operator commands (run without arguments for usage):
   --plan-review, --plan-retire, --plan-report, --plan-report-read,

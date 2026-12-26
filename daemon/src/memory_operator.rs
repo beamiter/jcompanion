@@ -1,9 +1,9 @@
-//! Explicit local confidence review through the normal authenticated host IPC.
+//! Explicit local memory management through authenticated host IPC.
 use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
 use std::{
     ffi::OsString,
-    io::{self, Write},
+    io::{self, BufRead, Read, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -12,49 +12,87 @@ fn usage() -> io::Error {
     io::Error::other("usage: jcompaniond --memory-confidence ENTRY_ID --scope global|project:ID|task:ID --value 0..1000|unknown [--half-life-ms INTERVAL] [--socket PATH]")
 }
 
-fn wait(client: &mut Client, matches: impl Fn(&Reply) -> bool) -> io::Result<Reply> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        for reply in client.poll()? {
-            match &reply {
-                Reply::Rejected { reason } | Reply::OperationError { reason, .. } => {
-                    return Err(io::Error::other(reason.clone()));
-                }
-                Reply::MemoryResult { status, .. }
-                    if !matches!(
-                        status.as_str(),
-                        "committed"
-                            | "cancelled"
-                            | "paused"
-                            | "resumed"
-                            | "management_scope_granted_not_model_access"
-                    ) =>
-                {
-                    return Err(io::Error::other(status.clone()));
-                }
-                _ => {}
+#[derive(Clone, Copy)]
+enum Action {
+    Confidence(i64),
+    Search,
+}
+
+impl Action {
+    fn wait(self, client: &mut Client, matches: impl Fn(&Reply) -> bool) -> io::Result<Reply> {
+        self.wait_until(client, Instant::now() + Duration::from_secs(10), matches)
+    }
+
+    fn wait_until(
+        self,
+        client: &mut Client,
+        deadline: Instant,
+        matches: impl Fn(&Reply) -> bool,
+    ) -> io::Result<Reply> {
+        loop {
+            let replies = client.poll()?;
+            // A search must discard the whole page after any lock, even if
+            // the desktop has since unlocked. A pending confidence write
+            // must still receive its actual commit or rejection receipt.
+            if matches!(self, Action::Search)
+                && replies
+                    .iter()
+                    .any(|r| matches!(r, Reply::DialogueHistoryWithdrawn { .. }))
+            {
+                return Err(io::Error::other("desktop_locked_or_unknown"));
             }
-            if matches(&reply) {
-                return Ok(reply);
+            for reply in replies {
+                match &reply {
+                    Reply::Rejected { reason } | Reply::OperationError { reason, .. } => {
+                        return Err(io::Error::other(reason.clone()));
+                    }
+                    Reply::MemoryResult { status, .. }
+                        if !matches!(
+                            status.as_str(),
+                            "committed"
+                                | "cancelled"
+                                | "paused"
+                                | "resumed"
+                                | "management_scope_granted_not_model_access"
+                        ) =>
+                    {
+                        return Err(io::Error::other(status.clone()));
+                    }
+                    _ => {}
+                }
+                if matches(&reply) {
+                    return Ok(reply);
+                }
             }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "memory outcome unknown; inspect the same entry before retrying",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "memory outcome unknown; inspect the same entry before retrying",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-fn confirm(value: serde_json::Value) -> io::Result<bool> {
-    println!("{}", terminal_safe_json(&value));
-    print!("Approve this exact review? [y/N] ");
-    io::stdout().flush()?;
+fn confirm_on(mut output: impl Write, value: serde_json::Value) -> io::Result<bool> {
+    writeln!(output, "{}", terminal_safe_json(&value))?;
+    write!(output, "Approve this exact review? [y/N] ")?;
+    output.flush()?;
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(answer.trim() == "y")
+    io::stdin().lock().take(257).read_line(&mut answer)?;
+    Ok(answer.len() <= 256 && answer.trim() == "y")
+}
+
+fn parse_scope(argument: &str) -> Option<MemoryScope> {
+    let scope = if argument == "global" {
+        MemoryScope::Global
+    } else if let Some(id) = argument.strip_prefix("project:") {
+        MemoryScope::Project(id.into())
+    } else {
+        MemoryScope::Task(argument.strip_prefix("task:")?.into())
+    };
+    valid_scope(&scope).then_some(scope)
 }
 
 pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
@@ -70,16 +108,7 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         let argument = arguments.next().ok_or_else(usage)?;
         match flag.to_str() {
             Some("--scope") if scope.is_none() => {
-                let argument = argument.to_str().ok_or_else(usage)?;
-                scope = Some(if argument == "global" {
-                    MemoryScope::Global
-                } else if let Some(id) = argument.strip_prefix("project:") {
-                    MemoryScope::Project(id.into())
-                } else if let Some(id) = argument.strip_prefix("task:") {
-                    MemoryScope::Task(id.into())
-                } else {
-                    return Err(usage());
-                });
+                scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
             }
             Some("--value") if value.is_none() => {
                 value = Some(if argument == "unknown" {
@@ -107,11 +136,96 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
             _ => return Err(usage()),
         }
     }
-    let scope = scope.filter(valid_scope).ok_or_else(usage)?;
+    let scope = scope.ok_or_else(usage)?;
     let confidence_permille = value.ok_or_else(usage)?;
     if confidence_permille.is_none() && half_life_ms.is_some() {
         return Err(usage());
     }
+    let action = Action::Confidence(id);
+    let Some((mut client, context)) = management_client(socket, &scope, action)? else {
+        return Ok(());
+    };
+    client.send(Request::MemoryList {
+        context: context.clone(),
+        scope: scope.clone(),
+        query: String::new(),
+        before_id: Some(id + 1),
+    })?;
+    let Reply::MemoryListWithMetadata {
+        entries,
+        context: listed_context,
+        scope: listed_scope,
+        ..
+    } = action.wait(&mut client, |r| {
+        matches!(r, Reply::MemoryListWithMetadata { .. })
+    })?
+    else {
+        unreachable!()
+    };
+    if listed_context != context || listed_scope != scope {
+        return Err(io::Error::other("memory list context changed"));
+    }
+    let row = entries
+        .into_iter()
+        .find(|row| row.entry.id == id)
+        .ok_or_else(|| io::Error::other("memory entry is outside the reviewed scope"))?;
+    client.send(Request::MemoryPropose {
+        context: context.clone(),
+        change: MemoryChange::SetConfidence {
+            id,
+            expected_revision: row.entry.revision,
+            confidence_permille,
+            half_life_ms,
+        },
+    })?;
+    let Reply::MemoryReview {
+        review,
+        context: reviewed_context,
+    } = action.wait(&mut client, |r| matches!(r, Reply::MemoryReview { .. }))?
+    else {
+        unreachable!()
+    };
+    if review.target.as_ref() != Some(&row.entry)
+        || reviewed_context != context
+        || !matches!(&review.change, MemoryChange::SetConfidence {
+        id: reviewed_id, expected_revision, confidence_permille: reviewed_confidence, half_life_ms: reviewed_half_life
+    } if *reviewed_id == id && *expected_revision == row.entry.revision && *reviewed_confidence == confidence_permille && *reviewed_half_life == half_life_ms)
+    {
+        return Err(io::Error::other("memory confidence review changed"));
+    }
+    if !confirm_on(
+        io::stdout(),
+        serde_json::json!({"previous_metadata":row.metadata,"half_life_ms":half_life_ms,"review":review}),
+    )? {
+        client.send(Request::MemoryCancel {
+            review_id: review.id,
+        })?;
+        return Ok(());
+    }
+    client.send(Request::MemoryApprove {
+        context,
+        review_id: review.id,
+        digest: review.digest,
+    })?;
+    let Reply::MemoryResult { status, review_id } =
+        action.wait(&mut client, |r| matches!(r, Reply::MemoryResult { .. }))?
+    else {
+        unreachable!()
+    };
+    if status != "committed" || review_id != Some(review.id) {
+        return Err(io::Error::other(status));
+    }
+    println!("memory_confidence_committed {id}");
+    Ok(())
+}
+
+// A separate, non-rendering host has no ambient project or task access.
+// Non-global scopes always need a management-only review on this connection.
+fn management_client(
+    socket: Option<PathBuf>,
+    scope: &MemoryScope,
+    action: Action,
+) -> io::Result<Option<(Client, ContextRef)>> {
     let socket = socket
         .or_else(|| std::env::var_os("EVA_COMPANION_SOCKET").map(PathBuf::from))
         .or_else(|| {
@@ -156,7 +270,7 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         features,
         connection_nonce,
         ..
-    } = wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))?
+    } = action.wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))?
     else {
         unreachable!()
     };
@@ -168,7 +282,7 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     })?;
     let Reply::HostActivated {
         admission_epoch, ..
-    } = wait(&mut client, |r| matches!(r, Reply::HostActivated { .. }))?
+    } = action.wait(&mut client, |r| matches!(r, Reply::HostActivated { .. }))?
     else {
         unreachable!()
     };
@@ -179,7 +293,7 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
             context: context.clone(),
         },
     })?;
-    if scope != MemoryScope::Global {
+    if *scope != MemoryScope::Global {
         client.send(Request::MemoryScopeReviewRequested {
             context: context.clone(),
             scope: scope.clone(),
@@ -189,19 +303,31 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
             digest,
             context: reviewed_context,
             scope: reviewed_scope,
-        } = wait(&mut client, |r| {
+        } = action.wait(&mut client, |r| {
             matches!(r, Reply::MemoryScopeReview { .. })
         })?
         else {
             unreachable!()
         };
-        if reviewed_context != context || reviewed_scope != scope {
+        if reviewed_context != context || &reviewed_scope != scope {
             return Err(io::Error::other("memory scope review changed"));
         }
-        if !confirm(
-            serde_json::json!({"management_scope":scope,"model_retrieval_granted":false,"entry_id":id}),
-        )? {
-            return Ok(());
+        let approved = match action {
+            Action::Confidence(id) => confirm_on(
+                io::stdout(),
+                serde_json::json!({
+                    "management_scope":scope,"model_retrieval_granted":false,"entry_id":id
+                }),
+            )?,
+            Action::Search => confirm_on(
+                io::stderr(),
+                serde_json::json!({
+                    "management_scope":scope, "model_retrieval_granted":false, "action":"search"
+                }),
+            )?,
+        };
+        if !approved {
+            return Ok(None);
         }
         client.send(Request::MemoryScopeApprove {
             context: context.clone(),
@@ -209,7 +335,7 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
             digest,
         })?;
         let Reply::MemoryResult { status, .. } =
-            wait(&mut client, |r| matches!(r, Reply::MemoryResult { .. }))?
+            action.wait(&mut client, |r| matches!(r, Reply::MemoryResult { .. }))?
         else {
             unreachable!()
         };
@@ -217,75 +343,253 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
             return Err(io::Error::other(status));
         }
     }
-    client.send(Request::MemoryList {
-        context: context.clone(),
-        scope: scope.clone(),
-        query: String::new(),
-        before_id: Some(id + 1),
-    })?;
-    let Reply::MemoryListWithMetadata {
-        entries,
-        context: listed_context,
-        scope: listed_scope,
-        ..
-    } = wait(&mut client, |r| {
-        matches!(r, Reply::MemoryListWithMetadata { .. })
-    })?
-    else {
-        unreachable!()
-    };
-    if listed_context != context || listed_scope != scope {
-        return Err(io::Error::other("memory list context changed"));
+    Ok(Some((client, context)))
+}
+
+fn search_usage() -> io::Error {
+    io::Error::other("usage: jcompaniond --memory-search --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--socket PATH]\nRead one literal search phrase from stdin (1–256 UTF-8 bytes).")
+}
+
+// Keep private terms out of argv and reject a truncated line instead of
+// accidentally matching a shorter prefix. Accept both LF and CRLF.
+fn read_query(input: impl BufRead) -> io::Result<String> {
+    const MAX_BYTES: usize = 256;
+    let mut query = String::new();
+    input
+        .take((MAX_BYTES + 3) as u64) // CRLF and one byte to detect overflow
+        .read_line(&mut query)
+        .map_err(|_| search_usage())?;
+    if query.ends_with('\n') {
+        query.pop();
+        if query.ends_with('\r') {
+            query.pop();
+        }
     }
-    let row = entries
-        .into_iter()
-        .find(|row| row.entry.id == id)
-        .ok_or_else(|| io::Error::other("memory entry is outside the reviewed scope"))?;
-    client.send(Request::MemoryPropose {
-        context: context.clone(),
-        change: MemoryChange::SetConfidence {
-            id,
-            expected_revision: row.entry.revision,
-            confidence_permille,
-            half_life_ms,
-        },
-    })?;
-    let Reply::MemoryReview {
-        review,
-        context: reviewed_context,
-    } = wait(&mut client, |r| matches!(r, Reply::MemoryReview { .. }))?
-    else {
-        unreachable!()
-    };
-    if review.target.as_ref() != Some(&row.entry)
-        || reviewed_context != context
-        || !matches!(&review.change, MemoryChange::SetConfidence {
-        id: reviewed_id, expected_revision, confidence_permille: reviewed_confidence, half_life_ms: reviewed_half_life
-    } if *reviewed_id == id && *expected_revision == row.entry.revision && *reviewed_confidence == confidence_permille && *reviewed_half_life == half_life_ms)
-    {
-        return Err(io::Error::other("memory confidence review changed"));
+    if query.trim().is_empty() || query.len() > MAX_BYTES || query.contains('\0') {
+        return Err(search_usage());
     }
-    if !confirm(
-        serde_json::json!({"previous_metadata":row.metadata,"half_life_ms":half_life_ms,"review":review}),
-    )? {
-        client.send(Request::MemoryCancel {
-            review_id: review.id,
-        })?;
+    Ok(query)
+}
+
+pub fn search(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (mut scope, mut socket, mut limit, mut before) = (None, None, None, None);
+    while let Some(flag) = arguments.next() {
+        let argument = arguments.next().ok_or_else(search_usage)?;
+        match flag.to_str() {
+            Some("--scope") if scope.is_none() => {
+                scope = Some(
+                    argument
+                        .to_str()
+                        .and_then(parse_scope)
+                        .ok_or_else(search_usage)?,
+                );
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
+            Some("--limit") if limit.is_none() => {
+                limit = Some(
+                    argument
+                        .to_str()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|n| (1..=20).contains(n))
+                        .ok_or_else(search_usage)?,
+                );
+            }
+            Some("--before-id") if before.is_none() => {
+                before = Some(
+                    argument
+                        .to_str()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .filter(|id| *id > 0)
+                        .ok_or_else(search_usage)?,
+                );
+            }
+            _ => return Err(search_usage()),
+        }
+    }
+    let scope = scope.ok_or_else(search_usage)?;
+    write!(
+        io::stderr(),
+        "Literal search in keys and values (ASCII case-insensitive, up to 256 bytes): "
+    )?;
+    let query = read_query(io::stdin().lock())?;
+    let Some((mut client, context)) =
+        management_client(socket, &scope, Action::Search).map_err(search_error)?
+    else {
         return Ok(());
-    }
-    client.send(Request::MemoryApprove {
-        context,
-        review_id: review.id,
-        digest: review.digest,
-    })?;
-    let Reply::MemoryResult { status, review_id } =
-        wait(&mut client, |r| matches!(r, Reply::MemoryResult { .. }))?
-    else {
-        unreachable!()
     };
-    if status != "committed" || review_id != Some(review.id) {
-        return Err(io::Error::other(status));
+    let report = search_page(
+        &mut client,
+        context,
+        scope,
+        query,
+        before,
+        limit.unwrap_or(8),
+    )
+    .map_err(search_error)?;
+    writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
+}
+
+fn search_error(error: io::Error) -> io::Error {
+    // Never print arbitrary strings from an unexpected or rejecting peer.
+    let message = match error.kind() {
+        io::ErrorKind::TimedOut => "local memory search timed out",
+        _ if error.to_string() == "desktop_locked_or_unknown" => "desktop_locked_or_unknown",
+        _ => "local memory search failed; check the session, socket and memory permissions",
+    };
+    io::Error::new(error.kind(), message)
+}
+
+fn search_page(
+    client: &mut Client,
+    context: ContextRef,
+    scope: MemoryScope,
+    query: String,
+    mut before: Option<i64>,
+    limit: usize,
+) -> io::Result<serde_json::Value> {
+    // One daemon management page currently carries one entry. Bound the
+    // entire walk, and print nothing if the scope is withdrawn along the way.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut results = Vec::with_capacity(limit);
+    let needle = query.to_ascii_lowercase();
+    let mut paused;
+    loop {
+        client.send(Request::MemoryList {
+            context: context.clone(),
+            scope: scope.clone(),
+            query: query.clone(),
+            before_id: before,
+        })?;
+        let Reply::MemoryListWithMetadata {
+            entries,
+            context: listed_context,
+            scope: listed_scope,
+            next_before_id,
+            paused: state,
+        } = Action::Search.wait_until(client, deadline, |r| {
+            matches!(r, Reply::MemoryListWithMetadata { .. })
+        })?
+        else {
+            unreachable!()
+        };
+        if listed_context != context
+            || listed_scope != scope
+            || entries.len() > 1
+            || next_before_id.is_some() && next_before_id != entries.first().map(|row| row.entry.id)
+        {
+            return Err(io::Error::other("memory page changed"));
+        }
+        paused = state;
+        if let Some(row) = entries.first() {
+            if row.entry.scope != scope
+                || row.entry.id <= 0
+                || before.is_some_and(|id| row.entry.id >= id)
+            {
+                return Err(io::Error::other("memory entry changed"));
+            }
+            results.push(search_result(row, &needle)?);
+        }
+        before = next_before_id;
+        if before.is_none() || results.len() == limit {
+            break;
+        }
     }
-    println!("memory_confidence_committed {id}");
-    Ok(())
+    Ok(serde_json::json!({
+        "scope": scope, "paused": paused, "entries": results, "next_before_id": before
+    }))
+}
+
+fn search_result(row: &MemoryManagementEntry, needle: &str) -> io::Result<serde_json::Value> {
+    let entry = &row.entry;
+    let mut fields = Vec::new();
+    if entry.key.to_ascii_lowercase().contains(needle) {
+        fields.push("key");
+    }
+    // SQLite lower() changes ASCII only, so offsets are valid in the original.
+    let value = &entry.value;
+    let (start, end) = if let Some(at) = value.to_ascii_lowercase().find(needle) {
+        fields.push("value");
+        let start = value[..at]
+            .char_indices()
+            .rev()
+            .nth(31)
+            .map_or(0, |(i, _)| i);
+        let after = at + needle.len();
+        let end = value[after..]
+            .char_indices()
+            .nth(32)
+            .map_or(value.len(), |(i, _)| after + i);
+        (start, end)
+    } else {
+        (
+            0,
+            value.char_indices().nth(64).map_or(value.len(), |(i, _)| i),
+        )
+    };
+    if fields.is_empty() {
+        return Err(io::Error::other("memory query mismatch"));
+    }
+    let mut excerpt = String::new();
+    if start > 0 {
+        excerpt.push('…');
+    }
+    excerpt.push_str(&value[start..end]);
+    if end < value.len() {
+        excerpt.push('…');
+    }
+    let metadata = row.metadata.as_ref();
+    Ok(serde_json::json!({
+        "id": entry.id, "revision": entry.revision, "key": entry.key,
+        "matched_fields": fields, "excerpt": excerpt,
+        "expired": entry.expires_at.is_some_and(|t| t <= crate::unix_millis()),
+        "kind": metadata.map(|m| m.kind),
+        "origin": metadata.map(|m| m.origin),
+        "confidence": metadata.and_then(|m| m.confidence.as_ref()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_limit_counts_utf8_bytes_without_consuming_approval() {
+        let phrase = format!(" {} ", "é".repeat(127));
+        let lines = format!("{phrase}\r\ny\n");
+        let mut input = lines.as_bytes();
+        assert_eq!(read_query(&mut input).unwrap(), phrase);
+        assert_eq!(input, b"y\n");
+        assert_eq!(read_query(phrase.as_bytes()).unwrap(), phrase);
+        assert!(read_query(format!("{phrase}x\n").as_bytes()).is_err());
+        assert!(read_query(&b"bad\xff\n"[..]).is_err());
+        let long = [b'a'; 4096];
+        let mut input = long.as_slice();
+        assert!(read_query(&mut input).is_err());
+        assert!(input.len() > 3800);
+    }
+
+    #[test]
+    fn expired_entries_remain_visible_for_management_without_source_details() {
+        let row = MemoryManagementEntry {
+            entry: MemoryEntry {
+                id: 1,
+                scope: MemoryScope::Global,
+                key: "résumé".into(),
+                value: "École".into(),
+                source_event_id: "private-source".into(),
+                consent_status: "confirmed".into(),
+                revision: 1,
+                created_at: 1,
+                expires_at: Some(2),
+            },
+            metadata: None,
+        };
+        let report = search_result(&row, "École").unwrap();
+        assert_eq!(report["expired"], true);
+        assert!(report["kind"].is_null());
+        assert!(report["confidence"].is_null());
+        assert!(!report.to_string().contains("private-source"));
+        // SQLite's built-in lower() does not fold accented characters.
+        assert!(search_result(&row, "école").is_err());
+    }
 }

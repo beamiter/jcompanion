@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Reviewed confidence, existing memory consent and the normal local CLI."""
+"""Reviewed confidence, scoped local memory search and model consent."""
 
 import argparse
 import hashlib
 import json
 import os
+import select
 import subprocess
+import time
 import unittest
 from pathlib import Path
 
+import history_contracts
 import ipc_contracts as ipc
 from cognition_contracts import CONTINUOUS, CognitionContracts, envelope
 from goal_memory_contracts import reply
@@ -34,10 +37,10 @@ class Confidence(CognitionContracts):
         )
         return host.until("memory_result")["status"]
 
-    def put(self, host, context, key, value, expected=None):
+    def put(self, host, context, key, value, expected=None, *, scope=None):
         change = {
             "operation": "put",
-            "scope": {"kind": "project", "id": "alpha"},
+            "scope": scope or {"kind": "project", "id": "alpha"},
             "key": key,
             "value": value,
             "expected_revision": expected,
@@ -409,6 +412,189 @@ class Confidence(CognitionContracts):
         OBSERVATIONS.append(
             {"test": self._testMethodName, "confidence": 875, "read_only_tool": True}
         )
+
+    def search_cli(self, text, scope="project:alpha", *options):
+        command = [str(ipc.BINARY), "--memory-search", "--socket", str(self.path)]
+        if scope is not None:
+            command += ["--scope", scope]
+        return subprocess.run(
+            [*command, *options],
+            env=self.env,
+            input=text,
+            text=True,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+
+    def test_search_cli_reviews_one_scope_pages_and_limits_visible_text(self):
+        host = self.host("search-cli-observer")
+        context = host.context(project="alpha", task="alpha")
+        first = self.put(host, context, "rust-clone", "仅键名匹配" * 40)
+        second = self.put(host, context, "rust-build", "Use RUST 编译")
+        text = "omit-prefix" + "前" * 70 + "Rust 编译\u202e%_" + "后" * 70 + "omit-suffix"
+        last = self.put(host, context, "guide", text)
+        self.assess(host, context, last, 875)
+        self.put(host, context, "public", "rust global", scope={"kind": "global"})
+        self.put(
+            host, context, "local", "rust task", scope={"kind": "task", "id": "alpha"}
+        )
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        before = db.read_bytes()
+        found = self.search_cli("RuSt\ny\n", "project:alpha", "--limit", "2")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertIn('"model_retrieval_granted": false', found.stderr)
+        self.assertNotIn("RuSt", found.stderr)
+        self.assertNotIn("\u202e", found.stdout)
+        self.assertIn("\\u202e", found.stdout)
+        for omitted in ["omit-prefix", "omit-suffix", "explicit-confidence-fixture"]:
+            self.assertNotIn(omitted, found.stdout)
+        page = json.loads(found.stdout)
+        self.assertEqual(page["scope"], {"kind": "project", "id": "alpha"})
+        self.assertTrue(page["paused"])
+        newer, older = page["entries"]
+        self.assertEqual(newer["id"], last["entry"]["id"])
+        self.assertEqual(newer["matched_fields"], ["value"])
+        self.assertEqual((newer["kind"], newer["origin"]), ("note", "user"))
+        self.assertEqual(newer["confidence"]["permille"], 875)
+        self.assertFalse(newer["expired"])
+        self.assertEqual(
+            newer["excerpt"], "…" + "前" * 32 + "Rust 编译\u202e%_" + "后" * 26 + "…"
+        )
+        self.assertEqual(older["matched_fields"], ["key", "value"])
+        self.assertEqual(page["next_before_id"], second["entry"]["id"])
+        rest = self.search_cli(
+            "rust\ny\n", "project:alpha", "--before-id", str(page["next_before_id"])
+        )
+        self.assertEqual(rest.returncode, 0, rest.stderr)
+        page = json.loads(rest.stdout)
+        self.assertIsNone(page["next_before_id"])
+        [result] = page["entries"]
+        self.assertEqual(result["id"], first["entry"]["id"])
+        self.assertEqual(result["matched_fields"], ["key"])
+        self.assertEqual(len(result["excerpt"]), 65)
+        literal = self.search_cli("编译\u202e%_\ny\n")
+        self.assertEqual(len(json.loads(literal.stdout)["entries"]), 1)
+        for scope, phrase, expected in [
+            ("global", "rust", ["rust global"]),
+            ("project:other", "rust\ny\n", []),
+            ("task:alpha", "rust\ny\n", ["rust task"]),
+        ]:
+            result = self.search_cli(phrase, scope)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            page = json.loads(result.stdout)
+            self.assertEqual([r["excerpt"] for r in page["entries"]], expected)
+            self.assertIsNone(page["next_before_id"])
+        self.assertEqual(db.read_bytes(), before)
+        self.assertEqual(self.requests(), [])
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "scope_isolation": True,
+                "paused_search": True,
+                "database_unchanged": True,
+                "provider_requests": 0,
+            }
+        )
+
+    def test_search_cli_fails_closed_on_invalid_input_decline_and_desktop_lock(self):
+        host = self.host("search-cli-locked")
+        context = host.context(project="alpha")
+        self.put(host, context, "local", "private-needle")
+        for answer in ["n\n", "", "y" + " " * 4096]:
+            declined = self.search_cli("private-needle\n" + answer)
+            self.assertEqual(declined.returncode, 0)
+            self.assertEqual(declined.stdout, "")
+            self.assertNotIn("private-needle", declined.stderr)
+        for args in [
+            ("",),
+            ("\n",),
+            ("  \ny\n",),
+            ("x\0y\ny\n",),
+            ("猫" * 86 + "\ny\n",),
+            ("q", None),
+            ("q", "project:"),
+            ("q", "global", "--scope", "global"),
+            ("q", "global", "--limit", "21"),
+            ("q", "global", "--before-id", "0"),
+        ]:
+            bad = self.search_cli(*args)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        desktop = history_contracts.DesktopPeer(self.path, "search-cli-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        locked = self.search_cli("private-needle\ny\n")
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertIn("desktop_locked_or_unknown", locked.stderr)
+        self.assertNotIn("private-needle", locked.stderr)
+        self.assertEqual(locked.stdout, "")
+        self.assertEqual(self.requests(), [])
+        OBSERVATIONS.append(
+            {
+                "test": self._testMethodName,
+                "declined_or_locked_stdout_empty": True,
+                "query_absent_from_stderr": True,
+            }
+        )
+
+    def test_lock_during_review_withdraws_search_but_preserves_commit_receipt(self):
+        host = self.host("cli-receipt")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "local", "private-fixture")
+        entry_id = row["entry"]["id"]
+        desktop = history_contracts.DesktopPeer(self.path, "cli-receipt-desktop")
+        self.peers.append(desktop)
+
+        def set_lock(locked):
+            desktop.lock(locked)
+            expected = "desktop_locked_or_unknown" if locked else "ok"
+            deadline = time.monotonic() + 3
+            while host.history(context, "context")["status"] != expected:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+        def interrupt_review(args, search):
+            with subprocess.Popen(
+                [str(ipc.BINARY), *args, "--scope", "project:alpha"],
+                env=self.env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            ) as cli:
+                cli.stdin.write(b"private\n" if search else b"y\n")
+                cli.stdin.flush()
+                # Wait for the exact interactive prompt, without guessing how
+                # long the IPC handshake or the initial scope review took.
+                stream = cli.stderr if search else cli.stdout
+                prompts = 1 if search else 2
+                seen = b""
+                while seen.count(b"[y/N] ") < prompts:
+                    self.assertTrue(select.select([stream], [], [], 3)[0])
+                    chunk = os.read(stream.fileno(), 4096)
+                    self.assertTrue(chunk)
+                    seen += chunk
+                set_lock(True)
+                set_lock(False)
+                out, err = cli.communicate(b"y\n", timeout=5)
+                return cli.returncode, out, err
+
+        set_lock(False)
+        code, out, err = interrupt_review(["--memory-search"], search=True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, b"")
+        self.assertIn(b"desktop_locked_or_unknown", err)
+        code, out, err = interrupt_review(
+            ["--memory-confidence", str(entry_id), "--value", "771"], search=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(b"memory_confidence_committed", out)
+        changed = self.row(host, context, entry_id)
+        self.assertEqual(changed["entry"]["revision"], row["entry"]["revision"] + 1)
+        self.assertEqual(changed["metadata"]["confidence"]["permille"], 771)
 
     def test_normal_cli_reviews_changes_cancellation_clear_and_restart(self):
         host = self.host("confidence-cli-observer")
