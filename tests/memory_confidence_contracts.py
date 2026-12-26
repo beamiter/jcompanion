@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reviewed memory creation, confidence, scoped search and model consent."""
+"""Reviewed memory creation, correction, confidence, scoped search and model consent."""
 
 import argparse
 import hashlib
@@ -629,6 +629,187 @@ class Confidence(CognitionContracts):
             self.assertIn(reason, result.stderr)
         listing = self.read_cli("--memory-list", "--scope", "global")
         self.assertEqual(json.loads(listing.stdout)["entries"], [])
+        self.assertFalse(self.requests())
+
+    def test_edit_cli_replaces_only_the_reviewed_revision_and_clears_old_confidence(self):
+        host = self.host("edit-cli")
+        context = host.context(project="alpha")
+        new = ["--memory-add", "--scope", "project:alpha", "--kind", "procedure",
+               "--multiline", "--expires-in", "7d"]
+        start = time.time_ns() // 1_000_000
+        result = self.save_cli(new, "install\n  build\r\n\r\n..config\r\nend  \r\n.\r\ny\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deadline = json.loads(result.stdout)["expires_at"]
+        self.assertLessEqual(start + 604_800_000, deadline)
+        self.assertLessEqual(deadline, time.time_ns() // 1_000_000 + 604_800_000)
+        old = self.row(host, context, 1)
+        self.assertEqual(old["entry"]["value"], "  build\n\n.config\nend  ")
+        self.assertEqual(old["entry"]["expires_at"], deadline)
+        assessed = self.assess(host, context, old, 910, 1000)
+        args = ["--memory-edit", "1", "--scope", "project:alpha", "--revision", "2"]
+        result = self.save_cli([*args, "--multiline"], "y\ny\n  编译\n..\n测试\u202e\n.\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("[y/N]"), 2)
+        self.assertIn('"action": "show_for_edit"', result.stderr)
+        self.assertIn('"action": "replace_value"', result.stderr)
+        self.assertIn('"clear_evidence_and_confidence": true', result.stderr)
+        self.assertIn('"model_retrieval_granted": false', result.stderr)
+        self.assertIn("build", result.stderr)
+        for private in ["\u202e", "source_refs", "source_event_id", "digest"]:
+            self.assertNotIn(private, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "id": 1, "revision": 3, "status": "committed", "kind": "procedure",
+            "expires_at": deadline,
+        })
+        updated = self.row(host, context, 1)
+        self.assertEqual(updated["entry"]["value"], "  编译\n.\n测试\u202e")
+        for name in ("created_at", "id", "key", "scope", "expires_at"):
+            self.assertEqual(updated["entry"][name], assessed["entry"][name])
+        self.assertNotEqual(updated["entry"]["source_event_id"], old["entry"]["source_event_id"])
+        self.assertIsNone(updated["metadata"].get("confidence"))
+        self.assertEqual(updated["metadata"]["origin"], "user")
+        self.assertEqual(updated["metadata"]["source_refs"], [])
+        args[-1] = "3"
+        override = self.save_cli([*args, "--expires-in", "never", "--kind", "experience"],
+                                 "y\ny\nnew body\n")
+        self.assertEqual(override.returncode, 0, override.stderr)
+        current = self.row(host, context, 1)
+        self.assertEqual(current["entry"]["revision"], 4)
+        self.assertIsNone(current["entry"]["expires_at"])
+        self.assertEqual(current["metadata"]["kind"], "experience")
+        self.assertFalse(self.requests())
+
+    def test_edit_cli_stale_wrong_scope_decline_pause_and_noop_preserve_the_entry(self):
+        host = self.host("edit-decline")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "example", "secret-old")
+        base = ["--memory-edit", str(row["entry"]["id"]), "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        for invalid in [base, [*base, "--revision", "0"], [*base, "--revision", "2"],
+                        [*args, "--revision", "1"], [*args, "--kind", "other"],
+                        ["--memory-edit", "1", "--revision", "1", "--scope", "global"],
+                        ["--memory-edit", "2", *args[2:]]]:
+            result = self.read_cli(*invalid, answer="y\ny\nreplacement\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("secret-old", result.stderr)
+        for answer in ["n\n", "y\nn\n", "y\ny\nother\n", "y\ny\nother\ny\n"]:
+            result = self.read_cli(*args, answer=answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            if "other" not in answer:
+                self.assertNotIn("secret-old", result.stderr)
+        noop = self.read_cli(*args, answer="y\ny\nsecret-old\n")
+        self.assertNotEqual(noop.returncode, 0)
+        self.assertIn("memory unchanged", noop.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        paused = self.read_cli(*args, answer="y\ny\nnew\n")
+        self.assertIn("memory_paused", paused.stderr)
+        self.assertNotIn("secret-old", paused.stderr)
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertEqual(self.row(host, context, 1), row)
+        self.assertFalse(self.requests())
+
+    def test_edit_cli_rechecks_reused_ids_before_commit_and_locks_during_review(self):
+        host = self.host("edit-race")
+        context = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "edit-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, context, False)
+        row = self.put(host, context, "example", "original")
+        args = ["--memory-edit", "1", "--revision", "1", "--scope", "project:alpha"]
+
+        def lock():
+            desktop.lock(True)
+            self.wait_for_lock(host, context, True)
+            desktop.lock(False)
+            self.wait_for_lock(host, context, False)
+
+        result = self.save_cli(args, "y\ny\nnew\n", during_review=lock)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("desktop_locked_or_unknown", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(self.row(host, context, 1), row)
+
+        # Recreate the very same ID, revision and key *before* the Put
+        # proposal. Checking just the revision or generation would accept it.
+        with subprocess.Popen(
+            [str(ipc.BINARY), *args], env=self.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as cli:
+            cli.stdin.write(b"y\ny\n")
+            cli.stdin.flush()
+            prompts = b""
+            while b"Value (one line" not in prompts:
+                self.assertTrue(select.select([cli.stderr], [], [], 3)[0])
+                chunk = os.read(cli.stderr.fileno(), 4096)
+                self.assertTrue(chunk)
+                prompts += chunk
+            self.assertIn(b"original", prompts)
+            review = self.propose(host, context, {
+                "operation": "delete", "id": 1, "expected_revision": 1,
+            })
+            self.assertEqual(self.approve(host, context, review), "committed")
+            replacement = self.put(host, context, "example", "different-secret")
+            self.assertEqual(replacement["entry"]["id"], 1)
+            cli.stdin.write(b"correction\n")
+            cli.stdin.flush()
+            while not (code := re.search(rb"Type ([0-9a-f]{6}) to save, or press Enter to cancel: $", prompts)):
+                self.assertTrue(select.select([cli.stderr], [], [], 3)[0])
+                chunk = os.read(cli.stderr.fileno(), 4096)
+                self.assertTrue(chunk)
+                prompts += chunk
+            out, err = cli.communicate(code[1] + b"\n", timeout=5)
+            self.assertNotEqual(cli.returncode, 0)
+            self.assertEqual(out, b"")
+            self.assertIn(b"missing or changed", err)
+            self.assertNotIn(b"different-secret", prompts + err)
+        self.assertEqual(self.row(host, context, 1), replacement)
+        self.assertFalse(self.requests())
+
+    def test_edit_cli_needs_explicit_renewal_after_expiry(self):
+        host = self.host("edit-renew")
+        context = host.context(project="alpha")
+        review = self.propose(host, context, {
+            "operation": "put", "key": "old", "value": "expired-secret",
+            "scope": {"kind": "project", "id": "alpha"}, "source_event_id": "test",
+            "expected_revision": None, "expires_at": time.time_ns() // 1_000_000 + 1000,
+        })
+        self.assertEqual(self.approve(host, context, review), "committed")
+        time.sleep(1.05)
+        args = ["--memory-edit", "1", "--scope", "project:alpha", "--revision", "1"]
+        result = self.read_cli(*args, answer="y\ny\nnew\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("memory expired", result.stderr)
+        self.assertNotIn("expired-secret", result.stderr)
+        start = time.time_ns() // 1_000_000
+        result = self.save_cli([*args, "--expires-in", "2h"], "y\ny\nnew\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fresh = self.row(host, context, 1)["entry"]
+        self.assertEqual(fresh["value"], "new")
+        self.assertGreaterEqual(fresh["expires_at"], start + 7_200_000)
+        self.assertFalse(self.requests())
+
+    def test_write_cli_requires_a_complete_multiline_value_and_a_valid_expiry(self):
+        args = ["--memory-add", "--scope", "global", "--multiline"]
+        for text in ["key\n\n.\n", "key\nvalue\n", "key\nvalue\n\n", "key\nfoo\0bar\n.\n",
+                     "key\n" + "a" * 4096 + "\n" + "b" * 4096 + "\n.\n"]:
+            invalid = self.read_cli(*args, answer=text)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+            self.assertNotIn("create_only", invalid.stderr)
+        for expiry in ("", "0s", "-1h", "12", "1.5d", "01x", "18446744073709551615d"):
+            invalid = self.read_cli(*args, "--expires-in", expiry, answer="key\nvalue\n.\n")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+        stale = self.save_cli([*args, "--expires-in", "1s"], "key\nline\n.\n",
+                              during_review=lambda: time.sleep(1.05))
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("expiry passed", stale.stderr)
+        self.assertEqual(stale.stdout, "")
+        self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
         self.assertFalse(self.requests())
 
     def test_list_cli_pages_keys_and_metadata_without_printing_values(self):

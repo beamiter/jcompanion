@@ -56,14 +56,61 @@ socket. The default kind is `note`. Other `--kind` choices are
    the six characters displayed for this review. Enter alone cancels.
    A pasted extra line containing `y` cannot approve the write.
 
-A successful write prints only the status and kind on stdout, for example
-`{"kind":"preference","status":"committed"}`. Cancellation prints no
-receipt. The new entry has user origin, revision 1 and no expiry. If the
+By default, a successful addition prints only the status and kind on stdout,
+for example `{"kind":"preference","status":"committed"}`. Cancellation prints
+no receipt. A new entry has user origin and revision 1. By default it
+has no expiry. If the
 same scope already contains that key, even an expired entry, the write
 fails. A desktop lock during review, paused memory or a changed store can
 also stop the write. If the outcome is unknown, check `--memory-list`
 before retrying. Saving does not grant model retrieval or send a model
 request. Future retrieval is subject to the usual scope permissions.
+
+## Correct a saved memory
+
+Use `--memory-list` to find the ID and revision. Run
+`jcompaniond --memory-edit ID --scope global|project:ID|task:ID --revision N`.
+It takes the same optional socket, kind, multi-line and expiry settings as
+`--memory-add`. A correction cannot change the key or move the entry.
+
+1. Confirm project or task management when requested. Check the key,
+   revision and metadata. Confirm again with `y` to display the current
+   value on stderr. No full value is printed before this review.
+2. Type a complete replacement. The kind defaults to the existing kind.
+   The previous absolute expiry stays in effect unless you change it.
+   To renew an expired entry, set `--expires-in` explicitly.
+3. Review the proposed value, scope, kind and expiry. Enter the displayed
+   six-character code to save. An empty answer cancels. A successful
+   edit prints the ID, new revision, kind, status and any expiry on
+   stdout. The receipt contains no key or value.
+
+A correction marks the entry as user-authored, replaces its source event
+and clears old evidence references, derived data, confidence and decay.
+An unchanged replacement with the same kind and expiry settings is rejected.
+The CLI verifies the selected record again after the prompt. Reusing a
+deleted ID and revision cannot substitute a different record. Another
+commit after the proposal invalidates the review. If a review expires
+or the record changes, refresh the list before preparing another edit.
+
+### Multi-line input and expiry
+
+For either command, add `--multiline` to enter several lines. Preserve
+blank lines and spaces, use a line containing only `.` to finish, and
+double the first dot of a line that starts with one. For example, input
+`..` for a line containing a literal period. The delimiter is excluded.
+Line breaks between lines count as one byte each, including when the
+input uses CRLF. The complete saved value must contain a non-whitespace
+character and fit in 8,192 UTF-8 bytes. Each input line on a Linux
+terminal is limited to 4,094 bytes. EOF before the delimiter cancels
+the write with an error.
+
+Use `--expires-in` with one positive whole number and one unit
+(`45s`, `30m`, `2h`, `7d`). A day is 24 hours. The CLI fixes the deadline
+when preparing the final review. Both the review and receipt give
+`expires_at` in Unix milliseconds. A deadline that passes during review
+prevents the write. `--expires-in never` explicitly removes an expiry.
+Expired entries remain available for management but stop participating
+in retrieval. Expiry does not delete the stored value.
 
 ## Local memory search
 

@@ -698,6 +698,7 @@ fn main() {
         Some("--plan-report-list") => plan_operator::run_report_catalog(arguments),
         Some("--plan-report-release") => plan_operator::run_report_release(arguments),
         Some("--memory-add") => memory_operator::add(arguments),
+        Some("--memory-edit") => memory_operator::edit(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--memory-scopes") => memory_operator::scopes(arguments),
         Some("--memory-list") => memory_operator::read(memory_operator::ReadMode::List, arguments),
@@ -717,8 +718,8 @@ fn main() {
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
        jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
-       jcompaniond --memory-add --scope global|project:ID|task:ID [--socket PATH]
-                    [--kind note|preference|project_knowledge|experience|procedure]
+       jcompaniond --memory-add --scope global|project:ID|task:ID [write options]
+       jcompaniond --memory-edit ID --revision N --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
        jcompaniond --memory-list --scope global|project:ID|task:ID
                     [--limit 1..20] [--before-id ID] [--socket PATH]
@@ -730,7 +731,11 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
 Add --probe to verify a running local coordinator against its checkpoint.
 --provider-check also checks credentials. Live requests require explicit opt-in.
---memory-add reads a new key and single-line value from stdin for review.
+--memory-add reads a new key and value from stdin for review.
+--memory-edit replaces the reviewed value, preserving its key, kind and expiry by default.
+Write options: [--socket PATH] [--multiline] [--expires-in 45s|30m|2h|7d|never]
+               [--kind note|preference|project_knowledge|experience|procedure]
+End multiline input with a single dot. Double a leading dot to keep it.
 --memory-scopes lists names you can pass to --scope without reading entries.
 --memory-list prints keys and metadata without values.
 --memory-show asks before printing one full value. Use --revision to reject edits.

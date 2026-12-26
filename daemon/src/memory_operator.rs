@@ -1,4 +1,7 @@
 //! Explicit local memory management through authenticated host IPC.
+mod write;
+pub use write::{add, edit};
+
 use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
 use std::{
@@ -16,6 +19,7 @@ fn usage() -> io::Error {
 enum Action {
     Confidence(i64),
     Add,
+    Edit,
     ReadOnly(&'static str),
 }
 
@@ -274,12 +278,13 @@ fn connect_management(
             HostFeature::CognitionNoticeV1,
             HostFeature::CognitionProposalV1,
             HostFeature::MemoryManagementMetadataV1,
-            if matches!(action, Action::Add) {
-                HostFeature::MemoryTypedV1
-            } else {
-                HostFeature::MemoryConfidenceV1
-            },
         ]);
+        if !matches!(action, Action::Add) {
+            requested.push(HostFeature::MemoryConfidenceV1);
+        }
+        if matches!(action, Action::Add | Action::Edit) {
+            requested.push(HostFeature::MemoryTypedV1);
+        }
     }
     let mut client = Client::connect_with_features(
         socket,
@@ -365,6 +370,7 @@ fn management_client(
             )?,
             Action::ReadOnly(operation) => prompt(operation)?,
             Action::Add => prompt("add")?,
+            Action::Edit => prompt("edit")?,
         };
         if !approved {
             return Ok(None);
@@ -384,170 +390,6 @@ fn management_client(
         }
     }
     Ok(Some((client, context)))
-}
-
-fn add_usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --memory-add --scope global|project:ID|task:ID [--kind note|preference|project_knowledge|experience|procedure] [--socket PATH]")
-}
-
-pub fn add(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (mut scope, mut kind, mut socket) = (None, None, None);
-    while let Some(flag) = arguments.next() {
-        let argument = arguments.next().ok_or_else(add_usage)?;
-        match flag.to_str() {
-            Some("--scope") if scope.is_none() => {
-                scope = Some(
-                    argument
-                        .to_str()
-                        .and_then(parse_scope)
-                        .ok_or_else(add_usage)?,
-                );
-            }
-            Some("--kind") if kind.is_none() => {
-                let name = argument.into_string().map_err(|_| add_usage())?;
-                kind = Some(
-                    serde_json::from_value(serde_json::Value::String(name))
-                        .map_err(|_| add_usage())?,
-                );
-            }
-            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
-            _ => return Err(add_usage()),
-        }
-    }
-    let scope = scope.ok_or_else(add_usage)?;
-    let kind = kind.unwrap_or(MemoryManagementKind::Note);
-    write!(
-        io::stderr(),
-        "New key (1–128 ASCII letters, digits, _, -, . or :): "
-    )?;
-    let key = read_field(io::stdin().lock(), 128)
-        .filter(|key| identifier(key))
-        .ok_or_else(|| io::Error::other("invalid memory key"))?;
-    // Linux canonical terminals silently discard bytes after the first
-    // 4095. A line that fills the buffer is indistinguishable from a
-    // truncated paste. Keep the full protocol limit for redirected input.
-    let terminal = cfg!(target_os = "linux") && io::stdin().is_terminal();
-    let limit = if terminal {
-        4094
-    } else {
-        companion_memory::MAX_VALUE_BYTES
-    };
-    write!(
-        io::stderr(),
-        "Value (one line, up to {limit} UTF-8 bytes): "
-    )?;
-    let value = read_line_field(io::stdin().lock(), limit, terminal).ok_or_else(|| {
-        io::Error::other(format!(
-            "expected a nonblank value of at most {limit} UTF-8 bytes"
-        ))
-    })?;
-
-    let Some((mut client, context)) =
-        management_client(socket, &scope, Action::Add).map_err(add_error)?
-    else {
-        return Ok(());
-    };
-    let change = MemoryChange::Put {
-        scope: scope.clone(),
-        key,
-        value,
-        source_event_id: context.host_id.clone(),
-        expected_revision: None, // create only, even if the key appeared during review
-        expires_at: None,
-    };
-    client
-        .send(Request::MemoryProposeTyped {
-            context: context.clone(),
-            change: change.clone(),
-            kind,
-        })
-        .map_err(add_error)?;
-    let Reply::MemoryTypedReview {
-        context: returned,
-        kind: reviewed_kind,
-        review,
-    } = Action::Add
-        .wait(&mut client, |r| {
-            matches!(r, Reply::MemoryTypedReview { .. })
-        })
-        .map_err(add_error)?
-    else {
-        unreachable!()
-    };
-    if returned != context
-        || reviewed_kind != kind
-        || review.change != change
-        || review.target.is_some()
-        || review.id == 0
-        || review.digest.len() != 64
-        || !review.digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(io::Error::other("memory creation review changed"));
-    }
-    let MemoryChange::Put { key, value, .. } = change else {
-        unreachable!()
-    };
-    // The key and value share stdin with the confirmation. A pasted extra
-    // line such as "y" must never approve the truncated first line.
-    let code = &review.digest[..6];
-    let prompt = terminal_safe_json(&serde_json::json!({
-        "action": "create_only", "scope": scope, "kind": kind,
-        "key": key, "value": value, "expires_at": null, "model_retrieval_granted": false,
-    }));
-    let mut output = io::stderr().lock();
-    write!(
-        output,
-        "{prompt}\nType {code} to save, or press Enter to cancel: "
-    )?;
-    output.flush()?;
-    if !read_confirmation(code)? {
-        client
-            .send(Request::MemoryCancel {
-                review_id: review.id,
-            })
-            .map_err(add_error)?;
-        return Ok(());
-    }
-
-    // IDs start at 1. This empty page checks access and drains withdrawals
-    // that arrived at the prompt without fetching any existing entry.
-    let page = fetch_page(
-        &mut client,
-        &context,
-        &scope,
-        "",
-        Some(1),
-        Instant::now() + Duration::from_secs(10),
-    )
-    .map_err(add_error)?;
-    if page.paused {
-        return Err(io::Error::other("memory_paused"));
-    }
-    commit_review(&mut client, context, review).map_err(|error| creation_error(error, true))?;
-    writeln!(
-        io::stdout().lock(),
-        "{}",
-        serde_json::json!({"status":"committed","kind":kind})
-    )
-}
-
-fn add_error(error: io::Error) -> io::Error {
-    creation_error(error, false)
-}
-
-fn creation_error(error: io::Error, submitted: bool) -> io::Error {
-    // Only known local statuses are safe to print verbatim. Never retry
-    // automatically if a commit receipt is missing.
-    let message = match error.to_string().as_str() {
-        "memory_conflict" => "memory_conflict: key already exists or the review changed",
-        "memory_paused" => "memory_paused",
-        "memory_review_not_owned" | "memory_stale_review" => "memory review expired",
-        "desktop_locked_or_unknown" => "desktop_locked_or_unknown",
-        "memory_invalid_or_limit" => "memory_invalid_or_limit",
-        _ if submitted => "memory outcome unknown; check --memory-list before retrying",
-        _ => "could not prepare the new memory; check the session, socket and memory permissions",
-    };
-    io::Error::new(error.kind(), message)
 }
 
 fn scopes_usage() -> io::Error {
@@ -630,15 +472,18 @@ fn read_query(input: impl BufRead) -> io::Result<String> {
 }
 
 fn read_field(input: impl BufRead, max_bytes: usize) -> Option<String> {
-    read_line_field(input, max_bytes, false)
+    read_line_field(input, max_bytes, false).filter(|field| !field.trim().is_empty())
 }
 
 fn read_line_field(input: impl BufRead, max_bytes: usize, terminal: bool) -> Option<String> {
     let mut field = String::new();
-    input
+    let size = input
         .take((max_bytes + 3) as u64) // CRLF and one byte to detect overflow
         .read_line(&mut field)
         .ok()?;
+    if size == 0 {
+        return None;
+    }
     if field.ends_with('\n') {
         field.pop();
         // A literal CR may itself have filled the terminal's last byte.
@@ -649,7 +494,7 @@ fn read_line_field(input: impl BufRead, max_bytes: usize, terminal: bool) -> Opt
             field.pop();
         }
     }
-    if field.trim().is_empty() || field.len() > max_bytes || field.contains('\0') {
+    if field.len() > max_bytes || field.contains('\0') {
         return None;
     }
     Some(field)
@@ -863,6 +708,68 @@ fn summary(row: &MemoryManagementEntry) -> serde_json::Value {
     })
 }
 
+fn changed() -> io::Error {
+    io::Error::other("memory entry missing or changed; refresh --memory-list")
+}
+
+fn exact_entry(
+    client: &mut Client,
+    context: &ContextRef,
+    scope: &MemoryScope,
+    id: i64,
+    revision: Option<u64>,
+) -> io::Result<(MemoryManagementEntry, bool)> {
+    // The first page also covers i64::MAX. A deleted ID may return the
+    // next older record, which must never be substituted for this one.
+    let page = fetch_page(
+        client,
+        context,
+        scope,
+        "",
+        id.checked_add(1),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .map_err(read_error)?;
+    let row = page
+        .row
+        .filter(|row| row.entry.id == id && revision.is_none_or(|r| row.entry.revision == r))
+        .ok_or_else(changed)?;
+    Ok((row, page.paused))
+}
+
+fn reviewed_entry(
+    client: &mut Client,
+    context: &ContextRef,
+    scope: &MemoryScope,
+    id: i64,
+    revision: Option<u64>,
+    editing: bool,
+) -> io::Result<Option<(MemoryManagementEntry, bool)>> {
+    let (reviewed, paused) = exact_entry(client, context, scope, id, revision)?;
+    if editing && paused {
+        return Err(io::Error::other("memory_paused"));
+    }
+    if !confirm_on(
+        io::stderr(),
+        serde_json::json!({
+            "action": if editing { "show_for_edit" } else { "show_full_value" },
+            "management_scope": scope, "model_retrieval_granted": false, "entry": summary(&reviewed)
+        }),
+    )? {
+        return Ok(None);
+    }
+    // Read again after the prompt to observe withdrawals and identity changes,
+    // including deletion and reuse of an ID at the same revision.
+    let (row, paused) = exact_entry(client, context, scope, id, revision)?;
+    if row.entry != reviewed.entry {
+        return Err(changed());
+    }
+    if editing && paused {
+        return Err(io::Error::other("memory_paused"));
+    }
+    Ok(Some((row, paused)))
+}
+
 fn show(
     client: &mut Client,
     context: &ContextRef,
@@ -870,41 +777,9 @@ fn show(
     id: i64,
     revision: Option<u64>,
 ) -> io::Result<Option<serde_json::Value>> {
-    let changed = || io::Error::other("memory entry missing or changed; refresh --memory-list");
-    let mut exact = || {
-        // The first page also covers i64::MAX. A deleted ID may return the
-        // next older record, which must never be substituted for this one.
-        let page = fetch_page(
-            client,
-            context,
-            scope,
-            "",
-            id.checked_add(1),
-            Instant::now() + Duration::from_secs(10),
-        )
-        .map_err(read_error)?;
-        let row = page
-            .row
-            .filter(|row| row.entry.id == id && revision.is_none_or(|r| row.entry.revision == r))
-            .ok_or_else(changed)?;
-        Ok::<_, io::Error>((row, page.paused))
-    };
-    let (reviewed, _) = exact()?;
-    if !confirm_on(
-        io::stderr(),
-        serde_json::json!({
-            "action": "show_full_value", "management_scope": scope,
-            "model_retrieval_granted": false, "entry": summary(&reviewed)
-        }),
-    )? {
+    let Some((row, paused)) = reviewed_entry(client, context, scope, id, revision, false)? else {
         return Ok(None);
-    }
-    // Re-read on the same connection after user input. This also observes
-    // withdrawals during the prompt and detects deleted/reused row IDs.
-    let (row, paused) = exact()?;
-    if row.entry != reviewed.entry {
-        return Err(changed());
-    }
+    };
     let mut entry = summary(&row);
     entry["value"] = serde_json::Value::String(row.entry.value);
     Ok(Some(
