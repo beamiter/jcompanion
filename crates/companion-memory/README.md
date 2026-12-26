@@ -44,6 +44,9 @@ if a client repeats a scope in its request. The store scans the unexpired entrie
 of the granted scope in one SQLite snapshot and retains only the top results.
 During the scan, the scorer borrows each row's text from SQLite. It validates
 the full entry, provenance, and confidence even when the row will be discarded.
+For longer fields, `simdutf8` accelerates UTF-8 validation on supported CPUs.
+Malformed text goes through the standard validator to preserve the SQLite
+column number and precise UTF-8 error.
 Only candidates entering the current top results need owned text. A replacement
 can reuse the outgoing entry's string buffers. Source identifiers are decoded
 into reusable storage and replaced for each row. All scratch space belongs to
@@ -67,8 +70,11 @@ Literal search keeps all words, including those skipped for questions.
 A CJK-only question scans the original values. When the other terms are
 ASCII words, recall folds ASCII in a single reusable buffer. The two
 Unicode exceptions `İ` and `K` trigger full lowercase conversion, as do
-non-ASCII words that require it. A whole-word match still checks both
-boundaries. The buffer lives for one query and adds no stored index.
+non-ASCII words that require it. The scorer prepares a `memchr` substring
+searcher for each term once per question. It checks the Unicode boundaries
+of each word occurrence as it scans, continuing past partial matches such
+as “rust” inside “trust”. The searchers and buffer live for one query and
+add no stored index.
 
 Updates and deletes require a matching revision. All changes advance the store
 generation and invalidate outstanding reviews. Deletion and edits clear local

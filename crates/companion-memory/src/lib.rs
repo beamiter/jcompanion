@@ -1,5 +1,6 @@
 //! Local explicitly reviewed memory. No file scanning, automatic import or network.
 //! The host must call `approve` only from its real review UI, never model output.
+use memchr::memmem::Finder;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -845,6 +846,7 @@ impl Store {
             statement.query(params![scope_key, now as i64, literal_query, scan_limit])?;
         // One buffer for the entire scan, only if the query has non-CJK words.
         let mut scratch = terms.and_then(FoldedFields::for_terms);
+        let terms = terms.map(prepare_terms);
         let mut matched = false;
         let mut ranked: Vec<(_, (Entry, EntryMetadata))> = Vec::with_capacity(limit);
         let mut provenance = Provenance::default();
@@ -865,7 +867,7 @@ impl Store {
                 .transpose()
                 .map_err(|_| Error::Invalid("memory timestamp"))?;
             let confidence = decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?;
-            let score = terms.map_or(0, |terms| {
+            let score = terms.as_deref().map_or(0, |terms| {
                 memory_relevance(terms, &phrases, entry.key, entry.value, scratch.as_mut())
             });
             if matched && score == 0 {
@@ -1057,6 +1059,14 @@ fn row_text<'a>(row: &'a rusqlite::Row<'_>, i: usize) -> rusqlite::Result<&'a st
     let field = row.get_ref(i)?;
     // Borrow SQLite's text for this row and keep Row::get's error categories.
     if let rusqlite::types::ValueRef::Text(bytes) = field {
+        // Full-scope recall validates up to 32 MiB of UTF-8. Use the fast
+        // validator for complete blocks, falling back to std for the exact
+        // error offset and length on malformed SQLite text.
+        if (64..=MAX_VALUE_BYTES).contains(&bytes.len()) {
+            if let Ok(text) = simdutf8::basic::from_utf8(bytes) {
+                return Ok(text);
+            }
+        }
         std::str::from_utf8(bytes).map_err(|e| rusqlite::Error::Utf8Error(i, e))
     } else {
         Err(rusqlite::Error::InvalidColumnType(
@@ -1114,7 +1124,7 @@ impl<'a> EntryFields<'a> {
             || !identifier(self.source_event_id)
             || self.value.is_empty()
             || self.value.len() > MAX_VALUE_BYTES
-            || self.value.contains('\0')
+            || memchr::memchr(0, self.value.as_bytes()).is_some()
         {
             return Err(Error::Invalid("corrupt memory record"));
         }
@@ -1274,19 +1284,36 @@ fn word_boundary(c: char) -> bool {
     !c.is_alphanumeric() || cjk_character(c)
 }
 
-fn word_start(text: &str, word: &str) -> Option<usize> {
-    // For long notes and rare terms, str::contains can reject absent words
-    // with a vectorized search before doing the more expensive boundary walk.
-    if text.len() > 256 && word.len() <= 32 && !text.contains(word) {
-        return None;
-    }
-    text.match_indices(word).find_map(|(start, _)| {
-        (text[..start].chars().next_back().is_none_or(word_boundary)
-            && text[start + word.len()..]
+enum Term<'a> {
+    Cjk(Finder<'a>),
+    Word(Finder<'a>),
+}
+
+fn prepare_terms(terms: &[String]) -> Vec<Term<'_>> {
+    // Build a searcher once per question term, then reuse across all rows.
+    terms
+        .iter()
+        .map(|term| {
+            let finder = Finder::new(term);
+            if term.starts_with(cjk_character) {
+                Term::Cjk(finder)
+            } else {
+                Term::Word(finder)
+            }
+        })
+        .collect()
+}
+
+fn word_start(text: &str, word: &Finder<'_>) -> Option<usize> {
+    // Nonempty UTF-8 needles always start and end at character boundaries.
+    // Check the surrounding characters on the first scan, including when
+    // the first occurrence is inside a longer word.
+    word.find_iter(text.as_bytes()).find(|&start| {
+        text[..start].chars().next_back().is_none_or(word_boundary)
+            && text[start + word.needle().len()..]
                 .chars()
                 .next()
-                .is_none_or(word_boundary))
-        .then_some(start)
+                .is_none_or(word_boundary)
     })
 }
 
@@ -1315,7 +1342,7 @@ impl Phrase<'_> {
     fn matches(&self, text: &str) -> bool {
         match self {
             Self::Triple(subject) => text.contains(subject),
-            Self::Identifier(name) => word_start(text, name).is_some(),
+            Self::Identifier(name) => word_start(text, &Finder::new(name)).is_some(),
             Self::Neighbors(first, second) => {
                 let cjk_head = second.chars().next().filter(|&c| cjk_character(c));
                 if let Some(head) = cjk_head.filter(|_| first.starts_with(cjk_character)) {
@@ -1355,7 +1382,7 @@ fn question_phrases<'a>(question: &str, terms: &'a [String]) -> Vec<(usize, usiz
             let start = if right_cjk {
                 normalized.find(right)?
             } else {
-                word_start(&normalized, right)?
+                word_start(&normalized, &Finder::new(right))?
             };
             let before = &normalized[..start];
             // A connector written in an identifier must also appear in the
@@ -1443,7 +1470,7 @@ impl FoldedFields {
 }
 
 fn memory_relevance(
-    terms: &[String],
+    terms: &[Term<'_>],
     phrases: &[(usize, usize, Phrase<'_>)],
     key: &str,
     value: &str,
@@ -1455,11 +1482,10 @@ fn memory_relevance(
     let mut matched = [false; MAX_QUESTION_TERMS];
     let mut score = 0;
     for (i, term) in terms.iter().enumerate() {
-        matched[i] = if term.starts_with(cjk_character) {
+        matched[i] = match term {
             // Keys are ASCII identifiers. CJK terms need no folding.
-            value.contains(term.as_str())
-        } else {
-            word_start(text, term).is_some()
+            Term::Cjk(finder) => finder.find(value.as_bytes()).is_some(),
+            Term::Word(finder) => word_start(text, finder).is_some(),
         };
         score += usize::from(matched[i]);
     }
@@ -1607,6 +1633,7 @@ mod tests {
         assert!(fast.ascii_words);
         assert!(FoldedFields::for_terms(&question_terms("中文问题")).is_none());
         let mut full = FoldedFields::for_terms(&question_terms("café")).unwrap();
+        let terms = prepare_terms(&terms);
         for value in [
             "RUST编译 KIT",
             "编译 Aİcode",
@@ -1623,6 +1650,59 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn prepared_search_finds_late_words_after_partial_matches_and_preserves_phrase_order() {
+        let mut store = Store::in_memory().unwrap();
+        let prefix = "RUSTING TRUST CAFÉINE préCAFÉ ".repeat(180);
+        for (i, tail) in ["CAFÉ Rust编译", "编译 Rust CAFÉ", "caféine trust"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut change = put(Scope::Global, &format!("{prefix}{tail}"));
+            if let Change::Put { key, .. } = &mut change {
+                *key = format!("note-{i}");
+            }
+            commit_change(&mut store, change, i as u64 + 1);
+        }
+        let rows = store
+            .retrieve_relevant_assessed(&Scope::Global, "café Rust 编译", 10, 4)
+            .unwrap();
+        // The newest row has only substring hits. The oldest has both links.
+        assert_eq!(rows.iter().map(|(e, _)| e.id).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn invalid_long_sqlite_text_reports_the_exact_utf8_error_or_nul_rejection() {
+        let mut store = Store::in_memory().unwrap();
+        commit_change(&mut store, put(Scope::Global, "seed"), 1);
+        let replace = |bytes: &[u8]| {
+            store
+                .db
+                .execute("UPDATE entries SET value=CAST(?1 AS TEXT)", [bytes])
+                .unwrap();
+            store.retrieve_relevant_assessed(&Scope::Global, "Rust 编译", 2, 1)
+        };
+        for (prefix, tail) in [
+            (63, &[0xf0, 0x9f, 0x90, b'x'][..]),
+            (64, &[0xed, 0xa0, 0x80]),
+            (MAX_VALUE_BYTES - 2, &[0xe6, 0xb5]),
+        ] {
+            let mut bytes = vec![b'a'; prefix];
+            bytes.extend_from_slice(tail);
+            let expected = std::str::from_utf8(&bytes).unwrap_err();
+            assert!(matches!(
+                replace(&bytes),
+                Err(Error::Database(rusqlite::Error::Utf8Error(3, actual))) if actual == expected
+            ));
+        }
+        let mut bytes = vec![b'a'; MAX_VALUE_BYTES];
+        bytes[MAX_VALUE_BYTES - 1] = 0;
+        assert!(matches!(
+            replace(&bytes),
+            Err(Error::Invalid("corrupt memory record"))
+        ));
     }
 
     #[test]
