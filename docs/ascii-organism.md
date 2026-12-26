@@ -56,12 +56,21 @@ pointer over the local terminal without pressing a button. Eva follows a
 short distance behind and stops beside the pointer. Move out of the pane
 or turn the option off to restore the usual placement.
 
+Eva normally leaves a gap of 14 logical pixels. In a narrow pane Eva can
+settle below or above the pointer. If space is tight, the gap can shrink.
+Small movements near the middle of the pane keep Eva on the same side.
+Following pauses when every possible position would touch the pointer.
+Move the pointer or enlarge the pane to resume.
+
 This switch starts off in each window. **Follow me** still controls
 residence across windows. The host moves the authorized body without
 adding a second character or taking clicks. Full adds a small bounce,
 Calm follows without bouncing, and Static or reduced motion updates the
-position directly. Once Eva catches up, only ordinary resident animation
-can request another animation frame. Pointer coordinates stay in the GUI.
+position directly. During a chase, extra repaints reuse the current frame.
+The next frame uses the latest pointer position after 16 ms in Full or
+32 ms in Calm. Resizing and switching to Static take effect immediately.
+Once Eva catches up, only ordinary resident animation can request another
+animation frame. Pointer coordinates stay in the GUI.
 
 ## Resident body
 
