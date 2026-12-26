@@ -4,6 +4,7 @@ use companion_protocol::{
     history::{self, Entry, Scope, Text},
     ContextRef, Reply, Request,
 };
+use std::borrow::Cow;
 
 const MAX_IMPORTED_CONTEXTS: usize = 32;
 
@@ -264,6 +265,20 @@ impl HistoryView {
     }
     /// Returns true if the reply belonged to history.
     pub fn observe(&mut self, reply: &Reply) -> bool {
+        self.observe_inner(reply, None)
+    }
+
+    /// The worker queue owns the decoded page. Move its transcript buffers
+    /// into the view after the same validation as the borrowed public API.
+    pub(crate) fn observe_queued(&mut self, reply: &mut Reply) -> bool {
+        let page = match reply {
+            Reply::DialogueHistory { entries, .. } => Some(std::mem::take(entries)),
+            _ => None,
+        };
+        self.observe_inner(reply, page)
+    }
+
+    fn observe_inner(&mut self, reply: &Reply, page: Option<Vec<Entry>>) -> bool {
         match reply {
             Reply::DialogueHistoryWithdrawn { .. } => {
                 self.hide_transferred_history();
@@ -310,12 +325,12 @@ impl HistoryView {
                     self.clear_with(message);
                     return true;
                 }
-                let mut cursors = std::collections::HashSet::new();
+                let entries = page.map_or(Cow::Borrowed(entries.as_slice()), Cow::Owned);
                 if entries.len() > history::MAX_PAGE
                     || next_before
                         .as_ref()
                         .is_some_and(|c| !history::cursor_valid(c))
-                    || entries.iter().any(|e| {
+                    || entries.iter().enumerate().any(|(i, e)| {
                         !e.valid()
                             || !(belongs(e, &context, scope)
                                 || (transferred
@@ -340,23 +355,24 @@ impl HistoryView {
                                             && source.project_id == context.project_id
                                             && source.task_id == context.task_id
                                     })))
-                            || !cursors.insert(&e.cursor)
+                            || entries[..i].iter().any(|other| other.cursor == e.cursor)
                     })
                 {
                     self.clear_with("History reply rejected.");
                     return true;
                 }
                 if !older {
-                    self.entries.clear();
+                    self.entries = entries.into_owned();
                     self.capped = false;
-                }
-                for entry in entries {
-                    if self.entries.len() >= history::MAX_VIEW {
-                        self.capped = true;
-                        break;
-                    }
-                    if self.entries.iter().all(|old| old.cursor != entry.cursor) {
-                        self.entries.push(entry.clone());
+                } else {
+                    for entry in entries.into_owned() {
+                        if self.entries.len() >= history::MAX_VIEW {
+                            self.capped = true;
+                            break;
+                        }
+                        if self.entries.iter().all(|old| old.cursor != entry.cursor) {
+                            self.entries.push(entry);
+                        }
                     }
                 }
                 self.capped |= self.entries.len() >= history::MAX_VIEW && next_before.is_some();
@@ -386,156 +402,172 @@ impl HistoryView {
             _ => false,
         }
     }
-    /// Plain text for label-based viewers. Static text only: no avatar.
+    /// Plain text for label-based viewers. Write straight into the returned
+    /// buffer so a long conversation never needs a second joined copy.
     pub fn text(&self, viewer: Option<&ContextRef>) -> String {
-        let mut out = Vec::new();
+        use std::fmt::Write;
+        let capacity = self
+            .entries
+            .iter()
+            .map(|entry| {
+                // Allow for the header and facts, plus the exact transcript bytes.
+                192 + entry.input.as_ref().map_or(0, String::len)
+                    + entry.reply.as_ref().map_or(0, String::len)
+            })
+            .sum();
+        let mut out = String::with_capacity(capacity);
         for entry in &self.entries {
-            out.extend(describe(entry, viewer));
-            out.push(String::new());
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            describe_lines(entry, viewer, |line| {
+                writeln!(out, "{line}").expect("writing to a String");
+            });
         }
-        out.join("\n").trim_end().to_owned()
+        out.truncate(out.trim_end().len());
+        out
     }
 }
 
-fn host_label(id: &str) -> String {
-    match id.split_once('-') {
-        Some((app @ ("forge" | "anvil" | "ember" | "frost"), rest)) => {
-            let mut name: Vec<char> = app.chars().collect();
-            name[0] = name[0].to_ascii_uppercase();
-            format!(
-                "{} {}",
-                name.into_iter().collect::<String>(),
-                rest.chars().take(8).collect::<String>()
-            )
+fn source_label<'a>(
+    source: Option<&'a ContextRef>,
+    viewer: Option<&'a ContextRef>,
+) -> impl std::fmt::Display + 'a {
+    std::fmt::from_fn(move |f| {
+        let Some(source) = source else {
+            return f.write_str("Eva voice");
+        };
+        if viewer.is_some_and(|v| same_origin(v, source)) {
+            return f.write_str("this pane");
         }
-        _ => id.chars().take(12).collect(),
-    }
-}
-fn pane_label(id: &str) -> String {
-    match id {
-        "companion-card" => "Eva card".into(),
-        "task-card" => "task card".into(),
-        _ => format!("pane {}", id.chars().take(8).collect::<String>()),
-    }
+        let host = source.host_id.as_str();
+        match host.split_once('-') {
+            Some(("forge", rest)) => write!(f, "Forge {rest:.8}")?,
+            Some(("anvil", rest)) => write!(f, "Anvil {rest:.8}")?,
+            Some(("ember", rest)) => write!(f, "Ember {rest:.8}")?,
+            Some(("frost", rest)) => write!(f, "Frost {rest:.8}")?,
+            _ => write!(f, "{host:.12}")?,
+        }
+        match source.pane_id.as_str() {
+            "companion-card" => f.write_str(" · Eva card")?,
+            "task-card" => f.write_str(" · task card")?,
+            pane => write!(f, " · pane {pane:.8}")?,
+        }
+        if let Some(project) = &source.project_id {
+            write!(f, " · project {project}")?;
+        }
+        if let Some(task) = &source.task_id {
+            write!(f, " · task {task}")?;
+        }
+        Ok(())
+    })
 }
 
 pub(crate) fn local_time(ms: u64) -> String {
-    let secs = (ms / 1000) as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return format!("{ms} ms");
-    }
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+    timestamp(ms).to_string()
+}
+
+fn timestamp(ms: u64) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        let secs = (ms / 1000) as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+            return write!(f, "{ms} ms");
+        }
+        write!(
+            f,
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        )
+    })
 }
 
 /// Lines for one entry. Raw counters stay raw; nothing is inferred.
 pub fn describe(entry: &Entry, viewer: Option<&ContextRef>) -> Vec<String> {
+    let mut lines = Vec::with_capacity(5);
+    describe_lines(entry, viewer, |line| lines.push(line.to_string()));
+    lines
+}
+
+// Keep embedded newlines inside the same logical line for native card viewers.
+fn describe_lines(
+    entry: &Entry,
+    viewer: Option<&ContextRef>,
+    mut emit: impl FnMut(std::fmt::Arguments<'_>),
+) {
     use history::Route;
     let route = match entry.route {
         Route::Text => "Text",
         Route::Offline => "Offline",
         Route::Voice => "Voice",
     };
-    let source = match &entry.source {
-        Some(source) if viewer.is_some_and(|v| same_origin(v, source)) => "this pane".into(),
-        Some(source) => {
-            let mut label = format!(
-                "{} · {}",
-                host_label(&source.host_id),
-                pane_label(&source.pane_id)
-            );
-            if let Some(project) = &source.project_id {
-                label += &format!(" · project {project}");
-            }
-            if let Some(task) = &source.task_id {
-                label += &format!(" · task {task}");
-            }
-            label
-        }
-        None => "Eva voice".into(),
-    };
-    let mut lines = vec![format!(
-        "{} · {route} · {source}",
-        local_time(entry.created_at_ms)
-    )];
+    emit(format_args!(
+        "{} · {route} · {}",
+        timestamp(entry.created_at_ms),
+        source_label(entry.source.as_ref(), viewer)
+    ));
     match entry.text {
         Text::Shown => {
             if let Some(input) = &entry.input {
-                lines.push(format!("You: {input}"));
+                emit(format_args!("You: {input}"));
             }
-            match &entry.reply {
-                Some(reply) => lines.push(format!("Eva: {reply}")),
-                None => lines.push("Eva: (no reply text)".into()),
-            }
+            let reply = entry.reply.as_deref().unwrap_or("(no reply text)");
+            emit(format_args!("Eva: {reply}"));
         }
-        Text::EarlierSession => {
-            lines.push("Text was kept only in memory during an earlier coordinator session.".into())
+        Text::EarlierSession => emit(format_args!(
+            "Text was kept only in memory during an earlier coordinator session."
+        )),
+        Text::NotRecorded if entry.route == Route::Voice => {
+            emit(format_args!("Voice transcripts are not kept."))
         }
-        Text::NotRecorded => lines.push(if entry.route == Route::Voice {
-            "Voice transcripts are not kept.".into()
-        } else {
-            "No text was recorded for this turn.".into()
-        }),
-        Text::WithheldOutsideOrigin => lines.push(
+        Text::NotRecorded => emit(format_args!("No text was recorded for this turn.")),
+        Text::WithheldOutsideOrigin => emit(format_args!(
             "Text is shown only in its original pane because it used reviewed terminal text."
-                .into(),
-        ),
-        Text::TooLarge => lines.push("Text is too large for the history view.".into()),
+        )),
+        Text::TooLarge => emit(format_args!("Text is too large for the history view.")),
     }
     let state = if !entry.finished {
-        "in progress".into()
+        "in progress"
     } else {
         match entry.end {
-            Some(history::End::ResponseComplete) => "finished".to_owned(),
-            Some(history::End::Interrupted) => "interrupted".into(),
-            Some(history::End::RestartedUnknown) => {
-                "ended by coordinator restart; outcome unknown".into()
-            }
-            Some(history::End::ObservationLost) => "observation lost".into(),
-            Some(history::End::Error) => "ended with an error".into(),
-            Some(_) => "ended".into(),
-            None => "finished".into(),
+            Some(history::End::ResponseComplete) | None => "finished",
+            Some(history::End::Interrupted) => "interrupted",
+            Some(history::End::RestartedUnknown) => "ended by coordinator restart; outcome unknown",
+            Some(history::End::ObservationLost) => "observation lost",
+            Some(history::End::Error) => "ended with an error",
+            Some(_) => "ended",
         }
     };
-    let mut facts = vec![if entry.generated {
+    let generated = if entry.generated {
         "reply generated"
     } else {
         "no reply generated"
-    }
-    .to_owned()];
-    if entry.route != Route::Voice {
-        facts.push(
-            if entry.displayed {
-                "a frontend reported showing it"
-            } else {
-                "not reported as shown"
-            }
-            .into(),
-        );
-    }
-    facts.push(state);
-    lines.push(facts.join(" · "));
+    };
+    let displayed = if entry.route == Route::Voice {
+        ""
+    } else if entry.displayed {
+        " · a frontend reported showing it"
+    } else {
+        " · not reported as shown"
+    };
+    emit(format_args!("{generated}{displayed} · {state}"));
     if let (Some(generated), Some(played)) =
         (entry.generated_samples, entry.confirmed_played_samples)
     {
-        lines.push(format!(
+        emit(format_args!(
             "Audio samples: {generated} generated, at least {played} confirmed played."
         ));
     }
     if let Some(r) = entry.receipts {
-        lines.push(format!(
+        emit(format_args!(
             "Tool calls: {}. Operation receipts: {} succeeded, {} partial, {} failed/cancelled, {} unknown. Unsubmitted steps are not implied.",
             r.tool_calls, r.succeeded, r.partial, r.failed_or_cancelled, r.unknown
         ));
     }
-    lines
 }
 
 #[cfg(test)]
@@ -605,6 +637,78 @@ mod tests {
         let view = HistoryView::default();
         assert!(view.entries().is_empty() && !view.pending());
         assert_eq!(view.text(None), "");
+    }
+
+    #[test]
+    fn queued_pages_reuse_transcripts_after_validation_and_reject_duplicate_cursors() {
+        let pane = context("pane-a", None);
+        let mut view = HistoryView::default();
+        let mut borrowed = HistoryView::default();
+        for n in [2, 1] {
+            let older = n == 1;
+            let row = entry(n, Some(pane.clone()));
+            let original = row.reply.as_ref().unwrap().as_ptr();
+            let mut rows = if older {
+                view.entries().to_vec()
+            } else {
+                vec![]
+            };
+            let next = Some(row.cursor.clone());
+            rows.push(row);
+            let mut message = page(&view.request(&pane, older).unwrap(), rows, next);
+            borrowed.request(&pane, older).unwrap();
+            assert!(borrowed.observe(&message));
+            assert!(view.observe_queued(&mut message));
+            assert_eq!(view.entries(), borrowed.entries());
+            assert_eq!(
+                view.entries()
+                    .last()
+                    .unwrap()
+                    .reply
+                    .as_ref()
+                    .unwrap()
+                    .as_ptr(),
+                original
+            );
+        }
+        assert_eq!(view.entries().len(), 2);
+        let request = view.request(&pane, true).unwrap();
+        let row = entry(3, Some(pane));
+        let mut invalid = page(&request, vec![row.clone(), row], None);
+        assert!(view.observe_queued(&mut invalid));
+        assert!(view.entries().is_empty());
+        assert_eq!(view.status(), "History reply rejected.");
+    }
+
+    #[test]
+    fn plain_history_keeps_multiline_text_and_exact_card_labels() {
+        let pane = context("companion-card", Some("p"));
+        let mut first = entry(2, Some(pane.clone()));
+        first.input = Some("line one\n第二行".into());
+        first.reply = Some("  indented\n\n".into());
+        let time = local_time(first.created_at_ms);
+        let lines = describe(&first, None);
+        assert_eq!(
+            lines[0],
+            format!("{time} · Offline · Forge 12345678 · Eva card · project p")
+        );
+        assert_eq!(lines[1], "You: line one\n第二行");
+        assert_eq!(lines[2], "Eva:   indented\n\n");
+        let mut second = entry(1, Some(pane.clone()));
+        second.reply = None;
+        let mut view = HistoryView::default();
+        let request = view.request(&pane, false).unwrap();
+        view.observe(&page(&request, vec![first, second], None));
+        for viewer in [Some(&pane), None] {
+            let expected = view
+                .entries()
+                .iter()
+                .map(|e| describe(e, viewer).join("\n"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            assert_eq!(view.text(viewer), expected);
+        }
+        assert!(view.text(Some(&pane)).contains("Eva: (no reply text)"));
     }
 
     #[test]

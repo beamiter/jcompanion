@@ -1772,7 +1772,7 @@ impl SharedHost {
                         }
                         continue;
                     }
-                    if self.history.observe(&r) || self.voice_text.observe(&r) {
+                    if self.history.observe_queued(&mut r) || self.voice_text.observe(&r) {
                         continue;
                     }
                     if matches!(
@@ -1851,10 +1851,8 @@ impl SharedHost {
                             }
                             Ok(false) => {}
                             Err(()) => {
-                                self.gate.disconnect();
                                 self.plans.disconnected();
-                                self.failed = true;
-                                self.stop_worker();
+                                self.fail_queue();
                                 return true;
                             }
                         }
@@ -1884,9 +1882,7 @@ impl SharedHost {
                             | Reply::WorkspaceContextProgress { .. }
                     ) {
                         if self.context_access.len() >= 8 {
-                            self.gate.disconnect();
-                            self.failed = true;
-                            self.stop_worker();
+                            self.fail_queue();
                             return true;
                         }
                         self.context_access.push_back(r);
@@ -1894,9 +1890,7 @@ impl SharedHost {
                     }
                     if matches!(&r, Reply::Dialogue { .. }) {
                         if self.dialogue.len() >= 32 {
-                            self.gate.disconnect();
-                            self.failed = true;
-                            self.stop_worker();
+                            self.fail_queue();
                             return true;
                         }
                         self.dialogue.push_back(r);
@@ -1907,12 +1901,10 @@ impl SharedHost {
                             && (!self.gate.memory_confidence_supported()
                                 || !work_card::valid_memory_confidence_review(review))
                         {
-                            self.gate.disconnect();
+                            self.fail_queue();
                             self.gate.status =
                                 "Invalid memory confidence review; reconnect and review again"
                                     .into();
-                            self.failed = true;
-                            self.stop_worker();
                             return true;
                         }
                     }
@@ -1920,11 +1912,9 @@ impl SharedHost {
                         if !self.gate.memory_typed_supported()
                             || !matches!(review.change, MemoryChange::Put { .. }))
                     {
-                        self.gate.disconnect();
+                        self.fail_queue();
                         self.gate.status =
                             "Invalid typed memory review; reconnect and review again".into();
-                        self.failed = true;
-                        self.stop_worker();
                         return true;
                     }
                     if matches!(&r, Reply::MemoryListWithMetadata { .. })
@@ -1944,9 +1934,7 @@ impl SharedHost {
                             | Reply::MemoryScopes { .. }
                     ) {
                         if self.memory.len() >= 32 {
-                            self.gate.disconnect();
-                            self.failed = true;
-                            self.stop_worker();
+                            self.fail_queue();
                             return true;
                         }
                         self.memory.push_back(r);
@@ -2236,10 +2224,8 @@ impl SharedHost {
             }
         }
         if self.plans.request(&request).is_err() {
-            self.gate.disconnect();
             self.plans.disconnected();
-            self.failed = true;
-            self.stop_worker();
+            self.fail_queue();
             return;
         }
         if !self.gate.modern {
@@ -2350,9 +2336,7 @@ impl SharedHost {
             }
         }
         if self.tx.try_send(request).is_err() {
-            self.gate.disconnect();
-            self.failed = true;
-            self.stop_worker();
+            self.fail_queue();
         } else {
             self.notify_worker();
         }
@@ -2365,6 +2349,15 @@ impl SharedHost {
     fn stop_worker(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.notify_worker();
+    }
+    // No future poll runs after a terminal queue failure. Cancel history
+    // now, while keeping queued operation receipts available to their owner.
+    fn fail_queue(&mut self) {
+        self.gate.disconnect();
+        self.history.disconnected();
+        self.history_context = None;
+        self.failed = true;
+        self.stop_worker();
     }
     fn fail_terminal(&mut self) -> bool {
         if self.failed {
@@ -3105,6 +3098,53 @@ mod modern_admission_tests {
                 assert!(host.take_memory().is_none());
                 assert!(host.failed);
             }
+        }
+    }
+
+    #[test]
+    fn terminal_queue_failure_cancels_history_and_preserves_committed_receipts() {
+        for incoming in [false, true] {
+            let (mut h, _requests, events) = unthreaded_native_host();
+            let held = h.gate.possible_body_token().cloned().unwrap();
+            h.gate.history_supported = true;
+            let context = ContextRef {
+                host_id: "h".into(),
+                pane_id: "private-pane".into(),
+                task_id: None,
+                project_id: None,
+                revision: 1,
+            };
+            h.request_history(&context, false).unwrap();
+            let committed = Reply::MemoryResult {
+                review_id: Some(7),
+                status: "committed".into(),
+            };
+            events.send(WorkerEvent::Reply(committed.clone())).unwrap();
+            assert!(h.poll());
+            assert!(h.history.pending());
+            if incoming {
+                // 32 replies fit. Overflow must disconnect without dropping the receipt.
+                for _ in 0..32 {
+                    events
+                        .send(WorkerEvent::Reply(Reply::MemoryScopes {
+                            scopes: vec![],
+                            next_after: None,
+                        }))
+                        .unwrap();
+                }
+                assert!(h.poll());
+            } else {
+                // The in-flight history request already occupies one send slot.
+                for _ in 0..64 {
+                    h.send(Request::Resync);
+                }
+            }
+            assert!(h.failed && h.stop.load(std::sync::atomic::Ordering::Acquire));
+            assert!(!h.history.pending());
+            assert!(h.history.status().contains("disconnected"));
+            assert_eq!(h.take_memory(), Some(committed));
+            assert_eq!(h.gate.possible_body_token(), Some(&held));
+            assert!(!h.poll());
         }
     }
 
