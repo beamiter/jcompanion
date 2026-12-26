@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Reviewed confidence, scoped local memory search and model consent."""
+"""Reviewed memory creation, confidence, scoped search and model consent."""
 
 import argparse
 import hashlib
 import json
 import os
+import re
 import select
 import subprocess
+import sys
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -484,6 +487,149 @@ class Confidence(CognitionContracts):
             [str(ipc.BINARY), *options, "--socket", str(self.path)],
             env=self.env, input=answer, text=True, capture_output=True, timeout=15,
         )
+
+    def save_cli(self, args, fields, *, during_review=None):
+        with subprocess.Popen(
+            [str(ipc.BINARY), *args, "--socket", str(self.path)],
+            env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as cli:
+            cli.stdin.write(fields.encode())
+            cli.stdin.flush()
+            prompts = b""
+            while not (code := re.search(rb"Type ([0-9a-f]{6}) to save, or press Enter to cancel: $", prompts)):
+                self.assertTrue(select.select([cli.stderr], [], [], 3)[0])
+                chunk = os.read(cli.stderr.fileno(), 4096)
+                self.assertTrue(chunk, prompts)
+                prompts += chunk
+            if during_review:
+                during_review()
+            out, err = cli.communicate(code[1] + b"\n", timeout=5)
+            return subprocess.CompletedProcess(args, cli.returncode, out.decode(), (prompts + err).decode())
+
+    def test_add_cli_creates_typed_entries_only_in_the_reviewed_scope(self):
+        text = "  直接回答\u202e\x1b[0m  "
+        for scope, kind in [("global", "note"), ("project:alpha", "preference"),
+                            ("task:t1", "procedure"), ("project:beta", "project_knowledge"),
+                            ("task:t2", "experience")]:
+            args = ["--memory-add", "--scope", scope]
+            if kind != "note":
+                args.extend(["--kind", kind])
+            grant = "" if scope == "global" else "y\n"
+            result = self.save_cli(args, f"cli.key-1\r\n{text}\r\n{grant}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"status": "committed", "kind": kind})
+            self.assertEqual(result.stderr.count("[y/N]"), grant.count("y"))
+            self.assertIn('"action": "create_only"', result.stderr)
+            self.assertIn('"model_retrieval_granted": false', result.stderr)
+            self.assertIn("直接回答", result.stderr)
+            for private in ["\u202e", "\x1b", "source_event_id", "digest"]:
+                self.assertNotIn(private, result.stderr)
+            duplicate = self.save_cli(args, f"cli.key-1\nreplacement\n{grant}")
+            self.assertNotEqual(duplicate.returncode, 0)
+            self.assertIn("memory_conflict", duplicate.stderr)
+            self.assertEqual(duplicate.stdout, "")
+            self.assertNotIn("直接回答", duplicate.stderr)
+            listing = self.read_cli("--memory-list", "--scope", scope, answer=grant)
+            [row] = json.loads(listing.stdout)["entries"]
+            self.assertEqual((row["key"], row["kind"], row["origin"], row["revision"]),
+                             ("cli.key-1", kind, "user", 1))
+            shown = self.read_cli("--memory-show", str(row["id"]), "--scope", scope,
+                                  "--revision", "1", answer=grant + "y\n")
+            self.assertEqual(json.loads(shown.stdout)["entry"]["value"], text)
+        self.assertFalse(self.requests())
+
+    def test_add_cli_accepts_exact_byte_limits_and_preserves_whitespace(self):
+        key = "K" * 128
+        text = " " + "é" * 4095 + " "
+        result = self.save_cli(["--memory-add", "--scope", "global"], f"{key}\r\n{text}\r\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        listed = self.read_cli("--memory-list", "--scope", "global")
+        [row] = json.loads(listed.stdout)["entries"]
+        self.assertEqual(row["key"], key)
+        shown = self.read_cli("--memory-show", str(row["id"]), "--scope", "global", answer="y\n")
+        self.assertEqual(json.loads(shown.stdout)["entry"]["value"], text)
+        self.assertFalse(self.requests())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux canonical input limit")
+    def test_add_cli_never_offers_a_truncated_terminal_line_for_review(self):
+        # Linux canonical input silently discards bytes past the first 4095.
+        # A pipe-only test cannot exercise this kernel line discipline.
+        master, slave = os.openpty()
+        try:
+            attrs = termios.tcgetattr(slave)
+            attrs[3] = (attrs[3] | termios.ICANON) & ~termios.ECHO
+            termios.tcsetattr(slave, termios.TCSANOW, attrs)
+            with subprocess.Popen(
+                [str(ipc.BINARY), "--memory-add", "--scope", "global"],
+                env=self.env, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as cli:
+                data = b"key\n" + b"x" * 5000 + b"\n\n"
+                while data:
+                    data = data[os.write(master, data):]
+                out, err = cli.communicate(timeout=5)
+                self.assertNotEqual(cli.returncode, 0)
+                self.assertEqual(out, b"")
+                self.assertIn(b"4094", err)
+                self.assertNotIn(b"create_only", err)
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
+
+    def test_add_cli_rejects_invalid_fields_declines_and_pause_without_writing(self):
+        args = ["--memory-add", "--scope", "project:alpha"]
+        for answer in ["n\n", "y\n", "y\nn\n", "y\ny\n", "y\nyes\n", "y\n" + " " * 256 + "y\n"]:
+            result = self.read_cli(*args, answer="key\nbody\n" + answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+        for options in [["--memory-add"], [*args, "--kind", "command"],
+                        [*args, "--scope", "global"], [*args, "--yes"],
+                        [*args, "--kind", "note", "--kind", "preference"]]:
+            invalid = self.read_cli(*options, answer="key\nbody\ny\ny\n")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+        for fields in ["", "key\n", "bad key\nbody", "键\nbody", "k" * 129 + "\nbody",
+                       "key\n  ", "key\nx\0y", "key\n" + "é" * 4096 + "x"]:
+            invalid = self.read_cli(*args, answer=fields + "\ny\ny\n")
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+            self.assertNotIn("[y/N]", invalid.stderr)
+        host = self.host("add-paused")
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        blocked = self.read_cli(*args, answer="key\nbody\ny\ny\n")
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("memory_paused", blocked.stderr)
+        self.assertEqual(blocked.stdout, "")
+        self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
+        self.assertFalse(self.requests())
+
+    def test_add_cli_stops_on_lock_or_changed_store_during_review(self):
+        host = self.host("add-race")
+        context = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "add-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, context, False)
+
+        def lock():
+            desktop.lock(True)
+            self.wait_for_lock(host, context, True)
+            desktop.lock(False)
+            self.wait_for_lock(host, context, False)
+
+        def change():
+            self.put(host, context, "other-key", "other-value")
+
+        for event, reason in [(lock, "desktop_locked_or_unknown"), (change, "memory review expired")]:
+            result = self.save_cli(["--memory-add", "--scope", "global"], "new-key\nnew-value\n",
+                                   during_review=event)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(reason, result.stderr)
+        listing = self.read_cli("--memory-list", "--scope", "global")
+        self.assertEqual(json.loads(listing.stdout)["entries"], [])
+        self.assertFalse(self.requests())
 
     def test_list_cli_pages_keys_and_metadata_without_printing_values(self):
         args = ["--memory-list", "--scope", "project:alpha"]

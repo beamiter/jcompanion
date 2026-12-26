@@ -3,7 +3,7 @@ use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
 use std::{
     ffi::OsString,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -15,61 +15,66 @@ fn usage() -> io::Error {
 #[derive(Clone, Copy)]
 enum Action {
     Confidence(i64),
+    Add,
     ReadOnly(&'static str),
 }
 
 impl Action {
     fn wait(self, client: &mut Client, matches: impl Fn(&Reply) -> bool) -> io::Result<Reply> {
-        self.wait_until(client, Instant::now() + Duration::from_secs(10), matches)
+        wait_until(
+            client,
+            Instant::now() + Duration::from_secs(10),
+            !matches!(self, Self::Confidence(_)),
+            matches,
+        )
     }
+}
 
-    fn wait_until(
-        self,
-        client: &mut Client,
-        deadline: Instant,
-        matches: impl Fn(&Reply) -> bool,
-    ) -> io::Result<Reply> {
-        loop {
-            let replies = client.poll_until(deadline)?;
-            // A read must discard the whole page after any lock, even if
-            // the desktop has since unlocked. A pending confidence write
-            // must still receive its actual commit or rejection receipt.
-            if matches!(self, Action::ReadOnly(_))
-                && replies
-                    .iter()
-                    .any(|r| matches!(r, Reply::DialogueHistoryWithdrawn { .. }))
-            {
-                return Err(io::Error::other("desktop_locked_or_unknown"));
-            }
-            for reply in replies {
-                match &reply {
-                    Reply::Rejected { reason } | Reply::OperationError { reason, .. } => {
-                        return Err(io::Error::other(reason.clone()));
-                    }
-                    Reply::MemoryResult { status, .. }
-                        if !matches!(
-                            status.as_str(),
-                            "committed"
-                                | "cancelled"
-                                | "paused"
-                                | "resumed"
-                                | "management_scope_granted_not_model_access"
-                        ) =>
-                    {
-                        return Err(io::Error::other(status.clone()));
-                    }
-                    _ => {}
+// Before approving a new entry, any lock invalidates the review. After
+// submission a writer still needs the actual commit or rejection receipt.
+fn wait_until(
+    client: &mut Client,
+    deadline: Instant,
+    withdraw_on_lock: bool,
+    matches: impl Fn(&Reply) -> bool,
+) -> io::Result<Reply> {
+    loop {
+        let replies = client.poll_until(deadline)?;
+        if withdraw_on_lock
+            && replies
+                .iter()
+                .any(|r| matches!(r, Reply::DialogueHistoryWithdrawn { .. }))
+        {
+            return Err(io::Error::other("desktop_locked_or_unknown"));
+        }
+        for reply in replies {
+            match &reply {
+                Reply::Rejected { reason } | Reply::OperationError { reason, .. } => {
+                    return Err(io::Error::other(reason.clone()));
                 }
-                if matches(&reply) {
-                    return Ok(reply);
+                Reply::MemoryResult { status, .. }
+                    if !matches!(
+                        status.as_str(),
+                        "committed"
+                            | "cancelled"
+                            | "paused"
+                            | "resumed"
+                            | "management_scope_granted_not_model_access"
+                    ) =>
+                {
+                    return Err(io::Error::other(status.clone()));
                 }
+                _ => {}
             }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "memory outcome unknown; inspect the same entry before retrying",
-                ));
+            if matches(&reply) {
+                return Ok(reply);
             }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "memory outcome unknown; inspect the same entry before retrying",
+            ));
         }
     }
 }
@@ -78,9 +83,13 @@ fn confirm_on(mut output: impl Write, value: serde_json::Value) -> io::Result<bo
     writeln!(output, "{}", terminal_safe_json(&value))?;
     write!(output, "Approve this exact review? [y/N] ")?;
     output.flush()?;
+    read_confirmation("y")
+}
+
+fn read_confirmation(expected: &str) -> io::Result<bool> {
     let mut answer = String::new();
     io::stdin().lock().take(257).read_line(&mut answer)?;
-    Ok(answer.len() <= 256 && answer.trim() == "y")
+    Ok(answer.len() <= 256 && answer.trim() == expected)
 }
 
 fn parse_scope(argument: &str) -> Option<MemoryScope> {
@@ -201,20 +210,29 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         })?;
         return Ok(());
     }
+    commit_review(&mut client, context, review)?;
+    println!("memory_confidence_committed {id}");
+    Ok(())
+}
+
+fn commit_review(client: &mut Client, context: ContextRef, review: MemoryReview) -> io::Result<()> {
     client.send(Request::MemoryApprove {
         context,
         review_id: review.id,
         digest: review.digest,
     })?;
-    let Reply::MemoryResult { status, review_id } =
-        action.wait(&mut client, |r| matches!(r, Reply::MemoryResult { .. }))?
+    let Reply::MemoryResult { status, review_id } = wait_until(
+        client,
+        Instant::now() + Duration::from_secs(10),
+        false,
+        |r| matches!(r, Reply::MemoryResult { .. }),
+    )?
     else {
         unreachable!()
     };
     if status != "committed" || review_id != Some(review.id) {
-        return Err(io::Error::other(status));
+        return Err(io::Error::other("invalid memory commit receipt"));
     }
-    println!("memory_confidence_committed {id}");
     Ok(())
 }
 
@@ -256,7 +274,11 @@ fn connect_management(
             HostFeature::CognitionNoticeV1,
             HostFeature::CognitionProposalV1,
             HostFeature::MemoryManagementMetadataV1,
-            HostFeature::MemoryConfidenceV1,
+            if matches!(action, Action::Add) {
+                HostFeature::MemoryTypedV1
+            } else {
+                HostFeature::MemoryConfidenceV1
+            },
         ]);
     }
     let mut client = Client::connect_with_features(
@@ -326,6 +348,14 @@ fn management_client(
         if reviewed_context != context || &reviewed_scope != scope {
             return Err(io::Error::other("memory scope review changed"));
         }
+        let prompt = |operation: &str| {
+            confirm_on(
+                io::stderr(),
+                serde_json::json!({
+                    "management_scope":scope, "model_retrieval_granted":false, "action":operation
+                }),
+            )
+        };
         let approved = match action {
             Action::Confidence(id) => confirm_on(
                 io::stdout(),
@@ -333,12 +363,8 @@ fn management_client(
                     "management_scope":scope,"model_retrieval_granted":false,"entry_id":id
                 }),
             )?,
-            Action::ReadOnly(operation) => confirm_on(
-                io::stderr(),
-                serde_json::json!({
-                    "management_scope":scope, "model_retrieval_granted":false, "action":operation
-                }),
-            )?,
+            Action::ReadOnly(operation) => prompt(operation)?,
+            Action::Add => prompt("add")?,
         };
         if !approved {
             return Ok(None);
@@ -358,6 +384,170 @@ fn management_client(
         }
     }
     Ok(Some((client, context)))
+}
+
+fn add_usage() -> io::Error {
+    io::Error::other("usage: jcompaniond --memory-add --scope global|project:ID|task:ID [--kind note|preference|project_knowledge|experience|procedure] [--socket PATH]")
+}
+
+pub fn add(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (mut scope, mut kind, mut socket) = (None, None, None);
+    while let Some(flag) = arguments.next() {
+        let argument = arguments.next().ok_or_else(add_usage)?;
+        match flag.to_str() {
+            Some("--scope") if scope.is_none() => {
+                scope = Some(
+                    argument
+                        .to_str()
+                        .and_then(parse_scope)
+                        .ok_or_else(add_usage)?,
+                );
+            }
+            Some("--kind") if kind.is_none() => {
+                let name = argument.into_string().map_err(|_| add_usage())?;
+                kind = Some(
+                    serde_json::from_value(serde_json::Value::String(name))
+                        .map_err(|_| add_usage())?,
+                );
+            }
+            Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
+            _ => return Err(add_usage()),
+        }
+    }
+    let scope = scope.ok_or_else(add_usage)?;
+    let kind = kind.unwrap_or(MemoryManagementKind::Note);
+    write!(
+        io::stderr(),
+        "New key (1–128 ASCII letters, digits, _, -, . or :): "
+    )?;
+    let key = read_field(io::stdin().lock(), 128)
+        .filter(|key| identifier(key))
+        .ok_or_else(|| io::Error::other("invalid memory key"))?;
+    // Linux canonical terminals silently discard bytes after the first
+    // 4095. A line that fills the buffer is indistinguishable from a
+    // truncated paste. Keep the full protocol limit for redirected input.
+    let terminal = cfg!(target_os = "linux") && io::stdin().is_terminal();
+    let limit = if terminal {
+        4094
+    } else {
+        companion_memory::MAX_VALUE_BYTES
+    };
+    write!(
+        io::stderr(),
+        "Value (one line, up to {limit} UTF-8 bytes): "
+    )?;
+    let value = read_line_field(io::stdin().lock(), limit, terminal).ok_or_else(|| {
+        io::Error::other(format!(
+            "expected a nonblank value of at most {limit} UTF-8 bytes"
+        ))
+    })?;
+
+    let Some((mut client, context)) =
+        management_client(socket, &scope, Action::Add).map_err(add_error)?
+    else {
+        return Ok(());
+    };
+    let change = MemoryChange::Put {
+        scope: scope.clone(),
+        key,
+        value,
+        source_event_id: context.host_id.clone(),
+        expected_revision: None, // create only, even if the key appeared during review
+        expires_at: None,
+    };
+    client
+        .send(Request::MemoryProposeTyped {
+            context: context.clone(),
+            change: change.clone(),
+            kind,
+        })
+        .map_err(add_error)?;
+    let Reply::MemoryTypedReview {
+        context: returned,
+        kind: reviewed_kind,
+        review,
+    } = Action::Add
+        .wait(&mut client, |r| {
+            matches!(r, Reply::MemoryTypedReview { .. })
+        })
+        .map_err(add_error)?
+    else {
+        unreachable!()
+    };
+    if returned != context
+        || reviewed_kind != kind
+        || review.change != change
+        || review.target.is_some()
+        || review.id == 0
+        || review.digest.len() != 64
+        || !review.digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(io::Error::other("memory creation review changed"));
+    }
+    let MemoryChange::Put { key, value, .. } = change else {
+        unreachable!()
+    };
+    // The key and value share stdin with the confirmation. A pasted extra
+    // line such as "y" must never approve the truncated first line.
+    let code = &review.digest[..6];
+    let prompt = terminal_safe_json(&serde_json::json!({
+        "action": "create_only", "scope": scope, "kind": kind,
+        "key": key, "value": value, "expires_at": null, "model_retrieval_granted": false,
+    }));
+    let mut output = io::stderr().lock();
+    write!(
+        output,
+        "{prompt}\nType {code} to save, or press Enter to cancel: "
+    )?;
+    output.flush()?;
+    if !read_confirmation(code)? {
+        client
+            .send(Request::MemoryCancel {
+                review_id: review.id,
+            })
+            .map_err(add_error)?;
+        return Ok(());
+    }
+
+    // IDs start at 1. This empty page checks access and drains withdrawals
+    // that arrived at the prompt without fetching any existing entry.
+    let page = fetch_page(
+        &mut client,
+        &context,
+        &scope,
+        "",
+        Some(1),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .map_err(add_error)?;
+    if page.paused {
+        return Err(io::Error::other("memory_paused"));
+    }
+    commit_review(&mut client, context, review).map_err(|error| creation_error(error, true))?;
+    writeln!(
+        io::stdout().lock(),
+        "{}",
+        serde_json::json!({"status":"committed","kind":kind})
+    )
+}
+
+fn add_error(error: io::Error) -> io::Error {
+    creation_error(error, false)
+}
+
+fn creation_error(error: io::Error, submitted: bool) -> io::Error {
+    // Only known local statuses are safe to print verbatim. Never retry
+    // automatically if a commit receipt is missing.
+    let message = match error.to_string().as_str() {
+        "memory_conflict" => "memory_conflict: key already exists or the review changed",
+        "memory_paused" => "memory_paused",
+        "memory_review_not_owned" | "memory_stale_review" => "memory review expired",
+        "desktop_locked_or_unknown" => "desktop_locked_or_unknown",
+        "memory_invalid_or_limit" => "memory_invalid_or_limit",
+        _ if submitted => "memory outcome unknown; check --memory-list before retrying",
+        _ => "could not prepare the new memory; check the session, socket and memory permissions",
+    };
+    io::Error::new(error.kind(), message)
 }
 
 fn scopes_usage() -> io::Error {
@@ -436,22 +626,33 @@ fn search_usage() -> io::Error {
 // Keep private terms out of argv and reject a truncated line instead of
 // accidentally matching a shorter prefix. Accept both LF and CRLF.
 fn read_query(input: impl BufRead) -> io::Result<String> {
-    const MAX_BYTES: usize = 256;
-    let mut query = String::new();
+    read_field(input, 256).ok_or_else(search_usage)
+}
+
+fn read_field(input: impl BufRead, max_bytes: usize) -> Option<String> {
+    read_line_field(input, max_bytes, false)
+}
+
+fn read_line_field(input: impl BufRead, max_bytes: usize, terminal: bool) -> Option<String> {
+    let mut field = String::new();
     input
-        .take((MAX_BYTES + 3) as u64) // CRLF and one byte to detect overflow
-        .read_line(&mut query)
-        .map_err(|_| search_usage())?;
-    if query.ends_with('\n') {
-        query.pop();
-        if query.ends_with('\r') {
-            query.pop();
+        .take((max_bytes + 3) as u64) // CRLF and one byte to detect overflow
+        .read_line(&mut field)
+        .ok()?;
+    if field.ends_with('\n') {
+        field.pop();
+        // A literal CR may itself have filled the terminal's last byte.
+        if terminal && field.len() > max_bytes {
+            return None;
+        }
+        if field.ends_with('\r') {
+            field.pop();
         }
     }
-    if query.trim().is_empty() || query.len() > MAX_BYTES || query.contains('\0') {
-        return Err(search_usage());
+    if field.trim().is_empty() || field.len() > max_bytes || field.contains('\0') {
+        return None;
     }
-    Ok(query)
+    Some(field)
 }
 
 #[derive(Clone, Copy)]
@@ -584,7 +785,7 @@ fn fetch_page(
         scope: listed_scope,
         next_before_id,
         paused,
-    } = Action::ReadOnly("list").wait_until(client, deadline, |r| {
+    } = wait_until(client, deadline, true, |r| {
         matches!(r, Reply::MemoryListWithMetadata { .. })
     })?
     else {
@@ -781,6 +982,13 @@ mod tests {
         assert!(scope_names(&[], Some("project:missing"), None)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn terminal_limit_counts_a_literal_cr_before_stripping_the_line_ending() {
+        let input = format!("{}\r\n", "a".repeat(4094));
+        assert!(read_line_field(input.as_bytes(), 4094, true).is_none());
+        assert_eq!(read_field(input.as_bytes(), 4094).unwrap().len(), 4094);
     }
 
     #[test]

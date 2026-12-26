@@ -37,6 +37,34 @@ After a successful move, choose **This pane** and **Load** in the destination's 
 
 Hosts that negotiate `provider_controls_v1` show the daemon's configured model roles, estimated Standard rates, local remaining budget and credential check status. Quick and Deep are per-turn choices. The saved Local, On demand, or Limited suggestions mode is shared across the profile. A local check sends nothing to the provider. The separately labeled live test sends a fixed probe and reserves up to one cent against the profile budget.
 
+## Save a new memory
+
+Run `jcompaniond --memory-add --scope global|project:ID|task:ID` in the
+coordinator's desktop session. Use `--socket PATH` to select the local
+socket. The default kind is `note`. Other `--kind` choices are
+`preference`, `project_knowledge`, `experience` and `procedure`.
+
+1. Enter a key of 1–128 ASCII letters, digits or `_-.:` and a single
+   nonblank line. Linux terminals can silently truncate long lines, so
+   the CLI accepts up to 4,094 UTF-8 bytes there. Pipes allow up to
+   8,192 bytes. Leading and trailing spaces in the value are preserved.
+   Keep the terminal and its logs private.
+   The key and value stay out of the command line.
+2. For a project or task, confirm the management scope with `y`. This
+   authorizes the local review on this connection only.
+3. Check the scope, kind, key and full value on stderr. To save, enter
+   the six characters displayed for this review. Enter alone cancels.
+   A pasted extra line containing `y` cannot approve the write.
+
+A successful write prints only the status and kind on stdout, for example
+`{"kind":"preference","status":"committed"}`. Cancellation prints no
+receipt. The new entry has user origin, revision 1 and no expiry. If the
+same scope already contains that key, even an expired entry, the write
+fails. A desktop lock during review, paused memory or a changed store can
+also stop the write. If the outcome is unknown, check `--memory-list`
+before retrying. Saving does not grant model retrieval or send a model
+request. Future retrieval is subject to the usual scope permissions.
+
 ## Local memory search
 
 Run `jcompaniond --memory-scopes` to see which scopes contain entries,
