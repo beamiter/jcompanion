@@ -83,6 +83,9 @@ keep the last 50 list edits separate from your clip marks.
 Choose **连播收藏** to play just the saved ranges in list order.
 Use **导出收藏动图** to export that sequence as one APNG. Gaps are
 skipped and overlapping portions play once for each range that includes them.
+For a single image, choose **收藏分镜 PNG**. The sheet shows the first
+frame, original interval, duration and playback position of each favorite
+at 1× speed. It leaves out user-supplied names.
 
 Choose **专注观看** or press **F** with focus on the stage to hide the editor.
 The scene menu jumps to any part of a playlist or the current preview.
@@ -181,6 +184,12 @@ a Chinese summary. The [local preview](docs/cards-and-consent.md#preview-recall-
 shows up to four keys and their metadata in recall order. It flags a
 fallback when no question terms match. The preview runs before the
 dialogue size check. It makes no model call and grants no model access.
+
+If a reply fails because its memories are too large, add `--explain` to
+see how many terms and phrases each candidate matched and how many bytes
+it would use. The report measures both v1 and v2 for this scope. Each
+route allows 4096 bytes across all selected scopes. Choose fewer memory
+sources or clear the selection before sending again.
 
 ## Review expired memories
 
