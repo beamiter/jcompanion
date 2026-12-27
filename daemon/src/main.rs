@@ -35,6 +35,7 @@ mod terminal_exit_notices;
 mod terminal_losses;
 mod terminal_process;
 mod usage_ledger;
+mod usage_report;
 mod validation_history;
 mod validation_notices;
 mod voice_text;
@@ -700,6 +701,7 @@ fn main() {
             Ok(())
         }
         Some("--doctor") => doctor::run(arguments),
+        Some("--usage") => usage_report::run(arguments),
         Some("--provider-check") => provider_check::run(arguments),
         Some("--plan-review") => plan_operator::run(false, arguments),
         Some("--plan-retire") => plan_operator::run(true, arguments),
@@ -737,6 +739,8 @@ fn main() {
 }
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
        jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
+       jcompaniond --usage PRIVATE_PROFILE_DIRECTORY [--zh]
+       jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE] [--zh] [--socket PATH]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
        jcompaniond --memory-add --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-edit ID --revision N --scope global|project:ID|task:ID [write options]
@@ -764,6 +768,9 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
 
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
 Add --probe to verify a running local coordinator against its checkpoint.
+--usage reads local text spending and reservations without settling requests or contacting a provider.
+--plan-review --summary omits task text. --state or --zh also selects the summary.
+States: ready, blocked, in_flight, completed, failed, cancelled, unknown.
 --provider-check also checks credentials. Live requests require explicit opt-in.
 --memory-add reads a new key and value from stdin for review.
 --memory-edit replaces the reviewed value, preserving its key, kind and expiry by default.
@@ -795,7 +802,7 @@ Use --no-excerpt to keep value text out of the reply and the terminal.
 Project and task scopes require confirmation. List and search include expired entries by default.
 
 Operator commands (run without arguments for usage):
-  --plan-review, --plan-retire, --plan-report, --plan-report-read,
+  --plan-retire, --plan-report, --plan-report-read,
   --plan-report-list, --plan-report-release, --memory-confidence
 For offline --retire-legacy-body instructions see docs/recovery.md.";
 

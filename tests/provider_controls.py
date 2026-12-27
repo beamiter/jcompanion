@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
+import time
 import unittest
 
 from cognition_contracts import CONTINUOUS, CognitionContracts, decision, envelope
@@ -58,6 +60,45 @@ class Controls(CognitionContracts):
         ledger = json.loads((self.profile / "usage-ledger.json").read_text())
         self.assertEqual(ledger["spent_micro_usd"], 38380)
         self.assertEqual(ledger["reserved"], {})
+
+    def test_usage_while_running_observes_reservation_then_settlement(self):
+        self.configure([{"status": 200, "body": reply(), "delay_ms": 1500}],
+                       monthly_budget_usd=2)
+        host = self.host("ember", FEATURES)
+        context = host.context(project="alpha")
+
+        def usage():
+            output = subprocess.check_output([ipc.BINARY, "--usage", self.profile],
+                                             env={}, text=True, timeout=3)
+            for private in ("t-private", "gpt-6", "fixture-only", "alpha"):
+                self.assertNotIn(private, output)
+            return json.loads(output)
+
+        self.routed(host, context, "t-private", "deep")
+        ledger = self.profile / "usage-ledger.json"
+        deadline = time.monotonic() + 3
+        while not ledger.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        before = ledger.read_bytes()
+        [hold] = json.loads(before)["reserved"].values()
+        pending = usage()
+        self.assertEqual(ledger.read_bytes(), before)
+        self.assertEqual(pending["provider"], "configured")
+        self.assertEqual(pending["pending_reservations"], 1)
+        self.assertEqual(pending["reserved_micro_usd"], hold["micro_usd"])
+        for key, limit in (("today", 500000), ("month", 2000000)):
+            self.assertEqual(pending[key], dict(
+                spent_micro_usd=0, committed_micro_usd=hold["micro_usd"],
+                limit_micro_usd=limit, remaining_micro_usd=limit - hold["micro_usd"]))
+        done = host.until("dialogue", lambda r: r["turn_id"] == "t-private", timeout=6)
+        self.assertEqual(done["status"], "generated")
+        settled = usage()
+        self.assertEqual(settled["pending_reservations"], 0)
+        cost = 1800 * 8 + 400 * 40  # Deep route, micro-USD per input/output token.
+        self.assertEqual(settled["today"]["spent_micro_usd"], cost)
+        self.assertEqual(settled["month"]["remaining_micro_usd"], 2000000 - cost)
+        self.assertEqual(settled["unknown_billing_today"], 0)
+        self.assertEqual(len(self.requests()), 1)
 
     def test_unadvertised_or_unconfigured_does_not_use_another_route(self):
         self.provider([{"status": 200, "body": reply()}])

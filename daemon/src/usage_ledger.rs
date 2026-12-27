@@ -21,6 +21,40 @@ pub fn today() -> u64 {
     crate::unix_millis() / 86_400_000
 }
 
+/// Parse a persisted ledger without locking the profile or settling in-flight work.
+/// Only the owning coordinator may run recovery and persist its result.
+pub(super) fn read_snapshot(path: &Path) -> Result<Option<budget::Ledger>, ()> {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => {
+            use std::os::unix::fs::MetadataExt;
+            let meta = f.metadata().map_err(|_| ())?;
+            if !meta.is_file()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o077 != 0
+            {
+                return Err(());
+            }
+            let mut b = vec![];
+            f.take(LIMIT + 1).read_to_end(&mut b).map_err(|_| ())?;
+            if b.len() as u64 > LIMIT {
+                return Err(());
+            }
+            strict_json::parse(&b).map_err(|_| ())?;
+            let l: budget::Ledger = serde_json::from_slice(&b).map_err(|_| ())?;
+            if l.schema != 1 || l.reserved.len() > budget::MAX_RESERVATIONS {
+                return Err(());
+            }
+            Ok(Some(l))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
 impl Book {
     /// In-memory only (tests, or no profile). Nothing is persisted.
     pub fn memory() -> Self {
@@ -33,39 +67,8 @@ impl Book {
 
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("usage-ledger.json");
-        let loaded = (|| -> Result<budget::Ledger, ()> {
-            match OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-            {
-                Ok(f) => {
-                    use std::os::unix::fs::MetadataExt;
-                    let meta = f.metadata().map_err(|_| ())?;
-                    if !meta.is_file()
-                        || meta.uid() != unsafe { libc::geteuid() }
-                        || meta.mode() & 0o077 != 0
-                    {
-                        return Err(());
-                    }
-                    let mut b = vec![];
-                    f.take(LIMIT + 1).read_to_end(&mut b).map_err(|_| ())?;
-                    if b.len() as u64 > LIMIT {
-                        return Err(());
-                    }
-                    strict_json::parse(&b).map_err(|_| ())?;
-                    let l: budget::Ledger = serde_json::from_slice(&b).map_err(|_| ())?;
-                    if l.schema != 1 || l.reserved.len() > budget::MAX_RESERVATIONS {
-                        return Err(());
-                    }
-                    Ok(l)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Ok(budget::Ledger::new(today()))
-                }
-                Err(_) => Err(()),
-            }
-        })();
+        let loaded =
+            read_snapshot(&path).map(|saved| saved.unwrap_or_else(|| budget::Ledger::new(today())));
         let mut book = match loaded {
             Ok(ledger) => Self {
                 path: Some(path),
@@ -215,6 +218,12 @@ mod tests {
             .reserve("t1", Lane::User, "gpt-6.1-sol", price(), 1000, 100, &limits)
             .unwrap();
         drop(b);
+        let path = d.join("usage-ledger.json");
+        let saved = fs::read(&path).unwrap();
+        let snapshot = read_snapshot(&path).unwrap().unwrap();
+        assert_eq!(snapshot.reserved["t1"].micro_usd, amount);
+        assert_eq!(snapshot.spent_micro_usd, 0);
+        assert_eq!(fs::read(path).unwrap(), saved);
         let b = Book::open(&d);
         assert!(b.ledger().reserved.is_empty());
         assert_eq!(b.ledger().spent_micro_usd, amount);

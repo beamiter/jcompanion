@@ -137,6 +137,36 @@ no host and contacts no model. Only this option adds `probe` to JSON.
 With `--probe`, only `matched` exits 0. The response is a point-in-time
 check under the same-UID assumptions of the [local protocol](protocol-v1.md).
 
+### Local text budget
+
+```sh
+jcompaniond --usage "$PROFILE"
+jcompaniond --usage "$PROFILE" --zh
+```
+
+This reads the current `provider.json` settings and the last saved
+`usage-ledger.json` in an owned 0700 profile. It takes no coordinator lock,
+writes nothing, resolves no credentials and sends no requests. It never
+performs crash recovery. Output omits model names, prompts, request IDs
+and paths. Use the provider's bill for actual charges.
+
+JSON schema 1 reports integer millionths of a US dollar. The `today` and
+`month` windows use UTC. Each `committed_micro_usd` includes settled spend
+and outstanding reservations, even across midnight. The command subtracts
+that total from the corresponding limit, with a minimum remaining amount of
+zero. A missing limit and its balance are both `null`. Each settlement
+counted in `unknown_billing_today` already includes the full reservation in
+spend. A future ledger date retains recorded amounts and sets `ledger_day_ahead`.
+
+An absent ledger gives `ledger_present: false` and zero spend. A missing
+provider configuration gives `offline` and no budget state. `configured` and
+`disabled` describe the validated settings on disk. The running coordinator
+may have loaded different settings or paused requests. Use `--provider-check`
+to check model pricing and credential availability separately. Budget state
+reports `normal`, `background_paused` or `exhausted` against the configured
+thresholds. An invalid profile, configuration or ledger fails with exit 1.
+Preserve the files and check ownership, permissions and format.
+
 ### Service troubleshooting
 
 - `systemctl --user status jcompanion.service` / `journalctl --user -u jcompanion.service`:

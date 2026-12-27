@@ -682,6 +682,103 @@ class DaemonContracts(unittest.TestCase):
         original.until("voice_released")
 
 
+class UsageContracts(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="eva-usage-private-")
+        self.addCleanup(temp.cleanup)
+        self.profile = Path(temp.name)
+
+    def usage(self, *args, ok=True):
+        result = subprocess.run(
+            [str(BINARY), "--usage", str(self.profile), *args],
+            env={}, capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode == 0, ok, result)
+        self.assertNotIn(str(self.profile), result.stdout + result.stderr)
+        self.assertNotIn("private-fixture", result.stdout + result.stderr)
+        if not ok:
+            self.assertEqual(result.stdout, "")
+            self.assertTrue(result.stderr)
+        return result.stdout
+
+    def test_usage_empty_profile_is_read_only_and_distinguishes_unknown_limits(self):
+        report = json.loads(self.usage())
+        self.assertEqual(report["schema"], 1)
+        self.assertEqual(report["provider"], "offline")
+        self.assertFalse(report["ledger_present"])
+        self.assertIsNone(report["budget_state"])
+        self.assertIsNone(report["today"]["remaining_micro_usd"])
+        self.assertEqual(report["month"]["spent_micro_usd"], 0)
+        self.assertIn("尚无用量记录", self.usage("--zh"))
+        self.usage("--zh", "--zh", ok=False)
+        self.usage("--live", ok=False)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.profile.chmod(0o755)
+        self.usage(ok=False)
+
+    def test_usage_disabled_profile_preserves_limits_and_rejects_duplicate_settings(self):
+        path = self.profile / "provider.json"
+        settings = dict(enabled=False, provider="openai_responses",
+                        endpoint="https://api.openai.com/v1/responses",
+                        model="gpt-6.1-sol", structured_outputs=True,
+                        max_output_tokens=1024, timeout_ms=5000,
+                        max_requests_per_session=8, decision="v2", daily_budget_usd=0.75)
+        path.write_text(json.dumps(settings))
+        path.chmod(0o644)
+        self.usage(ok=False)
+        path.chmod(0o600)
+        report = json.loads(self.usage())
+        self.assertEqual(report["provider"], "disabled")
+        self.assertEqual(report["budget_state"], "normal")
+        self.assertEqual(report["today"]["remaining_micro_usd"], 750000)
+        self.assertIsNone(report["month"]["limit_micro_usd"])
+        path.write_text('{"enabled":true,' + json.dumps(settings)[1:])
+        self.usage(ok=False)
+
+    def test_usage_refuses_damaged_or_nonprivate_files_without_repair(self):
+        for name in ("usage-ledger.json", "provider.json"):
+            path = self.profile / name
+            with self.subTest(name=name):
+                for data in (b'{"private-fixture":', b'{"schema":1,"schema":1}', b' ' * 1048577):
+                    path.write_bytes(data)
+                    path.chmod(0o600)
+                    self.usage("--zh", ok=False)
+                    self.assertEqual(path.read_bytes(), data)
+                path.unlink()
+                os.mkfifo(path, 0o600)
+                self.usage(ok=False)
+                path.unlink()
+                path.symlink_to("private-fixture")
+                self.usage(ok=False)
+                path.unlink()
+
+    def test_usage_pending_cost_is_included_once_and_never_settled(self):
+        path = self.profile / "usage-ledger.json"
+        # Keep the fixture stable even when the test straddles UTC midnight.
+        day = int(time.time() // 86400) + 2
+        ledger = dict(schema=1, price_version="private-fixture", day=day,
+                      spent_micro_usd=150000, background_spent_micro_usd=20000, unknown_billing=2,
+                      reserved={"private-fixture": dict(
+                          lane="user", model="private-fixture", micro_usd=50000,
+                          price=dict(input_micro_usd_per_mtok=1, output_micro_usd_per_mtok=2))})
+        data = json.dumps(ledger).encode()
+        path.write_bytes(data)
+        path.chmod(0o644)
+        self.usage(ok=False)
+        path.chmod(0o600)
+        report = json.loads(self.usage())
+        self.assertTrue(report["ledger_day_ahead"])
+        self.assertEqual(report["today"]["spent_micro_usd"], 150000)
+        self.assertEqual(report["month"]["committed_micro_usd"], 200000)
+        self.assertEqual(report["pending_reservations"], 1)
+        self.assertEqual(report["unknown_billing_today"], 2)
+        self.assertEqual(report["background_spent_today_micro_usd"], 20000)
+        self.assertIn("共预留 0.050000 美元", self.usage("--zh"))
+        self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(list(self.profile.iterdir()), [path])
+        path.write_bytes(b'{"spent_micro_usd":0,' + data[1:])
+        self.usage(ok=False)
+
+
 class RecordedResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -708,6 +805,7 @@ if __name__ == "__main__":
     if f"XDG_SESSION_ID={SESSION}".encode() not in Path("/proc/self/environ").read_bytes().split(b"\0"):
         parser.error(f"launch with XDG_SESSION_ID={SESSION}")
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(DaemonContracts)
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(UsageContracts))
     result = unittest.TextTestRunner(verbosity=2, resultclass=RecordedResult).run(suite)
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
