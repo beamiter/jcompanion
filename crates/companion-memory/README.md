@@ -32,6 +32,23 @@ expired entries and a stable descending-ID cursor, so all entries remain
 reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
+`index_page` lists metadata. `search_index_page` adds matched fields.
+With `SearchOptions::default()`, the store skips excerpt construction.
+Set `include_excerpt` to true to request excerpts. Both methods apply
+kind and expiry filters before the page limit of 1–20 entries.
+The pause state, entries, revision-specific
+metadata and matching lookahead share one SQLite snapshot. A caller can
+continue with the same scope and filters and the returned `next_before_id`.
+The cursor excludes that ID.
+
+A search must contain non-whitespace text and fit in 256 UTF-8 bytes.
+Leading and trailing spaces are significant. `index::literal_match` keeps
+the original spelling of the first body match and up to 32 Unicode
+characters on either side. A key-only hit shows the first 64 body
+characters. An ellipsis marks each omitted end. The store borrows the
+body to build the excerpt and returns no source ID or evidence references.
+Treat excerpts as private because a short value can fit in full.
+
 Scope discovery, page and metadata lookups, pause checks and retrieval reuse
 prepared statements. Each call binds the scope and other parameters again,
 so later pages see edits and deletions. After the first scope page, SQLite
@@ -194,6 +211,8 @@ confidence ranking, decay boundaries and future timestamps, body-revision
 invalidation and schema-2 compatibility. Literal filtering is checked against
 SQLite's `instr(lower(value),lower(query))`, including embedded NULs, binary
 values and oversized rows. Tests also exercise both trusted schema settings.
+Search page tests cover combined filters, literal wildcard characters,
+multibyte excerpts, JSON escaping and corrupt matching lookahead rows.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and

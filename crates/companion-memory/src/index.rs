@@ -1,4 +1,5 @@
-//! A bounded management view. No values, source IDs or evidence leave this module.
+//! Explicit management views. Lists carry only metadata and searches may
+//! include a bounded excerpt. Neither returns source IDs or evidence.
 use super::*;
 
 #[derive(Debug)]
@@ -21,6 +22,131 @@ pub struct IndexPage {
     pub paused: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexFilters {
+    pub kind: Option<Kind>,
+    pub expired: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub filters: IndexFilters,
+    pub include_excerpt: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LiteralMatch {
+    pub key_match: bool,
+    pub value_match: bool,
+    pub excerpt: String,
+}
+
+#[derive(Debug)]
+pub struct SearchIndexEntry {
+    pub entry: IndexEntry,
+    pub key_match: bool,
+    pub value_match: bool,
+    pub excerpt: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct SearchIndexPage {
+    pub entries: Vec<SearchIndexEntry>,
+    pub next_before_id: Option<i64>,
+    pub paused: bool,
+}
+
+fn valid_query(query: &str) -> bool {
+    query.len() <= MAX_LITERAL_BYTES && !query.contains('\0') && !query.trim().is_empty()
+}
+
+/// Apply the same ASCII-only folding as SQLite and preserve the original
+/// spelling. Invalid queries and nonmatching entries produce no excerpt.
+pub fn literal_match(key: &str, value: &str, query: &str) -> Option<LiteralMatch> {
+    if !valid_query(query) {
+        return None;
+    }
+    let hit = LiteralHit::find(key, value, query)?;
+    Some(LiteralMatch {
+        key_match: hit.key_match,
+        value_match: hit.range.is_some(),
+        excerpt: hit.excerpt(),
+    })
+}
+
+struct LiteralHit<'a> {
+    key_match: bool,
+    value: &'a str,
+    range: Option<std::ops::Range<usize>>,
+}
+
+impl<'a> LiteralHit<'a> {
+    fn find(key: &str, value: &'a str, query: &str) -> Option<Self> {
+        // Find the first match without making a lowercased copy of the body.
+        // A valid UTF-8 needle can only match at character boundaries.
+        let needle = query.as_bytes();
+        let first = *needle.first()?;
+        let locate = |text: &str| {
+            let bytes = text.as_bytes();
+            memchr::memchr2_iter(
+                first.to_ascii_lowercase(),
+                first.to_ascii_uppercase(),
+                bytes,
+            )
+            .find(|&at| {
+                bytes[at..]
+                    .get(..needle.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(needle))
+            })
+        };
+        let key_match = locate(key).is_some();
+        let range = locate(value).map(|at| at..at + needle.len());
+        (key_match || range.is_some()).then_some(Self {
+            key_match,
+            value,
+            range,
+        })
+    }
+
+    fn excerpt(&self) -> String {
+        let value = self.value;
+        let (start, end) = if let Some(hit) = &self.range {
+            let start = value[..hit.start]
+                .char_indices()
+                .rev()
+                .nth(31)
+                .map_or(0, |(i, _)| i);
+            let after = hit.end;
+            let end = value[after..]
+                .char_indices()
+                .nth(32)
+                .map_or(value.len(), |(i, _)| after + i);
+            (start, end)
+        } else {
+            (
+                0,
+                value.char_indices().nth(64).map_or(value.len(), |(i, _)| i),
+            )
+        };
+        let mut excerpt = String::with_capacity(end - start + 2 * '…'.len_utf8());
+        if start != 0 {
+            excerpt.push('…');
+        }
+        excerpt.push_str(&value[start..end]);
+        if end != value.len() {
+            excerpt.push('…');
+        }
+        excerpt
+    }
+}
+
+struct IndexRequest<'a> {
+    before_id: Option<i64>,
+    limit: usize,
+    query: Option<&'a str>,
+    filters: IndexFilters,
+}
+
 impl Store {
     /// Management only. The pause flag, filters, revision-specific metadata
     /// and lookahead row all come from the same SQLite snapshot.
@@ -33,6 +159,72 @@ impl Store {
         kind: Option<Kind>,
         expired: Option<bool>,
     ) -> Result<IndexPage> {
+        let request = IndexRequest {
+            before_id,
+            limit,
+            query: None,
+            filters: IndexFilters { kind, expired },
+        };
+        let (entries, next_before_id, paused) =
+            self.read_index(scope, now, request, |entry, _| Ok(entry))?;
+        Ok(IndexPage {
+            entries,
+            next_before_id,
+            paused,
+        })
+    }
+
+    /// Management only. Filter inside a single scope before taking a page.
+    /// An empty or blank query must never fall back to listing every entry.
+    pub fn search_index_page(
+        &self,
+        scope: &Scope,
+        now: u64,
+        before_id: Option<i64>,
+        limit: usize,
+        query: &str,
+        options: SearchOptions,
+    ) -> Result<SearchIndexPage> {
+        if !valid_query(query) {
+            return Err(Error::Invalid("memory search query"));
+        }
+        let request = IndexRequest {
+            before_id,
+            limit,
+            query: Some(query),
+            filters: options.filters,
+        };
+        let (entries, next_before_id, paused) =
+            self.read_index(scope, now, request, |entry, value| {
+                let hit = LiteralHit::find(&entry.key, value, query)
+                    .ok_or(Error::Invalid("memory query mismatch"))?;
+                Ok(SearchIndexEntry {
+                    entry,
+                    key_match: hit.key_match,
+                    value_match: hit.range.is_some(),
+                    excerpt: options.include_excerpt.then(|| hit.excerpt()),
+                })
+            })?;
+        Ok(SearchIndexPage {
+            entries,
+            next_before_id,
+            paused,
+        })
+    }
+
+    fn read_index<T>(
+        &self,
+        scope: &Scope,
+        now: u64,
+        request: IndexRequest<'_>,
+        project: impl Fn(IndexEntry, &str) -> Result<T>,
+    ) -> Result<(Vec<T>, Option<i64>, bool)> {
+        let IndexRequest {
+            before_id,
+            limit,
+            query,
+            filters,
+        } = request;
         if !(1..=20).contains(&limit)
             || before_id.is_some_and(|id| id <= 0)
             || now > i64::MAX as u64
@@ -42,8 +234,8 @@ impl Store {
         let key = scope.key()?;
         let tx = self.db.unchecked_transaction()?;
         let paused = database_paused(&tx)?;
-        // Borrow the body and provenance for the usual corruption checks.
-        // No body string is allocated or sent to the listing client.
+        // Validate visible rows and the matching lookahead alike. Only
+        // project visible rows, borrowing each full body from SQLite.
         let mut statement = tx.prepare_cached(
             "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
                     e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms
@@ -52,18 +244,21 @@ impl Store {
              LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
              WHERE e.scope=?1 AND e.id<=?2 AND (?3 IS NULL OR e.kind=?3)
                AND (?4 IS NULL OR (e.expires IS NOT NULL AND e.expires<=?5)=?4)
-             ORDER BY e.id DESC LIMIT ?6",
+               AND (?6 IS NULL OR instr(lower(e.key),lower(?6))>0
+                    OR memory_literal(CAST(e.value AS TEXT),?6))
+             ORDER BY e.id DESC LIMIT ?7",
         )?;
         let mut rows = statement.query(params![
             key,
             before_id.map_or(i64::MAX, |id| id - 1),
-            kind.map(kind_str),
-            expired,
+            filters.kind.map(kind_str),
+            filters.expired,
             now as i64,
+            query,
             (limit + 1) as i64,
         ])?;
-        let mut entries = Vec::<IndexEntry>::with_capacity(limit);
-        let mut next_before_id = None;
+        let mut entries = Vec::with_capacity(limit);
+        let mut last_id = None;
         let mut provenance = Provenance::default();
         while let Some(row) = rows.next()? {
             if row_text(row, 1)? != key {
@@ -80,10 +275,10 @@ impl Store {
                 .or_else(|| (entry.revision == 1).then_some(entry.created_at));
             let confidence = decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?;
             if entries.len() == limit {
-                next_before_id = entries.last().map(|e| e.id);
-                break;
+                return Ok((entries, last_id, paused));
             }
-            entries.push(IndexEntry {
+            last_id = Some(entry.id);
+            let metadata = IndexEntry {
                 id: entry.id,
                 key: entry.key.to_owned(),
                 revision: entry.revision,
@@ -93,19 +288,235 @@ impl Store {
                 kind: provenance.kind,
                 origin: provenance.origin,
                 confidence,
-            });
+            };
+            entries.push(project(metadata, entry.value)?);
         }
-        Ok(IndexPage {
-            entries,
-            next_before_id,
-            paused,
-        })
+        Ok((entries, None, paused))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excerpts_preserve_the_first_literal_match_and_count_unicode_characters() {
+        let left = "前".repeat(32);
+        let right = "🦀".repeat(32);
+        let body = format!("omit{left}RuST{right}Rust");
+        let found = literal_match("rust.flags", &body, "rUsT").unwrap();
+        assert!(found.key_match && found.value_match);
+        assert_eq!(found.excerpt, format!("…{left}RuST{right}…"));
+        let exact = format!("{left} ÉcoLE%_ {right}");
+        let found = literal_match("other", &exact, " École%_ ").unwrap();
+        assert!(!found.key_match && found.value_match);
+        assert_eq!(found.excerpt, exact);
+        for miss in [" école%_ ", " École%Z ", " École%_  "] {
+            assert!(literal_match("other", &exact, miss).is_none());
+        }
+        let prefix = format!("{left}{right}");
+        let key_only = literal_match("KEY", &format!("{prefix}omit"), "key").unwrap();
+        assert!(key_only.key_match && !key_only.value_match);
+        assert_eq!(key_only.excerpt, format!("{prefix}…"));
+        assert_eq!(
+            literal_match("key", &prefix, "KEY").unwrap().excerpt,
+            prefix
+        );
+    }
+
+    #[test]
+    fn search_intersects_the_scope_cursor_filters_and_literal_before_limiting() {
+        let store = Store::in_memory().unwrap();
+        store.db.execute_batch(
+            "INSERT INTO entries(id,scope,key,value,source,revision,created,expires,kind) VALUES
+             (1,'global','older','Rust','s',1,1,4,'note'),
+             (2,'global','live','Rust','s',1,1,NULL,'note'),
+             (3,'global','Rust.config','configuration','s',2,1,5,'note'),
+             (4,'global','skip','unrelated','s',1,1,5,'note'),
+             (5,'global','skipkind','rust','s',1,1,4,'preference'),
+             (6,'task:x','foreign','Rust','s',1,1,4,'note'),
+             (9223372036854775807,'global','new','RUST','s',1,1,6,'note');
+             INSERT INTO entry_updates VALUES(3,1,3);
+             INSERT INTO entry_confidence VALUES(3,2,850,4);
+             INSERT INTO entry_confidence_decay VALUES(3,2,10);
+             UPDATE settings SET value=1 WHERE key='paused';",
+        ).unwrap();
+        let page = |before, expired| {
+            let filters = IndexFilters {
+                kind: Some(Kind::Note),
+                expired: Some(expired),
+            };
+            store
+                .search_index_page(
+                    &Scope::Global,
+                    5,
+                    before,
+                    1,
+                    "rUsT",
+                    SearchOptions {
+                        filters,
+                        include_excerpt: true,
+                    },
+                )
+                .unwrap()
+        };
+        let first = page(None, true);
+        assert!(first.paused);
+        assert_eq!(first.next_before_id, Some(3));
+        let row = &first.entries[0];
+        assert!(row.key_match && !row.value_match);
+        assert_eq!(row.excerpt.as_deref(), Some("configuration"));
+        assert_eq!(row.entry.updated_at, None);
+        assert_eq!(
+            row.entry.confidence.as_ref().unwrap().half_life_ms,
+            Some(10)
+        );
+        let last = page(first.next_before_id, true);
+        assert_eq!(last.entries[0].entry.id, 1);
+        assert_eq!(last.next_before_id, None);
+        let active = page(None, false);
+        assert_eq!(active.next_before_id, Some(i64::MAX));
+        assert_eq!(page(active.next_before_id, false).entries[0].entry.id, 2);
+        assert!(page(Some(1), false).entries.is_empty());
+        // Reuse the same statement for an ordinary list and a different search.
+        let list = store
+            .index_page(&Scope::Global, 5, None, 20, None, None)
+            .unwrap();
+        assert_eq!(list.entries.len(), 6);
+        let changed = store
+            .search_index_page(
+                &Scope::Global,
+                5,
+                None,
+                20,
+                "unrelated",
+                SearchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(changed.entries.len(), 1);
+        assert_eq!(changed.entries[0].entry.id, 4);
+        assert!(!changed.entries[0].key_match && changed.entries[0].value_match);
+        assert!(changed.entries[0].excerpt.is_none());
+    }
+
+    #[test]
+    fn suppressing_excerpts_preserves_matches_and_page_boundaries() {
+        let store = Store::in_memory().unwrap();
+        for (key, value) in [
+            ("old", "rust"),
+            ("rust-first", "key only"),
+            ("rust-second", "RUST in both"),
+            ("new", "RuST in body"),
+        ] {
+            store.db.execute(
+                "INSERT INTO entries(scope,key,value,source,revision,created) VALUES('global',?1,?2,'s',1,1)",
+                params![key, value],
+            ).unwrap();
+        }
+        for include_excerpt in [false, true] {
+            let options = SearchOptions {
+                include_excerpt,
+                ..SearchOptions::default()
+            };
+            let page = store
+                .search_index_page(&Scope::Global, 2, None, 3, "rust", options)
+                .unwrap();
+            assert_eq!(page.next_before_id, Some(2));
+            assert_eq!(page.entries.len(), 3);
+            for (row, (key, value, text)) in page.entries.iter().zip([
+                (false, true, "RuST in body"),
+                (true, true, "RUST in both"),
+                (true, false, "key only"),
+            ]) {
+                assert_eq!((row.key_match, row.value_match), (key, value));
+                assert_eq!(row.excerpt.as_deref(), include_excerpt.then_some(text));
+            }
+        }
+    }
+
+    #[test]
+    fn search_validates_matching_lookahead_but_skips_unrelated_corruption() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,source_refs) VALUES
+             (1,'global','lookahead','50%_','s',1,1,'bad'),
+             (2,'global','visible','50%_','s',1,1,'[]'),
+             (3,'global','skip','50xyz','s',1,1,'bad'),
+             (4,'global','unrelated',CAST(x'FF' AS TEXT),'s',1,1,'[]');",
+            )
+            .unwrap();
+        let search = || {
+            store.search_index_page(&Scope::Global, 2, None, 1, "50%_", SearchOptions::default())
+        };
+        assert!(matches!(
+            search(),
+            Err(Error::Invalid("memory source refs"))
+        ));
+        store
+            .db
+            .execute("UPDATE entries SET source_refs='[]' WHERE id=1", [])
+            .unwrap();
+        let page = search().unwrap();
+        assert_eq!(page.next_before_id, Some(2));
+        store
+            .db
+            .execute(
+                "UPDATE entries SET value=CAST(x'3530255FFF' AS TEXT) WHERE id=1",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            search(),
+            Err(Error::Database(rusqlite::Error::Utf8Error(3, _)))
+        ));
+    }
+
+    #[test]
+    fn search_rejects_blank_or_truncated_queries_and_bounds_escaped_excerpts() {
+        let store = Store::in_memory().unwrap();
+        let search = |query: &str, limit| {
+            store.search_index_page(
+                &Scope::Global,
+                1,
+                None,
+                limit,
+                query,
+                SearchOptions {
+                    filters: IndexFilters::default(),
+                    include_excerpt: true,
+                },
+            )
+        };
+        let max = "🦀".repeat(64);
+        for invalid in ["", "\t　 ", "a\0b", &format!("{max}x")] {
+            assert!(search(invalid, 1).is_err());
+            assert!(literal_match("a", "value", invalid).is_none());
+        }
+        for limit in [0, 21, usize::MAX] {
+            assert!(search("x", limit).is_err());
+        }
+        let padding = "😀".repeat(33);
+        let value = format!("{padding}{max}{padding}");
+        assert_eq!(literal_match("k", &value, &max).unwrap().excerpt.len(), 518);
+        let control = "\u{1}".repeat(256);
+        let padding = "\u{2}".repeat(33);
+        let body = format!("{padding}{control}{padding}");
+        for id in 1..=21 {
+            store.db.execute(
+                "INSERT INTO entries(scope,key,value,source,revision,created) VALUES('global',?1,?2,'s',1,1)",
+                params![format!("key-{id}"), body],
+            ).unwrap();
+        }
+        let page = search(&control, 20).unwrap();
+        assert_eq!(page.next_before_id, Some(2));
+        assert_eq!(page.entries.len(), 20);
+        for row in page.entries {
+            // 320 JSON control escapes, two UTF-8 ellipses and both quotes.
+            assert_eq!(serde_json::to_vec(&row.excerpt).unwrap().len(), 1928);
+        }
+    }
 
     #[test]
     fn index_applies_both_filters_before_the_cursor_and_limit() {
