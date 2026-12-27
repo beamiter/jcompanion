@@ -1,4 +1,5 @@
 //! Standard local operator CLI over the same shared plan review controller.
+mod trace;
 use companion_client::{
     plan_reports::{ReportBuffer, ReportCatalogBuffer},
     plans::{PlanController, ReviewedPlan},
@@ -14,7 +15,7 @@ use std::{
 };
 
 fn usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE] [--zh] [--socket PATH]\n       STATE: ready|blocked|in_flight|completed|failed|cancelled|unknown\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
+    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE | --trace NODE_ID] [--zh] [--socket PATH]\n       STATE: ready|blocked|in_flight|completed|failed|cancelled|unknown\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
 }
 
 fn read_context(path: Option<PathBuf>, usage: fn() -> io::Error) -> io::Result<ContextRef> {
@@ -105,7 +106,7 @@ fn state_label(state: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Clone, Copy, serde::Serialize)]
 struct NodeStatus<'a> {
     node_id: &'a str,
     state: &'a str,
@@ -130,7 +131,12 @@ struct SummaryRow<'a> {
 
 // Summarize only a fully assembled review. Filtering never hides a prerequisite
 // from a displayed node, and the summary cannot supply a confirmation digest.
-fn print_summary(review: &ReviewedPlan, filter: Option<&str>, zh: bool) -> io::Result<()> {
+fn print_summary(
+    review: &ReviewedPlan,
+    filter: Option<&str>,
+    trace: Option<&str>,
+    zh: bool,
+) -> io::Result<()> {
     let graph =
         crate::plan_runtime::graph(&review.graph().to_string()).map_err(io::Error::other)?;
     let mut counts: BTreeMap<_, usize> = STATES.iter().map(|(key, _)| (*key, 0)).collect();
@@ -169,6 +175,9 @@ fn print_summary(review: &ReviewedPlan, filter: Option<&str>, zh: bool) -> io::R
     let shown = nodes.len();
     let plan_id = review.plan_id();
     let mut out = io::stdout().lock();
+    if let Some(target) = trace {
+        return trace::print(&mut out, plan_id, &nodes, target, zh);
+    }
     if !zh {
         let value = serde_json::json!({
             "plan_id": plan_id, "state_filter": filter, "total": total, "shown": shown,
@@ -213,6 +222,7 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
     let mut summary = false;
     let mut zh = false;
     let mut state = None;
+    let mut trace = None;
     while let Some(flag) = arguments.next() {
         if !retire && flag == "--summary" && !summary {
             summary = true;
@@ -235,7 +245,11 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 context_file = Some(PathBuf::from(value))
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(value)),
-            Some("--state") if !retire && state.is_none() => {
+            Some("--trace") if !retire && state.is_none() && trace.is_none() => {
+                let id = value.into_string().map_err(|_| usage())?;
+                trace = Some(jagent::planning::PlanTaskId::new(id).map_err(|_| usage())?);
+            }
+            Some("--state") if !retire && state.is_none() && trace.is_none() => {
                 let selected = value.into_string().map_err(|_| usage())?;
                 state_label(&selected).ok_or_else(usage)?;
                 state = Some(selected);
@@ -273,10 +287,11 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
             }
         }
     }
-    if summary || zh || state.is_some() {
+    if summary || zh || state.is_some() || trace.is_some() {
         return print_summary(
             controller.reviewed().expect("review completed"),
             state.as_deref(),
+            trace.as_ref().map(|id| id.as_str()),
             zh,
         );
     }

@@ -740,7 +740,7 @@ fn main() {
 const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-only]
        jcompaniond --doctor PRIVATE_PROFILE_DIRECTORY [--zh] [--probe]
        jcompaniond --usage PRIVATE_PROFILE_DIRECTORY [--zh]
-       jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE] [--zh] [--socket PATH]
+       jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE | --trace NODE_ID] [--zh] [--socket PATH]
        jcompaniond --provider-check PRIVATE_PROFILE_DIRECTORY [--role fast|work|deep]
        jcompaniond --memory-add --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-edit ID --revision N --scope global|project:ID|task:ID [write options]
@@ -770,6 +770,7 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
 Add --probe to verify a running local coordinator against its checkpoint.
 --usage reads local text spending and reservations without settling requests or contacting a provider.
 --plan-review --summary omits task text. --state or --zh also selects the summary.
+--trace NODE_ID shows unresolved dependency paths and blocked dependents, without starting any tasks.
 States: ready, blocked, in_flight, completed, failed, cancelled, unknown.
 --provider-check also checks credentials. Live requests require explicit opt-in.
 --memory-add reads a new key and value from stdin for review.

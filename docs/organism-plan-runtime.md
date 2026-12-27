@@ -103,7 +103,28 @@ jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json --state b
 
 Both `--state` and `--zh` imply `--summary`. Select one state from `ready`, `blocked`, `in_flight`, `completed`, `failed`, `cancelled` or `unknown`. The CLI validates the complete review before filtering. In summary JSON, `counts` and `total` describe the whole plan. `shown` counts the rows in `nodes` matching `state_filter` (null for all states). An empty match succeeds with zero rows. Each row includes the node ID, state and `waiting_for`, a list of its unfinished direct dependencies and their states, even when a dependency falls outside the filter.
 
-Summaries omit task descriptions, operation details, owner proofs and confirmation digests. Node IDs remain visible. For explicit retirement, copy the observed retirement digest from the full review without summary options.
+Use `--trace NODE_ID` in place of `--state STATE` to inspect one task across
+the fully reviewed plan. Add `--zh` for a Chinese path listing.
+
+```sh
+jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json --trace build
+```
+
+Trace JSON contains `plan_id`, `target` (node ID and state), `blockers` and
+`affected`. Each result has `node_id`, `state` and a `path` of node IDs. Every
+path runs from a blocked task towards an unfinished prerequisite. If
+`test` waits for `build` and `build` waits for `fetch`, tracing `build` shows
+`["build","fetch"]` under `blockers` and `["test","build"]` under `affected`.
+
+The trace follows only current waits. It traverses blocked prerequisites
+until it reaches a ready, in-flight, failed, cancelled or unknown node.
+The affected list includes both direct and indirect waiting tasks. Each
+node appears once with a shortest path. Ties follow dependency order
+upstream and plan order downstream. A completed node has two empty lists.
+A missing node fails without printing a partial result. The command does
+not select, dispatch or retry any task.
+
+Summaries and traces omit task descriptions, operation details, owner proofs and confirmation digests. Node IDs remain visible. For explicit retirement, copy the observed retirement digest from the full review without summary options.
 
 ```sh
 jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json \

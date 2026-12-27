@@ -119,6 +119,97 @@ class OperatorContracts(runtime.PlanContracts):
         self.assertEqual(self.read_plan(host, context, plan_id)["retirement_digest"], digest)
         self.assertEqual(self.ops(), [])
 
+    def test_trace_follows_shortest_paths_and_deduplicates_shared_prerequisites(self):
+        # review needs both builds. The direct edge to lint is shorter than via build-b.
+        tasks = [
+            ("source", []), ("lint", []), ("unrelated", []),
+            ("build-a", ["source"]), ("build-b", ["source", "lint"]),
+            ("review", ["build-b", "build-a", "lint"]), ("ship", ["review"]),
+        ]
+        _, context, _, plan_id = self.prepare(tasks=[
+            dict(id=name, role="coding", description="Private task", dependencies=deps)
+            for name, deps in tasks])
+        before = (self.profile / "plans.json").read_bytes()
+        requests = self.requests()
+
+        def trace(name):
+            result = self.cli("--plan-review", plan_id, context, options=["--trace", name])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for private in ("Private task", "unrelated", "digest", "proof", context["host_id"]):
+                self.assertNotIn(private, result.stdout)
+            return json.loads(result.stdout)
+
+        self.assertEqual(trace("review"), dict(
+            plan_id=plan_id, target=dict(node_id="review", state="blocked"),
+            blockers=[
+                dict(node_id="lint", state="ready", path=["review", "lint"]),
+                dict(node_id="source", state="ready", path=["review", "build-b", "source"]),
+            ],
+            affected=[dict(node_id="ship", state="blocked", path=["ship", "review"])]))
+        source = trace("source")
+        self.assertEqual(source["blockers"], [])
+        self.assertEqual([row["path"] for row in source["affected"]], [
+            ["build-a", "source"], ["build-b", "source"],
+            ["review", "build-a", "source"], ["ship", "review", "build-a", "source"]])
+        self.assertEqual(trace("ship")["affected"], [])
+        self.assertEqual((self.profile / "plans.json").read_bytes(), before)
+        self.assertEqual(self.requests(), requests)
+        self.assertEqual(self.ops(), [])
+
+    def test_trace_uses_current_receipts_and_stops_at_completion(self):
+        host, context, proposal, plan_id = self.prepare()
+        self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
+        self.assertEqual(self.approve(host, context, proposal), "handoff_sent")
+        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        active = self.cli("--plan-review", plan_id, context, options=["--trace", "verify"])
+        self.assertEqual(active.returncode, 0, active.stderr)
+        self.assertNotIn(operation, active.stdout)
+        self.assertEqual(json.loads(active.stdout)["blockers"], [
+            dict(node_id="fix", state="in_flight", path=["verify", "fix"])])
+        self.receipt(host, operation, {"outcome": "task_created", "agent_task_id": "trace-task"})
+        self.status(host, operation, "trace-task", "completed", "passed")
+        self.wait_op(operation, "succeeded")
+        for target, state in (("verify", "ready"), ("fix", "completed")):
+            result = self.cli("--plan-review", plan_id, context, options=["--summary", "--trace", target])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), dict(
+                plan_id=plan_id, target=dict(node_id=target, state=state), blockers=[], affected=[]))
+
+    def test_trace_dense_graph_escapes_ids_and_refuses_invalid_review_options(self):
+        # This DAG has over a billion paths to the first node.
+        ids = ['base"\u202e'] + [f"node-{i}" for i in range(1, 32)]
+        host, context, _, plan_id = self.prepare(tasks=[
+            dict(id=name, role="coding", description="Private task", dependencies=ids[:i])
+            for i, name in enumerate(ids)])
+        digest = self.read_plan(host, context, plan_id)["retirement_digest"]
+        result = self.cli("--plan-review", plan_id, context, options=["--trace", ids[-1]])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("\u202e", result.stdout)
+        self.assertEqual(json.loads(result.stdout)["blockers"], [
+            dict(node_id=ids[0], state="ready", path=[ids[-1], ids[0]])])
+        zh = self.cli("--plan-review", plan_id, context, options=["--zh", "--trace", ids[0]])
+        self.assertEqual(zh.returncode, 0, zh.stderr)
+        self.assertIn("受此节点影响 · 31 项", zh.stdout)
+        self.assertIn(r'"node-31" → "base\"\u202e"', zh.stdout)
+        for hidden in (digest, "\u202e", "Private task", context["project_id"]):
+            self.assertNotIn(hidden, zh.stdout)
+        for options in (["--trace"], ["--trace", " "], ["--trace", "x" * 193],
+                        ["--trace", ids[0], "--trace", ids[1]], ["--trace", "missing-node"],
+                        ["--trace", ids[0], "--state", "ready"], ["--state", "ready", "--trace", ids[0]]):
+            with self.subTest(options=options):
+                rejected = self.cli("--plan-review", plan_id, context, options=options)
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertEqual(rejected.stdout, "")
+                self.assertNotIn("missing-node", rejected.stderr)
+        options = ["--trace", ids[0]]
+        foreign = self.cli("--plan-review", plan_id, dict(context, pane_id="other"), options=options)
+        retire = self.cli("--plan-retire", plan_id, context, digest, options=options)
+        for refused in (foreign, retire):
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+        self.assertEqual(self.read_plan(host, context, plan_id)["retirement_digest"], digest)
+        self.assertEqual(self.ops(), [])
+
     def test_official_cli_displays_exact_proof_and_requires_observed_digest(self):
         host, context, proposal, plan_id = self.prepare()
         self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
@@ -229,6 +320,11 @@ class OperatorContracts(runtime.PlanContracts):
         self.assertEqual(json.loads(unresolved.stdout)["nodes"], [
             dict(node_id="fix", state="unknown", waiting_for=[])])
         self.assertNotIn(operation, unresolved.stdout)
+        trace = self.cli("--plan-review", plan_id, context, options=["--trace", "verify"])
+        self.assertEqual(trace.returncode, 0, trace.stderr)
+        self.assertEqual(json.loads(trace.stdout)["blockers"], [
+            dict(node_id="fix", state="unknown", path=["verify", "fix"])])
+        self.assertNotIn(operation, trace.stdout)
         refused = self.cli("--plan-retire", plan_id, context, "0" * 64)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("unresolved owner evidence", refused.stderr)
