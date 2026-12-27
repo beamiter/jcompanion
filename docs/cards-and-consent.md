@@ -139,6 +139,26 @@ or null if there is none. The reply excludes keys, values and evidence.
 Statistics remain available while recall is paused and confer no model
 access. Scope names, counts and deadlines may still be private.
 
+### Review upcoming deadlines
+
+Run `jcompaniond --memory-expiring --scope global|project:ID|task:ID`
+to see the keys due within seven days. Set `--days 1..365` for a different
+number of 24-hour periods. Limit the results with `--kind` as for a list.
+Each page contains up to eight entries by default, adjustable with
+`--limit 1..20`. The coordinator returns index metadata only, ordered
+by increasing expiry and then increasing ID. It excludes entries without
+deadlines and entries already expired at the time of the request.
+
+If `next_after` is a string, pass it as `--after` in place of `--days`.
+Keep the same scope and kind filter. The cursor includes the scope name,
+kind filter, cutoff and last position. Keep it private. Each page is a
+fresh read with the original cutoff. New edits can move items between
+pages. Restart the query to review changes. A null cursor ends the list.
+
+Each project or task page requires a fresh scope review. This read works
+while recall is paused and grants no model access. It never changes an
+expiry. A coordinator without `memory_expiring_v1` needs an upgrade.
+
 ### Browse by key
 
 Run `jcompaniond --memory-list --scope global|project:ID|task:ID` to list

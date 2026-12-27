@@ -101,6 +101,7 @@ struct Peer {
     memory_index: bool,
     memory_search: bool,
     memory_stats: bool,
+    memory_expiring: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_repair_evidence_supported: bool,
@@ -706,6 +707,7 @@ fn main() {
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--memory-scopes") => memory_operator::scopes(arguments),
         Some("--memory-stats") => memory_operator::stats(arguments),
+        Some("--memory-expiring") => memory_operator::expiring(arguments),
         Some("--memory-list") => memory_operator::read(memory_operator::ReadMode::List, arguments),
         Some("--memory-search") => {
             memory_operator::read(memory_operator::ReadMode::Search, arguments)
@@ -728,6 +730,8 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
        jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
+       jcompaniond --memory-expiring --scope global|project:ID|task:ID
+                    [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]
        jcompaniond --memory-list --scope global|project:ID|task:ID
                     [--status active|expired] [--kind KIND]
                     [--limit 1..20] [--before-id ID] [--socket PATH]
@@ -749,11 +753,13 @@ End multiline input with a single dot. Double a leading dot to keep it.
 --memory-scopes lists names you can pass to --scope without reading entries.
 --memory-stats counts active, expired and next-seven-day expirations by kind.
 It returns no keys or values. Add --zh for a Chinese summary.
+--memory-expiring lists upcoming expirations, nearest first (default 7 days).
+Reuse next_after with the same scope and kind, omitting --days.
 --memory-list prints keys and metadata without values. Kinds match the write options.
 --memory-show asks before printing one full value. Use --revision to reject edits.
 --memory-search reads a literal query from stdin and prints matching excerpts.
 Use --no-excerpt to keep value text out of the reply and the terminal.
-Project and task scopes require confirmation. Results include expired entries by default.
+Project and task scopes require confirmation. List and search include expired entries by default.
 
 Operator commands (run without arguments for usage):
   --plan-review, --plan-retire, --plan-report, --plan-report-read,
@@ -1087,6 +1093,7 @@ fn start(
                             memory_index: false,
                             memory_search: false,
                             memory_stats: false,
+                            memory_expiring: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_repair_evidence_supported: false,
@@ -1374,6 +1381,8 @@ fn start(
                                 p.memory_index = features.contains(&HostFeature::MemoryIndexV1);
                                 p.memory_search = features.contains(&HostFeature::MemorySearchV1);
                                 p.memory_stats = features.contains(&HostFeature::MemoryStatsV1);
+                                p.memory_expiring =
+                                    features.contains(&HostFeature::MemoryExpiringV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
@@ -2420,6 +2429,7 @@ fn start(
                                     | Request::MemoryIndex { .. }
                                     | Request::MemorySearch { .. }
                                     | Request::MemoryStats { .. }
+                                    | Request::MemoryExpiring { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
                                     | Request::MemoryProposeTyped { .. }
@@ -2901,6 +2911,13 @@ fn start(
                                 }
                                 None
                             }
+                            Request::MemoryExpiring { .. } if !p.memory_expiring => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_expiring".into(),
+                                    reason: "memory_expiring_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemoryStats { .. } if !p.memory_stats => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_stats".into(),
@@ -2929,6 +2946,7 @@ fn start(
                             | Request::MemoryIndex { .. }
                             | Request::MemorySearch { .. }
                             | Request::MemoryStats { .. }
+                            | Request::MemoryExpiring { .. }
                             | Request::MemoryPropose { .. }
                             | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }

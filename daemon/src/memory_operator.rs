@@ -1,6 +1,8 @@
 //! Explicit local memory management through authenticated host IPC.
+mod expiring;
 mod stats;
 mod write;
+pub use expiring::expiring;
 pub use stats::stats;
 pub use write::{add, delete, edit};
 
@@ -26,6 +28,7 @@ enum Action {
     Index,
     Search,
     Stats,
+    Expiring,
     ReadOnly(&'static str),
 }
 
@@ -294,6 +297,8 @@ fn connect_management(
             requested.push(HostFeature::MemorySearchV1);
         } else if matches!(action, Action::Stats) {
             requested.push(HostFeature::MemoryStatsV1);
+        } else if matches!(action, Action::Expiring) {
+            requested.push(HostFeature::MemoryExpiringV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -318,12 +323,13 @@ fn connect_management(
         .wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))
         .map_err(|error| {
             // Only a schema rejection before admission permits a legacy read.
-            if matches!(action, Action::Index | Action::Search | Action::Stats)
-                && matches!(
-                    error.to_string().as_str(),
-                    "invalid_schema" | "invalid_host_features"
-                )
-            {
+            if matches!(
+                action,
+                Action::Index | Action::Search | Action::Stats | Action::Expiring
+            ) && matches!(
+                error.to_string().as_str(),
+                "invalid_schema" | "invalid_host_features"
+            ) {
                 io::Error::new(io::ErrorKind::Unsupported, "memory index unavailable")
             } else {
                 error
@@ -402,6 +408,7 @@ fn management_client(
             Action::Index => prompt("list")?,
             Action::Search => prompt("search")?,
             Action::Stats => prompt("stats")?,
+            Action::Expiring => prompt("expiring")?,
         };
         if !approved {
             return Ok(None);
@@ -464,6 +471,14 @@ pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
 }
 
 // Emit only canonical --scope arguments, with a strictly advancing cursor.
+fn scope_name(scope: &MemoryScope) -> String {
+    match scope {
+        MemoryScope::Global => "global".to_owned(),
+        MemoryScope::Project(id) => format!("project:{id}"),
+        MemoryScope::Task(id) => format!("task:{id}"),
+    }
+}
+
 fn scope_names(
     scopes: &[MemoryScope],
     after: Option<&str>,
@@ -473,14 +488,7 @@ fn scope_names(
     if scopes.len() > 16 || !scopes.iter().all(valid_scope) {
         return Err(invalid());
     }
-    let names: Vec<_> = scopes
-        .iter()
-        .map(|scope| match scope {
-            MemoryScope::Global => "global".to_owned(),
-            MemoryScope::Project(id) => format!("project:{id}"),
-            MemoryScope::Task(id) => format!("task:{id}"),
-        })
-        .collect();
+    let names: Vec<_> = scopes.iter().map(scope_name).collect();
     if names.windows(2).any(|pair| pair[0] >= pair[1])
         || after
             .zip(names.first())

@@ -225,6 +225,16 @@ impl Gateway {
                 Err("memory_stale_context".to_owned())
             }
         };
+        let metadata_scope = |context: &ContextRef, scope: &MemoryScope, unsupported: &str| {
+            validate(context)?;
+            if !list_metadata {
+                return Err(unsupported.to_owned());
+            }
+            if !allowed(scope, context) && !granted.contains(scope) {
+                return Err("memory_scope_denied".into());
+            }
+            convert::<_, memory::Scope>(scope)
+        };
         match request {
             Request::MemoryScopes { after } => {
                 let (scopes, next_after) = s.list_scopes(after.as_deref(), 16).map_err(error)?;
@@ -285,14 +295,8 @@ impl Gateway {
                 })
             }
             Request::MemoryStats { context, scope } => {
-                validate(context)?;
-                if !list_metadata {
-                    return Err("memory_stats_not_negotiated".into());
-                }
-                if !allowed(scope, context) && !granted.contains(scope) {
-                    return Err("memory_scope_denied".into());
-                }
-                let stats = s.index_stats(&convert(scope)?, now).map_err(error)?;
+                let scope_db = metadata_scope(context, scope, "memory_stats_not_negotiated")?;
+                let stats = s.index_stats(&scope_db, now).map_err(error)?;
                 let by_kind = stats
                     .by_kind
                     .into_iter()
@@ -312,6 +316,47 @@ impl Gateway {
                     paused: stats.paused,
                 })
             }
+            Request::MemoryExpiring {
+                context,
+                scope,
+                window,
+                limit,
+                kind,
+            } => {
+                let scope_db = metadata_scope(context, scope, "memory_expiring_not_negotiated")?;
+                let until_ms = window.until_ms(now).ok_or("invalid_memory_expiring")?;
+                let after = match window {
+                    MemoryExpiryWindow::Days(_) => None,
+                    MemoryExpiryWindow::After(c) => Some((c.expires_at, c.id)),
+                };
+                let page = s
+                    .expiring_page(
+                        &scope_db,
+                        now,
+                        until_ms,
+                        after,
+                        usize::from(*limit),
+                        convert(kind)?,
+                    )
+                    .map_err(error)?;
+                Ok(Reply::MemoryExpiring {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    as_of_ms: now,
+                    until_ms,
+                    entries: page
+                        .entries
+                        .into_iter()
+                        .map(|row| index_entry(row, confidence_supported, now))
+                        .collect(),
+                    next_after: page.next_after.map(|(expires_at, id)| MemoryExpiryCursor {
+                        until_ms,
+                        expires_at,
+                        id,
+                    }),
+                    paused: page.paused,
+                })
+            }
             Request::MemoryIndex {
                 context,
                 scope,
@@ -329,14 +374,7 @@ impl Gateway {
                 expired,
                 ..
             } => {
-                validate(context)?;
-                if !list_metadata {
-                    return Err("memory_index_not_negotiated".into());
-                }
-                if !allowed(scope, context) && !granted.contains(scope) {
-                    return Err("memory_scope_denied".into());
-                }
-                let scope_db = convert(scope)?;
+                let scope_db = metadata_scope(context, scope, "memory_index_not_negotiated")?;
                 let kind = convert(kind)?;
                 let limit = usize::from(*limit);
                 if let Request::MemorySearch {

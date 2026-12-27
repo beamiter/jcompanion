@@ -40,7 +40,7 @@ class Confidence(CognitionContracts):
         )
         return host.until("memory_result")["status"]
 
-    def put(self, host, context, key, value, expected=None, *, scope=None):
+    def put(self, host, context, key, value, expected=None, *, scope=None, expires_at=None):
         change = {
             "operation": "put",
             "scope": scope or {"kind": "project", "id": "alpha"},
@@ -48,7 +48,7 @@ class Confidence(CognitionContracts):
             "value": value,
             "expected_revision": expected,
             "source_event_id": "explicit-confidence-fixture",
-            "expires_at": None,
+            "expires_at": expires_at,
         }
         host.send({"type": "memory_propose", "context": context, "change": change})
         review = host.until("memory_review")["review"]
@@ -915,6 +915,110 @@ class Confidence(CognitionContracts):
         self.assertEqual(db.read_bytes(), snapshot)
         self.assertFalse(self.requests())
 
+    def test_expiring_requires_its_own_grant_and_exposes_only_scoped_metadata(self):
+        host = self.host("expiry", FEATURES + ["memory_expiring_v1"])
+        context = host.context(project="alpha")
+        at = int(time.time() * 1000) + 86_400_000
+        row = self.put(host, context, "renew", "hidden body", expires_at=at)
+        self.assess(host, context, row, 870)
+        self.put(host, context, "other", "global", scope={"kind": "global"}, expires_at=at)
+        request = {
+            "type": "memory_expiring", "context": context,
+            "scope": {"kind": "project", "id": "alpha"}, "window": {"days": 7}, "limit": 1,
+        }
+        host.send(request)
+        page = host.until("memory_expiring")
+        self.assertEqual(page["context"], context)
+        self.assertEqual(page["scope"], request["scope"])
+        self.assertEqual(page["until_ms"] - page["as_of_ms"], 7 * 86_400_000)
+        self.assertIsNone(page["next_after"])
+        self.assertEqual([r["key"] for r in page["entries"]], ["renew"])
+        self.assertEqual(page["entries"][0]["confidence"]["permille"], 870)
+        for private in ("hidden body", "explicit-confidence-fixture", "value", "source", "other"):
+            self.assertNotIn(private, json.dumps(page))
+        minimal = self.host("no-confidence", LEGACY + ["memory_expiring_v1"])
+        minimal.send({**request, "context": minimal.context(project="alpha")})
+        self.assertIsNone(minimal.until("memory_expiring")["entries"][0]["confidence"])
+        host.send({**request, "scope": {"kind": "project", "id": "other"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        host.send({**request, "context": {**context, "revision": context["revision"] + 1}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_context")
+        # Even a syntactically valid cursor cannot request an unbounded horizon.
+        cursor = {"id": 1, "expires_at": at, "until_ms": at + 400 * 86_400_000}
+        host.send({**request, "window": {"after": cursor}})
+        self.assertEqual(host.until("memory_result")["status"], "invalid_memory_expiring")
+        legacy = self.host("no-expiry", FEATURES + ["memory_stats_v1"])
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_expiring_not_negotiated")
+        desktop = history_contracts.DesktopPeer(self.path, "expiry-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        locked = self.read_cli("--memory-expiring", "--scope", "global")
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertEqual(locked.stdout, "")
+        self.assertFalse(self.requests())
+
+    def test_expiring_cli_keeps_deadline_and_filter_across_equal_expiries(self):
+        host = self.host("expiry-review")
+        context = host.context(project="alpha")
+        soon = int(time.time() * 1000) + 86_400_000
+        scope = ["--scope", "project:alpha"]
+        args = ["--memory-expiring", *scope]
+        for key, expiry in (("permanent", None), ("late", soon + 8 * 86_400_000),
+                            ("tied-a", soon), ("tied-b", soon), ("first", soon - 10_000)):
+            self.put(host, context, key, "private note", expires_at=expiry)
+        created = self.save_cli(
+            ["--memory-add", *scope, "--kind", "preference", "--expires-in", "2d"],
+            "pref\nprivate preference\ny\n",
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        snapshot = db.read_bytes()
+
+        def read(*options):
+            result = self.read_cli(*args, *options, answer="y\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"model_retrieval_granted": false', result.stderr)
+            for private in ("private", "permanent", "source", "excerpt", "value"):
+                self.assertNotIn(private, result.stdout + result.stderr)
+            page = json.loads(result.stdout)
+            self.assertTrue(page["paused"])
+            return page
+
+        first = read("--limit", "2")
+        self.assertEqual([r["key"] for r in first["entries"]], ["first", "tied-a"])
+        self.assertEqual(first["until_ms"] - first["as_of_ms"], 7 * 86_400_000)
+        second = read("--after", first["next_after"])
+        self.assertEqual(second["until_ms"], first["until_ms"])
+        self.assertEqual([r["key"] for r in second["entries"]], ["tied-b", "pref"])
+        self.assertIsNone(second["next_after"])
+        stats = self.read_cli("--memory-stats", *scope, answer="y\n")
+        self.assertEqual(json.loads(stats.stdout)["expiring_soon"], 4)
+        notes = read("--kind", "note", "--days", "10", "--limit", "3")
+        token = notes["next_after"]
+        last = read("--kind", "note", "--after", token)
+        self.assertEqual(last["until_ms"], notes["until_ms"])
+        self.assertEqual([r["key"] for r in last["entries"]], ["late"])
+        self.assertIsNone(last["next_after"])
+        for extra in (["--after", token], ["--after", token, "--kind", "preference"],
+                      ["--days", "1", "--after", token], ["--days", "0"], ["--days", "366"],
+                      ["--days", "1", "--days", "2"], ["--limit", "21"], ["--after", "invalid"],
+                      ["--kind", "unknown"], ["--status", "expired"]):
+            denied = self.read_cli(*args, *extra, answer="y\n")
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertEqual(denied.stdout, "")
+            self.assertNotIn("[y/N]", denied.stderr)
+        for answer in ("", "Y\n", "n\n"):
+            declined = self.read_cli(*args, answer=answer)
+            self.assertEqual((declined.returncode, declined.stdout), (0, ""))
+        self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
     def test_index_is_negotiated_scoped_batched_and_body_free(self):
         host = self.host("index", FEATURES + ["memory_index_v1"])
         context = host.context(project="alpha")
@@ -1442,7 +1546,7 @@ class Confidence(CognitionContracts):
                 return cli.returncode, out, err
 
         set_lock(False)
-        for operation in ["--memory-search", "--memory-stats"]:
+        for operation in ["--memory-search", "--memory-stats", "--memory-expiring"]:
             code, out, err = interrupt_review([operation], read_only=True)
             self.assertNotEqual(code, 0)
             self.assertEqual(out, b"")

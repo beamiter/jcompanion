@@ -192,7 +192,8 @@ Search grants no model access. An unnegotiated request fails with
 
 ## Local memory statistics
 
-Append `memory_stats_v1` last. It requires `memory_management_metadata_v1`
+Place `memory_stats_v1` after search and before `memory_expiring_v1`
+when present. It requires `memory_management_metadata_v1`
 and works without the index, search or confidence features. A `MemoryStats`
 request names the host's current `context` and one authorized `scope`.
 The same management grants and desktop withdrawal rules apply as for
@@ -208,3 +209,29 @@ bound. The five rows in order are `note`, `preference`, `project_knowledge`,
 `next_expiry_at` gives the earliest future deadline across all five kinds
 in Unix milliseconds, or null. No entry identifiers, keys, values or
 evidence are returned. No retrieval grant is created.
+
+## Upcoming memory expirations
+
+Append `memory_expiring_v1` last. It requires `memory_management_metadata_v1`.
+Index, search, statistics and confidence support are optional. Each
+`MemoryExpiring` request requires the current `context` and one authorized
+`scope` under the same management and withdrawal rules as `MemoryIndex`.
+Unnegotiated requests fail with `memory_expiring_not_negotiated`.
+
+Provide a `limit` of 1–20, an optional `kind` and exactly one `window`.
+For the first page, `{"days":7}` selects seven 24-hour periods. Days
+range from 1 to 365. Subsequent requests use `{"after":CURSOR}` with
+the previous reply's non-null `next_after` object and the same filters.
+The cursor contains the original inclusive `until_ms`, the last row's
+`expires_at` and its positive `id`. Times are positive Unix milliseconds
+within the signed 64-bit range. The cutoff cannot precede the cursor's
+expiry or exceed 365 days from the coordinator's current time.
+
+The reply echoes the context and scope and carries `as_of_ms`, `until_ms`,
+`paused`, `entries` and `next_after`. Each page reads a fresh snapshot.
+Only records with `as_of_ms < expires_at <= until_ms` qualify. Entries use
+the `MemoryIndexEntry` shape in strictly ascending `(expires_at, id)` order.
+Continue strictly after the cursor even if its row was deleted or expired.
+A null cursor means no more matches in this snapshot. A cursor conveys
+no permissions. This operation exposes no body or evidence and grants
+no retrieval access.

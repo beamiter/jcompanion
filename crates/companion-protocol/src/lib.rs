@@ -131,6 +131,8 @@ pub enum HostFeature {
     MemorySearchV1,
     /// Aggregate counts for one authorized scope, without individual records.
     MemoryStatsV1,
+    /// Metadata for active entries ordered by their upcoming expiry.
+    MemoryExpiringV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -204,7 +206,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         || features.contains(&MemoryTypedV1)
         || features.contains(&MemoryIndexV1)
         || features.contains(&MemorySearchV1)
-        || features.contains(&MemoryStatsV1))
+        || features.contains(&MemoryStatsV1)
+        || features.contains(&MemoryExpiringV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -246,6 +249,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryIndexV1,
         MemorySearchV1,
         MemoryStatsV1,
+        MemoryExpiringV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -811,6 +815,46 @@ pub struct MemorySearchEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
 }
+/// All times are Unix milliseconds. The end of the first page's window stays
+/// fixed, even if the last entry is subsequently removed or expires.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryExpiryCursor {
+    pub until_ms: u64,
+    pub expires_at: u64,
+    pub id: i64,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryExpiryWindow {
+    Days(u16),
+    After(MemoryExpiryCursor),
+}
+impl MemoryExpiryWindow {
+    pub fn valid(self) -> bool {
+        match self {
+            Self::Days(days) => (1..=365).contains(&days),
+            Self::After(c) => {
+                c.id > 0
+                    && c.expires_at > 0
+                    && c.expires_at <= c.until_ms
+                    && c.until_ms <= i64::MAX as u64
+            }
+        }
+    }
+
+    /// Bound even a caller-provided continuation to the maximum horizon.
+    pub fn until_ms(self, now: u64) -> Option<u64> {
+        if !self.valid() || now > i64::MAX as u64 {
+            return None;
+        }
+        let end = |days: u16| (now + u64::from(days) * 86_400_000).min(i64::MAX as u64);
+        match self {
+            Self::Days(days) => Some(end(days)),
+            Self::After(c) => (c.until_ms <= end(365)).then_some(c.until_ms),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryKindStats {
@@ -1020,6 +1064,13 @@ pub enum Request {
     MemoryStats {
         context: ContextRef,
         scope: MemoryScope,
+    },
+    MemoryExpiring {
+        context: ContextRef,
+        scope: MemoryScope,
+        window: MemoryExpiryWindow,
+        limit: u8,
+        kind: Option<MemoryManagementKind>,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1910,6 +1961,15 @@ pub enum Reply {
         next_expiry_at: Option<u64>,
         paused: bool,
     },
+    MemoryExpiring {
+        context: ContextRef,
+        scope: MemoryScope,
+        as_of_ms: u64,
+        until_ms: u64,
+        entries: Vec<MemoryIndexEntry>,
+        next_after: Option<MemoryExpiryCursor>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -2713,6 +2773,19 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_stats".into())
         }
+        Request::MemoryExpiring {
+            context,
+            scope,
+            window,
+            limit,
+            ..
+        } if !valid_context(context)
+            || !valid_scope(scope)
+            || !window.valid()
+            || !(1..=20).contains(limit) =>
+        {
+            return Err("invalid_memory_expiring".into())
+        }
         Request::MemorySearch { query, .. }
             if query.len() > 256 || query.contains('\0') || query.trim().is_empty() =>
         {
@@ -3081,6 +3154,89 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn expiring_pages_require_metadata_and_one_bounded_window() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryExpiringV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemoryStatsV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features[7] = MemoryExpiringV1;
+        assert!(!valid_host_features(&features));
+
+        let accepts = |field: &str, value| {
+            let mut envelope = json!({
+                "protocol_version":1,"event_id":"expiry","source_id":"host","source_seq":1,
+                "boot_id":"boot","session_id":"session","body":{
+                    "type":"memory_expiring","context":{"host_id":"host","pane_id":"p","revision":1},
+                    "scope":{"kind":"task","id":"compile"},"window":{"days":7},"limit":8
+                }
+            });
+            envelope["body"][field] = value;
+            decode(&serde_json::to_vec(&envelope).unwrap()).is_ok()
+        };
+        let after = json!({"expires_at":1,"until_ms":1,"id":1});
+        assert!(accepts("window", json!({"after":after})));
+        assert!(accepts("window", json!({"days":365})));
+        assert!(accepts("kind", json!("preference")));
+        for window in [
+            json!(null),
+            json!({"days":0}),
+            json!({"days":366}),
+            json!({"after":after,"days":7}),
+            json!({"after":{"expires_at":1,"until_ms":1,"id":0}}),
+            json!({"after":{"expires_at":0,"until_ms":1,"id":1}}),
+            json!({"after":{"expires_at":2,"until_ms":1,"id":1}}),
+            json!({"after":{"expires_at":1,"until_ms":u64::MAX,"id":1}}),
+            json!({"after":{"expires_at":1,"until_ms":1,"id":1,"other":true}}),
+        ] {
+            assert!(!accepts("window", window.clone()), "{window}");
+        }
+        for (field, value) in [
+            ("limit", json!(0)),
+            ("limit", json!(21)),
+            ("kind", json!("unknown")),
+            ("scope", json!({"kind":"task","id":""})),
+            (
+                "context",
+                json!({"host_id":"host","pane_id":"","revision":1}),
+            ),
+            ("include_excerpt", json!(true)),
+            ("as_of_ms", json!(1)),
+        ] {
+            assert!(!accepts(field, value), "{field}");
+        }
+    }
+
+    #[test]
+    fn expiry_horizon_does_not_roll_forward_or_overflow() {
+        use MemoryExpiryWindow::*;
+        let max = i64::MAX as u64;
+        assert_eq!(Days(7).until_ms(1), Some(604_800_001));
+        assert_eq!(Days(365).until_ms(max - 1), Some(max));
+        assert_eq!(Days(1).until_ms(u64::MAX), None);
+        let after = After(MemoryExpiryCursor {
+            expires_at: 1,
+            id: 1,
+            until_ms: 31_536_000_002,
+        });
+        assert_eq!(after.until_ms(1), None);
+        assert_eq!(after.until_ms(2), Some(31_536_000_002));
+        assert_eq!(after.until_ms(max), Some(31_536_000_002));
     }
 
     #[test]
