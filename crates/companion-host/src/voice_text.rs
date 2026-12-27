@@ -3,17 +3,31 @@
 //! still needs the existing exact-change approval.
 use companion_protocol::Reply;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    Review,
+    Forget,
+}
+
+impl Action {
+    fn waiting(self) -> &'static str {
+        match self {
+            Self::Review => "Asking Eva for its retained spoken text…",
+            Self::Forget => "Asking Eva to forget all retained spoken replies…",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct VoiceTextStatus {
-    next: u64,
-    pending: Option<u64>,
+    request_id: u64,
+    pending: Option<Action>,
     status: String,
     revision: u64,
 }
 
 fn message(status: &str) -> String {
     match status {
-        "voice_text_requested" => "Asking Eva for its retained spoken text…",
         "voice_text_review_ready" => {
             "Verified against the recorded reply and sent to Memory review. Only your approval there saves it."
         }
@@ -59,32 +73,49 @@ impl VoiceTextStatus {
         self.status = status;
         self.revision = self.revision.wrapping_add(1);
     }
-    pub(crate) fn begin(&mut self) -> Result<u64, &'static str> {
+    pub(crate) fn begin(&mut self, action: Action) -> Result<u64, &'static str> {
         if self.pending.is_some() {
             return Err("Another spoken-text request is in progress.");
         }
-        self.next = self.next.checked_add(1).ok_or("Spoken text unavailable.")?;
-        self.pending = Some(self.next);
-        self.set(message("voice_text_requested"));
-        Ok(self.next)
+        self.request_id = self
+            .request_id
+            .checked_add(1)
+            .ok_or("Spoken text unavailable.")?;
+        self.pending = Some(action);
+        self.set(action.waiting().into());
+        Ok(self.request_id)
     }
     /// Returns true if the reply belonged to voice text.
     pub fn observe(&mut self, reply: &Reply) -> bool {
         let Reply::VoiceText { request_id, status } = reply else {
             return false;
         };
-        if self.pending != Some(*request_id) {
-            return true;
-        }
-        if status != "voice_text_requested" {
+        if self.pending.is_some()
+            && self.request_id == *request_id
+            && status != "voice_text_requested"
+        {
             self.pending = None;
+            self.set(message(status));
         }
-        self.set(message(status));
         true
     }
+    /// A review belongs to this exact pane and revision. Forgetting is
+    /// global and still allowed while locked. Never recycle a retired ID.
+    pub(crate) fn withdrawn(&mut self) {
+        if self.pending != Some(Action::Forget) && !self.status.is_empty() {
+            self.pending = None;
+            self.set(String::new());
+        }
+    }
     pub fn disconnected(&mut self) {
-        if self.pending.take().is_some() {
-            self.set("Coordinator disconnected. Nothing was proposed.".into());
+        match self.pending.take() {
+            Some(Action::Review) => {
+                self.set("Coordinator disconnected. Nothing was proposed.".into())
+            }
+            Some(Action::Forget) => {
+                self.set("Coordinator disconnected. Forgetting could not be confirmed.".into())
+            }
+            None => self.withdrawn(),
         }
     }
 }
@@ -101,8 +132,8 @@ mod tests {
     #[test]
     fn one_request_at_a_time_and_late_answers_are_ignored() {
         let mut view = VoiceTextStatus::default();
-        let first = view.begin().unwrap();
-        assert!(view.begin().is_err());
+        let first = view.begin(Action::Review).unwrap();
+        assert!(view.begin(Action::Review).is_err());
         assert!(view.observe(&reply(first, "voice_text_requested")));
         assert!(view.pending(), "still waiting for Eva");
         assert!(view.observe(&reply(first + 7, "voice_text_review_ready")));
@@ -124,15 +155,15 @@ mod tests {
             "memory_paused",
             "voice_text_not_retained",
         ] {
-            let id = view.begin().unwrap();
+            let id = view.begin(Action::Review).unwrap();
             view.observe(&reply(id, status));
             assert!(!view.pending());
             assert!(!view.status().contains("saved") || view.status().contains("Nothing"));
         }
-        view.begin().unwrap();
+        view.begin(Action::Review).unwrap();
         view.disconnected();
         assert!(!view.pending() && view.status().contains("Nothing was proposed"));
-        let id = view.begin().unwrap();
+        let id = view.begin(Action::Review).unwrap();
         view.observe(&reply(id, "surprise"));
         assert_eq!(view.status(), "Spoken text unavailable: surprise");
     }

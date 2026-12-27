@@ -1090,6 +1090,13 @@ impl HostGate {
     }
 }
 
+fn unscoped_memory_reply(reply: &Reply) -> bool {
+    matches!(
+        reply,
+        Reply::MemoryResult { .. } | Reply::MemoryScopes { .. } | Reply::TaskScopes { .. }
+    )
+}
+
 fn requires_reconnect(reply: &Reply) -> bool {
     matches!(reply, Reply::Rejected { .. })
 }
@@ -1234,7 +1241,7 @@ impl<W: Fn()> HostWorker<W> {
                 return Ok(());
             }
             if !client.boot_id().is_empty() {
-                self.flush_pending(admitted, |request| client.send(request))?;
+                admitted = self.flush_pending(admitted, |request| client.send(request))?;
             }
             let replies = client.poll()?;
             if replies.is_empty() {
@@ -1285,43 +1292,50 @@ impl<W: Fn()> HostWorker<W> {
 
     fn flush_pending(
         &self,
-        admitted: bool,
+        mut admitted: bool,
         mut send: impl FnMut(Request) -> io::Result<()>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         if self.stopped() {
-            return Ok(());
+            return Ok(admitted);
         }
         let [focus, geometry, input] = self
             .metadata
             .lock()
             .map(|mut latest| std::mem::take(&mut *latest))
             .map_err(|_| io::Error::other("metadata lock poisoned"))?;
-        for request in [geometry, focus, input].into_iter().flatten() {
+        for request in [geometry, focus, input]
+            .into_iter()
+            .flatten()
+            .chain(self.requests.try_iter().take(WORKER_QUEUE_CAPACITY))
+        {
             if self.stopped() {
-                return Ok(());
+                return Ok(admitted);
             }
-            send(request)?;
-        }
-        for request in self.requests.try_iter().take(WORKER_QUEUE_CAPACITY) {
-            if self.stopped() {
-                return Ok(());
-            }
-            // The GUI may still be reporting tasks from a lost socket. Its
-            // handoff board replays the latest state after fresh admission,
-            // provided the new coordinator belongs to the same profile.
+            // The GUI can still be writing for a lost socket while its
+            // replacement negotiates a different profile. Keep only controls
+            // the coordinator accepts before admission, including real frame
+            // retirement proofs. Never replay private text or stale metadata.
             if !admitted
-                && matches!(
+                && !matches!(
                     request,
-                    Request::AgentHandoffReceipt { .. }
-                        | Request::AgentTaskStatus { .. }
-                        | Request::AgentTaskProgress { .. }
+                    Request::ActivateHost { .. }
+                        | Request::WithdrawIntent { .. }
+                        | Request::ResumeWithdrawal { .. }
+                        | Request::Retired { .. }
+                        | Request::X11LossClaim { .. }
+                        | Request::Resync
                 )
             {
                 continue;
             }
+            // Withdrawal fences later requests in this same batch. The
+            // coordinator stops admitting work before WithdrawalReady.
+            if matches!(request, Request::WithdrawIntent { .. }) {
+                admitted = false;
+            }
             send(request)?;
         }
-        Ok(())
+        Ok(admitted)
     }
 }
 
@@ -1675,6 +1689,24 @@ impl SharedHost {
             self.send(request);
         }
     }
+    // A withdrawn host can still have a socket and an admission epoch.
+    // A generic host_not_admitted error cannot settle a pending request ID.
+    fn require_current_card(&self, context: &ContextRef) -> Result<(), &'static str> {
+        if self.failed || !self.gate.admits_work_card() {
+            return Err("Eva is not connected.");
+        }
+        if self.card_context.as_ref() != Some(context) {
+            return Err("The pane or task changed. Try again.");
+        }
+        Ok(())
+    }
+    fn send_card_request(&mut self, request: Request) -> Result<(), &'static str> {
+        self.send(request);
+        if self.failed {
+            return Err("Eva disconnected before the request could be sent.");
+        }
+        Ok(())
+    }
     /// Asks Eva, through the coordinator, for its latest retained spoken reply.
     /// A ready review arrives as an ordinary `MemoryReview` for `context`.
     pub fn request_voice_text_review(
@@ -1682,34 +1714,31 @@ impl SharedHost {
         context: &ContextRef,
         scope: MemoryScope,
     ) -> Result<(), &'static str> {
-        if self.failed || !self.gate.admitted {
-            return Err("Eva is not connected.");
-        }
+        self.require_current_card(context)?;
         if !self.gate.voice_text_supported {
             return Err("Update the Eva coordinator to review spoken replies.");
         }
-        let request_id = self.voice_text.begin()?;
-        self.send(Request::VoiceTextReview {
+        if !valid_scope(&scope) {
+            return Err("Choose the current task/project or explicitly choose Global.");
+        }
+        let request_id = self.voice_text.begin(voice_text::Action::Review)?;
+        self.send_card_request(Request::VoiceTextReview {
             request_id,
             context: context.clone(),
             scope,
-        });
-        Ok(())
+        })
     }
     /// Asks Eva to drop every retained spoken reply now.
     pub fn forget_voice_text(&mut self, context: &ContextRef) -> Result<(), &'static str> {
-        if self.failed || !self.gate.admitted {
-            return Err("Eva is not connected.");
-        }
+        self.require_current_card(context)?;
         if !self.gate.voice_text_supported {
             return Err("Update the Eva coordinator to manage spoken replies.");
         }
-        let request_id = self.voice_text.begin()?;
-        self.send(Request::VoiceTextForget {
+        let request_id = self.voice_text.begin(voice_text::Action::Forget)?;
+        self.send_card_request(Request::VoiceTextForget {
             request_id,
             context: context.clone(),
-        });
-        Ok(())
+        })
     }
     /// Sends one explicit history page request for the window's current,
     /// already registered context.
@@ -1718,15 +1747,12 @@ impl SharedHost {
         context: &ContextRef,
         older: bool,
     ) -> Result<(), &'static str> {
-        if self.failed || !self.gate.admitted {
-            return Err("Eva is not connected. History is unavailable.");
-        }
+        self.require_current_card(context)?;
         if !self.gate.history_supported {
             return Err("Update the Eva coordinator to view history.");
         }
         let request = self.history.request(context, older)?;
-        self.send(request);
-        Ok(())
+        self.send_card_request(request)
     }
     pub fn begin_frame(&mut self, serial: u64) {
         self.gate.begin_frame(serial)
@@ -1745,6 +1771,7 @@ impl SharedHost {
                 Ok(WorkerEvent::Reply(mut r)) => {
                     changed = true;
                     if matches!(&r, Reply::HostAccepted { .. }) {
+                        self.voice_text.withdrawn();
                         self.history.withdraw_transferred_history();
                         self.card_context = None;
                         self.plans.disconnected();
@@ -1791,6 +1818,7 @@ impl SharedHost {
                         // Lock cancels proposals on the coordinator, but keeps the
                         // admitted pane. Unlock may not send another ContextObserved.
                         self.proposals.withdrawn();
+                        self.voice_text.withdrawn();
                         self.clear_work_card();
                         if self.gate.proactivity_supported {
                             self.plans.desktop_unusable();
@@ -2012,6 +2040,20 @@ impl SharedHost {
                         self.dialogue.push_back(r);
                         continue;
                     }
+                    // A spoken reply arrives as a regular MemoryReview before
+                    // its request status. The coordinator invalidates all such
+                    // approvals when the exact observed context changes.
+                    let memory_context = match &r {
+                        Reply::MemoryReview { context, .. }
+                        | Reply::MemoryTypedReview { context, .. }
+                        | Reply::MemoryScopeReview { context, .. }
+                        | Reply::MemoryList { context, .. }
+                        | Reply::MemoryListWithMetadata { context, .. } => Some(context),
+                        _ => None,
+                    };
+                    if self.gate.modern && memory_context.is_some_and(|c| !self.current_card(c)) {
+                        continue;
+                    }
                     if let Reply::MemoryReview { review, .. } = &r {
                         if matches!(review.change, MemoryChange::SetConfidence { .. })
                             && (!self.gate.memory_confidence_supported()
@@ -2038,17 +2080,7 @@ impl SharedHost {
                     {
                         continue;
                     }
-                    if matches!(
-                        &r,
-                        Reply::MemoryList { .. }
-                            | Reply::MemoryListWithMetadata { .. }
-                            | Reply::MemoryReview { .. }
-                            | Reply::MemoryTypedReview { .. }
-                            | Reply::MemoryResult { .. }
-                            | Reply::MemoryScopeReview { .. }
-                            | Reply::TaskScopes { .. }
-                            | Reply::MemoryScopes { .. }
-                    ) {
+                    if memory_context.is_some() || unscoped_memory_reply(&r) {
                         if self.memory.len() >= 32 {
                             self.fail_queue();
                             return true;
@@ -2098,7 +2130,7 @@ impl SharedHost {
             // Every disconnect path, including bounded-queue failures.
             self.history.disconnected();
         }
-        if !self.gate.voice_text_supported || self.failed {
+        if self.voice_text.pending() && (!self.gate.voice_text_supported || self.failed) {
             self.voice_text.disconnected();
         }
         if !self.gate.notices_supported || self.failed {
@@ -2124,6 +2156,11 @@ impl SharedHost {
     // A fresh handshake may already be in the same poll batch. Invalidate
     // session-owned UI before any new connection can re-enable the features.
     fn disconnect_views(&mut self) {
+        // Coalesced slots can be updated after the worker has drained
+        // them but before this thread processes the disconnect.
+        if let Ok(mut metadata) = self.metadata.lock() {
+            *metadata = [None, None, None];
+        }
         self.history.disconnected();
         self.card_context = None;
         self.voice_text.disconnected();
@@ -2143,6 +2180,12 @@ impl SharedHost {
         self.conversation = None;
         self.conversation_transfer = None;
         self.proactivity = None;
+    }
+
+    fn retire_context(&mut self) {
+        self.clear_context_views();
+        self.voice_text.withdrawn();
+        self.memory.retain(unscoped_memory_reply);
     }
 
     fn clear_work_card(&mut self) {
@@ -2378,7 +2421,7 @@ impl SharedHost {
             Request::Withdraw => {
                 self.history.withdraw_transferred_history();
                 self.card_context = None;
-                self.clear_context_views();
+                self.retire_context();
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
@@ -2400,7 +2443,7 @@ impl SharedHost {
             }),
             Request::ContextObserved { context } => {
                 if !self.current_card(&context) {
-                    self.clear_context_views();
+                    self.retire_context();
                 }
                 if self.gate.admits_work_card()
                     && context.host_id == self.gate.host_id()
@@ -2482,12 +2525,7 @@ impl SharedHost {
     // receipts and scope discovery pages. Drop private text and stale reviews.
     fn fail_queue(&mut self) {
         let mut delivered = std::mem::take(&mut self.memory);
-        delivered.retain(|reply| {
-            matches!(
-                reply,
-                Reply::MemoryResult { .. } | Reply::MemoryScopes { .. } | Reply::TaskScopes { .. }
-            )
-        });
+        delivered.retain(unscoped_memory_reply);
         self.fail_terminal();
         self.memory = delivered;
     }
@@ -2499,9 +2537,6 @@ impl SharedHost {
         self.stop_worker();
         self.gate.disconnect();
         self.disconnect_views();
-        if let Ok(mut metadata) = self.metadata.lock() {
-            *metadata = [None, None, None];
-        }
         true
     }
     /// Permanently stop a host whose pinned native drawing surface was lost.
@@ -3198,15 +3233,19 @@ mod modern_admission_tests {
         ] {
             let (mut host, _requests, events) = unthreaded_native_host();
             host.gate.memory_confidence_supported = negotiated;
+            let context = ContextRef {
+                host_id: host.gate.host_id().into(),
+                pane_id: "pane".into(),
+                task_id: None,
+                project_id: None,
+                revision: 1,
+            };
+            host.send(Request::ContextObserved {
+                context: context.clone(),
+            });
             events
                 .try_send(WorkerEvent::Reply(Reply::MemoryReview {
-                    context: ContextRef {
-                        host_id: "test".into(),
-                        pane_id: "pane".into(),
-                        task_id: None,
-                        project_id: None,
-                        revision: 1,
-                    },
+                    context,
                     review: MemoryReview {
                         id: 1,
                         digest: "digest".into(),
@@ -3228,7 +3267,7 @@ mod modern_admission_tests {
             let (mut host, requests, events) = unthreaded_native_host();
             host.gate.memory_typed_supported = negotiated;
             let context = ContextRef {
-                host_id: "test".into(),
+                host_id: host.gate.host_id().into(),
                 pane_id: "pane".into(),
                 task_id: None,
                 project_id: Some("project".into()),
@@ -3244,6 +3283,10 @@ mod modern_admission_tests {
                 expires_at: None,
             };
             let kind = MemoryManagementKind::Procedure;
+            host.send(Request::ContextObserved {
+                context: context.clone(),
+            });
+            requests.try_recv().unwrap();
             host.send(Request::MemoryProposeTyped {
                 context: context.clone(),
                 change: change.clone(),
@@ -3293,7 +3336,7 @@ mod modern_admission_tests {
     #[test]
     fn terminal_queue_failure_cancels_history_and_preserves_committed_receipts() {
         for incoming in [false, true] {
-            let (mut h, _requests, events) = unthreaded_native_host();
+            let (mut h, requests, events) = unthreaded_native_host();
             let held = h.gate.possible_body_token().cloned().unwrap();
             h.gate.history_supported = true;
             let context = ContextRef {
@@ -3303,6 +3346,10 @@ mod modern_admission_tests {
                 project_id: None,
                 revision: 1,
             };
+            h.send(Request::ContextObserved {
+                context: context.clone(),
+            });
+            requests.try_recv().unwrap();
             h.request_history(&context, false).unwrap();
             let committed = Reply::MemoryResult {
                 review_id: Some(7),

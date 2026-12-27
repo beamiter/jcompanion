@@ -624,3 +624,299 @@ fn composer_close_waits_for_a_connection_that_negotiates_delegation() {
     );
     assert!(requests.try_recv().is_err());
 }
+
+fn spoken_review(context: &ContextRef) -> Reply {
+    Reply::MemoryReview {
+        context: context.clone(),
+        review: MemoryReview {
+            id: 42,
+            digest: "a".repeat(64),
+            generation: 1,
+            change: MemoryChange::Put {
+                scope: MemoryScope::Global,
+                key: "voice-reply-1234567890abcdef".into(),
+                value: "private spoken reply".into(),
+                source_event_id: "voice:session:turn".into(),
+                expected_revision: None,
+                expires_at: None,
+            },
+            target: None,
+        },
+    }
+}
+
+fn voice_status(request_id: u64, status: &str) -> WorkerEvent {
+    WorkerEvent::Reply(Reply::VoiceText {
+        request_id,
+        status: status.into(),
+    })
+}
+
+#[test]
+fn voice_and_history_controls_refuse_unregistered_or_withdrawing_panes() {
+    let (mut host, requests, _events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    host.gate.history_supported = true;
+    let old = observe(&mut host, 1);
+    let current = observe(&mut host, 2);
+    requests.try_iter().for_each(drop);
+    for context in [&old, &current] {
+        if context == &current {
+            host.send(Request::Withdraw);
+            assert!(matches!(
+                requests.try_recv(),
+                Ok(Request::WithdrawIntent { .. })
+            ));
+        }
+        assert!(host
+            .request_voice_text_review(context, MemoryScope::Global)
+            .is_err());
+        assert!(host.forget_voice_text(context).is_err());
+        assert!(host.request_history(context, false).is_err());
+        assert!(!host.voice_text.pending() && !host.history.pending());
+        assert!(requests.try_recv().is_err());
+    }
+}
+
+#[test]
+fn voice_and_history_queue_failures_are_reported_immediately() {
+    for action in ["review", "forget", "history"] {
+        let (mut host, requests, _events) = unthreaded_native_host();
+        host.gate.voice_text_supported = true;
+        host.gate.history_supported = true;
+        let ctx = observe(&mut host, 1);
+        drop(requests);
+        let result = match action {
+            "review" => host.request_voice_text_review(&ctx, MemoryScope::Global),
+            "forget" => host.forget_voice_text(&ctx),
+            _ => host.request_history(&ctx, false),
+        };
+        assert!(result.is_err(), "{action}");
+        assert!(host.failed && !host.voice_text.pending() && !host.history.pending());
+    }
+}
+
+#[test]
+fn voice_invalid_scope_does_not_leave_a_request_without_a_matching_reply() {
+    let (mut host, requests, _events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    let ctx = observe(&mut host, 1);
+    requests.try_recv().unwrap();
+    assert!(host
+        .request_voice_text_review(&ctx, MemoryScope::Task(String::new()))
+        .is_err());
+    assert!(requests.try_recv().is_err());
+    assert!(!host.voice_text.pending());
+    host.forget_voice_text(&ctx).unwrap();
+}
+
+#[test]
+fn voice_review_switch_discards_the_old_offer_and_ignores_late_status() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    let old = observe(&mut host, 1);
+    host.request_voice_text_review(&old, MemoryScope::Global)
+        .unwrap();
+    events
+        .send(voice_status(1, "voice_text_requested"))
+        .unwrap();
+    host.poll();
+    observe(&mut host, 1);
+    assert!(host.voice_text.pending());
+    let current = observe(&mut host, 2);
+    assert!(!host.voice_text.pending());
+    host.request_voice_text_review(&current, MemoryScope::Global)
+        .unwrap();
+    let revision = host.voice_text.revision();
+    events
+        .send(WorkerEvent::Reply(spoken_review(&old)))
+        .unwrap();
+    events
+        .send(voice_status(1, "voice_text_review_ready"))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.take_memory().is_none());
+    assert_eq!(host.voice_text.revision(), revision);
+    assert!(host.voice_text.pending());
+    events
+        .send(WorkerEvent::Reply(spoken_review(&current)))
+        .unwrap();
+    events
+        .send(voice_status(2, "voice_text_review_ready"))
+        .unwrap();
+    assert!(host.poll());
+    assert_eq!(host.take_memory(), Some(spoken_review(&current)));
+    assert!(host.voice_text.status().contains("Memory review"));
+}
+
+#[test]
+fn voice_completed_review_is_retired_with_its_card() {
+    for action in ["change", "lock", "withdraw", "reconnect"] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.voice_text_supported = true;
+        let old = observe(&mut host, 1);
+        host.request_voice_text_review(&old, MemoryScope::Global)
+            .unwrap();
+        events
+            .send(WorkerEvent::Reply(spoken_review(&old)))
+            .unwrap();
+        events
+            .send(voice_status(1, "voice_text_review_ready"))
+            .unwrap();
+        assert!(host.poll());
+        assert!(host.voice_text.status().contains("Memory review"));
+        let revision = host.voice_text.revision();
+        match action {
+            "change" => {
+                observe(&mut host, 2);
+            }
+            "lock" => events
+                .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                    reason: "desktop_locked_or_unknown".into(),
+                }))
+                .unwrap(),
+            "withdraw" => host.send(Request::Withdraw),
+            _ => {
+                events.send(WorkerEvent::Disconnected).unwrap();
+                events.send(reconnect()).unwrap();
+            }
+        }
+        host.poll();
+        assert!(host.take_memory().is_none(), "{action}");
+        assert!(host.voice_text.status().is_empty(), "{action}");
+        assert_ne!(host.voice_text.revision(), revision);
+    }
+}
+
+#[test]
+fn voice_forget_is_global_and_remains_available_on_lock() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    let ctx = observe(&mut host, 1);
+    host.request_voice_text_review(&ctx, MemoryScope::Global)
+        .unwrap();
+    let lock = || {
+        WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+            reason: "desktop_locked_or_unknown".into(),
+        })
+    };
+    events.send(lock()).unwrap();
+    assert!(host.poll());
+    assert!(!host.voice_text.pending());
+    host.forget_voice_text(&ctx).unwrap();
+    events
+        .send(voice_status(1, "desktop_locked_or_unknown"))
+        .unwrap();
+    events
+        .send(voice_status(2, "voice_text_requested"))
+        .unwrap();
+    events.send(lock()).unwrap();
+    assert!(host.poll());
+    observe(&mut host, 2);
+    assert!(host.voice_text.pending());
+    assert!(host.voice_text.status().contains("forget"));
+    events
+        .send(voice_status(2, "voice_text_forgotten"))
+        .unwrap();
+    assert!(host.poll());
+    assert!(!host.voice_text.pending());
+    assert!(host.voice_text.status().contains("dropped"));
+}
+
+#[test]
+fn queued_private_requests_never_cross_a_new_worker_handshake() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    host.gate.history_supported = true;
+    let worker = HostWorker {
+        control: Arc::new(ControlWake::new().unwrap()),
+        requests,
+        events,
+        stop: host.stop.clone(),
+        metadata: host.metadata.clone(),
+        host: host.gate.host.clone(),
+        wake: || {},
+        delegates: false,
+        native_x11_window: None,
+    };
+    let flush = |admitted| {
+        let mut sent = vec![];
+        let remaining = worker
+            .flush_pending(admitted, |request| {
+                sent.push(request);
+                Ok(())
+            })
+            .unwrap();
+        (remaining, sent)
+    };
+    // The socket was replaced before the GUI processed its disconnect.
+    let ctx = observe(&mut host, 1);
+    host.send(Request::Focus { focused: true });
+    host.send(Request::Geometry {
+        revision: 2,
+        viewport: Rect {
+            x: 0.,
+            y: 0.,
+            width: 800.,
+            height: 600.,
+        },
+        candidates: vec![],
+        exclusions: vec![],
+    });
+    host.send(Request::Input {
+        active: true,
+        selecting: true,
+    });
+    let dialogue = Request::DialogueStart {
+        turn_id: "private".into(),
+        context: ctx.clone(),
+        text: "for the original profile only".into(),
+        approved_selection: None,
+    };
+    host.send(dialogue.clone());
+    host.request_voice_text_review(&ctx, MemoryScope::Global)
+        .unwrap();
+    host.request_history(&ctx, false).unwrap();
+    let activate = Request::ActivateHost {
+        connection_nonce: "new".into(),
+    };
+    host.send(activate.clone());
+    assert_eq!(flush(false), (false, vec![activate]));
+    host.send(dialogue.clone());
+    assert_eq!(flush(true), (true, vec![dialogue.clone()]));
+
+    let token = host.gate.token().cloned().unwrap();
+    let withdraw = Request::WithdrawIntent {
+        connection_nonce: "connection".into(),
+        intent: 1,
+        previous_token: Some(token.clone()),
+    };
+    let retired = Request::Retired {
+        token,
+        presentation_serial: 7,
+    };
+    host.send(Request::Withdraw);
+    host.send(dialogue);
+    host.send(retired.clone());
+    assert_eq!(flush(true), (false, vec![withdraw, retired]));
+}
+
+#[test]
+fn disconnected_forget_reports_uncertainty_and_never_carries_into_the_next_profile() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    let ctx = observe(&mut host, 1);
+    host.forget_voice_text(&ctx).unwrap();
+    host.send(Request::Focus { focused: true });
+    events.send(WorkerEvent::Disconnected).unwrap();
+    assert!(host.poll());
+    assert!(host.metadata.lock().unwrap().iter().all(Option::is_none));
+    assert!(!host.voice_text.pending());
+    assert!(host.voice_text.status().contains("could not be confirmed"));
+    events.send(replacement(false)).unwrap();
+    events
+        .send(voice_status(1, "voice_text_forgotten"))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.voice_text.status().is_empty());
+}

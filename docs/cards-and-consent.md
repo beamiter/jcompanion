@@ -299,6 +299,12 @@ Saving what Eva said is an explicit, reviewed memory write that starts in a term
 
 The coordinator never holds voice text. It tells a version-3 Eva whether retention is allowed (`voice_text_retention`): only while memory is not paused and the desktop is unlocked and known. Eva keeps, in memory only, at most 4 generated replies for 10 minutes, plus the provider caption of the request when `input_transcription` is explicitly on. Pause, lock, unknown desktop, disconnect and an explicit forget drop everything.
 
+In the shared native host, a pane, task or revision change retires pending
+spoken reply reviews and removes old memory pages and review text. Locking
+also clears pending review status. An explicit request to forget all retained
+speech can still finish while locked. If that connection drops before its
+reply, the host reports the outcome as unconfirmed.
+
 `VoiceTextReview{request_id, context, scope}` needs the host's exact current context, an unlocked desktop, unpaused memory and a scope allowed for that context (Global must be chosen explicitly). The coordinator picks the newest turn of the connected Eva in this coordinator session that recorded a generated reply and asks Eva for exactly that turn. The offered reply must hash to a `ReplyGenerated` digest recorded for that turn; otherwise nothing is proposed. A verified offer becomes an ordinary `MemoryPropose` bound to the requesting host connection: key `voice-reply-<digest prefix>`, source `voice:<activation>:<turn>`, a value that labels the source and whether the request was transcribed, no overwrite, no truncation (over 8192 bytes is refused). It is saved only if the user approves the exact review. `VoiceTextForget` asks Eva to drop its retained text. One relay runs at a time; a missing answer times out after 5 seconds. `Reply::VoiceText{request_id, status}` reports each outcome and never claims a save.
 
 ## Proactive notices
