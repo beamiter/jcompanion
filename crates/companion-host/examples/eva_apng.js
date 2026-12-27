@@ -105,10 +105,99 @@ function cutBounds() {
   const until = cutEnd.value ? Math.round(cutEnd.valueAsNumber*1000) : cutLength;
   return {from, until};
 }
+const cutBand = el('cut-band'), cutStep = el('cut-step');
+const cutLeft = el('cut-left'), cutRight = el('cut-right');
+const seconds = ms => (ms/1000).toFixed(3);
+let cutDrag = null;
+function showCutPosition(from, until) {
+  const span = until - from, limit = cutLength - span;
+  const range = seconds(from) + ' – ' + seconds(until) + ' 秒';
+  el('cut-scope').textContent = (program ? '全程' : '本段') + ' · ' + range;
+  const thumb = cutBand.lastElementChild;
+  thumb.style.width = (100*span/cutLength)+'%';
+  thumb.style.setProperty('--position', limit ? from/limit : 0);
+  cutBand.setAttribute('aria-valuemax', limit);
+  cutBand.setAttribute('aria-valuenow', from);
+  cutBand.setAttribute('aria-valuetext', range + '，时长 ' + seconds(span) + ' 秒');
+}
+function updateCutShift(from, until) {
+  const unavailable = cutPreview.disabled;
+  el('cut-shift').hidden = unavailable;
+  cutLeft.disabled = unavailable || from === 0;
+  cutRight.disabled = unavailable || until === cutLength;
+  cutStep.disabled = cutLeft.disabled && cutRight.disabled;
+  cutBand.setAttribute('aria-disabled', cutStep.disabled);
+  cutBand.tabIndex = cutStep.disabled ? -1 : 0;
+  if (cutDrag && (unavailable || from !== cutDrag.from || until !== cutDrag.until)) cutDrag = null;
+  if (unavailable) el('cut-scope').textContent = (program ? '全程' : '本段') + ' · ' + seconds(cutLength) + ' 秒';
+  else if (!cutDrag) showCutPosition(from, until);
+}
+function shiftCut(delta) {
+  if (cutStep.disabled || !delta) return;
+  const {from, until} = cutBounds();
+  const move = Math.max(-from, Math.min(delta, cutLength - until));
+  if (move) editCut(seconds(from + move), seconds(until + move));
+}
+cutStep.onchange = () => {
+  const step = cutStep.selectedOptions[0].textContent;
+  cutLeft.setAttribute('aria-label', cutLeft.title = '选段左移 ' + step);
+  cutRight.setAttribute('aria-label', cutRight.title = '选段右移 ' + step);
+};
+cutStep.onchange();
+cutLeft.onclick = () => shiftCut(-cutStep.value);
+cutRight.onclick = () => shiftCut(+cutStep.value);
+cutBand.onkeydown = e => {
+  if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing || cutStep.disabled) return;
+  const step = +cutStep.value;
+  const delta = {ArrowLeft:-step, ArrowDown:-step, ArrowRight:step, ArrowUp:step,
+    Home:-cutLength, End:cutLength, PageDown:-1000, PageUp:1000}[e.key];
+  if (typeof delta !== 'number' && !(cutDrag && e.key === 'Escape')) return;
+  e.preventDefault();
+  if (!cutDrag) shiftCut(delta);
+  else if (e.key === 'Escape') cancelCutDrag();
+};
+// While dragging, update only the band and timestamp. Commit both marks
+// on release so history, preview and thumbnails see one atomic edit.
+function dragOffset(e) {
+  const {x, start, scale, from, until} = cutDrag;
+  return Math.max(-from, Math.min(Math.round(start + (e.clientX - x)*scale), cutLength - until));
+}
+cutBand.onpointerdown = e => {
+  if (!e.isPrimary || e.button !== 0 || cutStep.disabled || cutDrag) return;
+  cutBand.focus({preventScroll:true});
+  cutBand.setPointerCapture(e.pointerId);
+  const {from, until} = cutBounds();
+  const rail = cutBand.getBoundingClientRect(), thumb = cutBand.lastElementChild.getBoundingClientRect();
+  // Grab anywhere on the band without snapping its center to the pointer.
+  const scale = (cutLength - until + from) / (rail.width - thumb.width || 1);
+  const start = e.clientX >= thumb.left && e.clientX <= thumb.right ? 0 :
+    (e.clientX - rail.left - thumb.width/2)*scale - from;
+  cutDrag = {id:e.pointerId, x:e.clientX, start, scale, from, until};
+  cutBand.onpointermove(e);
+};
+cutBand.onpointermove = e => {
+  if (cutDrag?.id !== e.pointerId) return;
+  const delta = dragOffset(e);
+  showCutPosition(cutDrag.from + delta, cutDrag.until + delta);
+};
+cutBand.onpointerup = e => {
+  if (cutDrag?.id !== e.pointerId) return;
+  const delta = dragOffset(e);
+  cancelCutDrag();
+  shiftCut(delta);
+};
+function cancelCutDrag() {
+  if (!cutDrag) return;
+  showCutPosition(cutDrag.from, cutDrag.until);
+  cutDrag = null;
+}
+cutBand.onblur = cancelCutDrag;
+cutBand.onpointercancel = cutBand.onlostpointercapture = e => {
+  if (cutDrag?.id === e.pointerId) cancelCutDrag();
+};
 function updateCut(grid) {
   const source = program || group + '/' + key;
   const length = program ? program.at(-1).end : track.frames.at(-1)[0];
-  const seconds = ms => (ms/1000).toFixed(3);
   if (source !== cutSource || length !== cutLength || play.disabled) {
     preview = null;
     cutSource = source;
@@ -116,6 +205,13 @@ function updateCut(grid) {
     cutStart.value = cutEnd.value = '';
     resetCutHistory();
     cutStart.max = cutEnd.max = cutEnd.placeholder = seconds(length);
+    const thumb = cutBand.lastElementChild;
+    cutBand.replaceChildren(thumb);
+    for (const {start} of program?.slice(1) || []) {
+      const tick = document.createElement('b');
+      tick.style.left = (100*start/length)+'%';
+      cutBand.insertBefore(tick, thumb);
+    }
   }
   cutStart.disabled = cutEnd.disabled = markStart.disabled = markEnd.disabled = play.disabled;
   const pending = unfinishedCut() || changedCut();
@@ -131,11 +227,7 @@ function updateCut(grid) {
   cutBoard.disabled = cutPreview.disabled || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
     el('png').hasAttribute('aria-disabled');
   cutPreview.textContent = preview ? '重新预览' : '预览选段';
-  const band = el('cut-band').firstElementChild;
-  band.style.marginLeft = selected ? (100*from/length)+'%' : '0';
-  band.style.width = selected ? (100*(until-from)/length)+'%' : '0';
-  el('cut-scope').textContent = (program ? '全程' : '本段') + ' · ' +
-    (selected ? seconds(from) + ' – ' + seconds(until) : seconds(length)) + ' 秒';
+  updateCutShift(from, until);
   let warning = '', plan;
   if (play.disabled) warning = '静态画面无法播放或导出动图。';
   else if (invalid) warning = '请输入 0 至 ' + seconds(length) + ' 秒，最多三位小数。';

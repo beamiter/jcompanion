@@ -296,6 +296,11 @@ def verify_storyboard(page):
     page.fill("#cut-end", "6.400")
     assert page.evaluate("cutExport.disabled && !cutBoard.disabled && el('cut').scrollWidth === el('cut').clientWidth")
     check([6399], ["月下泛舟"], 2, 19)
+    page.select_option("#cut-step", "1")
+    page.tap("#cut-right")
+    assert page.evaluate("cutStart.value === '6.400' && cutEnd.value === '6.401' && elapsed === 0")
+    check([6400], ["初雪"], 2, 19)
+    page.locator("#cut-band").press("ArrowLeft")
     page.fill("#cut-end", "6.404")
     check([6399, 6400, 6401, 6402, 6403], ["月下泛舟"] + ["初雪"]*4, 2, 19)
     page.tap("#play")
@@ -313,6 +318,55 @@ def verify_storyboard(page):
     page.emulate_media(reduced_motion="reduce")
     page.wait_for_function("mode.disabled && cutBoard.disabled && cutNav.hidden && !cutFrames.childElementCount && !playing")
     print("storyboard keyboard, touch, cross-scene preview, thumbnails and exact PNG pixels passed", flush=True)
+
+
+def verify_cut_shift(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.click('#choices [value="moon_boat"]')
+    page.click("#all")
+    page.click("#cut summary")
+    page.fill("#cut-start", "4.357")
+    page.fill("#cut-end", "8.071")
+    page.click("#cut-preview")
+    page.keyboard.press("Home")
+    band = page.get_by_role("slider", name="平移选段")
+    band.scroll_into_view_if_needed()
+    thumb = band.locator("i").bounding_box()
+    x, y = thumb["x"] + 2, thumb["y"] + 8
+    snapshot = "() => [currentProject(), preview, cutHistory, cutIndex, cutBand.ariaValueNow]"
+    before = page.evaluate(snapshot)
+    for cancel in (True, False):
+        page.mouse.move(x, y)
+        page.mouse.down()
+        assert page.evaluate("+cutBand.ariaValueNow === 4357")
+        page.mouse.move(x + 50, y, steps=6)
+        # Only the tentative range moves. No seeking or thumbnail rebuild.
+        assert page.evaluate("""+cutBand.ariaValueNow > 8071 && preview && !playing && elapsed === 4357 &&
+            cutStart.value === '4.357' && cutFrames.firstElementChild.value === '4357'""")
+        if cancel:
+            page.keyboard.press("Escape")
+        page.mouse.up()
+        if cancel:
+            assert page.evaluate(snapshot) == before
+    assert page.evaluate("""!preview && !playing && elapsed === 4357 && currentProject().fromMs > 8071 &&
+        currentProject().untilMs - currentProject().fromMs === 3714 &&
+        +cutFrames.firstElementChild.value === currentProject().fromMs""")
+    page.click("#cut-undo")
+    assert page.evaluate("currentProject().fromMs === 4357 && currentProject().untilMs === 8071")
+    page.tap("#cut-band", position={"x": 1, "y": 18})
+    assert page.evaluate("cutLeft.disabled && cutEnd.value === '3.714' && cutRedo.disabled")
+    page.select_option("#cut-step", "10")
+    band.press("ArrowRight")
+    assert page.evaluate("cutStart.value === '0.010' && cutEnd.value === '3.724'")
+    page.select_option("#cut-step", "1000")
+    page.tap("#cut-right")
+    assert page.evaluate("cutStart.value === '1.010' && cutEnd.value === '4.724'")
+    page.fill("#cut-start", "0")
+    page.fill("#cut-end", "")
+    assert page.evaluate("cutLeft.disabled && cutRight.disabled && cutStep.disabled && cutBand.tabIndex < 0")
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("mode.disabled && el('cut-shift').hidden && cutUndo.disabled")
+    print("selection drag, cancellation, boundaries, keyboard and touch nudges passed", flush=True)
 
 
 def verify_selection(page):
@@ -422,6 +476,9 @@ def verify_selection(page):
         assert page.evaluate("projects.disabled && cutBoard.disabled && !project.open")
         page.click("#cut-frames button:first-child")
         assert page.evaluate("!!exporting.paused && !playing && +programScrub.value === 4357")
+        page.click("#cut-left")
+        assert page.evaluate("!!exporting.paused && cutStart.value === '4.257' && cutEnd.value === '7.971'")
+        page.click("#cut-undo")
         page.click("#cut-undo")
         assert page.evaluate("!!exporting.paused && cutEnd.value === '6.401' && !cutRedo.disabled")
         page.click("#daily")
@@ -840,9 +897,10 @@ if __name__ == "__main__":
         chromium = api.chromium.launch(executable_path=browser)
         try:
             preview = args.preview.read_text(encoding="utf-8")
-            for check in [verify_storyboard, verify_projects, verify, verify_lineup, verify_lineup_animation, verify_selection]:
+            for check in [verify_cut_shift, verify_storyboard, verify_projects, verify, verify_lineup,
+                          verify_lineup_animation, verify_selection]:
                 page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference",
-                                         has_touch=check is verify_storyboard, offline=True)
+                                         has_touch=check in (verify_cut_shift, verify_storyboard), offline=True)
                 page.set_content(preview)
                 check(page)
                 page.close()

@@ -290,13 +290,22 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
 2. For finer control, type seconds to three decimal places. A blank start
    uses the beginning and a blank end uses the full duration. Set at
    least one endpoint. The end must follow the start.
-3. **分镜导航** appears under the export buttons when the marks form a
+3. To move both marks together, drag the **平移选段** band or tap outside
+   it on the track to center the selection there. Ticks mark scene boundaries
+   in a program. Watch the times in the heading while dragging. Release
+   to apply the change or press Esc to cancel it.
+   The arrow buttons move by 100 milliseconds by default. Choose 1, 10
+   or 100 milliseconds or 1 second in the menu between them. With the
+   band focused, use the arrow keys for that same step, Page Up or Page
+   Down to move forward or back one second, and Home or End to align
+   with the beginning or end of the timeline.
+4. **分镜导航** appears under the export buttons when the marks form a
    valid selection. Click or tap a thumbnail to pause at its exact
    timestamp and return focus to the stage. For keyboard navigation,
    Tab to a thumbnail, use Left, Right, Home or End to focus another,
    then press Enter or Space to jump. Moving focus alone keeps playback
    unchanged. Select **分镜导航** to collapse or expand the thumbnails.
-4. Choose **预览选段** to play just the selected interval. The upper
+5. Choose **预览选段** to play just the selected interval. The upper
    scrubber now measures time from the start of the selection. **全程**
    still shows your position in the full program. Change the speed or
    turn on looping to repeat the selection. With focus on the stage,
@@ -304,12 +313,18 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
    Home and End jump to the first and last selected frames.
    You can still jump to a thumbnail during a preview. Esc returns to
    the position you had before starting the preview.
-5. Choose **选段分镜 PNG** to download a single image with up to six
+6. Choose **选段分镜 PNG** to download a single image with up to six
    frames, or **导出选段动图** to download an APNG of the selected skin.
    APNG export requires a change of frame in the current layout and
    browser support for compression. The storyboard and preview work
    without either.
    The regular clip, program and eight-skin buttons keep their full ranges.
+
+**平移选段** preserves the exact source duration across scene boundaries
+and at any playback speed. The selection stops at either edge of the
+timeline, even when looping. A move fills in both times, including a
+previously blank endpoint. Undo restores the blank. A full-length
+selection has no room to move, so its movement controls are disabled.
 
 The thumbnails and PNG use the same samples. They include the first and
 last milliseconds of the selection. The remaining samples are evenly
@@ -333,17 +348,18 @@ save the current picture in Static mode or with system reduced motion.
 Without looping, playback stops on the last included frame. **重新预览**
 starts the selection again. **退出预览** or Esc returns to the position
 before the first preview and pauses there with both marks intact.
-During a preview, Page Up and Page Down stay within the selected scenes.
+During a preview, Page Up and Page Down on the stage stay within the selected scenes.
 Seeking outside the selection on **全程** or choosing a task step outside
 the selection leaves the preview at the requested position. Editing a
-mark or choosing **清除选段** leaves the preview at the displayed frame.
+mark, moving the selection or choosing **清除选段** ends the preview
+and pauses playback at the displayed frame.
 
 Use **撤销** and **重做** in **选段导出** to undo or redo up to 50 mark
 edits. With the artwork focused in regular view, use **Ctrl+Z** and
 **Ctrl+Shift+Z** or **Ctrl+Y**. On a Mac use **⌘Z** and **⌘⇧Z**.
 The time fields keep their own text shortcuts. Press Enter or leave a
-field to record the whole edit as one step. **选中本段** and **清除选段**
-each change both marks in one step.
+field to record the whole edit as one step. Each drag or nudge counts
+as one step, as do **选中本段** and **清除选段**.
 
 Undoing during preview pauses at the displayed source frame. A running
 export keeps its original selection. A new edit replaces the redo history.

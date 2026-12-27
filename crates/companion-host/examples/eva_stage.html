@@ -63,10 +63,26 @@
   #cut-fields input{flex:1;min-width:0;width:0;padding:7px 6px;color:#f1f4fa;background:#10161e;border:1px solid var(--line);border-radius:6px;font:14px monospace}
   #cut-fields input:invalid{border-color:#ffb99c}
   #cut button{padding:7px 10px}
-  #cut-band{background:#343d4a;height:4px;border-radius:2px;margin:12px 0}
-  #cut-band i{display:block;background:var(--accent);height:100%}
+  #cut-shift{display:grid;grid-template-columns:auto 1fr auto auto auto;align-items:center;gap:8px;margin-top:8px}
+  #cut-shift-label{color:var(--muted)}
+  #cut-shift button{padding:8px 10px}
+  #cut-step{width:auto;margin:0;padding:6px;font-size:13px}
+  #cut-band{position:relative;height:36px;border-radius:5px;cursor:grab;touch-action:pan-y pinch-zoom;user-select:none}
+  #cut-band::before,#cut-band i,#cut-band b{position:absolute;top:50%;border-radius:4px;pointer-events:none}
+  #cut-band::before{content:'';inset-inline:0;height:6px;margin-top:-3px;background:#596576}
+  #cut-band b{width:2px;margin:-12px 0 0 -1px;height:24px;background:var(--muted)}
+  #cut-band i{min-width:16px;height:16px;margin-top:-8px;background:var(--accent);display:grid;place-items:center;
+    left:calc(var(--position)*100%);transform:translateX(calc(var(--position)*-100%))}
+  #cut-band i::after{content:'';width:4px;height:8px;border-inline:2px solid #13504b}
+  #cut-band:active{cursor:grabbing}
+  #cut-band[aria-disabled=true]{opacity:.55;cursor:default}
+  @media(forced-colors:active){
+    #cut-band::before,#cut-band b,#cut-band i{forced-color-adjust:none;background:CanvasText}
+    #cut-band i{background:Highlight}
+    #cut-band i::after{border-color:HighlightText}
+  }
   #cut-actions,#cut-info,#cut-history{display:flex;align-items:center;gap:8px}
-  #cut-info{margin-bottom:9px}
+  #cut-info{margin:9px 0}
   #cut-history{flex-shrink:0;gap:6px}
   #cut-history button{font-size:13px;gap:5px;background:transparent;padding:6px 8px}
   #cut-history svg{width:16px;height:16px}
@@ -95,6 +111,10 @@
   @media(max-width:620px){
     #cut{padding:0 12px}
     #cut-fields{grid-template-columns:1fr auto}
+    #cut-shift{grid-template-columns:1fr auto auto auto;row-gap:2px}
+    #cut-band{grid-column:1/-1;grid-row:1;height:40px}
+    #cut-shift button{padding:10px 12px}
+    #cut-step{padding:8px}
     #cut-actions button{flex:1 0 auto;padding-inline:7px}
     #cut-history button{padding:8px 6px}
   }
@@ -328,7 +348,17 @@
           <label>终点（秒）<input id="cut-end" type="number" min="0" step="0.001" inputmode="decimal" aria-describedby="cut-message"></label>
           <button id="mark-end" title="暂停并标记当前位置（O）">设为终点</button>
         </div>
-        <div id="cut-band" aria-hidden="true"><i></i></div>
+        <div id="cut-shift" hidden>
+          <span id="cut-shift-label">平移选段</span>
+          <div id="cut-band" role="slider" tabindex="0" aria-labelledby="cut-shift-label" aria-valuemin="0"
+            title="拖动或按方向键平移，保持时长。Home / End 移至片头或片尾"><i></i></div>
+          <button id="cut-left"></button>
+          <select id="cut-step" aria-label="平移步长" title="按钮和方向键的平移步长">
+            <option value="1">1 毫秒</option><option value="10">10 毫秒</option>
+            <option value="100" selected>100 毫秒</option><option value="1000">1 秒</option>
+          </select>
+          <button id="cut-right"></button>
+        </div>
         <div id="cut-info">
           <span id="cut-message" role="status"></span>
           <span id="cut-progress" hidden></span>
@@ -520,6 +550,8 @@ function applyContrast(value) {
 contrast.onclick = () => applyContrast(!high);
 systemContrast.addEventListener('change', e => applyContrast(e.matches));
 const icons = {
+  'cut-left':'M20 12H4m7-7-7 7 7 7',
+  'cut-right':'M4 12h16m-7-7 7 7-7 7',
   'cut-undo':'M9 4 3 10l6 6M3 10h10a7 7 0 0 1 7 7v2',
   'cut-redo':'M15 4l6 6-6 6m6-6H11a7 7 0 0 0-7 7v2',
   projects:'M3 19V5h7l2 2h9v12zM3 10h18',
@@ -561,7 +593,7 @@ function icon(id) {
   svg.append(path);
   return svg;
 }
-for (const id of ['cut-undo','cut-redo','projects','view','prev','next','loop','contrast','compare','edit','all','save','png']) {
+for (const id of ['cut-left','cut-right','cut-undo','cut-redo','projects','view','prev','next','loop','contrast','compare','edit','all','save','png']) {
   el(id).prepend(icon(id === 'png' ? 'save' : id));
 }
 function filename(subject = track.skin) {

@@ -32,7 +32,8 @@ try {
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
           cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
-          cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount, 'initial cut controls');
+          cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount &&
+          el('cut-shift').hidden && cutStep.disabled, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -194,6 +195,21 @@ try {
   seek(120);
   markStart.click();
   check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
+  for (const control of [cutBand, cutStep, cutLeft, cutRight]) fitInside(control, el('cut'));
+  const openMark = cutIndex;
+  check(!cutLeft.disabled && cutRight.disabled && cutBand.tabIndex === 0 &&
+    cutBand.getAttribute('aria-valuemax') === '120', 'open end uses the full source duration');
+  check(!press(cutBand, 'End') && press(cutBand, 'ArrowLeft', {ctrlKey:true}) &&
+    cutIndex === openMark && !cutEnd.value, 'no-op keeps blank endpoint');
+  cutLeft.click();
+  check(cutStart.value === '0.020' && cutBounds().until === cutLength - 100 &&
+    cutIndex === openMark + 1 && elapsed === 120, 'move both marks in one edit');
+  cutLeft.click();
+  check(cutLeft.disabled && !cutRight.disabled && cutStart.value === '0.000' &&
+    cutBounds().until === cutLength - 120, 'partial step at the left edge');
+  cutUndo.click();
+  cutUndo.click();
+  check(cutStart.value === '0.120' && !cutEnd.value, 'undo recovers blank endpoint');
   seek(240);
   markEnd.click();
   check(!cutPreview.disabled && !cutBoard.disabled && cutExport.disabled, 'exclusive end includes only one frame');
@@ -204,7 +220,8 @@ try {
   seek(119);
   markEnd.click();
   check(cutPreview.disabled && cutBoard.disabled && cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
-  check(cutNav.hidden && !cutFrames.childElementCount, 'reversed marks remove stale samples');
+  check(cutNav.hidden && !cutFrames.childElementCount && el('cut-shift').hidden &&
+    cutLeft.disabled && cutRight.disabled, 'reversed marks remove stale samples and movement');
   seek(241);
   markEnd.click();
   check(cutExport.disabled === !window.CompressionStream, 'one millisecond of the next frame');
@@ -305,6 +322,17 @@ try {
   markEnd.click();
   check(cutStart.value === '4.357' && cutEnd.value === '8.071' &&
     cutExport.disabled === !window.CompressionStream && !playing, 'cross-scene cut');
+  check(cutBand.querySelectorAll('b').length === program.length - 1, 'scene boundaries on slider');
+  press(cutBand, 'End');
+  check(cutRight.disabled && cutBounds().from === total - 3714 && cutBounds().until === total &&
+    cutFrames.lastElementChild.value === String(total - 1), 'move to program end');
+  press(cutBand, 'Home');
+  check(cutLeft.disabled && cutStart.value === '0.000' && cutEnd.value === '3.714' &&
+    cutFrames.firstElementChild.value === '0', 'move to program start');
+  cutUndo.click();
+  cutUndo.click();
+  check(cutStart.value === '4.357' && cutEnd.value === '8.071' &&
+    +programScrub.value === 8071 && !playing, 'undo across scenes without seeking');
   const crop = animationPlan(programClips(), 1, false, 4357, 8071);
   check(crop[0].delay === 123 && crop.at(-1).delay === 21 &&
     crop.reduce((ms, frame) => ms + frame.delay, 0) === 3714, 'partial first and last frames');
