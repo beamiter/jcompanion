@@ -828,9 +828,11 @@ class Confidence(CognitionContracts):
             for command, feature in [("--memory-stats", "memory_stats_v1"),
                                      ("--memory-expiring", "memory_expiring_v1"),
                                      ("--memory-set-expiry", "memory_set_expiry_v1"),
+                                     ("--memory-rename", "memory_rename_v1"),
                                      ("--memory-duplicates", "memory_duplicates_v1")]:
                 extra = {
                     "--memory-set-expiry": ["1", "--revision", "1", "--expires-in", "1d"],
+                    "--memory-rename": ["1", "--revision", "1"],
                     "--memory-duplicates": ["1", "--revision", "1"],
                 }.get(command, [])
                 for reason in ("invalid_schema", "invalid_host_features"):
@@ -860,6 +862,7 @@ class Confidence(CognitionContracts):
                         self.assertEqual(out, "")
                         self.assertIn(f"upgrade the coordinator to use {command}", err)
                         self.assertNotIn("[y/N]", err)
+                        self.assertNotIn("New key", err)
                         self.assertNotIn("private", err)
 
     def test_duplicates_bind_scope_context_and_revision_without_sending_text(self):
@@ -1183,6 +1186,146 @@ class Confidence(CognitionContracts):
             declined = self.read_cli(*args, answer=answer)
             self.assertEqual((declined.returncode, declined.stdout), (0, ""))
         self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
+    def test_rename_requires_its_own_feature_scope_revision_and_review(self):
+        host = self.host("rename", LEGACY + ["memory_rename_v1"])
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "before", "private body")
+        entry = row["entry"]
+        request = {
+            "type": "memory_rename_propose", "context": ctx, "scope": entry["scope"],
+            "id": entry["id"], "expected_revision": 1, "new_key": "after",
+        }
+        other = self.host("other", FEATURES + ["memory_set_expiry_v1", "memory_duplicates_v1"])
+        alt = other.context(project="alpha")
+        other.send({**request, "context": alt})
+        self.assertEqual(other.until("operation_error")["reason"], "memory_rename_not_negotiated")
+        for options, error in [
+            ({"scope": {"kind": "project", "id": "beta"}}, "memory_scope_denied"),
+            ({"scope": {"kind": "global"}}, "memory_conflict"),
+            ({"context": {**ctx, "revision": ctx["revision"] + 1}}, "memory_stale_context"),
+            ({"expected_revision": 2}, "memory_conflict"),
+            ({"id": entry["id"] + 1}, "memory_conflict"),
+            ({"new_key": "before"}, "memory_unchanged"),
+        ]:
+            host.send({**request, **options})
+            self.assertEqual(host.until("memory_result")["status"], error)
+        host.send(request)
+        review = host.until("memory_rename_review")
+        self.assertEqual((review["context"], review["scope"]), (ctx, entry["scope"]))
+        self.assertEqual((review["entry"]["key"], review["new_key"]), ("before", "after"))
+        self.assertIsNone(review["entry"]["confidence"])
+        for field in ("value", "private body", "source", "explicit-confidence-fixture", "target"):
+            self.assertNotIn(field, json.dumps(review))
+        approval = {"type": "memory_approve", "context": ctx,
+                    "review_id": review["review_id"], "digest": review["digest"]}
+        other.send({**approval, "context": alt})
+        self.assertEqual(other.until("memory_result")["status"], "memory_review_not_owned")
+        host.send({**approval, "digest": "0" * 64})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_review")
+        self.assertEqual(self.row(host, ctx, 1), row)
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "committed")
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "memory_review_not_owned")
+        self.assertEqual(self.row(host, ctx, 1)["entry"], {**entry, "key": "after", "revision": 2})
+        self.assertFalse(self.requests())
+
+    def test_rename_cli_preserves_metadata_and_updates_search_in_one_scope(self):
+        host = self.host("rename-cli")
+        ctx = host.context(project="alpha")
+        scope = ["--scope", "project:alpha"]
+        added = self.save_cli(
+            ["--memory-add", *scope, "--kind", "experience", "--expires-in", "2d"],
+            "prior-key\nprivate experience\ny\n",
+        )
+        self.assertEqual(added.returncode, 0, added.stderr)
+        row = self.assess(host, ctx, self.row(host, ctx, 1), 870, 86_400_000)
+        self.put(host, ctx, "fresh-key", "unrelated", scope={"kind": "global"})
+        args = ["--memory-rename", "1", *scope, "--revision", "2"]
+        result = self.save_cli(args, "y\nfresh-key\r\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout),
+                         {"status": "committed", "action": "rename", "id": 1, "revision": 3})
+        for field in ('"prior-key"', '"fresh-key"', '"model_retrieval_granted": false'):
+            self.assertIn(field, result.stderr)
+        for private in ("private experience", "source_event_id", "source_refs", "memory-review-"):
+            self.assertNotIn(private, result.stderr)
+        after = self.row(host, ctx, 1)
+        self.assertEqual(after["entry"], {**row["entry"], "key": "fresh-key", "revision": 3})
+        self.assertEqual(after["metadata"], {**row["metadata"], "updated_at": after["metadata"]["updated_at"]})
+        for key, ids in [("prior-key", []), ("fresh-key", [1])]:
+            page = self.search_cli(f"{key}\ny\n", "project:alpha", "--no-excerpt")
+            self.assertEqual(page.returncode, 0, page.stderr)
+            self.assertEqual([r["id"] for r in json.loads(page.stdout)["entries"]], ids)
+        self.assertFalse(self.requests())
+
+    def test_rename_cli_rejects_invalid_names_collision_pause_and_missing_consent(self):
+        host = self.host("rename-denied")
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "original", "private body")
+        taken = self.put(host, ctx, "occupied", "private copy")
+        base = ["--memory-rename", "1", "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        for invalid in [base, [*args, "--kind", "note"], [*args, "--expires-in", "never"],
+                        [*args, "--multiline"], [*args, "--revision", "1"], [*base, "--revision", "0"]]:
+            result = self.read_cli(*invalid, answer="y\nfresh\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("New key", result.stderr)
+        for key in ("", "not valid", "x" * 129, "键", "original", "occupied"):
+            result = self.read_cli(*args, answer=f"y\n{key}\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("private", result.stderr)
+            self.assertNotIn("Type ", result.stderr)
+        for answer in ("n\n", "y\nfresh\n", "y\nfresh\n\n", "y\nfresh\nwrong\n"):
+            result = self.read_cli(*args, answer=answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertNotIn("private", result.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        paused = self.read_cli(*args, answer="y\nfresh\n")
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertIn("memory_paused", paused.stderr)
+        self.assertEqual(self.row(host, ctx, 1), row)
+        self.assertEqual(self.row(host, ctx, 2), taken)
+        self.assertFalse(self.requests())
+
+    def test_rename_lock_withdraws_review_and_reused_id_cannot_be_renamed(self):
+        host = self.host("rename-lock", FEATURES + ["memory_rename_v1"])
+        ctx = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "rename-lock-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, ctx, False)
+        row = self.put(host, ctx, "before", "old-private")
+        host.send({"type": "memory_rename_propose", "context": ctx, "scope": row["entry"]["scope"],
+                   "id": 1, "expected_revision": 1, "new_key": "after"})
+        review = host.until("memory_rename_review")
+        for locked in (True, False):
+            desktop.lock(locked)
+            self.wait_for_lock(host, ctx, locked)
+        stale = {"id": review["review_id"], "digest": review["digest"]}
+        self.assertIn(self.approve(host, ctx, stale), ("memory_review_not_owned", "memory_stale_review"))
+        self.assertEqual(self.row(host, ctx, 1), row)
+
+        def replace():
+            deletion = self.propose(host, ctx, {
+                "operation": "delete", "id": 1, "expected_revision": 1,
+            })
+            self.assertEqual(self.approve(host, ctx, deletion), "committed")
+            self.assertEqual(self.put(host, ctx, "before", "new-private")["entry"]["id"], 1)
+
+        args = ["--memory-rename", "1", "--scope", "project:alpha", "--revision", "1"]
+        result = self.save_cli(args, "y\nafter\n", during_review=replace)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("memory review expired", result.stderr)
+        self.assertNotIn("-private", result.stderr)
+        actual = self.row(host, ctx, 1)["entry"]
+        self.assertEqual((actual["key"], actual["value"]), ("before", "new-private"))
         self.assertFalse(self.requests())
 
     def test_set_expiry_requires_own_feature_scope_and_exact_approved_review(self):

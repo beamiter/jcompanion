@@ -283,7 +283,8 @@ outcome and never automatically retry the write.
 
 ## Find exact duplicates
 
-Append `memory_duplicates_v1` last. It requires `memory_management_metadata_v1`
+Place `memory_duplicates_v1` before `memory_rename_v1` when both are present.
+It requires `memory_management_metadata_v1`
 and works independently of index and search. Send `MemoryDuplicates` with the
 current `context`, one authorized `scope`, a positive `id`, an
 `expected_revision` from 1 through 2⁶³ − 1, a `limit` from 1 through 20
@@ -301,3 +302,29 @@ records and every kind are eligible. Results have descending IDs. For
 another page use the last returned ID in `next_before_id`. Null ends the
 list. Each page checks the scope and target again. The cursor grants no
 access and does not freeze the database between requests.
+
+## Rename a memory key
+
+Append `memory_rename_v1` last. It requires `memory_management_metadata_v1`
+and is independent of expiry edits and duplicate lookup. Send
+`MemoryRenamePropose` with the current `context`, one authorized `scope`,
+a positive `id`, `expected_revision` from 1 through 2⁶³ − 2 and `new_key`.
+The key contains 1 to 128 ASCII letters, digits or characters from `_-.:`.
+An unnegotiated request returns `memory_rename_not_negotiated`. Keeping the
+same key returns `memory_unchanged`. An occupied key in this scope, a missing
+entry or a scope or revision mismatch returns `memory_conflict` for an
+authorized scope. An unauthorized scope is denied before lookup.
+
+`MemoryRenameReview` echoes `context`, `scope` and `new_key`, and supplies
+`as_of_ms`, `review_id`, `digest` and the original `entry` as a
+`MemoryIndexEntry`. Confidence requires `memory_confidence_v1`. The body,
+source ID and evidence stay in the coordinator. Check the target and show
+both keys. Use `MemoryCancel` to decline. After explicit approval, send
+`MemoryApprove` on this connection with the matching context, review ID
+and digest. Lock or context loss withdraws the review.
+
+Commit requires unpaused memory, a matching generation and original entry,
+and a free key in this scope. A committed `MemoryResult` advances the
+revision by one and refreshes the update time. Expiry, provenance and
+confidence remain intact. After an unknown outcome, refresh the list
+before considering another write.

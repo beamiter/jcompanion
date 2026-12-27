@@ -66,12 +66,14 @@ enum WriteMode {
     Edit,
     Delete,
     SetExpiry,
+    Rename,
 }
 
 fn usage(mode: WriteMode) -> io::Error {
     let command = match mode {
         WriteMode::Add => "--memory-add",
         WriteMode::Edit => "--memory-edit ID --revision N",
+        WriteMode::Rename => return io::Error::other("usage: jcompaniond --memory-rename ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
         WriteMode::SetExpiry => return io::Error::other("usage: jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID --expires-in 45s|30m|2h|7d|never [--socket PATH]"),
         WriteMode::Delete => return io::Error::other("usage: jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
     };
@@ -107,7 +109,9 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--expires-in") if mode != WriteMode::Delete && expiry == Expiry::Keep => {
+            Some("--expires-in")
+                if (writing_value || mode == WriteMode::SetExpiry) && expiry == Expiry::Keep =>
+            {
                 expiry = argument
                     .to_str()
                     .and_then(Expiry::parse)
@@ -191,15 +195,19 @@ fn prompt_value(multiline: bool) -> io::Result<String> {
     })
 }
 
-pub fn add(args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let mut opts = options(args, WriteMode::Add)?;
+fn prompt_key() -> io::Result<String> {
     write!(
         io::stderr(),
         "New key (1–128 ASCII letters, digits, _, -, . or :): "
     )?;
-    let key = read_field(io::stdin().lock(), 128)
+    read_field(io::stdin().lock(), 128)
         .filter(|key| identifier(key))
-        .ok_or_else(|| io::Error::other("invalid memory key"))?;
+        .ok_or_else(|| io::Error::other("invalid memory key"))
+}
+
+pub fn add(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let mut opts = options(args, WriteMode::Add)?;
+    let key = prompt_key()?;
     let value = prompt_value(opts.multiline)?;
     let Some((mut client, context)) =
         management_client(opts.socket.take(), &opts.scope, Action::Add).map_err(prepare_error)?
@@ -311,6 +319,76 @@ pub fn delete(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     commit_review(&mut client, context, review.id, review.digest)
         .map_err(|error| write_error(error, true))?;
     let receipt = json!({"status":"committed","action":"delete","id":id,"revision":revision});
+    writeln!(io::stdout().lock(), "{receipt}")
+}
+
+/// Keep the new key out of the argument list. The coordinator checks the
+/// complete target locally and sends only the metadata needed for review.
+pub fn rename(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let id = target_id(&mut args, WriteMode::Rename)?;
+    let opts = options(args, WriteMode::Rename)?;
+    let revision = opts.revision.ok_or_else(|| usage(WriteMode::Rename))?;
+    let Some((mut client, context)) = management_client(opts.socket, &opts.scope, Action::Rename)
+        .map_err(|e| {
+        if e.kind() == io::ErrorKind::Unsupported {
+            io::Error::other("upgrade the coordinator to use --memory-rename")
+        } else {
+            prepare_error(e)
+        }
+    })?
+    else {
+        return Ok(());
+    };
+    let new_key = prompt_key()?;
+    client
+        .send(Request::MemoryRenamePropose {
+            context: context.clone(),
+            scope: opts.scope.clone(),
+            id,
+            expected_revision: revision,
+            new_key: new_key.clone(),
+        })
+        .map_err(prepare_error)?;
+    let Reply::MemoryRenameReview {
+        context: returned,
+        scope,
+        review_id,
+        digest,
+        as_of_ms,
+        entry,
+        new_key: reviewed,
+    } = Action::Rename
+        .wait(&mut client, |r| {
+            matches!(r, Reply::MemoryRenameReview { .. })
+        })
+        .map_err(prepare_error)?
+    else {
+        unreachable!()
+    };
+    if returned != context
+        || scope != opts.scope
+        || entry.id != id
+        || entry.revision != revision
+        || reviewed != new_key
+        || entry.key == new_key
+        || !identifier(&entry.key)
+        || !(1..=i64::MAX as u64).contains(&as_of_ms)
+        || entry.expired != entry.expires_at.is_some_and(|at| at <= as_of_ms)
+    {
+        return Err(changed());
+    }
+    let prompt = json!({
+        "action": "rename", "scope": scope, "entry": entry, "as_of_ms": as_of_ms,
+        "new_key": new_key, "model_retrieval_granted": false,
+    });
+    if !confirm_code(&mut client, review_id, &digest, &prompt, "save")? {
+        return Ok(());
+    }
+    if check_pause(&mut client, &context, &scope)? {
+        return Err(io::Error::other("memory_paused"));
+    }
+    commit_review(&mut client, context, review_id, digest).map_err(|e| write_error(e, true))?;
+    let receipt = json!({"status":"committed", "action":"rename", "id":id, "revision":revision+1});
     writeln!(io::stdout().lock(), "{receipt}")
 }
 
