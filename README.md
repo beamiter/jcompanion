@@ -32,7 +32,9 @@ To see why a plan is waiting, run
 `jcompaniond --plan-review PLAN_ID --context FILE --state blocked`.
 The [plan summary](docs/organism-plan-runtime.md) shows each blocked node's
 unfinished direct dependencies and totals for the whole plan. Omit the state
-and use `--summary` to list every node.
+and use `--summary` to list every node. To follow a single node through the
+plan, replace `--state blocked` with `--trace NODE_ID`. This shows what the node
+is waiting for and which tasks depend on it, with one shortest path per result.
 
 The default socket is `$XDG_RUNTIME_DIR/jcompanion/eva.sock`, falling back to
 `PROFILE/companion.sock` without a runtime directory. `EVA_COMPANION_SOCKET`
@@ -95,6 +97,9 @@ the same. **撤销收藏** reverses that edit, even with eight saved ranges.
 Choose **整理收藏** to move a range with the arrow buttons or **Alt+↑/↓**.
 **按起点排序** sorts the list by start time. **撤销收藏** and **重做收藏**
 keep the last 50 list edits separate from your clip marks.
+To preview or export a few ranges, choose **挑选收藏** and check their
+thumbnails. **连播所选**, **所选分镜 PNG** and **导出所选动图** use the
+list order. Choose **退出挑选** to work with all favorites again.
 Choose **连播收藏** to play just the saved ranges in list order.
 Use **导出收藏动图** to export that sequence as one APNG. Gaps are
 skipped and overlapping portions play once for each range that includes them.
