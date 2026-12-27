@@ -28,6 +28,17 @@ env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
   python3 tests/bench_operator.py --list-pages --runs 15 target/release/jcompaniond /path/to/previous/jcompaniond
 ```
 
+To measure literal search, use `--search-pages` with the same two
+binaries. Each 8,190-byte value contains the query once near the middle.
+The test checks the exact excerpt and matching field, plus equality of
+the full JSON report. Reverse the binary order to test the new CLI on a
+coordinator that predates `memory_search_v1`.
+
+```sh
+env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
+  python3 tests/bench_operator.py --search-pages --runs 15 target/release/jcompaniond /path/to/previous/jcompaniond
+```
+
 The Rust benchmark uses 64 prebuilt user and assistant pairs. It times
 excerpt admission and byte accounting in isolation. It compares
 whole-message sizing with incremental sizing for short, multilingual and
