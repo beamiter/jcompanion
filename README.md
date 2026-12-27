@@ -63,6 +63,8 @@ enter seconds to three decimal places, then choose **导出选段动图**.
 A selection can cross scene boundaries. Choose **预览选段** to play
 just that range. Turn on looping to rehearse the cut. **退出预览** or
 **Esc** restores the position where you started the preview.
+Choose **选段分镜 PNG** for a single image with up to six evenly spaced
+frames, their original timestamps and scene labels.
 
 Choose **专注观看** or press **F** with focus on the stage to hide the editor.
 The scene menu jumps to any part of a playlist or the current preview.
@@ -161,6 +163,16 @@ The report groups active and expired entries by kind. The count due to
 expire in the next seven days is included in the active count. Check
 `next_expiry_at` for the nearest future deadline in Unix milliseconds.
 The coordinator must support [scope statistics](docs/cards-and-consent.md#count-memories-by-kind).
+
+To see which keys expire soon, [review upcoming deadlines](docs/cards-and-consent.md#review-upcoming-deadlines)
+in order. The default is seven days. Use `--days` to look further ahead.
+
+```sh
+./target/debug/jcompaniond --memory-expiring --scope project:alpha --days 30 --limit 5
+```
+
+To continue, replace `--days 30` with `--after` followed by the returned
+`next_after` string. Keep the same scope and any `--kind` filter.
 
 List the expired preferences in a project. Omit `--kind` for all kinds,
 or use `--status active` for entries that have not expired.
