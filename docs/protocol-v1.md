@@ -357,7 +357,8 @@ deadline. Setting `procedure` grants no execution or recall permissions.
 
 ## Preview question recall
 
-Append `memory_preview_v1` last. It requires `memory_management_metadata_v1`.
+Place `memory_preview_v1` after `memory_set_kind_v1` when both are present.
+It requires `memory_management_metadata_v1`.
 Send `MemoryPreview` with the current `context`, one authorized `scope` and
 a nonblank `question` of at most 8192 UTF-8 bytes with no NUL. Without
 negotiation the coordinator returns `memory_preview_not_negotiated`.
@@ -375,3 +376,29 @@ The coordinator uses the same per-scope ranking as dialogue before the
 combined memory size check. No question, body, excerpt, source ID or
 evidence appears in the reply. The operation neither changes `MemoryUse`
 grants nor starts a model request.
+
+## Explain recall and measure dialogue memory
+
+Append `memory_preview_explain_v1` last. Both `memory_preview_v1` and
+`memory_confidence_v1` must also be negotiated. Send `MemoryPreviewExplain`
+with the same `context`, `scope` and `question` fields and limits as
+`MemoryPreview`. Without negotiation the coordinator replies with
+`memory_preview_explain_not_negotiated`. A regular preview keeps its
+existing response shape even on connections that negotiated explanations.
+
+`MemoryPreviewExplained` echoes `context` and `scope` and returns
+`as_of_ms`, `selection` and up to four ranked `entries`. Each contains
+`entry` (a `MemoryIndexEntry`) and `reason`. `term_hits` counts matching
+distinct terms, up to 16. `phrase_hits` counts matched phrase links, up to
+15. The sum determines relevance. The split never breaks a tie. A fallback
+has zero for both counts. No term text, excerpt, source ID or evidence
+is returned.
+
+In each `reason`, `v1_bytes` measures the serialized entry including any
+assessment and `v2_bytes` measures the UTF-8 length of `key: value`.
+Both sizes come from the same records and time as the counts. For the
+active route, sum its sizes once per selected record across distinct
+authorized scopes. Exactly 4096 bytes is permitted. A larger total yields
+`memory_context_budget_narrow_scope` before dispatch. This check covers
+dialogue memory only. The preview still returns all selected candidates
+and never makes a provider request or grants model access.

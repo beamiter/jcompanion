@@ -143,6 +143,8 @@ pub enum HostFeature {
     MemorySetKindV1,
     /// Preview one scope's ranked candidates without granting model access.
     MemoryPreviewV1,
+    /// Include aggregate match counts and both dialogue encoding sizes.
+    MemoryPreviewExplainV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -212,6 +214,11 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
+    if features.contains(&MemoryPreviewExplainV1)
+        && !(features.contains(&MemoryPreviewV1) && features.contains(&MemoryConfidenceV1))
+    {
+        return false;
+    }
     if (features.contains(&MemoryConfidenceV1)
         || features.contains(&MemoryTypedV1)
         || features.contains(&MemoryIndexV1)
@@ -270,6 +277,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryRenameV1,
         MemorySetKindV1,
         MemoryPreviewV1,
+        MemoryPreviewExplainV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -814,6 +822,24 @@ pub struct MemoryManagementEntry {
 /// A preview uses the same per-scope limit as question recall, before encoding.
 pub const MEMORY_RECALL_LIMIT: usize = 4;
 pub const MAX_PREVIEW_QUESTION_BYTES: usize = 8192;
+/// Across all authorized scopes, after choosing the dialogue encoding.
+pub const DIALOGUE_MEMORY_BYTES: usize = 4096;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPreviewReason {
+    pub term_hits: usize,
+    pub phrase_hits: usize,
+    pub v1_bytes: usize,
+    pub v2_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryPreviewCandidate {
+    pub entry: MemoryIndexEntry,
+    pub reason: MemoryPreviewReason,
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1114,6 +1140,11 @@ pub enum Request {
         scope: MemoryScope,
     },
     MemoryPreview {
+        context: ContextRef,
+        scope: MemoryScope,
+        question: String,
+    },
+    MemoryPreviewExplain {
         context: ContextRef,
         scope: MemoryScope,
         question: String,
@@ -2050,6 +2081,13 @@ pub enum Reply {
         selection: MemoryPreviewSelection,
         entries: Vec<MemoryIndexEntry>,
     },
+    MemoryPreviewExplained {
+        context: ContextRef,
+        scope: MemoryScope,
+        as_of_ms: u64,
+        selection: MemoryPreviewSelection,
+        entries: Vec<MemoryPreviewCandidate>,
+    },
     MemoryExpiring {
         context: ContextRef,
         scope: MemoryScope,
@@ -2931,6 +2969,11 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
             context,
             scope,
             question,
+        }
+        | Request::MemoryPreviewExplain {
+            context,
+            scope,
+            question,
         } if !valid_context(context)
             || !valid_scope(scope)
             || question.len() > MAX_PREVIEW_QUESTION_BYTES
@@ -3419,6 +3462,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_explanations_require_both_preview_and_assessment_features() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryManagementMetadataV1,
+            MemoryPreviewV1,
+            MemoryPreviewExplainV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(6, MemoryConfidenceV1);
+        assert!(valid_host_features(&features));
+        features.swap(7, 8);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        assert!(!valid_host_features(&features));
+    }
+
+    #[test]
     fn preview_is_opt_in_and_accepts_only_one_scoped_question() {
         use serde_json::json;
         use HostFeature::*;
@@ -3449,6 +3514,9 @@ mod tests {
         });
         let accepts = |msg: &serde_json::Value| decode(&serde_json::to_vec(msg).unwrap()).is_ok();
         assert!(accepts(&envelope));
+        let mut explained = envelope.clone();
+        explained["body"]["type"] = json!("memory_preview_explain");
+        assert!(accepts(&explained));
         for (field, value) in [
             ("context", json!(null)),
             ("scope", json!({"kind":"task","id":""})),
@@ -3462,6 +3530,8 @@ mod tests {
         ] {
             let mut bad = envelope.clone();
             bad["body"][field] = value;
+            assert!(!accepts(&bad), "{field}");
+            bad["body"]["type"] = json!("memory_preview_explain");
             assert!(!accepts(&bad), "{field}");
         }
     }

@@ -827,6 +827,7 @@ class Confidence(CognitionContracts):
             listener.settimeout(3)
             for command, feature in [("--memory-stats", "memory_stats_v1"),
                                      ("--memory-preview", "memory_preview_v1"),
+                                     ("--memory-preview", "memory_preview_explain_v1"),
                                      ("--memory-expiring", "memory_expiring_v1"),
                                      ("--memory-set-expiry", "memory_set_expiry_v1"),
                                      ("--memory-rename", "memory_rename_v1"),
@@ -838,8 +839,10 @@ class Confidence(CognitionContracts):
                     "--memory-set-kind": ["1", "--revision", "1", "--kind", "procedure"],
                     "--memory-duplicates": ["1", "--revision", "1"],
                 }.get(command, [])
+                if feature == "memory_preview_explain_v1":
+                    extra = ["--explain"]
                 for reason in ("invalid_schema", "invalid_host_features"):
-                    with self.subTest(command=command, reason=reason), subprocess.Popen(
+                    with self.subTest(command=command, feature=feature, reason=reason), subprocess.Popen(
                         [str(ipc.BINARY), command, *extra, "--scope", "project:alpha", "--socket", str(self.path)],
                         env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE, text=True,
@@ -864,6 +867,8 @@ class Confidence(CognitionContracts):
                         self.assertNotEqual(cli.returncode, 0)
                         self.assertEqual(out, "")
                         self.assertIn(f"upgrade the coordinator to use {command}", err)
+                        if feature == "memory_preview_explain_v1":
+                            self.assertIn("--memory-preview --explain", err)
                         self.assertNotIn("[y/N]", err)
                         self.assertNotIn("New key", err)
                         self.assertNotIn("Question (", err)
@@ -1110,6 +1115,165 @@ class Confidence(CognitionContracts):
         self.assertEqual(cancelled.stdout, "")
         self.assertNotIn("Question (", cancelled.stderr)
         self.assertFalse(self.requests())
+
+    def test_preview_explain_requires_separate_negotiation_and_active_scope(self):
+        features = FEATURES + ["memory_preview_v1"]
+        old = self.host("preview-only", features)
+        request = dict(type="memory_preview_explain", context=old.context(project="alpha"),
+                       scope={"kind": "project", "id": "alpha"}, question="cargo test")
+        old.send(request)
+        self.assertEqual(old.until("operation_error")["reason"], "memory_preview_explain_not_negotiated")
+        host = self.host("explain", features + ["memory_preview_explain_v1"])
+        context = host.context(project="alpha")
+        request["context"] = context
+        self.put(host, context, "tests", "cargo test private-blue")
+        self.put(host, context, "elsewhere", "cargo test private-red", scope={"kind": "global"})
+        host.send(request)
+        response = host.until("memory_preview_explained")
+        self.assertEqual((response["context"], response["scope"]), (context, request["scope"]))
+        self.assertEqual(response["selection"], "matched")
+        candidate, = response["entries"]
+        self.assertEqual(candidate["entry"]["key"], "tests")
+        reason = candidate["reason"]
+        self.assertEqual((reason["term_hits"], reason["phrase_hits"]), (2, 1))
+        for private in ["cargo", "private-", "elsewhere", "source_event_id", "source_refs",
+                        "explicit-confidence-fixture", "excerpt", "question"]:
+            self.assertNotIn(private, json.dumps(response))
+        host.send({**request, "type": "memory_preview"})
+        plain = host.until("memory_preview")
+        self.assertEqual(plain["entries"], [candidate["entry"]])
+        host.send({**request, "scope": {"kind": "project", "id": "beta"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        host.send({**request, "context": {**context, "revision": 99}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_context")
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        host.send(request)
+        self.assertEqual(host.until("memory_result")["status"], "memory_paused")
+        desktop = history_contracts.DesktopPeer(self.path, "preview-explain-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        self.assertFalse(self.requests())
+
+    def test_preview_explain_cli_preserves_order_reports_both_sizes_and_omits_content(self):
+        host = self.host("explain-cli")
+        context = host.context(project="alpha")
+        values = {"full": '窗口渲染 "private"\\\n', "partial": "窗口 private", "other": "private"}
+        for key, value in values.items():
+            row = self.put(host, context, key, value)
+            if key == "full":
+                self.assess(host, context, row, 840)
+        args = ["--memory-preview", "--scope", "project:alpha"]
+        query = "y\n窗口渲染\n"
+        db = self.profile / "memory.sqlite"
+        snapshot = db.read_bytes()
+        regular = self.read_cli(*args, answer=query)
+        detail = self.read_cli(*args, "--explain", answer=query)
+        self.assertEqual(detail.returncode, 0, detail.stderr)
+        before, after = json.loads(regular.stdout), json.loads(detail.stdout)
+        self.assertNotIn("budget", before)
+        self.assertEqual(after["selection"], "matched")
+        self.assertFalse(after["context_budget_applied"])
+        self.assertFalse(after["model_retrieval_granted"])
+        self.assertEqual([x["key"] for x in after["entries"]], ["full", "partial"])
+        reasons = [x.pop("reason") for x in after["entries"]]
+        self.assertEqual(after["entries"], before["entries"])
+        self.assertEqual([(x["term_hits"], x["phrase_hits"]) for x in reasons], [(3, 2), (1, 0)])
+        for row, reason in zip(after["entries"], reasons):
+            text = f"{row['key']}: {values[row['key']]}"
+            self.assertEqual(reason["v2_bytes"], len(text.encode()))
+            self.assertGreater(reason["v1_bytes"], reason["v2_bytes"])
+        self.assertEqual(after["budget"], dict(limit_bytes=4096, v1_fits=True, v2_fits=True,
+                         v1_bytes=sum(r["v1_bytes"] for r in reasons), v2_bytes=sum(r["v2_bytes"] for r in reasons)))
+        fallback = self.read_cli(*args, "--explain", answer="y\norchard\n")
+        report = json.loads(fallback.stdout)
+        self.assertEqual(report["selection"], "fallback")
+        self.assertEqual(len(report["entries"]), 3)
+        for item in report["entries"]:
+            self.assertEqual((item["reason"]["term_hits"], item["reason"]["phrase_hits"]), (0, 0))
+        empty = self.read_cli("--memory-preview", "--explain", "--scope", "global", answer="orchard")
+        self.assertEqual(json.loads(empty.stdout)["budget"], dict(limit_bytes=4096, v1_fits=True,
+                         v2_fits=True, v1_bytes=0, v2_bytes=0))
+        zh = self.read_cli(*args, "--zh", "--explain", answer=query)
+        for label in ["命中词 3 · 短语 2", "v1 ·", "v2 ·", "/4096 字节", "剩余"]:
+            self.assertIn(label, zh.stdout)
+        for result in [detail, fallback, empty, zh]:
+            for private in ["窗口", "private", "explicit-confidence-fixture", "orchard", "source_refs", "excerpt"]:
+                self.assertNotIn(private, result.stdout + result.stderr)
+        for invalid in [[*args, "--explain", "--explain"], ["--memory-stats", "--scope", "global", "--explain"]]:
+            result = self.read_cli(*invalid, answer=query)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Question (", result.stderr)
+        self.assertEqual(snapshot, db.read_bytes())
+        self.assertFalse(self.requests())
+
+    def test_preview_explain_predicts_plain_prompt_budget_including_escapes(self):
+        self.provider([{"status": 200, "body": envelope("synthetic reply")}],
+                      decision="v1", structured_outputs=False)
+        host = self.host("predict-plain")
+        context = host.context(project="alpha")
+        scope = {"kind": "project", "id": "alpha"}
+        prefix = '米 "quoted" \\\n'
+        first = self.put(host, context, "needle", prefix)
+        length = len(json.dumps(first["entry"], ensure_ascii=False, separators=(",", ":")).encode())
+        body = prefix + "x" * (4096 - length)
+        row = self.put(host, context, "needle", body, first["entry"]["revision"])
+        args = ["--memory-preview", "--scope", "project:alpha", "--explain"]
+        result = self.read_cli(*args, answer="y\nneedle\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        budget = json.loads(result.stdout)["budget"]
+        self.assertEqual(budget["v1_bytes"], 4096)
+        self.assertTrue(budget["v1_fits"])
+        self.assertLess(budget["v2_bytes"], budget["v1_bytes"])
+        self.assertFalse(self.requests())
+        host.send({"type": "memory_use", "context": context, "scopes": [scope]})
+        self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.assertEqual(self.ask(host, context, "plain-limit", "needle")["status"], "generated")
+        self.put(host, context, "needle", body + "x", row["entry"]["revision"])
+        result = self.read_cli(*args, answer="y\nneedle\n")
+        budget = json.loads(result.stdout)["budget"]
+        self.assertEqual(budget["v1_bytes"], 4097)
+        self.assertFalse(budget["v1_fits"])
+        self.assertTrue(budget["v2_fits"])
+        host.send(dict(type="dialogue_start", turn_id="plain-over", context=context,
+                       text="needle", approved_selection=None))
+        self.assertEqual(host.until("dialogue")["status"], "memory_context_budget_narrow_scope")
+        self.assertEqual(len(self.requests()), 1)
+
+    def test_preview_explain_predicts_exact_decision_budget_before_dispatch(self):
+        self.provider([{"status": 200, "body": envelope(reply())}])
+        host = self.host("predict-budget")
+        context = host.context(project="alpha")
+        scope = {"kind": "project", "id": "alpha"}
+        key, question = "needle", "needle"
+        body = "x" * (4096 - len(key) - 2)
+        row = self.put(host, context, key, body)
+        args = ["--memory-preview", "--scope", "project:alpha", "--explain"]
+        before = self.read_cli(*args, answer="y\nneedle\n")
+        budget = json.loads(before.stdout)["budget"]
+        self.assertEqual(budget["v2_bytes"], 4096)
+        self.assertTrue(budget["v2_fits"])
+        self.assertFalse(budget["v1_fits"])
+        self.assertFalse(self.requests())
+        host.send({"type": "memory_use", "context": context, "scopes": [scope]})
+        self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.assertEqual(self.ask(host, context, "at-limit", question)["status"], "generated")
+        self.assertEqual(len(self.memories_sent()[0]["text"].encode()), budget["v2_bytes"])
+        self.put(host, context, key, body + "x", row["entry"]["revision"])
+        over = self.read_cli(*args, answer="y\nneedle\n")
+        budget = json.loads(over.stdout)["budget"]
+        self.assertEqual(budget["v2_bytes"], 4097)
+        self.assertFalse(budget["v2_fits"])
+        zh = self.read_cli(*args, "--zh", answer="y\nneedle\n")
+        self.assertIn("v2 · 4097/4096 字节 · 超出 1 字节", zh.stdout)
+        host.send(dict(type="dialogue_start", turn_id="over-limit", context=context, text=question,
+                       approved_selection=None))
+        self.assertEqual(host.until("dialogue")["status"], "memory_context_budget_narrow_scope")
+        self.assertEqual(len(self.requests()), 1)
 
     def test_stats_use_separate_negotiation_and_disclose_only_aggregate_counts(self):
         host = self.host("stats", LEGACY + ["memory_stats_v1"])

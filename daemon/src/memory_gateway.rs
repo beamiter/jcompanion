@@ -30,7 +30,7 @@ impl Recall {
             .map(|(_, entry, metadata)| {
                 let text = prompt_entry(&entry, metadata.confidence, self.now)?;
                 bytes += text.len();
-                if bytes > 4096 {
+                if bytes > DIALOGUE_MEMORY_BYTES {
                     return Err("memory_context_budget_narrow_scope".into());
                 }
                 Ok(text)
@@ -45,7 +45,7 @@ impl Recall {
             .map(|(scope, entry, metadata)| {
                 let item = memory_item(scope, entry, metadata, self.now)?;
                 bytes += item.text.len();
-                if bytes > 4096 {
+                if bytes > DIALOGUE_MEMORY_BYTES {
                     return Err("memory_context_budget_narrow_scope".into());
                 }
                 Ok(item)
@@ -68,6 +68,10 @@ fn prompt_entry(
     serde_json::to_string(&value).map_err(|_| "memory_schema".into())
 }
 
+fn item_text(entry: &memory::Entry) -> String {
+    format!("{}: {}", entry.key, entry.value)
+}
+
 fn memory_item(
     scope: MemoryScope,
     entry: memory::Entry,
@@ -83,7 +87,7 @@ fn memory_item(
         origin: convert(&provenance.origin)?,
         sources: provenance.source_refs,
         confidence: metadata.confidence.map(|value| confidence_view(value, now)),
-        text: format!("{}: {}", entry.key, entry.value),
+        text: item_text(&entry),
     })
 }
 
@@ -163,6 +167,51 @@ fn index_entry(
             .confidence
             .filter(|_| confidence_supported)
             .map(|value| confidence_view(value, now)),
+    }
+}
+
+fn explained_entry(
+    candidate: memory::ExplainedEntry,
+    now: u64,
+) -> Result<MemoryPreviewCandidate, String> {
+    let memory::ExplainedEntry {
+        entry,
+        metadata,
+        term_hits,
+        phrase_hits,
+    } = candidate;
+    // Measure the same encodings as Recall. No generated prompt or body leaves
+    // the coordinator. Computing both does not require a configured provider.
+    let reason = MemoryPreviewReason {
+        term_hits,
+        phrase_hits,
+        v1_bytes: prompt_entry(&entry, metadata.confidence.clone(), now)?.len(),
+        v2_bytes: item_text(&entry).len(),
+    };
+    let row = memory::index::IndexEntry {
+        id: entry.id,
+        key: entry.key,
+        revision: entry.revision,
+        created_at: entry.created_at,
+        expires_at: entry.expires_at,
+        updated_at: metadata.updated_at,
+        kind: metadata.provenance.kind,
+        origin: metadata.provenance.origin,
+        confidence: metadata.confidence,
+    };
+    Ok(MemoryPreviewCandidate {
+        entry: index_entry(row, true, now),
+        reason,
+    })
+}
+
+fn preview_selection(empty: bool, matched: bool) -> MemoryPreviewSelection {
+    if empty {
+        MemoryPreviewSelection::Empty
+    } else if matched {
+        MemoryPreviewSelection::Matched
+    } else {
+        MemoryPreviewSelection::Fallback
     }
 }
 
@@ -321,23 +370,41 @@ impl Gateway {
                 let preview = s
                     .preview_relevant(&scope_db, question, now, MEMORY_RECALL_LIMIT)
                     .map_err(error)?;
-                let selection = if preview.entries.is_empty() {
-                    MemoryPreviewSelection::Empty
-                } else if preview.matched {
-                    MemoryPreviewSelection::Matched
-                } else {
-                    MemoryPreviewSelection::Fallback
-                };
                 Ok(Reply::MemoryPreview {
                     context: context.clone(),
                     scope: scope.clone(),
                     as_of_ms: now,
-                    selection,
+                    selection: preview_selection(preview.entries.is_empty(), preview.matched),
                     entries: preview
                         .entries
                         .into_iter()
                         .map(|row| index_entry(row, confidence_supported, now))
                         .collect(),
+                })
+            }
+            Request::MemoryPreviewExplain {
+                context,
+                scope,
+                question,
+            } => {
+                let scope_db =
+                    metadata_scope(context, scope, "memory_preview_explain_not_negotiated")?;
+                if !confidence_supported {
+                    return Err("memory_preview_explain_not_negotiated".into());
+                }
+                let rows = s
+                    .explain_relevant(&scope_db, question, now, MEMORY_RECALL_LIMIT)
+                    .map_err(error)?;
+                let matched = rows.first().is_some_and(|r| r.term_hits > 0);
+                Ok(Reply::MemoryPreviewExplained {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    as_of_ms: now,
+                    selection: preview_selection(rows.is_empty(), matched),
+                    entries: rows
+                        .into_iter()
+                        .map(|row| explained_entry(row, now))
+                        .collect::<Result<_, _>>()?,
                 })
             }
             Request::MemoryStats { context, scope } => {
@@ -987,6 +1054,29 @@ mod tests {
             }
         }
         let body = "x".repeat(4000);
+        let escaped = "猫\n\\\"".repeat(250);
+        let (_, entry, metadata) = recalled(escaped.clone()).rows.pop().unwrap();
+        let detail = explained_entry(
+            memory::ExplainedEntry {
+                entry,
+                metadata,
+                term_hits: 2,
+                phrase_hits: 1,
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            detail.reason.v1_bytes,
+            recalled(escaped.clone()).into_prompt().unwrap()[0].len()
+        );
+        assert_eq!(
+            detail.reason.v2_bytes,
+            recalled(escaped).into_items().unwrap()[0].text.len()
+        );
+        assert_eq!((detail.reason.term_hits, detail.reason.phrase_hits), (2, 1));
+        let json = serde_json::to_string(&detail).unwrap();
+        assert!(!json.contains("猫") && !json.contains("reviewed-source"));
         assert_eq!(
             recalled(body.clone()).into_items().unwrap()[0].text,
             format!("build: {body}")

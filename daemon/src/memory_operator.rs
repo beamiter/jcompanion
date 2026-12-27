@@ -31,7 +31,7 @@ enum Action {
     Index,
     Search,
     Stats,
-    Preview,
+    Preview { explain: bool },
     Expiring,
     SetExpiry,
     Duplicates,
@@ -310,8 +310,11 @@ fn connect_management(
             requested.push(HostFeature::MemorySearchV1);
         } else if matches!(action, Action::Stats) {
             requested.push(HostFeature::MemoryStatsV1);
-        } else if matches!(action, Action::Preview) {
+        } else if let Action::Preview { explain } = action {
             requested.push(HostFeature::MemoryPreviewV1);
+            if explain {
+                requested.push(HostFeature::MemoryPreviewExplainV1);
+            }
         } else if matches!(action, Action::Expiring) {
             requested.push(HostFeature::MemoryExpiringV1);
         } else if matches!(action, Action::SetExpiry) {
@@ -351,7 +354,7 @@ fn connect_management(
                 Action::Index
                     | Action::Search
                     | Action::Stats
-                    | Action::Preview
+                    | Action::Preview { .. }
                     | Action::Expiring
                     | Action::SetExpiry
                     | Action::Duplicates
@@ -439,7 +442,8 @@ fn management_client(
             Action::Index => prompt("list")?,
             Action::Search => prompt("search")?,
             Action::Stats => prompt("stats")?,
-            Action::Preview => prompt("preview")?,
+            Action::Preview { explain: true } => prompt("preview_explain")?,
+            Action::Preview { explain: false } => prompt("preview")?,
             Action::Expiring => prompt("expiring")?,
             Action::SetExpiry => prompt("set_expiry")?,
             Action::Duplicates => prompt("duplicates")?,
@@ -506,11 +510,20 @@ pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
 
+struct ScopeOptions {
+    scope: MemoryScope,
+    socket: Option<PathBuf>,
+    zh: bool,
+    explain: bool,
+}
+
 fn scope_options(
     mut arguments: impl Iterator<Item = OsString>,
     usage: fn() -> io::Error,
-) -> io::Result<(MemoryScope, Option<PathBuf>, bool)> {
+    allow_explain: bool,
+) -> io::Result<ScopeOptions> {
     let (mut scope, mut socket, mut zh) = (None, None, false);
+    let mut explain = false;
     while let Some(flag) = arguments.next() {
         match flag.to_str() {
             Some("--scope") if scope.is_none() => {
@@ -521,10 +534,16 @@ fn scope_options(
                 socket = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
             }
             Some("--zh") if !zh => zh = true,
+            Some("--explain") if allow_explain && !explain => explain = true,
             _ => return Err(usage()),
         }
     }
-    Ok((scope.ok_or_else(usage)?, socket, zh))
+    Ok(ScopeOptions {
+        scope: scope.ok_or_else(usage)?,
+        socket,
+        zh,
+        explain,
+    })
 }
 
 // Emit only canonical --scope arguments, with a strictly advancing cursor.

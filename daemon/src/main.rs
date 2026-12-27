@@ -102,6 +102,7 @@ struct Peer {
     memory_search: bool,
     memory_stats: bool,
     memory_preview: bool,
+    memory_preview_explain: bool,
     memory_expiring: bool,
     memory_set_expiry: bool,
     memory_duplicates: bool,
@@ -745,7 +746,7 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
        jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
-       jcompaniond --memory-preview --scope global|project:ID|task:ID [--zh] [--socket PATH]
+       jcompaniond --memory-preview --scope global|project:ID|task:ID [--explain] [--zh] [--socket PATH]
        jcompaniond --memory-expiring --scope global|project:ID|task:ID
                     [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]
        jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID
@@ -779,6 +780,7 @@ End multiline input with a single dot. Double a leading dot to keep it.
 It returns no keys or values. Add --zh for a Chinese summary.
 --memory-preview reads one question from stdin after scope confirmation.
 It shows up to four ranked candidates before the model context budget is applied.
+Add --explain to see term and phrase counts and the v1/v2 memory byte budgets.
 No bodies, model calls or new retrieval grants. Add --zh for a Chinese summary.
 --memory-expiring lists upcoming expirations, nearest first (default 7 days).
 Reuse next_after with the same scope and kind, omitting --days.
@@ -1126,6 +1128,7 @@ fn start(
                             memory_search: false,
                             memory_stats: false,
                             memory_preview: false,
+                            memory_preview_explain: false,
                             memory_expiring: false,
                             memory_set_expiry: false,
                             memory_duplicates: false,
@@ -1419,6 +1422,8 @@ fn start(
                                 p.memory_search = features.contains(&HostFeature::MemorySearchV1);
                                 p.memory_stats = features.contains(&HostFeature::MemoryStatsV1);
                                 p.memory_preview = features.contains(&HostFeature::MemoryPreviewV1);
+                                p.memory_preview_explain =
+                                    features.contains(&HostFeature::MemoryPreviewExplainV1);
                                 p.memory_expiring =
                                     features.contains(&HostFeature::MemoryExpiringV1);
                                 p.memory_set_expiry =
@@ -2475,6 +2480,7 @@ fn start(
                                     | Request::MemorySearch { .. }
                                     | Request::MemoryStats { .. }
                                     | Request::MemoryPreview { .. }
+                                    | Request::MemoryPreviewExplain { .. }
                                     | Request::MemoryExpiring { .. }
                                     | Request::MemoryExpiryPropose { .. }
                                     | Request::MemoryDuplicates { .. }
@@ -3010,6 +3016,13 @@ fn start(
                                 })?;
                                 None
                             }
+                            Request::MemoryPreviewExplain { .. } if !p.memory_preview_explain => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_preview_explain".into(),
+                                    reason: "memory_preview_explain_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemorySearch { .. } if !p.memory_search => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_search".into(),
@@ -3032,6 +3045,7 @@ fn start(
                             | Request::MemorySearch { .. }
                             | Request::MemoryStats { .. }
                             | Request::MemoryPreview { .. }
+                            | Request::MemoryPreviewExplain { .. }
                             | Request::MemoryExpiring { .. }
                             | Request::MemoryExpiryPropose { .. }
                             | Request::MemoryDuplicates { .. }

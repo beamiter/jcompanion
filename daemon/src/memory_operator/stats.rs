@@ -14,7 +14,9 @@ fn usage() -> io::Error {
 }
 
 pub fn stats(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (scope, socket, zh) = scope_options(arguments, usage)?;
+    let ScopeOptions {
+        scope, socket, zh, ..
+    } = scope_options(arguments, usage, false)?;
     let Some((mut client, context)) =
         management_client(socket, &scope, Action::Stats).map_err(|error| {
             if error.kind() == io::ErrorKind::Unsupported {
