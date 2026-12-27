@@ -77,3 +77,11 @@ jobs:
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/delegation_contracts.py --binary target/debug/jcompaniond --report target/delegation-contracts.json
       - name: Ready plan node preparation IPC contracts
         run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/plan_node_preparation_contracts.py --binary target/debug/jcompaniond --report target/plan-node-preparation-contracts.json
+      - name: Plan review and filtered summaries
+        run: timeout 90s env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test python3 tests/plan_operator_contracts.py --binary target/debug/jcompaniond --report target/plan-operator-contracts.json
+      - name: Local usage reports and provider controls
+        run: |
+          unset SSH_CONNECTION SSH_TTY
+          export XDG_SESSION_ID=eva-fault-test
+          timeout 60s python3 tests/ipc_contracts.py target/debug/jcompaniond --report target/daemon-contracts.json
+          timeout 60s python3 tests/provider_controls.py --binary target/debug/jcompaniond --report target/provider-controls.json
