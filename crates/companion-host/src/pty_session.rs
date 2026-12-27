@@ -77,15 +77,18 @@ mod linux {
 
     fn parse(text: &str) -> Option<State> {
         let (pid, _) = text.split_once('(')?;
-        let fields: Vec<_> = text
-            .get(text.rfind(')')? + 1..)?
-            .split_whitespace()
-            .collect();
+        // Each session check visits many stat files. Read only fields 3
+        // (state), 6 (session) and 22 (start time), without allocating a
+        // table of every field. The command itself can contain ')' or spaces.
+        let mut fields = text.get(text.rfind(')')? + 1..)?.split_ascii_whitespace();
+        let state = fields.next()?;
+        let session = fields.nth(2)?.parse().ok()?;
+        let start = fields.nth(15)?.parse().ok()?;
         Some(State {
             pid: pid.trim().parse().ok()?,
-            session: fields.get(3)?.parse().ok()?,
-            start: fields.get(19)?.parse().ok()?,
-            live: !matches!(*fields.first()?, "Z" | "X" | "x"),
+            session,
+            start,
+            live: !matches!(state, "Z" | "X" | "x"),
         })
     }
 
@@ -364,6 +367,29 @@ mod linux {
                 (77, 77, 900, true)
             );
             assert!(parse("77 (truncated) S 1").is_none());
+        }
+
+        #[test]
+        fn stat_parser_keeps_session_and_start_distinct_from_neighboring_fields() {
+            let middle = (7..=21)
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            for (status, live) in [
+                ("R", true),
+                ("T", true),
+                ("Z", false),
+                ("X", false),
+                ("x", false),
+            ] {
+                let prefix = format!("71 (a) b \n c) {status} 14 15 16 {middle}");
+                assert!(parse(&prefix).is_none());
+                let row = parse(&format!("{prefix} 12345678901 23 24 25\n")).unwrap();
+                assert_eq!(
+                    (row.pid, row.session, row.start, row.live),
+                    (71, 16, 12345678901, live)
+                );
+            }
         }
 
         #[test]
