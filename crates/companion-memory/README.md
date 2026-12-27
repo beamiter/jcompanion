@@ -44,6 +44,24 @@ metadata and matching lookahead share one SQLite snapshot. A caller can
 continue with the same scope and filters and the returned `next_before_id`.
 The cursor excludes that ID.
 
+`duplicate_page` checks a specific entry ID and revision in one explicit
+scope. A missing entry, a different scope or a changed revision returns
+`Error::Conflict`. The target stays separate from the results, even when
+there are no matches. Both the target and the other entries contain only
+management metadata. The view remains available while retrieval is paused.
+
+SQLite compares the stored bodies byte for byte. Case, whitespace and
+Unicode normalization differences matter. Keys, kinds, confidence and
+expiry do not affect equality. Expired targets and matches are included.
+No similarity score, digest or separate duplicate index is stored.
+
+Request 1–20 matches in descending ID order. Pass `next_before_id` back
+with the same scope, target ID and revision to continue strictly below
+that ID. Each call rechecks the target, pause state, visible matches and
+one matching lookahead in a single read transaction. SQLite filters
+before the limit and the store borrows each selected body for validation.
+This read never edits, merges or deletes entries.
+
 A search must contain non-whitespace text and fit in 256 UTF-8 bytes.
 Leading and trailing spaces are significant. `index::literal_match` keeps
 the original spelling of the first body match and up to 32 Unicode
@@ -284,6 +302,9 @@ Summary tests cover empty and paused scopes, expiry boundaries through
 SQLite's maximum integer timestamp, invalid inputs and the capacity limit.
 Deadline pagination tests cover ties, kind filters, expired and deleted
 cursor entries, paused read-only access and corrupt lookahead rows.
+Duplicate checks cover exact Unicode and whitespace comparisons, scope
+and revision conflicts, expired entries, matching lookahead validation and
+pagination through 4,096 entries with maximum-size bodies.
 Expiry review tests cover reactivation, explicit removal, deadline
 boundaries, reused IDs, stale approvals, preservation of assessed confidence
 and decay, stale sidecars and transaction rollback on a write failure.

@@ -23,6 +23,14 @@ pub struct IndexPage {
 }
 
 #[derive(Debug)]
+pub struct DuplicatePage {
+    pub target: IndexEntry,
+    pub entries: Vec<IndexEntry>,
+    pub next_before_id: Option<i64>,
+    pub paused: bool,
+}
+
+#[derive(Debug)]
 pub struct ExpiringPage {
     pub entries: Vec<IndexEntry>,
     /// Exclusive (Unix milliseconds, entry ID) cursor for the next page.
@@ -328,6 +336,61 @@ impl Store {
         })
     }
 
+    /// Compare exact bodies within one scope, including expired entries of
+    /// any kind. Each page rechecks the target independently of the cursor.
+    pub fn duplicate_page(
+        &self,
+        scope: &Scope,
+        id: i64,
+        expected_revision: u64,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<DuplicatePage> {
+        if id <= 0
+            || expected_revision == 0
+            || expected_revision > i64::MAX as u64
+            || before_id.is_some_and(|before| before <= 0)
+            || !(1..=20).contains(&limit)
+        {
+            return Err(Error::Invalid("memory index bounds"));
+        }
+        let key = scope.key()?;
+        let tx = self.db.unchecked_transaction()?;
+        let paused = database_paused(&tx)?;
+        let target = {
+            let mut statement = tx.prepare_cached(&format!(
+                "{INDEX_SELECT} WHERE e.scope=?1 AND e.id=?2 AND e.revision=?3"
+            ))?;
+            let rows = statement.query(params![key, id, expected_revision as i64])?;
+            let (mut entries, _) = Self::index_rows(rows, &key, 1, |entry, _| Ok((entry, ())))?;
+            entries.pop().ok_or(Error::Conflict)?
+        };
+        // SQLite reads the uncorrelated scalar subquery once. Keep the
+        // body in SQLite and walk the scope index in descending ID order.
+        let mut statement = tx.prepare_cached(&format!(
+            "{INDEX_SELECT}
+             WHERE e.scope=?1 AND e.id<=?2 AND e.id<>?3
+               AND e.value COLLATE BINARY=(SELECT value FROM entries WHERE id=?3)
+             ORDER BY e.id DESC LIMIT ?4"
+        ))?;
+        let rows = statement.query(params![
+            key,
+            before_id.map_or(i64::MAX, |before| before - 1),
+            id,
+            (limit + 1) as i64,
+        ])?;
+        let (entries, next_before_id) = Self::index_rows(rows, &key, limit, |entry, _| {
+            let cursor = entry.id;
+            Ok((entry, cursor))
+        })?;
+        Ok(DuplicatePage {
+            target,
+            entries,
+            next_before_id,
+            paused,
+        })
+    }
+
     /// Management only. Filter inside a single scope before taking a page.
     /// An empty or blank query must never fall back to listing every entry.
     pub fn search_index_page(
@@ -462,6 +525,206 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicates_use_exact_bodies_across_kinds_and_expiry_in_one_scope() {
+        let store = Store::in_memory().unwrap();
+        let scope = Scope::Project("x".into());
+        store.db.execute_batch(
+            "INSERT INTO entries(id,scope,key,value,source,revision,created,expires,kind) VALUES
+             (1,'project:x','older','Café 茶','s1',1,1,NULL,'note'),
+             (2,'project:x','target','Café 茶','s2',2,1,5,'preference'),
+             (3,'project:x','third','Café 茶','s3',1,2,6,'experience'),
+             (4,'task:x','task','Café 茶','s4',1,1,NULL,'note'),
+             (5,'global','global','Café 茶','s5',1,1,NULL,'note'),
+             (6,'project:x','case','café 茶','s6',1,1,NULL,'note'),
+             (7,'project:x','space','Café 茶 ','s7',1,1,NULL,'note'),
+             (8,'project:x','decomposed','Cafe\u{301} 茶','s8',1,1,NULL,'note'),
+             (9,'project:x','partial','Café','s9',1,1,NULL,'note'),
+             (9223372036854775807,'project:x','newest','Café 茶','s10',1,3,4,'procedure');
+             UPDATE entries SET origin='eva_suggestion',source_refs='[\"evt:1\"]' WHERE id=2;
+             INSERT INTO entry_updates VALUES(2,2,3);
+             INSERT INTO entry_confidence VALUES(2,2,700,4),(3,1,850,5);
+             INSERT INTO entry_confidence_decay VALUES(2,2,10);
+             UPDATE settings SET value=1 WHERE key='paused';
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let page = |before| store.duplicate_page(&scope, 2, 2, before, 2).unwrap();
+        let first = page(None);
+        assert!(first.paused);
+        assert_eq!((first.target.id, first.target.revision), (2, 2));
+        assert_eq!(first.target.key, "target");
+        assert_eq!(first.target.kind, Kind::Preference);
+        assert_eq!(first.target.origin, Origin::EvaSuggestion);
+        assert_eq!(first.target.updated_at, Some(3));
+        assert_eq!(first.target.expires_at, Some(5));
+        assert_eq!(
+            first.target.confidence.as_ref().unwrap().half_life_ms,
+            Some(10)
+        );
+        assert_eq!(first.entries.len(), 2);
+        assert_eq!(first.entries[0].id, i64::MAX);
+        assert_eq!(first.entries[0].kind, Kind::Procedure);
+        assert_eq!(first.entries[0].expires_at, Some(4));
+        assert_eq!(first.entries[1].id, 3);
+        assert_eq!(first.entries[1].confidence.as_ref().unwrap().permille, 850);
+        assert_eq!(first.next_before_id, Some(3));
+        let last = page(first.next_before_id);
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].id, 1);
+        assert_eq!(last.next_before_id, None);
+        let empty = page(Some(1));
+        assert_eq!(empty.target.id, 2);
+        assert!(empty.paused && empty.entries.is_empty() && empty.next_before_id.is_none());
+        let unique = store.duplicate_page(&scope, 6, 1, None, 20).unwrap();
+        assert!(unique.entries.is_empty() && unique.next_before_id.is_none());
+    }
+
+    #[test]
+    fn duplicates_recheck_the_target_on_every_page_and_validate_bounds() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created) VALUES
+             (1,'global','old','body','s',1,1),
+             (2,'global','new','body','s',1,1),
+             (3,'global','target','body','s',9223372036854775807,1);",
+            )
+            .unwrap();
+        let max = i64::MAX as u64;
+        let page = |before| store.duplicate_page(&Scope::Global, 3, max, before, 1);
+        for (id, revision, before, limit) in [
+            (0, 1, None, 1),
+            (3, 0, None, 1),
+            (3, max + 1, None, 1),
+            (3, max, Some(0), 1),
+            (3, max, Some(-1), 1),
+            (3, max, None, 0),
+            (3, max, None, 21),
+            (3, max, None, usize::MAX),
+        ] {
+            assert!(matches!(
+                store.duplicate_page(&Scope::Global, id, revision, before, limit),
+                Err(Error::Invalid(_))
+            ));
+        }
+        for (scope, id, revision) in [
+            (Scope::Global, 4, max),
+            (Scope::Global, 3, 1),
+            (Scope::Project("x".into()), 3, max),
+        ] {
+            assert!(matches!(
+                store.duplicate_page(&scope, id, revision, None, 1),
+                Err(Error::Conflict)
+            ));
+        }
+        let first = page(None).unwrap();
+        assert!(!first.paused);
+        assert_eq!(first.next_before_id, Some(2));
+        store
+            .db
+            .execute("DELETE FROM entries WHERE id=2", [])
+            .unwrap();
+        let last = page(first.next_before_id).unwrap();
+        assert_eq!(last.entries[0].id, 1);
+        assert_eq!(last.next_before_id, None);
+        store
+            .db
+            .execute("UPDATE entries SET revision=1 WHERE id=3", [])
+            .unwrap();
+        assert!(matches!(page(first.next_before_id), Err(Error::Conflict)));
+        store
+            .db
+            .execute("DELETE FROM entries WHERE id=3", [])
+            .unwrap();
+        assert!(matches!(page(Some(1)), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn duplicates_validate_target_and_matching_lookahead_before_returning_metadata() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,source_refs) VALUES
+             (1,'global','target','body','s',1,1,'bad'),
+             (2,'global','later','body','s',1,1,'bad'),
+             (3,'global','lookahead','body','s',1,1,'[]'),
+             (4,'global','first','body','s',1,1,'[]'),
+             (5,'global','different','other','s',1,1,'bad');
+             INSERT INTO entry_confidence_decay VALUES(3,1,30);",
+            )
+            .unwrap();
+        let page = |before| store.duplicate_page(&Scope::Global, 1, 1, before, 1);
+        assert!(matches!(
+            page(None),
+            Err(Error::Invalid("memory source refs"))
+        ));
+        store
+            .db
+            .execute("UPDATE entries SET source_refs='[]' WHERE id=1", [])
+            .unwrap();
+        assert!(matches!(
+            page(None),
+            Err(Error::Invalid("memory confidence"))
+        ));
+        store
+            .db
+            .execute("DELETE FROM entry_confidence_decay", [])
+            .unwrap();
+        let first = page(None).unwrap();
+        assert_eq!(first.next_before_id, Some(4));
+        assert!(matches!(
+            page(first.next_before_id),
+            Err(Error::Invalid("memory source refs"))
+        ));
+        store
+            .db
+            .execute(
+                "UPDATE entries SET value=CAST(x'ff' AS TEXT) WHERE id=1",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            page(None),
+            Err(Error::Database(rusqlite::Error::Utf8Error(3, _)))
+        ));
+    }
+
+    #[test]
+    fn duplicates_walk_a_full_scope_and_compare_the_final_byte() {
+        let store = Store::in_memory().unwrap();
+        let prefix = "x".repeat(MAX_VALUE_BYTES - 1);
+        store
+            .db
+            .execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+             INSERT INTO entries(id,scope,key,value,source,revision,created)
+             SELECT n,'global',n,?2 || CASE WHEN n%2=0 THEN 'A' ELSE 'B' END,'s',1,1 FROM ids",
+                params![MAX_ENTRIES, prefix],
+            )
+            .unwrap();
+        let mut before = None;
+        let mut expected_id = MAX_ENTRIES - 2;
+        loop {
+            let page = store
+                .duplicate_page(&Scope::Global, MAX_ENTRIES, 1, before, 20)
+                .unwrap();
+            assert_eq!(page.target.id, MAX_ENTRIES);
+            assert_eq!(page.entries.len(), 20.min((expected_id / 2) as usize));
+            for row in page.entries {
+                assert_eq!(row.id, expected_id);
+                expected_id -= 2;
+            }
+            before = page.next_before_id;
+            if expected_id == 0 {
+                assert_eq!(before, None);
+                break;
+            }
+            assert_eq!(before, Some(expected_id + 2));
+        }
+    }
 
     #[test]
     fn expiring_pages_order_ties_and_apply_scope_window_and_kind_before_limiting() {
