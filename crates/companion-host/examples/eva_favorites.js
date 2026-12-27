@@ -3,6 +3,8 @@
 const favoriteLimit = 8;
 const favoriteToggle = el('favorite-toggle'), favoriteBody = el('favorite-body');
 const favoriteName = el('favorite-name'), favoriteSave = el('favorite-save');
+const favoriteUpdate = el('favorite-update'), favoriteReview = el('favorite-review');
+const favoriteTarget = el('favorite-target'), favoriteApply = el('favorite-apply');
 const favoriteList = el('favorite-list'), favoriteStatus = el('favorite-status');
 const favoritePart = el('favorite-part'), favoritePlay = el('favorite-play');
 const favoriteManage = el('favorite-manage'), favoriteSort = el('favorite-sort');
@@ -109,6 +111,9 @@ function matchingFavorite() {
   const {from, until} = cutBounds();
   return favorites.find(f => f.fromMs === from && f.untilMs === until);
 }
+function favoriteView() {
+  return [track.skin, track.mode, compact, mini, high].join('/');
+}
 function updateFavorites() {
   el('cut-favorites').hidden = play.disabled;
   const current = matchingFavorite(), name = favoriteName.value.trim();
@@ -128,24 +133,29 @@ function updateFavorites() {
   favoriteName.disabled = arranging || !!sequence || cutPreview.disabled || full;
   favoriteName.placeholder = current ? '新名称' : '名称（留空自动命名）';
   favoriteSave.textContent = current ? '重命名' : '收藏当前';
+  favoriteUpdate.hidden = !favorites.length || !!sequence;
+  favoriteUpdate.disabled = favoriteUpdate.hidden || arranging || cutPreview.disabled || !!current;
   const problem = sequence ? '点名称跳转。退出预览后可编辑收藏。' :
     arranging ? '用箭头调整顺序，或聚焦条目后按 Alt + ↑ / ↓。' :
     cutPreview.disabled ? '请先选取有效时间段。' :
-    full ? '已达收藏上限，请先移除一条。' :
+    full ? '已达收藏上限，可更新已有收藏或先移除一条。' :
     name && !validFavoriteName(name) ? '请输入有效的单行名称。' :
     favorites.some(f => f !== current && f.name === name) ? '名称已用，请换一个。' : '';
   favoriteSave.disabled = !!problem || !!current && (!name || name === current.name);
   const hint = problem || '点名称恢复。换时间轴会清空，请先保存工程。';
   if (favoriteStatus.textContent !== hint) favoriteStatus.textContent = hint;
-  const view = [track.skin, track.mode, compact, mini, high].join('/');
+  const view = favoriteView();
+  if (favoriteReview.open) {
+    if (!sameFavoriteEdit()) closeFavoriteReview();
+    else if (favoriteEdit.view !== view) showFavoriteEdit(view);
+  }
   for (const [i, item] of favorites.entries()) {
     const row = favoriteList.children[i], button = row.firstElementChild;
     row.lastElementChild.disabled = !!sequence;
     for (const move of row.querySelectorAll('.up,.down')) move.hidden = !arranging;
     if (arranging && button.dataset.view !== view) {
-      const {parts, samples} = storyboardPlan(item.fromMs, item.fromMs + 1);
       button.querySelector('canvas')?.remove();
-      button.prepend(stageThumbnail(samples[0].indices, parts[0].clip.bg));
+      button.prepend(favoriteThumbnail(item.fromMs));
       button.dataset.view = view;
     }
     button.title = sequence ? '跳至收藏' : '恢复选段';
@@ -167,7 +177,7 @@ function renderFavorites() {
     const row = document.createElement('li'), restore = document.createElement('button');
     const name = document.createElement('bdi'), time = document.createElement('small');
     name.textContent = item.name;
-    time.textContent = seconds(item.fromMs) + ' – ' + seconds(item.untilMs) + ' s';
+    time.textContent = favoriteRange(item.fromMs, item.untilMs);
     restore.append(name, time);
     restore.onclick = () => {
       if (!preview?.sequence) return restoreFavorite(item);
@@ -229,6 +239,72 @@ favoriteSave.onclick = () => {
   editFavorites(current ? favorites.map(f => f === current ? {...f, name} : f) :
     [...favorites, {name, fromMs:from, untilMs:until}]);
   if (!typing) favoriteList.querySelector('[aria-current]').focus();
+};
+
+function favoriteThumbnail(from) {
+  const {parts, samples} = storyboardPlan(from, from + 1);
+  return stageThumbnail(samples[0].indices, parts[0].clip.bg);
+}
+function favoriteRange(from, until) {
+  return seconds(from) + ' – ' + seconds(until) + ' s';
+}
+function showFavoriteRange(id, label, from, until) {
+  const title = document.createElement('strong'), time = document.createElement('small');
+  const duration = document.createElement('small');
+  title.textContent = label;
+  time.textContent = favoriteRange(from, until);
+  duration.textContent = '时长 ' + seconds(until - from) + ' 秒';
+  el(id).replaceChildren(favoriteThumbnail(from), title, time, duration);
+}
+
+// Confirm only the reviewed list version and resolved source range. The
+// list can be reset while the dialog is open, e.g. by reduced motion.
+let favoriteEdit;
+function sameFavoriteEdit() {
+  const {from, until} = cutBounds();
+  return !favoriteUpdate.disabled && favoriteEdit?.items === favorites &&
+    favoriteEdit.from === from && favoriteEdit.until === until;
+}
+function closeFavoriteReview() {
+  favoriteReview.close();
+  favoriteEdit = null;
+  favoriteTarget.replaceChildren();
+  el('favorite-old').replaceChildren();
+  el('favorite-new').replaceChildren();
+  favoriteApply.disabled = true;
+}
+function showFavoriteEdit(view) {
+  const {from, until} = favoriteEdit;
+  favoriteEdit.view = view;
+  favoriteTarget.onchange();
+  showFavoriteRange('favorite-new', '新选段', from, until);
+}
+favoriteUpdate.onclick = () => {
+  const {from, until} = cutBounds();
+  favoriteEdit = {items:favorites, from, until};
+  favoriteTarget.replaceChildren(new Option('选择要更新的收藏', ''));
+  for (const [i, item] of favorites.entries()) {
+    favoriteTarget.add(new Option((i+1) + ' · ' + item.name, i));
+  }
+  showFavoriteEdit(favoriteView());
+  favoriteReview.showModal();
+};
+favoriteTarget.onchange = () => {
+  const item = favorites[favoriteTarget.selectedIndex - 1];
+  favoriteEdit.target = item;
+  favoriteApply.disabled = !item;
+  if (item) showFavoriteRange('favorite-old', '原收藏', item.fromMs, item.untilMs);
+  else el('favorite-old').textContent = '选择收藏后对比';
+};
+favoriteReview.oncancel = el('favorite-cancel').onclick = closeFavoriteReview;
+favoriteApply.onclick = () => {
+  const index = favoriteTarget.selectedIndex - 1;
+  if (!sameFavoriteEdit() || favorites[index] !== favoriteEdit.target) return closeFavoriteReview();
+  const {from, until} = favoriteEdit;
+  closeFavoriteReview();
+  editFavorites(favorites.map((item, i) => i === index ? {...item, fromMs:from, untilMs:until} : item));
+  favoriteStatus.textContent = '已更新第 ' + (index+1) + ' 条，可用「撤销收藏」恢复。';
+  focusFavorite(index);
 };
 
 // One timeline for playback and the printable sheet. Keep private labels

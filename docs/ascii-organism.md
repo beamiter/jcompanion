@@ -351,6 +351,14 @@ a new name and choose **重命名**. The × beside a name removes that entry
 and leaves the current marks intact. **清除选段** clears the marks and keeps
 the list. Adding, renaming and removing entries leave mark history alone.
 
+To trim an existing favorite, restore it, adjust either mark and choose
+**更新收藏**. Pick the entry you want to change. Compare the old and new
+first frames, source times and durations. Choose **确认更新** to replace
+both times in one step, keeping the name and position. **取消** or Esc
+leaves the list untouched. Updating also works with eight entries.
+An empty, invalid or already saved range cannot replace another favorite.
+Exit **连播收藏** or finish arranging before editing a range.
+
 Favorites stay available across scenes in the same program. Changing
 timelines, starting another program, switching to static motion or
 closing the page clears them. Save the project first to keep them.
@@ -371,7 +379,7 @@ in progress keeps the order it captured, even while paused. During
 **连播收藏** the list is for navigation. Exit the preview to resume editing.
 
 Use **撤销收藏** and **重做收藏** to reverse or reapply up to 50 changes,
-including additions, renames, removals and moves. Sorting the entire
+including additions, range updates, renames, removals and moves. Sorting the entire
 list counts as one change. You can undo removing the last entry.
 With focus on a list button, the collection heading or the arrangement
 controls, use **Ctrl+Z** and **Ctrl+Shift+Z** or **Ctrl+Y**. On a Mac use
@@ -556,7 +564,8 @@ across scene boundaries and overlapping favorites. The comparison checks verify 
 and compare all eight portraits pixel by pixel against their respective
 frames in the still and animation. Storyboard checks compare each sampled
 grid with the original pixels and verify scene labels, times and very short
-cuts across boundaries. For favorites, the checks also cover list order,
+cuts across boundaries. For favorites, the checks also cover updating
+a range in a full list, cancellation, undo, redo, list order,
 source and combined times, and exclusion of private names from the image
 and filename. The animation checks also cover pausing, resuming,
 cancelling and changing settings during export.
