@@ -63,6 +63,10 @@ enter seconds to three decimal places, then choose **导出选段动图**.
 A selection can cross scene boundaries. Choose **预览选段** to play
 just that range. Turn on looping to rehearse the cut. **退出预览** or
 **Esc** restores the position where you started the preview.
+To move a clip without changing its duration, drag the **平移选段** bar.
+For finer adjustments, choose a step and press the left or right arrow
+with the bar focused. **Home** and **End** align the clip to either end
+of the timeline. A completed drag creates one undo step.
 In **分镜导航**, click a thumbnail to pause at that frame. With a thumbnail
 focused, use the left and right arrows or **Home** and **End** to move
 between frames, then press **Enter** or **Space** to jump to the stage.
@@ -197,7 +201,19 @@ or use `--status active` for entries that have not expired.
 ```
 
 With the updated coordinator the list requests one page of metadata and
-receives no values. To [delete one entry](docs/cards-and-consent.md#delete-one-memory),
+receives no values. Use the ID and revision from one row to
+[find exact duplicates](docs/cards-and-consent.md#find-exact-duplicates)
+in the same scope, including expired entries.
+
+```sh
+./target/debug/jcompaniond --memory-duplicates 12 --scope project:alpha --revision 3
+```
+
+The coordinator compares the bodies locally. The result includes only
+metadata. Add `--zh` for a Chinese summary. This command leaves every
+entry intact.
+
+To [delete one entry](docs/cards-and-consent.md#delete-one-memory),
 replace both numbers below with the ID and revision you just checked.
 
 ```sh
