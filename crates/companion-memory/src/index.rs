@@ -243,8 +243,11 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<RecallPreview> {
-        let (matched, entries) = self.question_rows(scope, question, now, limit)?;
-        Ok(RecallPreview { matched, entries })
+        let rows = self.question_rows(scope, question, now, limit)?;
+        Ok(RecallPreview {
+            matched: rows.first().is_some_and(|row| row.term_hits > 0),
+            entries: Ranked::entries(rows),
+        })
     }
 
     /// Read counts for one explicit scope at a single Unix-millisecond instant.

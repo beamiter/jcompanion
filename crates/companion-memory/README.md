@@ -178,6 +178,16 @@ including keys. It returns no bodies, excerpts, source event IDs or evidence
 references. The read saves no question and grants no model access. A later
 turn can see different results after a review, expiry or confidence decay.
 
+`explain_relevant(scope, question, now, limit)` adds `term_hits` and
+`phrase_hits` to each selected entry and its revision metadata. Their sum
+is the relevance score used during that same scan. Equal scores still
+use confidence, recency and ID, regardless of how the points split.
+Both counts are zero for every fallback row. An empty scope yields no rows.
+
+The coordinator uses the full local entries to measure encoded context
+size. Keep bodies, source IDs and evidence inside the coordinator. Use
+`preview_relevant` for a metadata-only view when sizing is unnecessary.
+
 A CJK-only question scans the original values. When the other terms are
 ASCII words, recall folds ASCII in a single reusable buffer. The two
 Unicode exceptions `İ` and `K` trigger full lowercase conversion, as do

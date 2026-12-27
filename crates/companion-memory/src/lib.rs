@@ -120,6 +120,17 @@ pub struct EntryMetadata {
     pub confidence: Option<Confidence>,
 }
 
+/// One local candidate with the two components of its relevance score.
+/// The coordinator needs the full entry for sizing. Keep its text and
+/// provenance local when presenting a preview to the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplainedEntry {
+    pub entry: Entry,
+    pub metadata: EntryMetadata,
+    pub term_hits: usize,
+    pub phrase_hits: usize,
+}
+
 /// An explicit user assessment of this exact entry revision.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -960,7 +971,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<(Entry, EntryMetadata)>> {
         self.retrieve_assessed_rows(scope, query, now, limit, None)
-            .map(|(_, rows)| rows)
+            .map(Ranked::entries)
     }
 
     /// Select question-relevant memories from one bounded scope snapshot.
@@ -974,7 +985,28 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<(Entry, EntryMetadata)>> {
         self.question_rows(scope, question, now, limit)
-            .map(|(_, rows)| rows)
+            .map(Ranked::entries)
+    }
+
+    /// Return the same selection as `retrieve_relevant_assessed` with the
+    /// term and phrase counts from that scan. Fallback rows have zero hits.
+    pub fn explain_relevant(
+        &self,
+        scope: &Scope,
+        question: &str,
+        now: u64,
+        limit: usize,
+    ) -> Result<Vec<ExplainedEntry>> {
+        let rows = self.question_rows::<(Entry, EntryMetadata)>(scope, question, now, limit)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ExplainedEntry {
+                entry: row.item.0,
+                metadata: row.item.1,
+                term_hits: row.term_hits,
+                phrase_hits: row.phrase_hits,
+            })
+            .collect())
     }
 
     fn question_rows<T: RecallRow>(
@@ -983,7 +1015,7 @@ impl Store {
         question: &str,
         now: u64,
         limit: usize,
-    ) -> Result<(bool, Vec<T>)> {
+    ) -> Result<Vec<Ranked<T>>> {
         if question.len() > MAX_VALUE_BYTES
             || question.contains('\0')
             || now > i64::MAX as u64
@@ -1003,7 +1035,7 @@ impl Store {
         now: u64,
         limit: usize,
         terms: Option<&[String]>,
-    ) -> Result<(bool, Vec<T>)> {
+    ) -> Result<Vec<Ranked<T>>> {
         // The pause decision and the rows must come from the same SQLite snapshot.
         let tx = self.db.unchecked_transaction()?;
         if database_paused(&tx)? {
@@ -1059,7 +1091,7 @@ impl Store {
         let mut scratch = terms.and_then(FoldedFields::for_terms);
         let terms = terms.map(prepare_terms);
         let mut matched = false;
-        let mut ranked: Vec<(_, T)> = Vec::with_capacity(limit);
+        let mut ranked: Vec<Ranked<T>> = Vec::with_capacity(limit);
         let mut provenance = Provenance::default();
         while let Some(row) = rows.next()? {
             // Score borrowed SQLite text. Even discarded rows must pass
@@ -1078,9 +1110,10 @@ impl Store {
                 .transpose()
                 .map_err(|_| Error::Invalid("memory timestamp"))?;
             let confidence = decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?;
-            let score = terms.as_deref().map_or(0, |terms| {
+            let (term_hits, phrase_hits) = terms.as_deref().map_or((0, 0), |terms| {
                 memory_relevance(terms, &phrases, entry.key, entry.value, scratch.as_mut())
             });
+            let score = term_hits + phrase_hits;
             if matched && score == 0 {
                 continue;
             }
@@ -1092,11 +1125,11 @@ impl Store {
             let weight: i64 = row.get(15)?;
             let recency: i64 = row.get(16)?;
             let rank = (score, weight, recency, entry.id);
-            let at = ranked.partition_point(|(previous, _)| *previous > rank);
+            let at = ranked.partition_point(|previous| previous.rank > rank);
             if at < limit {
                 let evicted =
-                    (ranked.len() == limit).then(|| ranked.pop().expect("positive limit").1);
-                let selected = T::select(
+                    (ranked.len() == limit).then(|| ranked.pop().expect("positive limit").item);
+                let item = T::select(
                     entry,
                     scope,
                     &mut provenance,
@@ -1104,10 +1137,18 @@ impl Store {
                     confidence,
                     evicted,
                 );
-                ranked.insert(at, (rank, selected));
+                ranked.insert(
+                    at,
+                    Ranked {
+                        rank,
+                        item,
+                        term_hits,
+                        phrase_hits,
+                    },
+                );
             }
         }
-        Ok((matched, ranked.into_iter().map(|(_, row)| row).collect()))
+        Ok(ranked)
     }
     /// Exact scope, literal search, stable descending ID cursor. No hidden cross-project union.
     /// `include_expired` is only for explicit memory management, never model retrieval.
@@ -1416,6 +1457,20 @@ impl<'a> EntryFields<'a> {
         entry.revision = self.revision;
         entry.created_at = self.created_at;
         entry.expires_at = self.expires_at;
+    }
+}
+
+// Only the sum counts toward rank. The split must never break a tie.
+struct Ranked<T> {
+    rank: (usize, i64, i64, i64),
+    item: T,
+    term_hits: usize,
+    phrase_hits: usize,
+}
+
+impl<T> Ranked<T> {
+    fn entries(rows: Vec<Self>) -> Vec<T> {
+        rows.into_iter().map(|row| row.item).collect()
     }
 }
 
@@ -1775,27 +1830,28 @@ fn memory_relevance(
     key: &str,
     value: &str,
     scratch: Option<&mut FoldedFields>,
-) -> usize {
+) -> (usize, usize) {
     // Search for the bounded set of distinct terms directly. Avoid building a
     // dictionary of every word in every row, even for a CJK-only question.
     let text = scratch.map_or(value, |buf| buf.text(key, value));
     let mut matched = [false; MAX_QUESTION_TERMS];
-    let mut score = 0;
+    let mut term_hits = 0;
     for (i, term) in terms.iter().enumerate() {
         matched[i] = match term {
             // Keys are ASCII identifiers. CJK terms need no folding.
             Term::Cjk(finder) => finder.find(value.as_bytes()).is_some(),
             Term::Word(finder) => word_start(text, finder).is_some(),
         };
-        score += usize::from(matched[i]);
+        term_hits += usize::from(matched[i]);
     }
     // Only scan again for phrases whose two component terms both matched.
+    let mut phrase_hits = 0;
     for (i, j, phrase) in phrases {
         if matched[*i] && matched[*j] && phrase.matches(text) {
-            score += 1;
+            phrase_hits += 1;
         }
     }
-    score
+    (term_hits, phrase_hits)
 }
 
 #[cfg(test)]
@@ -1816,6 +1872,93 @@ mod tests {
         let review = store.propose(change).unwrap();
         let approved = store.approve(review.id, &review.digest).unwrap();
         store.commit(approved, now).unwrap();
+    }
+
+    #[test]
+    fn explanations_count_distinct_terms_and_phrase_bonuses_in_the_same_field() {
+        let mut store = Store::in_memory().unwrap();
+        let words = (0..16)
+            .map(|n| format!("topic{n}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let value =
+            format!("release packaging, cargo test cargo build, 窗口渲染, 猫，Rust编译, {words}");
+        let mut change = put(Scope::Global, &value);
+        if let Change::Put { key, .. } = &mut change {
+            *key = "build_socket".into();
+        }
+        commit_change(&mut store, change, 1);
+        for (question, expected) in [
+            ("release packaging release packaging", (2, 1)),
+            ("cargo test cargo build", (3, 2)),
+            ("Build_Socket", (2, 1)),
+            ("build-socket", (2, 0)),
+            ("socket release", (2, 0)), // Adjacent across key and body.
+            ("窗口渲染", (3, 2)),
+            ("窗口 渲染", (2, 1)),
+            ("猫？", (1, 0)),
+            ("Rust 编译", (2, 1)),
+            (&words, (16, 15)),
+            ("unrelated", (0, 0)),
+            ("how", (0, 0)),
+        ] {
+            let rows = store
+                .explain_relevant(&Scope::Global, question, 2, 4)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                (rows[0].term_hits, rows[0].phrase_hits),
+                expected,
+                "{question}"
+            );
+        }
+    }
+
+    #[test]
+    fn explanation_split_never_breaks_a_tie_or_changes_the_selected_revision() {
+        let store = Store::in_memory().unwrap();
+        let scope = Scope::Project("x".into());
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (1,'project:x','first','release packaging','s1',2,1,NULL),
+             (2,'project:x','second','deployment packaging release','s2',1,2,NULL),
+             (3,'project:x','third','release packaging deployment','s3',1,3,NULL),
+             (4,'project:x','expired','release packaging deployment','s4',1,4,10),
+             (5,'task:x','foreign','release packaging deployment','s5',1,5,NULL);
+             INSERT INTO entry_confidence VALUES(1,2,900,5);
+             INSERT INTO entry_confidence_decay VALUES(1,2,10);",
+            )
+            .unwrap();
+        let changes = store.db.total_changes();
+        let question = "release packaging deployment";
+        for reverse in [false, true] {
+            store
+                .db
+                .pragma_update(None, "reverse_unordered_selects", reverse)
+                .unwrap();
+            for (now, second) in [(10, (1, 2, 1)), (15, (2, 3, 0))] {
+                let explained = store.explain_relevant(&scope, question, now, 2).unwrap();
+                assert_eq!(
+                    explained
+                        .iter()
+                        .map(|r| (r.entry.id, r.term_hits, r.phrase_hits))
+                        .collect::<Vec<_>>(),
+                    [(3, 3, 2), second]
+                );
+                assert_eq!(
+                    explained
+                        .into_iter()
+                        .map(|r| (r.entry, r.metadata))
+                        .collect::<Vec<_>>(),
+                    store
+                        .retrieve_relevant_assessed(&scope, question, now, 2)
+                        .unwrap()
+                );
+            }
+        }
+        assert_eq!(store.db.total_changes(), changes);
     }
 
     #[test]
@@ -2528,10 +2671,18 @@ mod tests {
                 store.retrieve_relevant_assessed(&scope, &question, now, limit),
                 Err(Error::Invalid(_))
             ));
+            assert!(matches!(
+                store.explain_relevant(&scope, &question, now, limit),
+                Err(Error::Invalid(_))
+            ));
         }
         store.set_paused(true).unwrap();
         assert!(matches!(
             store.retrieve_relevant_assessed(&scope, "deployment", 20, 4),
+            Err(Error::Paused)
+        ));
+        assert!(matches!(
+            store.explain_relevant(&scope, "deployment", 20, 4),
             Err(Error::Paused)
         ));
     }
@@ -2566,6 +2717,12 @@ mod tests {
         assert!(preview.matched);
         assert_eq!(preview.entries.len(), 1);
         assert_eq!(preview.entries[0].id, rows[0].0.id);
+        let explained = store
+            .explain_relevant(&Scope::Global, "zebrafish", 5000, 4)
+            .unwrap();
+        assert_eq!(explained.len(), 1);
+        assert_eq!(explained[0].entry, rows[0].0);
+        assert_eq!((explained[0].term_hits, explained[0].phrase_hits), (1, 0));
     }
 
     fn rename(revision: u64, new_key: &str) -> Change {
