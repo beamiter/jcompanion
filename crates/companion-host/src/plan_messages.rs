@@ -81,13 +81,14 @@ enum Expected {
 #[derive(Default)]
 pub(crate) struct PlanMessages {
     context: Option<ContextRef>,
+    desktop_unusable: bool,
     generation: u64,
     pending: VecDeque<Pending>,
     replies: VecDeque<Reply>,
 }
 impl PlanMessages {
     pub fn context_changed(&mut self, context: &ContextRef) {
-        if self.context.as_ref() != Some(context) {
+        if !self.desktop_unusable && self.context.as_ref() != Some(context) {
             self.generation = self.generation.wrapping_add(1);
             self.context = Some(context.clone());
             self.replies.clear();
@@ -100,7 +101,18 @@ impl PlanMessages {
         self.context = None;
         self.replies.clear();
     }
+    // A desktop lock spans pane changes. Only a matching ready signal on
+    // the admitted connection can restore the current plan scope.
+    pub fn desktop_unusable(&mut self) {
+        self.desktop_unusable = true;
+        self.withdrawn();
+    }
+    pub fn desktop_ready(&mut self, context: &ContextRef) {
+        self.desktop_unusable = false;
+        self.context_changed(context);
+    }
     pub fn disconnected(&mut self) {
+        self.desktop_unusable = false;
         self.withdrawn();
         self.pending.clear();
     }

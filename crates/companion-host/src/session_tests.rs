@@ -1,0 +1,357 @@
+//! The GUI may receive a whole disconnect/reconnect cycle in a single poll.
+use super::modern_admission_tests::{accepted, unthreaded_native_host};
+use super::*;
+
+fn observe(host: &mut SharedHost, revision: u64) -> ContextRef {
+    let context = ContextRef {
+        host_id: host.gate.host_id().into(),
+        pane_id: "pane".into(),
+        task_id: Some("build".into()),
+        project_id: Some("project".into()),
+        revision,
+    };
+    host.send(Request::ContextObserved {
+        context: context.clone(),
+    });
+    context
+}
+
+fn proposal(context: &ContextRef) -> Reply {
+    Reply::CognitionProposal {
+        proposal: CognitionProposal {
+            proposal_id: "suggestion".into(),
+            digest: "a".repeat(64),
+            context: context.clone(),
+            change: ProposalChange::AgentTask {
+                title: "Inspect".into(),
+                goal: "Read the failure".into(),
+            },
+            explanation: "A failed build".into(),
+        },
+    }
+}
+
+fn handoff(context: &ContextRef, id: &str) -> Reply {
+    Reply::AgentHandoff {
+        handoff: AgentHandoff {
+            context: context.clone(),
+            operation_id: id.into(),
+            title: "Inspect".into(),
+            goal: "Read the failure".into(),
+        },
+    }
+}
+
+fn reconnect() -> WorkerEvent {
+    let mut reply = accepted("replacement", "new-boot");
+    let Reply::HostAccepted { features, .. } = &mut reply else {
+        unreachable!()
+    };
+    *features = worker_features(usize::MAX, true, false);
+    WorkerEvent::Reply(reply)
+}
+
+#[test]
+fn reconnect_in_one_poll_drops_unopened_cards_but_keeps_created_tasks() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.delegation_supported = true;
+    host.gate.proposals_supported = true;
+    host.gate.notices_supported = true;
+    let ctx = observe(&mut host, 1);
+    for reply in [
+        proposal(&ctx),
+        handoff(&ctx, "opened"),
+        handoff(&ctx, "pending"),
+        Reply::CognitionNotice {
+            notice: Notice {
+                notice_id: "notice-1".into(),
+                context: ctx.clone(),
+                task_ref: "task:build".into(),
+                mode: "report_status".into(),
+                text: "Build failed".into(),
+                explanation: "Task status".into(),
+                evidence_refs: vec![],
+                offer: None,
+            },
+        },
+    ] {
+        events.send(WorkerEvent::Reply(reply)).unwrap();
+    }
+    assert!(host.poll());
+    assert!(host.proposals.latest().is_some());
+    assert!(!host.notices.is_empty());
+    assert_eq!(host.take_handoff().unwrap().operation_id, "opened");
+    host.handoff_created("opened", "linked-task");
+    let held = host.gate.possible_body_token().cloned().unwrap();
+    events.send(WorkerEvent::Disconnected).unwrap();
+    events.send(reconnect()).unwrap();
+    assert!(host.poll());
+    assert!(host.gate.delegation_supported && host.gate.has_connection());
+    assert!(host.take_handoff().is_none());
+    assert!(host.proposals.latest().is_none());
+    assert!(host.notices.is_empty());
+    assert_eq!(
+        host.handoffs.linked_tasks().collect::<Vec<_>>(),
+        ["linked-task"]
+    );
+    assert_eq!(host.gate.possible_body_token(), Some(&held));
+}
+
+#[test]
+fn reconnect_in_one_poll_releases_voice_request_and_provider_check() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.voice_text_supported = true;
+    host.gate.provider_controls_supported = true;
+    let context = observe(&mut host, 1);
+    host.request_voice_text_review(&context, MemoryScope::Global)
+        .unwrap();
+    events
+        .send(WorkerEvent::Reply(Reply::ProviderCheckResult {
+            view: provider::ConnectionTestView {
+                role: provider::ModelRole::Work,
+                phase: provider::ConnectionPhase::Checking,
+                status: "checking".into(),
+                estimated_micro_usd: None,
+                usage_reported: false,
+            },
+        }))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.provider_card.test().is_some() && host.voice_text.pending());
+    events.send(WorkerEvent::Disconnected).unwrap();
+    events.send(reconnect()).unwrap();
+    assert!(host.poll());
+    assert!(!host.voice_text.pending());
+    assert!(host.provider_card.test().is_none());
+}
+
+#[test]
+fn lock_discards_revoked_approvals_and_unlock_restores_controls_without_refocusing() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.history_supported = true;
+    host.gate.proposals_supported = true;
+    host.gate.proactivity_supported = true;
+    let ctx = observe(&mut host, 1);
+    let state = |remaining| {
+        WorkerEvent::Reply(Reply::ProactivityState {
+            context: ctx.clone(),
+            view: ProactivityView {
+                focus_remaining_ms: Some(remaining),
+                task_remaining_ms: None,
+                task_available: true,
+                status: ProactivityStatus::Ready,
+            },
+        })
+    };
+    events.send(WorkerEvent::Reply(proposal(&ctx))).unwrap();
+    events.send(state(1000)).unwrap();
+    assert!(host.poll());
+    assert!(host.proposals.latest().is_some() && host.proactivity(&ctx).is_some());
+    events
+        .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+            reason: "desktop_locked_or_unknown".into(),
+        }))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.proactivity(&ctx).is_none());
+    host.approve_proposal("suggestion");
+    assert!(!requests
+        .try_iter()
+        .any(|r| matches!(r, Request::CognitionProposalApprove { .. })));
+    events.send(state(800)).unwrap();
+    assert!(host.poll());
+    assert_eq!(
+        host.proactivity(&ctx).unwrap().focus_remaining_ms,
+        Some(800)
+    );
+    host.control_proactivity(&ctx, ProactivityAction::EndFocus)
+        .unwrap();
+}
+
+#[test]
+fn delayed_conversation_and_transfer_do_not_replace_the_current_revision() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.conversation_supported = true;
+    host.gate.conversation_transfer_supported = true;
+    let old = observe(&mut host, 1);
+    let deliver = |ctx: &ContextRef| {
+        events
+            .send(WorkerEvent::Reply(Reply::ConversationContext {
+                context: ctx.clone(),
+                conversation_id: "thread".into(),
+                paused: false,
+                selection_expires_in_ms: None,
+                turn_id: None,
+                used_turn_ids: vec![],
+                used_turns: vec![],
+                used_compacted_turn_ids: vec![],
+            }))
+            .unwrap();
+        events
+            .send(WorkerEvent::Reply(Reply::ConversationTransfer {
+                context: ctx.clone(),
+                status: "exported".into(),
+                code: Some("b".repeat(32)),
+            }))
+            .unwrap();
+    };
+    deliver(&old);
+    assert!(host.poll());
+    let current = observe(&mut host, 2);
+    assert!(host.take_conversation().is_none());
+    assert!(host.take_conversation_transfer().is_none());
+    deliver(&current);
+    deliver(&old);
+    assert!(host.poll());
+    assert!(
+        matches!(host.take_conversation(), Some(Reply::ConversationContext { context, .. }) if context == current)
+    );
+    assert!(
+        matches!(host.take_conversation_transfer(), Some(Reply::ConversationTransfer { context, .. }) if context == current)
+    );
+}
+
+#[test]
+fn saturated_queue_closes_cards_and_discards_private_replies() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    let ctx = observe(&mut host, 1);
+    events.send(WorkerEvent::Reply(proposal(&ctx))).unwrap();
+    events
+        .send(WorkerEvent::Reply(Reply::Dialogue {
+            turn_id: "turn".into(),
+            context: ctx,
+            status: "generated".into(),
+            reply: Some("private".into()),
+        }))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.proposals.latest().is_some());
+    let generation = host.work_card_withdrawal_generation();
+    for _ in 0..WORKER_QUEUE_CAPACITY {
+        host.send(Request::Resync);
+    }
+    assert!(host.failed);
+    assert_ne!(host.work_card_withdrawal_generation(), generation);
+    assert!(host.take_dialogue().is_none());
+    assert!(host.proposals.latest().is_none());
+}
+
+#[test]
+fn locking_invalidates_earlier_plan_requests_and_allows_a_fresh_read_after_unlock() {
+    for controls in [false, true] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.history_supported = true;
+        host.gate.proposals_supported = true;
+        host.gate.delegation_supported = true;
+        host.gate.proactivity_supported = controls;
+        let ctx = observe(&mut host, 1);
+        let state = |status| {
+            WorkerEvent::Reply(Reply::ProactivityState {
+                context: ctx.clone(),
+                view: ProactivityView {
+                    focus_remaining_ms: None,
+                    task_remaining_ms: None,
+                    task_available: false,
+                    status,
+                },
+            })
+        };
+        let request = Request::PlanCatalog {
+            context: ctx.clone(),
+        };
+        let result = |status: &str| {
+            WorkerEvent::Reply(Reply::PlanCatalogResult {
+                context: ctx.clone(),
+                status: status.into(),
+            })
+        };
+        host.send(request.clone());
+        events
+            .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                reason: "desktop_locked_or_unknown".into(),
+            }))
+            .unwrap();
+        if controls {
+            events
+                .send(state(ProactivityStatus::DesktopUnusable))
+                .unwrap();
+        }
+        assert!(host.poll());
+        if controls {
+            observe(&mut host, 1);
+        }
+        host.send(request.clone());
+        events.send(result("before")).unwrap();
+        events.send(result("locked")).unwrap();
+        assert!(host.poll());
+        assert!(host.take_plan().is_none());
+        // A reply to this request arrives after the desktop is usable again.
+        host.send(request.clone());
+
+        if controls {
+            events.send(state(ProactivityStatus::Ready)).unwrap();
+            assert!(host.poll());
+        } else {
+            observe(&mut host, 1);
+        }
+        host.send(request);
+        events.send(result("delayed")).unwrap();
+        events.send(result("after")).unwrap();
+        assert!(host.poll());
+        assert!(
+            matches!(host.take_plan(), Some(Reply::PlanCatalogResult { status, .. }) if status == "after")
+        );
+        assert!(host.take_plan().is_none());
+    }
+}
+
+#[test]
+fn changing_panes_does_not_dismiss_the_desktop_lock_or_accept_an_old_ready() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.history_supported = true;
+    host.gate.proposals_supported = true;
+    host.gate.delegation_supported = true;
+    host.gate.proactivity_supported = true;
+    let old = observe(&mut host, 1);
+    let next = ContextRef {
+        pane_id: "other".into(),
+        revision: 2,
+        ..old.clone()
+    };
+    let state = |context: &ContextRef, status| {
+        WorkerEvent::Reply(Reply::ProactivityState {
+            context: context.clone(),
+            view: ProactivityView {
+                focus_remaining_ms: None,
+                task_remaining_ms: None,
+                task_available: false,
+                status,
+            },
+        })
+    };
+    events
+        .send(state(&old, ProactivityStatus::DesktopUnusable))
+        .unwrap();
+    assert!(host.poll());
+    host.send(Request::ContextObserved {
+        context: next.clone(),
+    });
+    for (context, visible) in [(&old, false), (&next, true)] {
+        events
+            .send(state(context, ProactivityStatus::Ready))
+            .unwrap();
+        assert!(host.poll());
+        host.send(Request::PlanCatalog {
+            context: next.clone(),
+        });
+        events
+            .send(WorkerEvent::Reply(Reply::PlanCatalog {
+                context: next.clone(),
+                plans: vec![],
+            }))
+            .unwrap();
+        assert!(host.poll());
+        assert_eq!(host.take_plan().is_some(), visible);
+    }
+}

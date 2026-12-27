@@ -1319,11 +1319,11 @@ pub struct SharedHost {
     plans: plan_messages::PlanMessages,
     conversation: Option<Reply>,
     conversation_transfer: Option<Reply>,
-    proactivity: Option<(ContextRef, Option<ProactivityView>)>,
+    proactivity: Option<ProactivityView>,
     withdrawal_generation: u64,
     /// Read-only history page for this window; see [`history::HistoryView`].
     pub history: history::HistoryView,
-    history_context: Option<ContextRef>,
+    card_context: Option<ContextRef>,
     /// Outcome of explicit voice-text requests; see [`voice_text::VoiceTextStatus`].
     pub voice_text: voice_text::VoiceTextStatus,
     /// Proactive notices for this window's context; see [`notice::NoticeBoard`].
@@ -1557,7 +1557,7 @@ impl SharedHost {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
-            history_context: None,
+            card_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -1723,7 +1723,7 @@ impl SharedHost {
                     changed = true;
                     if matches!(&r, Reply::HostAccepted { .. }) {
                         self.history.withdraw_transferred_history();
-                        self.history_context = None;
+                        self.card_context = None;
                         self.plans.disconnected();
                         self.owner_diagnostics = Default::default();
                         #[cfg(target_os = "linux")]
@@ -1765,9 +1765,16 @@ impl SharedHost {
                         continue;
                     }
                     if matches!(r, Reply::DialogueHistoryWithdrawn { .. }) {
+                        // Lock cancels proposals on the coordinator, but keeps the
+                        // admitted pane. Unlock may not send another ContextObserved.
+                        self.proposals.withdrawn();
                         self.clear_work_card();
+                        if self.gate.proactivity_supported {
+                            self.plans.desktop_unusable();
+                        }
                     }
                     if let Reply::ConversationContext {
+                        context,
                         turn_id,
                         used_turn_ids,
                         used_turns,
@@ -1775,7 +1782,7 @@ impl SharedHost {
                         ..
                     } = &mut r
                     {
-                        if self.gate.conversation_supported {
+                        if self.gate.conversation_supported && self.current_card(context) {
                             if !self.gate.conversation_sources_supported
                                 || turn_id.is_none()
                                 || used_turn_ids.len() != used_turns.len()
@@ -1808,13 +1815,10 @@ impl SharedHost {
                         context, status, ..
                     } = &r
                     {
-                        if self.gate.transferred_dialogue_history_supported()
-                            && self.gate.admits_work_card()
-                            && self.history_context.as_ref() == Some(context)
-                        {
-                            self.history.observe_transfer(context, status);
-                        }
-                        if self.gate.conversation_transfer_supported {
+                        if self.gate.conversation_transfer_supported && self.current_card(context) {
+                            if self.gate.transferred_dialogue_history_supported() {
+                                self.history.observe_transfer(context, status);
+                            }
                             self.conversation_transfer = Some(r);
                         }
                         continue;
@@ -1849,14 +1853,15 @@ impl SharedHost {
                         continue;
                     }
                     if let Reply::ProactivityState { context, view } = &r {
-                        if self.gate.proactivity_supported && self.gate.admits_work_card() {
-                            if let Some((_, current)) = self
-                                .proactivity
-                                .as_mut()
-                                .filter(|(expected, _)| expected == context)
-                            {
-                                *current = Some(view.clone());
+                        if self.gate.proactivity_supported && self.current_card(context) {
+                            // Modern coordinators refresh this view on unlock, even
+                            // when the pane and its revision have not changed.
+                            match view.status {
+                                ProactivityStatus::DesktopUnusable => self.plans.desktop_unusable(),
+                                ProactivityStatus::Ready => self.plans.desktop_ready(context),
+                                _ => {}
                             }
+                            self.proactivity = Some(view.clone());
                         }
                         continue;
                     }
@@ -2028,7 +2033,12 @@ impl SharedHost {
                         self.memory.push_back(r);
                         continue;
                     }
-                    if let Some(r) = self.gate.receive(r) {
+                    let connected = self.gate.has_connection();
+                    let request = self.gate.receive(r);
+                    if connected && !self.gate.has_connection() {
+                        self.disconnect_views();
+                    }
+                    if let Some(r) = request {
                         self.send(r);
                         if self.failed {
                             return true;
@@ -2037,19 +2047,10 @@ impl SharedHost {
                 }
                 Ok(WorkerEvent::Disconnected) => {
                     self.gate.disconnect();
-                    self.history.disconnected();
-                    self.plans.disconnected();
-                    self.clear_work_card();
+                    self.disconnect_views();
                     changed = true;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.gate.disconnect();
-                    self.history.disconnected();
-                    self.plans.disconnected();
-                    self.clear_work_card();
-                    self.failed = true;
-                    return true;
-                }
+                Err(mpsc::TryRecvError::Disconnected) => return self.fail_terminal(),
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
@@ -2057,7 +2058,9 @@ impl SharedHost {
             self.provider_card.disconnect();
         }
         if !self.gate.admits_work_card() || self.failed {
-            self.history.hide_transferred_history();
+            if self.gate.history_supported {
+                self.history.hide_transferred_history();
+            }
             self.plans.withdrawn();
             self.owner_diagnostics.dismiss();
         }
@@ -2088,15 +2091,35 @@ impl SharedHost {
         self.flush_controls();
         changed
     }
-    fn clear_work_card(&mut self) {
-        self.history.hide_transferred_history();
-        if !self.gate.history_supported || self.failed {
-            self.history_context = None;
-        }
-        self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
+    // A fresh handshake may already be in the same poll batch. Invalidate
+    // session-owned UI before any new connection can re-enable the features.
+    fn disconnect_views(&mut self) {
+        self.history.disconnected();
+        self.card_context = None;
+        self.voice_text.disconnected();
+        self.notices.disconnected();
+        self.proposals.disconnected();
+        self.handoffs.disconnected();
+        self.plans.disconnected();
+        self.provider_card.disconnect();
+        self.clear_work_card();
+    }
+
+    fn current_card(&self, context: &ContextRef) -> bool {
+        self.gate.admits_work_card() && self.card_context.as_ref() == Some(context)
+    }
+
+    fn clear_context_views(&mut self) {
         self.conversation = None;
         self.conversation_transfer = None;
         self.proactivity = None;
+    }
+
+    fn clear_work_card(&mut self) {
+        // History handles withdrawal and disconnection separately so its
+        // status and transferred-history authorizations follow the event.
+        self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
+        self.clear_context_views();
         self.dialogue.clear();
         self.context_access.clear();
         self.memory.clear();
@@ -2176,14 +2199,10 @@ impl SharedHost {
         Ok(())
     }
     pub fn proactivity(&self, context: &ContextRef) -> Option<&ProactivityView> {
-        if !self.gate.proactivity_supported || !self.gate.admits_work_card() {
+        if !self.gate.proactivity_supported || !self.current_card(context) {
             return None;
         }
-        self.proactivity
-            .as_ref()
-            .filter(|(current, _)| current == context)?
-            .1
-            .as_ref()
+        self.proactivity.as_ref()
     }
 
     pub fn control_proactivity(
@@ -2194,11 +2213,7 @@ impl SharedHost {
         if self.failed || !self.gate.proactivity_supported || !self.gate.admits_work_card() {
             return Err("Temporary suggestion controls are unavailable.");
         }
-        if self
-            .proactivity
-            .as_ref()
-            .is_none_or(|(current, _)| current != context)
-        {
+        if self.card_context.as_ref() != Some(context) {
             return Err("The task or window context changed.");
         }
         self.send(Request::ProactivityControl {
@@ -2296,7 +2311,7 @@ impl SharedHost {
         if self.gate.transferred_dialogue_history_supported() && self.gate.admits_work_card() {
             match &request {
                 Request::ConversationTransferImport { context, .. }
-                    if self.history_context.as_ref() == Some(context) =>
+                    if self.card_context.as_ref() == Some(context) =>
                 {
                     self.history.begin_transfer_import(context);
                 }
@@ -2305,7 +2320,7 @@ impl SharedHost {
                     action:
                         companion_protocol::ConversationAction::New
                         | companion_protocol::ConversationAction::Clear,
-                } if self.history_context.as_ref() == Some(context) => {
+                } if self.card_context.as_ref() == Some(context) => {
                     self.history.reset_transferred_context(context);
                 }
                 _ => {}
@@ -2332,7 +2347,8 @@ impl SharedHost {
         match request {
             Request::Withdraw => {
                 self.history.withdraw_transferred_history();
-                self.history_context = None;
+                self.card_context = None;
+                self.clear_context_views();
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
@@ -2353,6 +2369,9 @@ impl SharedHost {
                 exclusions,
             }),
             Request::ContextObserved { context } => {
+                if !self.current_card(&context) {
+                    self.clear_context_views();
+                }
                 if self.gate.admits_work_card()
                     && context.host_id == self.gate.host_id()
                     && companion_protocol::valid_context(&context)
@@ -2361,24 +2380,15 @@ impl SharedHost {
                         self.gate.bind_work_context(Some(&context));
                     }
                     self.history.context_changed(Some(&context));
-                    self.history_context = Some(context.clone());
+                    self.card_context = Some(context.clone());
                 } else {
                     self.gate.bind_work_context(None);
                     self.history.withdraw_transferred_history();
-                    self.history_context = None;
+                    self.card_context = None;
                 }
                 self.plans.context_changed(&context);
                 self.notices.context_changed(&context);
                 self.proposals.context_changed(&context);
-                if self.gate.proactivity_supported
-                    && self.gate.admits_work_card()
-                    && self
-                        .proactivity
-                        .as_ref()
-                        .is_none_or(|(current, _)| current != &context)
-                {
-                    self.proactivity = Some((context.clone(), None));
-                }
                 self.send_metadata(HostMetadata::ContextObserved { context })
             }
             request => self.send_control(request),
@@ -2438,14 +2448,18 @@ impl SharedHost {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         self.notify_worker();
     }
-    // No future poll runs after a terminal queue failure. Cancel history
-    // now, while keeping queued operation receipts available to their owner.
+    // A terminal queue failure still owes the caller any delivered memory
+    // receipts and scope discovery pages. Drop private text and stale reviews.
     fn fail_queue(&mut self) {
-        self.gate.disconnect();
-        self.history.disconnected();
-        self.history_context = None;
-        self.failed = true;
-        self.stop_worker();
+        let mut delivered = std::mem::take(&mut self.memory);
+        delivered.retain(|reply| {
+            matches!(
+                reply,
+                Reply::MemoryResult { .. } | Reply::MemoryScopes { .. } | Reply::TaskScopes { .. }
+            )
+        });
+        self.fail_terminal();
+        self.memory = delivered;
     }
     fn fail_terminal(&mut self) -> bool {
         if self.failed {
@@ -2454,14 +2468,7 @@ impl SharedHost {
         self.failed = true;
         self.stop_worker();
         self.gate.disconnect();
-        self.history.disconnected();
-        self.voice_text.disconnected();
-        self.notices.disconnected();
-        self.proposals.disconnected();
-        self.handoffs.disconnected();
-        self.plans.disconnected();
-        self.provider_card.disconnect();
-        self.clear_work_card();
+        self.disconnect_views();
         if let Ok(mut metadata) = self.metadata.lock() {
             *metadata = [None, None, None];
         }
@@ -2783,7 +2790,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
-            history_context: None,
+            card_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2841,7 +2848,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
-            history_context: None,
+            card_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -2940,7 +2947,7 @@ mod tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
-            history_context: None,
+            card_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -3036,6 +3043,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod session_tests;
+
+#[cfg(test)]
 mod modern_admission_tests {
     use super::*;
     #[test]
@@ -3085,7 +3095,7 @@ mod modern_admission_tests {
             Err(())
         );
     }
-    fn unthreaded_native_host() -> (
+    pub(super) fn unthreaded_native_host() -> (
         SharedHost,
         mpsc::Receiver<Request>,
         mpsc::SyncSender<WorkerEvent>,
@@ -3109,7 +3119,7 @@ mod modern_admission_tests {
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
-            history_context: None,
+            card_context: None,
             voice_text: Default::default(),
             notices: Default::default(),
             proposals: Default::default(),
@@ -3413,7 +3423,7 @@ mod modern_admission_tests {
             epoch,
         }
     }
-    fn accepted(nonce: &str, boot: &str) -> Reply {
+    pub(super) fn accepted(nonce: &str, boot: &str) -> Reply {
         Reply::HostAccepted {
             boot_id: boot.into(),
             companion_id: "eva".into(),

@@ -195,6 +195,7 @@ impl ProposalBoard {
             return;
         }
         self.context = Some(context.clone());
+        self.status.clear();
         self.items.clear();
         self.goals.clear();
         self.plan_binding = None;
@@ -202,14 +203,25 @@ impl ProposalBoard {
         self.changed();
     }
 
-    pub fn disconnected(&mut self) {
-        if !self.items.is_empty() || !self.goals.is_empty() || self.plan_binding.is_some() {
+    /// The coordinator cancels session-only proposals on desktop lock.
+    /// Approved goals remain active and can still be stopped after unlock.
+    pub(crate) fn withdrawn(&mut self) {
+        if !self.items.is_empty() || !self.status.is_empty() || self.plan_binding.is_some() {
             self.items.clear();
-            self.goals.clear();
+            self.status.clear();
             self.plan_binding = None;
             self.changed();
         }
         self.consumed_plan_proposals.clear();
+    }
+
+    pub fn disconnected(&mut self) {
+        self.context = None;
+        self.withdrawn();
+        if !self.goals.is_empty() {
+            self.goals.clear();
+            self.changed();
+        }
     }
 
     /// The approval request for the exact proposal shown; it leaves the list.

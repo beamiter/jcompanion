@@ -107,6 +107,7 @@ impl NoticeBoard {
     }
 
     pub fn disconnected(&mut self) {
+        self.context = None;
         self.clear();
         self.acknowledged.clear();
     }
