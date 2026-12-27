@@ -453,10 +453,21 @@ class Confidence(CognitionContracts):
         )
         last = self.scope_cli("--after", expected[15])
         self.assertEqual(json.loads(last.stdout), {"scopes": expected[16:], "next_after": None})
+        first_zh = self.scope_cli("--zh")
+        last_zh = self.scope_cli("--after", expected[15], "--zh")
+        for page, names in ((first_zh, expected[:16]), (last_zh, expected[16:])):
+            self.assertEqual(page.returncode, 0, page.stderr)
+            self.assertEqual([line.strip() for line in page.stdout.splitlines()
+                              if line.startswith("  ")], names)
+            self.assertNotIn("private-note", page.stdout)
+            self.assertNotIn("project-key", page.stdout)
+        self.assertIn("--after " + expected[15], first_zh.stdout)
+        self.assertNotIn("--after", last_zh.stdout)
         self.assertEqual(db.read_bytes(), before)
         self.assertEqual(self.requests(), [])
         for flags in [("--after",), ("--after", "project:"), ("--after", "bad id"),
-                      ("--scope", "global"), ("--after", "global", "--after", "global")]:
+                      ("--scope", "global"), ("--after", "global", "--after", "global"),
+                      ("--zh", "--zh")]:
             bad = self.scope_cli(*flags)
             self.assertNotEqual(bad.returncode, 0)
             self.assertEqual(bad.stdout, "")
@@ -826,6 +837,8 @@ class Confidence(CognitionContracts):
             listener.listen(1)
             listener.settimeout(3)
             for command, feature in [("--memory-stats", "memory_stats_v1"),
+                                     ("--memory-list", "memory_index_v1"),
+                                     ("--memory-search", "memory_search_v1"),
                                      ("--memory-preview", "memory_preview_v1"),
                                      ("--memory-preview", "memory_preview_explain_v1"),
                                      ("--memory-expiring", "memory_expiring_v1"),
@@ -834,6 +847,8 @@ class Confidence(CognitionContracts):
                                      ("--memory-set-kind", "memory_set_kind_v1"),
                                      ("--memory-duplicates", "memory_duplicates_v1")]:
                 extra = {
+                    "--memory-list": ["--zh"],
+                    "--memory-search": ["--zh"],
                     "--memory-set-expiry": ["1", "--revision", "1", "--expires-in", "1d"],
                     "--memory-rename": ["1", "--revision", "1"],
                     "--memory-set-kind": ["1", "--revision", "1", "--kind", "procedure"],
@@ -844,10 +859,13 @@ class Confidence(CognitionContracts):
                 for reason in ("invalid_schema", "invalid_host_features"):
                     with self.subTest(command=command, feature=feature, reason=reason), subprocess.Popen(
                         [str(ipc.BINARY), command, *extra, "--scope", "project:alpha", "--socket", str(self.path)],
-                        env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE, text=True,
                     ) as cli:
                         try:
+                            if command == "--memory-search":
+                                cli.stdin.write("needle\n")
+                                cli.stdin.flush()
                             with listener.accept()[0] as peer, peer.makefile("rb") as stream:
                                 peer.settimeout(3)
                                 size = int.from_bytes(stream.read(4), "big")
@@ -866,7 +884,10 @@ class Confidence(CognitionContracts):
                         self.assertFalse(select.select([listener], [], [], 0)[0])
                         self.assertNotEqual(cli.returncode, 0)
                         self.assertEqual(out, "")
-                        self.assertIn(f"upgrade the coordinator to use {command}", err)
+                        if command in ("--memory-list", "--memory-search"):
+                            self.assertIn("升级协调器", err)
+                        else:
+                            self.assertIn(f"upgrade the coordinator to use {command}", err)
                         if feature == "memory_preview_explain_v1":
                             self.assertIn("--memory-preview --explain", err)
                         self.assertNotIn("[y/N]", err)
@@ -1479,6 +1500,38 @@ class Confidence(CognitionContracts):
             self.assertEqual((declined.returncode, declined.stdout), (0, ""))
         self.assertEqual(db.read_bytes(), snapshot)
         self.assertFalse(self.requests())
+
+    def test_chinese_expiry_page_preserves_exact_cursor_and_utc_deadline(self):
+        host = self.host("expiry-zh")
+        context = host.context(project="alpha")
+        at = (int(time.time()) + 3600) * 1000 + 7
+        for key in ("tied-first", "tied-second"):
+            self.put(host, context, key, "never print this", expires_at=at)
+        args = ["--memory-expiring", "--scope", "project:alpha", "--kind", "note", "--limit", "1"]
+        first = self.read_cli(*args, "--days", "1", "--zh", answer="y\n")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("tied-first", first.stdout)
+        self.assertNotIn("tied-second", first.stdout)
+        self.assertIn("不授权模型检索", first.stderr)
+        cursor = first.stdout.split("--after ")[1].strip()
+        self.assertTrue(cursor.endswith(f":{at}:1:note:project:alpha"))
+        second = self.read_cli(*args, "--zh", "--after", cursor, answer="y\n")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("tied-second", second.stdout)
+        self.assertNotIn("tied-first", second.stdout)
+        self.assertNotIn("--after", second.stdout)
+        cutoff = first.stdout.split("到期截止 ")[1].splitlines()[0]
+        self.assertIn("到期截止 " + cutoff, second.stdout)
+        for page in (first, second):
+            self.assertIn(time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at // 1000)) +
+                          ".007 UTC", page.stdout)
+            self.assertIn("约剩", page.stdout)
+            self.assertNotIn("never print", page.stdout + page.stderr)
+        for extra in (["--zh"], ["--days", "2", "--after", cursor]):
+            refused = self.read_cli(*args, "--zh", *extra, answer="y\n")
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+        self.assertEqual(self.requests(), [])
 
     def test_set_kind_negotiates_metadata_only_and_binds_the_review(self):
         host = self.host("categorize", LEGACY + ["memory_set_kind_v1"])
@@ -2332,6 +2385,58 @@ class Confidence(CognitionContracts):
             invalid = self.read_cli(*cmd, "--scope", "global", "--no-excerpt")
             self.assertNotEqual(invalid.returncode, 0)
         self.assertFalse(self.requests())
+
+    def test_chinese_memory_views_preserve_filters_consent_and_excerpt_controls(self):
+        host = self.host("index-zh")
+        context = host.context(project="alpha")
+        self.put(host, context, "rust-key", "key only body")
+        self.put(host, context, "both-rust", "Rust secret")
+        hit = self.put(host, context, "guide", "私密 Rust \u202e\nsuffix")
+        self.assess(host, context, hit, 875)
+        self.put(host, context, "elsewhere", "Rust cross scope", scope={"kind": "global"})
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        saved = db.read_bytes()
+        options = ["--zh", "--scope", "project:alpha", "--kind", "note", "--status", "active"]
+        for mode, answer in (("--memory-search", "RuSt\ny\n"), ("--memory-list", "y\n")):
+            args = [mode, *options, "--limit", "2"]
+            first = self.read_cli(*args, answer=answer)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn("不授权模型检索", first.stderr)
+            self.assertEqual(first.stderr.count("[y/N]"), 1)
+            self.assertIn("模型检索已暂停", first.stdout)
+            self.assertIn("评定置信度 875‰", first.stdout)
+            self.assertIn("--before-id 2", first.stdout)
+            self.assertLess(first.stdout.index("guide · ID 3"), first.stdout.index("both-rust · ID 2"))
+            last = self.read_cli(*args, "--before-id", "2", answer=answer)
+            self.assertEqual(last.returncode, 0, last.stderr)
+            self.assertIn("rust-key · ID 1", last.stdout)
+            self.assertNotIn("--before-id", last.stdout)
+            for page in (first, last):
+                for private in ("cross scope", "explicit-confidence-fixture", "elsewhere", "RuSt"):
+                    self.assertNotIn(private, page.stdout + page.stderr)
+            if mode == "--memory-list":
+                self.assertNotIn("私密", first.stdout)
+                self.assertNotIn("key only body", last.stdout)
+            else:
+                self.assertIn("命中正文", first.stdout)
+                self.assertIn("命中键名和正文", first.stdout)
+                self.assertIn("命中键名", last.stdout)
+                self.assertNotIn("\u202e", first.stdout)
+                self.assertIn("\\u202e\\nsuffix", first.stdout)
+                quiet = self.read_cli(*args, "--no-excerpt", answer=answer)
+                self.assertEqual(quiet.returncode, 0, quiet.stderr)
+                self.assertIn("命中正文", quiet.stdout)
+                for private in ("私密", "secret", "摘录"):
+                    self.assertNotIn(private, quiet.stdout + quiet.stderr)
+            refused = self.read_cli(*args, "--zh", answer=answer)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(refused.stdout, "")
+            cancelled = self.read_cli(*args, answer=answer.replace("y\n", "n\n"))
+            self.assertEqual((cancelled.returncode, cancelled.stdout), (0, ""))
+        self.assertEqual(db.read_bytes(), saved)
+        self.assertEqual(self.requests(), [])
 
     def test_search_cli_reviews_one_scope_pages_and_limits_visible_text(self):
         host = self.host("search-cli-observer")

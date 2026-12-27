@@ -168,6 +168,14 @@ order. Pass any one of them to `--scope`. To continue, pass the non-null
 list. All local memory reads accept `--socket PATH` and stop on desktop
 lock or loss of the desktop observer. Keep scope names private.
 
+Add `--zh` to `--memory-scopes`, `--memory-list`, `--memory-search` or
+`--memory-expiring` for Chinese results and the next page argument. To
+prevent a fallback to full records, Chinese list and search require
+`memory_index_v1` and `memory_search_v1` respectively. Both output formats
+validate the whole page before displaying any result. Search excerpts
+escape terminal control characters. Add `--no-excerpt` to keep value text
+out of the search reply. Matching keys and field names remain visible.
+
 ### Preview recall for a question
 
 Run `jcompaniond --memory-preview --scope global|project:ID|task:ID`.
@@ -236,6 +244,13 @@ Each page contains up to eight entries by default, adjustable with
 `--limit 1..20`. The coordinator returns index metadata only, ordered
 by increasing expiry and then increasing ID. It excludes entries without
 deadlines and entries already expired at the time of the request.
+
+The Chinese view shows UTC deadlines with millisecond precision and
+rounds the remaining interval up to the next minute. Opening a database
+creates an index over scope and expiry for entries with deadlines. The
+index uses the existing row ID to order ties and excludes entry values.
+The file can grow on first open. Schema 2 and the stored entries stay
+compatible with the previous coordinator.
 
 If `next_after` is a string, pass it as `--after` in place of `--days`.
 Keep the same scope and kind filter. The cursor includes the scope name,

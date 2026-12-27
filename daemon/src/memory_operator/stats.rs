@@ -18,7 +18,7 @@ pub fn stats(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         scope, socket, zh, ..
     } = scope_options(arguments, usage, false)?;
     let Some((mut client, context)) =
-        management_client(socket, &scope, Action::Stats).map_err(|error| {
+        management_client_with_prompt(socket, &scope, Action::Stats, zh).map_err(|error| {
             if error.kind() == io::ErrorKind::Unsupported {
                 io::Error::other("upgrade the coordinator to use --memory-stats")
             } else {

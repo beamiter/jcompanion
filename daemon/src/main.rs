@@ -748,23 +748,23 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-set-kind ID --revision N --scope global|project:ID|task:ID
                     --kind KIND [--socket PATH]
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
-       jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
+       jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--zh] [--socket PATH]
        jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
        jcompaniond --memory-preview --scope global|project:ID|task:ID [--explain] [--zh] [--socket PATH]
        jcompaniond --memory-expiring --scope global|project:ID|task:ID
-                    [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]
+                    [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--zh] [--socket PATH]
        jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID
                     --expires-in 45s|30m|2h|7d|never [--socket PATH]
        jcompaniond --memory-duplicates ID --revision N --scope global|project:ID|task:ID
                     [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]
        jcompaniond --memory-list --scope global|project:ID|task:ID
                     [--status active|expired] [--kind KIND]
-                    [--limit 1..20] [--before-id ID] [--socket PATH]
+                    [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]
        jcompaniond --memory-show ID --scope global|project:ID|task:ID
                     [--revision N] [--socket PATH]
        jcompaniond --memory-search --scope global|project:ID|task:ID
                     [--status active|expired] [--kind KIND] [--no-excerpt]
-                    [--limit 1..20] [--before-id ID] [--socket PATH]
+                    [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]
 
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
 Add --probe to verify a running local coordinator against its checkpoint.
@@ -783,6 +783,8 @@ Write options: [--socket PATH] [--multiline] [--expires-in 45s|30m|2h|7d|never]
                [--kind note|preference|project_knowledge|experience|procedure]
 End multiline input with a single dot. Double a leading dot to keep it.
 --memory-scopes lists names you can pass to --scope without reading entries.
+Add --zh to scopes, list, search or expiring for Chinese results and paging hints.
+Chinese list and search require a coordinator that supports metadata pages.
 --memory-stats counts active, expired and next-seven-day expirations by kind.
 It returns no keys or values. Add --zh for a Chinese summary.
 --memory-preview reads one question from stdin after scope confirmation.

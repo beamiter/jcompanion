@@ -13,17 +13,18 @@ pub fn preview(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         explain,
     } = scope_options(arguments, usage, true)?;
     let action = Action::Preview { explain };
-    let Some((mut client, context)) = management_client(socket, &scope, action).map_err(|e| {
-        if e.kind() == io::ErrorKind::Unsupported {
-            io::Error::other(if explain {
-                "upgrade the coordinator to use --memory-preview --explain"
+    let Some((mut client, context)) = management_client_with_prompt(socket, &scope, action, zh)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::Unsupported {
+                io::Error::other(if explain {
+                    "upgrade the coordinator to use --memory-preview --explain"
+                } else {
+                    "upgrade the coordinator to use --memory-preview"
+                })
             } else {
-                "upgrade the coordinator to use --memory-preview"
-            })
-        } else {
-            read_error(e)
-        }
-    })?
+                read_error(e)
+            }
+        })?
     else {
         return Ok(());
     };

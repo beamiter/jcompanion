@@ -10,8 +10,8 @@ pub(super) fn read(
     limit: usize,
     zh: bool,
 ) -> io::Result<()> {
-    let Some((mut client, context)) = management_client(socket, &scope, Action::Duplicates)
-        .map_err(|e| {
+    let Some((mut client, context)) =
+        management_client_with_prompt(socket, &scope, Action::Duplicates, zh).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
                 io::Error::other("upgrade the coordinator to use --memory-duplicates")
             } else {
@@ -66,7 +66,7 @@ pub(super) fn read(
     if zh {
         let state = if paused { "已暂停" } else { "未暂停" };
         writeln!(output, "{} · 模型检索{state}", scope_name(&scope))?;
-        writeln!(output, "对照条目　{}", label(&target))?;
+        writeln!(output, "对照条目　{}", zh::label(&target))?;
         if entries.is_empty() {
             writeln!(output, "本页没有其他正文完全相同的记忆。")?;
         } else {
@@ -76,7 +76,7 @@ pub(super) fn read(
                 entries.len()
             )?;
             for row in &entries {
-                writeln!(output, "  {}", label(row))?;
+                writeln!(output, "  {}", zh::label(row))?;
             }
         }
         if let Some(next) = next_before_id {
@@ -89,18 +89,6 @@ pub(super) fn read(
         "entries": entries, "next_before_id": next_before_id,
     });
     writeln!(output, "{}", terminal_safe_json(&report))
-}
-
-fn label(row: &MemoryIndexEntry) -> String {
-    let kind = stats::KINDS
-        .iter()
-        .find(|(kind, _)| *kind == row.kind)
-        .map_or("记忆", |(_, name)| *name);
-    let status = if row.expired { "已过期" } else { "有效" };
-    format!(
-        "{} · ID {} · 版本 {} · {kind} · {status}",
-        row.key, row.id, row.revision
-    )
 }
 
 fn validate(

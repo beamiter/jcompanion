@@ -4,6 +4,7 @@ mod expiring;
 mod preview;
 mod stats;
 mod write;
+mod zh;
 pub use expiring::expiring;
 pub use preview::preview;
 pub use stats::stats;
@@ -400,6 +401,15 @@ fn management_client(
     scope: &MemoryScope,
     action: Action,
 ) -> io::Result<Option<(Client, ContextRef)>> {
+    management_client_with_prompt(socket, scope, action, false)
+}
+
+fn management_client_with_prompt(
+    socket: Option<PathBuf>,
+    scope: &MemoryScope,
+    action: Action,
+    zh: bool,
+) -> io::Result<Option<(Client, ContextRef)>> {
     let (mut client, context) = connect_management(socket, action, true)?;
     if *scope != MemoryScope::Global {
         client.send(Request::MemoryScopeReviewRequested {
@@ -421,12 +431,21 @@ fn management_client(
             return Err(io::Error::other("memory scope review changed"));
         }
         let prompt = |operation: &str| {
-            confirm_on(
-                io::stderr(),
-                serde_json::json!({
-                    "management_scope":scope, "model_retrieval_granted":false, "action":operation
-                }),
-            )
+            let review = serde_json::json!({
+                "management_scope":scope, "model_retrieval_granted":false, "action":operation
+            });
+            if !zh {
+                return confirm_on(io::stderr(), review);
+            }
+            let mut output = io::stderr().lock();
+            writeln!(output, "{}", terminal_safe_json(&review))?;
+            write!(
+                output,
+                "仅在本地查看 {}，不授权模型检索。输入 y 继续，回车取消 [y/N] ",
+                scope_name(scope)
+            )?;
+            output.flush()?;
+            read_confirmation("y")
         };
         let approved = match action {
             Action::Confidence(id) => confirm_on(
@@ -472,7 +491,7 @@ fn management_client(
 
 fn scopes_usage() -> io::Error {
     io::Error::other(
-        "usage: jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]",
+        "usage: jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--zh] [--socket PATH]",
     )
 }
 
@@ -480,7 +499,12 @@ fn scopes_usage() -> io::Error {
 /// review, read entries, or collect multiple pages without the user's input.
 pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (mut after, mut socket) = (None, None);
+    let mut zh = false;
     while let Some(flag) = arguments.next() {
+        if flag == "--zh" && !zh {
+            zh = true;
+            continue;
+        }
         let argument = arguments.next().ok_or_else(scopes_usage)?;
         match flag.to_str() {
             Some("--after") if after.is_none() => {
@@ -506,6 +530,9 @@ pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         unreachable!()
     };
     let names = scope_names(&scopes, after.as_deref(), next_after.as_deref())?;
+    if zh {
+        return zh::scopes(io::stdout().lock(), &names, next_after.as_deref());
+    }
     let report = serde_json::json!({"scopes": names, "next_after": next_after});
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
@@ -577,7 +604,7 @@ fn scope_names(
 }
 
 fn search_usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --memory-search --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--no-excerpt] [--limit 1..20] [--before-id ID] [--socket PATH]\nRead one literal search phrase from stdin (1–256 UTF-8 bytes).")
+    io::Error::other("usage: jcompaniond --memory-search --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--no-excerpt] [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]\nRead one literal search phrase from stdin (1–256 UTF-8 bytes).")
 }
 
 // Keep private terms out of argv and reject a truncated line instead of
@@ -631,7 +658,7 @@ impl ReadMode {
     fn usage(self) -> io::Error {
         match self {
             Self::Search => search_usage(),
-            Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--limit 1..20] [--before-id ID] [--socket PATH]"),
+            Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]"),
             Self::Show => io::Error::other("usage: jcompaniond --memory-show ID --scope global|project:ID|task:ID [--revision N] [--socket PATH]"),
             Self::Duplicates => io::Error::other("usage: jcompaniond --memory-duplicates ID --revision N --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]"),
         }
@@ -657,7 +684,7 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
     let (mut scope, mut socket, mut limit, mut before, mut revision) =
         (None, None, None, None, None);
     while let Some(flag) = arguments.next() {
-        if matches!(mode, ReadMode::Duplicates) && flag == "--zh" && !zh {
+        if !matches!(mode, ReadMode::Show) && flag == "--zh" && !zh {
             zh = true;
             continue;
         }
@@ -714,10 +741,12 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
         ReadMode::List => ("list", String::new()),
         ReadMode::Show => ("show", String::new()),
         ReadMode::Search => {
-            write!(
-                io::stderr(),
+            let prompt = if zh {
+                "请输入要在键名和正文中查找的文字（ASCII 不区分大小写，最多 256 字节） "
+            } else {
                 "Literal search in keys and values (ASCII case-insensitive, up to 256 bytes): "
-            )?;
+            };
+            write!(io::stderr(), "{prompt}")?;
             ("search", read_query(io::stdin().lock())?)
         }
     };
@@ -727,15 +756,24 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
         } else {
             Action::Search
         };
-        match management_client(socket.clone(), &scope, action) {
+        match management_client_with_prompt(socket.clone(), &scope, action, zh) {
             Ok(Some((mut client, context))) => {
-                let report =
-                    read_index(&mut client, context, scope, filters, before, limit, &query)
-                        .map_err(read_error)?;
-                return writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report));
+                let page = read_index(&mut client, context, &scope, filters, before, limit, &query)
+                    .map_err(read_error)?;
+                if zh {
+                    return zh::index(io::stdout().lock(), &scope, &page);
+                }
+                return writeln!(
+                    io::stdout().lock(),
+                    "{}",
+                    terminal_safe_json(&page.json(scope))
+                );
             }
             Ok(None) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                if zh {
+                    return Err(io::Error::other("请升级协调器以使用中文记忆列表和搜索。"));
+                }
                 if filters != IndexFilters::default() {
                     return Err(io::Error::other(
                         "upgrade the coordinator to use filters or suppress excerpts",
@@ -805,15 +843,41 @@ impl IndexFilters {
     }
 }
 
+enum IndexRows {
+    List(Vec<MemoryIndexEntry>),
+    Search(Vec<MemorySearchEntry>),
+}
+
+struct IndexPage {
+    rows: IndexRows,
+    next: Option<i64>,
+    paused: bool,
+}
+
+impl IndexPage {
+    fn json(self, scope: MemoryScope) -> serde_json::Value {
+        let mut report = serde_json::json!({
+            "scope": scope, "paused": self.paused, "next_before_id": self.next
+        });
+        report["entries"] = match self.rows {
+            IndexRows::List(entries) => serde_json::json!(entries),
+            IndexRows::Search(entries) => {
+                serde_json::Value::Array(entries.into_iter().map(search_summary).collect())
+            }
+        };
+        report
+    }
+}
+
 fn read_index(
     client: &mut Client,
     context: ContextRef,
-    scope: MemoryScope,
+    scope: &MemoryScope,
     filters: IndexFilters,
     before_id: Option<i64>,
     limit: usize,
     query: &str,
-) -> io::Result<serde_json::Value> {
+) -> io::Result<IndexPage> {
     let request = if query.is_empty() {
         Request::MemoryIndex {
             context: context.clone(),
@@ -844,16 +908,16 @@ fn read_index(
     let reply = action.wait(client, |r| {
         matches!(r, Reply::MemoryIndex { .. } | Reply::MemorySearch { .. })
     })?;
-    let (entries, next_before_id, paused) = match reply {
+    let (rows, next, paused) = match reply {
         Reply::MemoryIndex {
             context: ctx,
             scope: returned,
             entries,
             next_before_id,
             paused,
-        } if query.is_empty() && ctx == context && returned == scope => {
+        } if query.is_empty() && ctx == context && &returned == scope => {
             filters.validate(entries.iter(), before_id, next_before_id, limit)?;
-            (serde_json::json!(entries), next_before_id, paused)
+            (IndexRows::List(entries), next_before_id, paused)
         }
         Reply::MemorySearch {
             context: ctx,
@@ -861,7 +925,7 @@ fn read_index(
             entries,
             next_before_id,
             paused,
-        } if !query.is_empty() && ctx == context && returned == scope => {
+        } if !query.is_empty() && ctx == context && &returned == scope => {
             filters.validate(
                 entries.iter().map(|row| &row.entry),
                 before_id,
@@ -869,19 +933,14 @@ fn read_index(
                 limit,
             )?;
             let needle = query.to_ascii_lowercase();
-            let rows = entries
-                .into_iter()
-                .map(|row| search_summary(row, &needle, filters.no_excerpt))
-                .collect::<io::Result<Vec<_>>>()?;
-            (serde_json::Value::Array(rows), next_before_id, paused)
+            for row in &entries {
+                validate_hit(row, &needle, filters.no_excerpt)?;
+            }
+            (IndexRows::Search(entries), next_before_id, paused)
         }
         _ => return Err(changed()),
     };
-    let mut report = serde_json::json!({
-        "scope": scope, "paused": paused, "next_before_id": next_before_id
-    });
-    report["entries"] = entries;
-    Ok(report)
+    Ok(IndexPage { rows, next, paused })
 }
 
 fn matched_fields(key: bool, value: bool) -> &'static [&'static str] {
@@ -915,31 +974,32 @@ fn valid_excerpt(text: &str, needle: &str, value_match: bool) -> bool {
     fits(&folded) || folded.strip_prefix('…').is_some_and(fits)
 }
 
-fn search_summary(
-    row: MemorySearchEntry,
-    needle: &str,
-    no_excerpt: bool,
-) -> io::Result<serde_json::Value> {
-    let entry = row.entry;
-    let fields = matched_fields(row.key_match, row.value_match);
-    if fields.is_empty()
-        || row.key_match != entry.key.to_ascii_lowercase().contains(needle)
+fn validate_hit(row: &MemorySearchEntry, needle: &str, no_excerpt: bool) -> io::Result<()> {
+    if !row.key_match && !row.value_match
+        || row.key_match != row.entry.key.to_ascii_lowercase().contains(needle)
         || row.excerpt.is_none() != no_excerpt
+        || row
+            .excerpt
+            .as_ref()
+            .is_some_and(|text| !valid_excerpt(text, needle, row.value_match))
     {
         return Err(changed());
     }
+    Ok(())
+}
+
+fn search_summary(row: MemorySearchEntry) -> serde_json::Value {
+    let entry = row.entry;
+    let fields = matched_fields(row.key_match, row.value_match);
     let mut summary = serde_json::json!({
         "id": entry.id, "revision": entry.revision, "key": entry.key,
         "matched_fields": fields, "expired": entry.expired,
         "kind": entry.kind, "origin": entry.origin, "confidence": entry.confidence,
     });
     if let Some(excerpt) = row.excerpt {
-        if !valid_excerpt(&excerpt, needle, row.value_match) {
-            return Err(changed());
-        }
         summary["excerpt"] = serde_json::Value::String(excerpt);
     }
-    Ok(summary)
+    summary
 }
 
 fn read_error(error: io::Error) -> io::Error {
@@ -1231,17 +1291,15 @@ mod tests {
             value_match: false,
             excerpt: Some("private".into()),
         };
-        assert!(search_summary(row.clone(), "rust", true).is_err());
+        assert!(validate_hit(&row, "rust", true).is_err());
         row.excerpt = None;
-        assert!(search_summary(row.clone(), "rust", false).is_err());
-        assert!(search_summary(row.clone(), "rust", true)
-            .unwrap()
-            .get("excerpt")
-            .is_none());
+        assert!(validate_hit(&row, "rust", false).is_err());
+        assert!(validate_hit(&row, "rust", true).is_ok());
+        assert!(search_summary(row.clone()).get("excerpt").is_none());
         row.key_match = false;
-        assert!(search_summary(row.clone(), "rust", true).is_err());
+        assert!(validate_hit(&row, "rust", true).is_err());
         row.value_match = true;
-        assert!(search_summary(row, "rust", true).is_err());
+        assert!(validate_hit(&row, "rust", true).is_err());
     }
 
     #[test]

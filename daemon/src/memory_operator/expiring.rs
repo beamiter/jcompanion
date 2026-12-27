@@ -2,7 +2,7 @@
 use super::*;
 
 fn usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --memory-expiring --scope global|project:ID|task:ID [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]")
+    io::Error::other("usage: jcompaniond --memory-expiring --scope global|project:ID|task:ID [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--zh] [--socket PATH]")
 }
 
 // Scope names may contain colons. Compare the whole canonical token so that
@@ -39,13 +39,19 @@ struct Query {
     window: MemoryExpiryWindow,
     limit: u8,
     kind: Option<MemoryManagementKind>,
+    zh: bool,
 }
 
 impl Query {
     fn parse(mut arguments: impl Iterator<Item = OsString>) -> io::Result<(Self, Option<PathBuf>)> {
         let (mut scope, mut socket, mut limit, mut days, mut after, mut kind) =
             (None, None, None, None, None, None);
+        let mut zh = false;
         while let Some(flag) = arguments.next() {
+            if flag == "--zh" && !zh {
+                zh = true;
+                continue;
+            }
             let argument = arguments.next().ok_or_else(usage)?;
             match flag.to_str() {
                 Some("--scope") if scope.is_none() => {
@@ -96,6 +102,7 @@ impl Query {
                 window,
                 limit: limit.unwrap_or(8),
                 kind,
+                zh,
             },
             socket,
         ))
@@ -148,14 +155,16 @@ impl Query {
 
 pub fn expiring(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (query, socket) = Query::parse(arguments)?;
-    let Some((mut client, context)) = management_client(socket, &query.scope, Action::Expiring)
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::Unsupported {
-                io::Error::other("upgrade the coordinator to use --memory-expiring")
-            } else {
-                read_error(error)
-            }
-        })?
+    let Some((mut client, context)) =
+        management_client_with_prompt(socket, &query.scope, Action::Expiring, query.zh).map_err(
+            |error| {
+                if error.kind() == io::ErrorKind::Unsupported {
+                    io::Error::other("upgrade the coordinator to use --memory-expiring")
+                } else {
+                    read_error(error)
+                }
+            },
+        )?
     else {
         return Ok(());
     };
@@ -186,10 +195,22 @@ pub fn expiring(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         return Err(changed());
     }
     query.validate(as_of_ms, until_ms, &entries, next_after)?;
+    let cursor = next_after.map(|c| token(c, &scope, query.kind));
+    if query.zh {
+        return zh::expiring(
+            io::stdout().lock(),
+            &scope,
+            paused,
+            as_of_ms,
+            until_ms,
+            &entries,
+            cursor.as_deref(),
+        );
+    }
     let report = serde_json::json!({
         "scope": scope, "kind": query.kind, "paused": paused, "as_of_ms": as_of_ms,
         "until_ms": until_ms, "entries": entries,
-        "next_after": next_after.map(|c| token(c, &scope, query.kind)),
+        "next_after": cursor,
     });
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
