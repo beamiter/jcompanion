@@ -67,12 +67,14 @@ enum WriteMode {
     Delete,
     SetExpiry,
     Rename,
+    SetKind,
 }
 
 fn usage(mode: WriteMode) -> io::Error {
     let command = match mode {
         WriteMode::Add => "--memory-add",
         WriteMode::Edit => "--memory-edit ID --revision N",
+        WriteMode::SetKind => return io::Error::other("usage: jcompaniond --memory-set-kind ID --revision N --scope global|project:ID|task:ID --kind note|preference|project_knowledge|experience|procedure [--socket PATH]"),
         WriteMode::Rename => return io::Error::other("usage: jcompaniond --memory-rename ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
         WriteMode::SetExpiry => return io::Error::other("usage: jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID --expires-in 45s|30m|2h|7d|never [--socket PATH]"),
         WriteMode::Delete => return io::Error::other("usage: jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
@@ -96,7 +98,7 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
             Some("--scope") if scope.is_none() => {
                 scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
             }
-            Some("--kind") if writing_value && kind.is_none() => {
+            Some("--kind") if (writing_value || mode == WriteMode::SetKind) && kind.is_none() => {
                 kind = Some(parse_kind(argument).ok_or_else(usage)?);
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
@@ -122,6 +124,7 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
     }
     if mode != WriteMode::Add && revision.is_none()
         || mode == WriteMode::SetExpiry && expiry == Expiry::Keep
+        || mode == WriteMode::SetKind && kind.is_none()
     {
         return Err(usage());
     }
@@ -322,85 +325,75 @@ pub fn delete(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     writeln!(io::stdout().lock(), "{receipt}")
 }
 
-/// Keep the new key out of the argument list. The coordinator checks the
-/// complete target locally and sends only the metadata needed for review.
-pub fn rename(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let id = target_id(&mut args, WriteMode::Rename)?;
-    let opts = options(args, WriteMode::Rename)?;
-    let revision = opts.revision.ok_or_else(|| usage(WriteMode::Rename))?;
-    let Some((mut client, context)) = management_client(opts.socket, &opts.scope, Action::Rename)
-        .map_err(|e| {
-        if e.kind() == io::ErrorKind::Unsupported {
-            io::Error::other("upgrade the coordinator to use --memory-rename")
-        } else {
-            prepare_error(e)
-        }
-    })?
-    else {
-        return Ok(());
-    };
-    let new_key = prompt_key()?;
-    client
-        .send(Request::MemoryRenamePropose {
-            context: context.clone(),
-            scope: opts.scope.clone(),
-            id,
-            expected_revision: revision,
-            new_key: new_key.clone(),
-        })
-        .map_err(prepare_error)?;
-    let Reply::MemoryRenameReview {
-        context: returned,
-        scope,
-        review_id,
-        digest,
-        as_of_ms,
-        entry,
-        new_key: reviewed,
-    } = Action::Rename
-        .wait(&mut client, |r| {
-            matches!(r, Reply::MemoryRenameReview { .. })
-        })
-        .map_err(prepare_error)?
-    else {
-        unreachable!()
-    };
-    if returned != context
-        || scope != opts.scope
-        || entry.id != id
-        || entry.revision != revision
-        || reviewed != new_key
-        || entry.key == new_key
-        || !identifier(&entry.key)
-        || !(1..=i64::MAX as u64).contains(&as_of_ms)
-        || entry.expired != entry.expires_at.is_some_and(|at| at <= as_of_ms)
-    {
-        return Err(changed());
-    }
-    let prompt = json!({
-        "action": "rename", "scope": scope, "entry": entry, "as_of_ms": as_of_ms,
-        "new_key": new_key, "model_retrieval_granted": false,
-    });
-    if !confirm_code(&mut client, review_id, &digest, &prompt, "save")? {
-        return Ok(());
-    }
-    if check_pause(&mut client, &context, &scope)? {
-        return Err(io::Error::other("memory_paused"));
-    }
-    commit_review(&mut client, context, review_id, digest).map_err(|e| write_error(e, true))?;
-    let receipt = json!({"status":"committed", "action":"rename", "id":id, "revision":revision+1});
-    writeln!(io::stdout().lock(), "{receipt}")
+pub fn rename(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    change_metadata(args, WriteMode::Rename)
 }
 
-/// Change only the deadline. No memory body or evidence is needed for this review.
-pub fn set_expiry(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let id = target_id(&mut args, WriteMode::SetExpiry)?;
-    let opts = options(args, WriteMode::SetExpiry)?;
-    let revision = opts.revision.ok_or_else(|| usage(WriteMode::SetExpiry))?;
+pub fn set_expiry(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    change_metadata(args, WriteMode::SetExpiry)
+}
+
+pub fn set_kind(args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    change_metadata(args, WriteMode::SetKind)
+}
+
+// A metadata edit binds one proposed field to the reviewed entry. The CLI
+// never needs the original body or evidence, even for the final pause check.
+#[derive(PartialEq)]
+enum MetadataEdit {
+    Rename(String),
+    Expiry(MemoryExpiry),
+    Kind(MemoryManagementKind),
+}
+
+impl MetadataEdit {
+    fn proposal(
+        &self,
+        context: ContextRef,
+        scope: MemoryScope,
+        id: i64,
+        expected_revision: u64,
+    ) -> Request {
+        match self {
+            Self::Rename(new_key) => Request::MemoryRenamePropose {
+                context,
+                scope,
+                id,
+                expected_revision,
+                new_key: new_key.clone(),
+            },
+            Self::Expiry(expiry) => Request::MemoryExpiryPropose {
+                context,
+                scope,
+                id,
+                expected_revision,
+                expiry: *expiry,
+            },
+            Self::Kind(new_kind) => Request::MemoryKindPropose {
+                context,
+                scope,
+                id,
+                expected_revision,
+                new_kind: *new_kind,
+            },
+        }
+    }
+}
+
+fn change_metadata(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Result<()> {
+    let (action, command, name) = match mode {
+        WriteMode::Rename => (Action::Rename, "--memory-rename", "rename"),
+        WriteMode::SetExpiry => (Action::SetExpiry, "--memory-set-expiry", "set_expiry"),
+        WriteMode::SetKind => (Action::SetKind, "--memory-set-kind", "set_kind"),
+        _ => return Err(usage(mode)),
+    };
+    let id = target_id(&mut args, mode)?;
+    let opts = options(args, mode)?;
+    let revision = opts.revision.ok_or_else(|| usage(mode))?;
     let Some((mut client, context)) =
-        management_client(opts.socket, &opts.scope, Action::SetExpiry).map_err(|e| {
+        management_client(opts.socket, &opts.scope, action).map_err(|e| {
             if e.kind() == io::ErrorKind::Unsupported {
-                io::Error::other("upgrade the coordinator to use --memory-set-expiry")
+                io::Error::other(format!("upgrade the coordinator to use {command}"))
             } else {
                 prepare_error(e)
             }
@@ -408,70 +401,140 @@ pub fn set_expiry(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     else {
         return Ok(());
     };
-    // Resolve once after scope consent. A long review cannot move this deadline.
-    let expires_at = opts.expiry.resolve(None, crate::unix_millis())?;
-    let expiry = expires_at.map_or(MemoryExpiry::Never, MemoryExpiry::At);
+    // Read the key only after scope consent. Resolve a relative expiry
+    // exactly once, so time spent on the confirmation cannot move it.
+    let edit = match mode {
+        WriteMode::Rename => MetadataEdit::Rename(prompt_key()?),
+        WriteMode::SetExpiry => {
+            let at = opts.expiry.resolve(None, crate::unix_millis())?;
+            MetadataEdit::Expiry(at.map_or(MemoryExpiry::Never, MemoryExpiry::At))
+        }
+        WriteMode::SetKind => MetadataEdit::Kind(opts.kind.ok_or_else(|| usage(mode))?),
+        _ => return Err(usage(mode)),
+    };
     client
-        .send(Request::MemoryExpiryPropose {
-            context: context.clone(),
-            scope: opts.scope.clone(),
-            id,
-            expected_revision: revision,
-            expiry,
+        .send(edit.proposal(context.clone(), opts.scope.clone(), id, revision))
+        .map_err(prepare_error)?;
+    let reply = action
+        .wait(&mut client, |r| {
+            matches!(
+                r,
+                Reply::MemoryRenameReview { .. }
+                    | Reply::MemoryExpiryReview { .. }
+                    | Reply::MemoryKindReview { .. }
+            )
         })
         .map_err(prepare_error)?;
-    let Reply::MemoryExpiryReview {
-        context: returned,
-        scope,
-        review_id,
-        digest,
-        as_of_ms,
-        entry,
-        expiry: reviewed,
-    } = Action::SetExpiry
-        .wait(&mut client, |r| {
-            matches!(r, Reply::MemoryExpiryReview { .. })
-        })
-        .map_err(prepare_error)?
-    else {
-        unreachable!()
+    let (returned, scope, review_id, digest, as_of_ms, entry, reviewed) = match reply {
+        Reply::MemoryRenameReview {
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            new_key,
+        } => (
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            MetadataEdit::Rename(new_key),
+        ),
+        Reply::MemoryExpiryReview {
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            expiry,
+        } => (
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            MetadataEdit::Expiry(expiry),
+        ),
+        Reply::MemoryKindReview {
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            new_kind,
+        } => (
+            context,
+            scope,
+            review_id,
+            digest,
+            as_of_ms,
+            entry,
+            MetadataEdit::Kind(new_kind),
+        ),
+        _ => unreachable!(),
     };
     if returned != context
         || scope != opts.scope
         || entry.id != id
         || entry.revision != revision
-        || reviewed != expiry
+        || reviewed != edit
         || !identifier(&entry.key)
-        || as_of_ms == 0
-        || as_of_ms > i64::MAX as u64
-        || expires_at.is_some_and(|at| at <= as_of_ms)
-        || entry.expires_at == expires_at
+        || !(1..=i64::MAX as u64).contains(&as_of_ms)
         || entry.expired != entry.expires_at.is_some_and(|at| at <= as_of_ms)
     {
         return Err(changed());
     }
     let mut prompt = json!({
-        "action": "set_expiry", "scope": scope, "entry": entry, "as_of_ms": as_of_ms,
-        "new_expires_at": expires_at, "remove_deadline": expires_at.is_none(),
-        "reactivate_expired_entry": entry.expired, "model_retrieval_granted": false,
+        "action": name, "scope": scope, "entry": entry, "as_of_ms": as_of_ms,
+        "model_retrieval_granted": false,
     });
-    if let Expiry::After(ms) = opts.expiry {
-        prompt["expires_in_seconds_at_review"] = json!(ms / 1000);
+    let mut receipt = json!({"status":"committed", "action":name, "id":id, "revision":revision+1});
+    match edit {
+        MetadataEdit::Rename(new_key) => {
+            if entry.key == new_key {
+                return Err(changed());
+            }
+            prompt["new_key"] = json!(new_key);
+        }
+        MetadataEdit::Kind(new_kind) => {
+            if entry.kind == new_kind {
+                return Err(changed());
+            }
+            prompt["new_kind"] = json!(new_kind);
+            receipt["kind"] = json!(new_kind);
+        }
+        MetadataEdit::Expiry(expiry) => {
+            let at = expiry.deadline();
+            if entry.expires_at == at || at.is_some_and(|t| t <= as_of_ms) {
+                return Err(changed());
+            }
+            prompt["new_expires_at"] = json!(at);
+            prompt["remove_deadline"] = json!(at.is_none());
+            prompt["reactivate_expired_entry"] = json!(entry.expired);
+            if let Expiry::After(ms) = opts.expiry {
+                prompt["expires_in_seconds_at_review"] = json!(ms / 1000);
+            }
+            receipt["expires_at"] = json!(at);
+        }
     }
     if !confirm_code(&mut client, review_id, &digest, &prompt, "save")? {
         return Ok(());
     }
-    // Observe withdrawals before approval. The daemon rechecks the target,
-    // including ID reuse, and the store generation inside its transaction.
     if check_pause(&mut client, &context, &scope)? {
         return Err(io::Error::other("memory_paused"));
     }
-    if expires_at.is_some_and(|at| at <= crate::unix_millis()) {
-        return Err(io::Error::other("memory expiry passed during review"));
+    if let MetadataEdit::Expiry(MemoryExpiry::At(at)) = reviewed {
+        if at <= crate::unix_millis() {
+            return Err(io::Error::other("memory expiry passed during review"));
+        }
     }
     commit_review(&mut client, context, review_id, digest).map_err(|e| write_error(e, true))?;
-    let receipt = json!({"status":"committed", "action":"set_expiry", "id":id,
-        "revision":revision+1, "expires_at": expires_at});
     writeln!(io::stdout().lock(), "{receipt}")
 }
 

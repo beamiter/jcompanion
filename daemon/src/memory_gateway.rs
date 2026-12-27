@@ -186,7 +186,7 @@ impl Gateway {
     pub fn paused(&self) -> bool {
         self.store.as_ref().is_none_or(|s| s.paused())
     }
-    /// Expiry and rename reviews require uninterrupted desktop access.
+    /// Metadata edits require uninterrupted desktop access.
     /// Cancel the store entry too, so repeated locks cannot exhaust its slots.
     pub fn desktop_withheld(&mut self) {
         self.reviews.retain(|&(_, id), binding| {
@@ -537,49 +537,75 @@ impl Gateway {
                 id,
                 expected_revision,
                 ..
+            }
+            | Request::MemoryKindPropose {
+                context,
+                scope,
+                id,
+                expected_revision,
+                ..
             } => {
-                let (scope_db, change) = match request {
-                    Request::MemoryExpiryPropose { expiry, .. } => {
-                        let scope_db =
-                            metadata_scope(context, scope, "memory_set_expiry_not_negotiated")?;
-                        let expires_at = expiry.deadline();
-                        if expires_at.is_some_and(|at| at <= now) {
-                            return Err("memory_expiry_passed".into());
-                        }
-                        (
-                            scope_db,
-                            memory::Change::SetExpiry {
-                                id: *id,
-                                expected_revision: *expected_revision,
-                                expires_at,
-                            },
-                        )
-                    }
-                    Request::MemoryRenamePropose { new_key, .. } => (
-                        metadata_scope(context, scope, "memory_rename_not_negotiated")?,
-                        memory::Change::Rename {
-                            id: *id,
-                            expected_revision: *expected_revision,
-                            new_key: new_key.clone(),
-                        },
-                    ),
+                let unsupported = match request {
+                    Request::MemoryExpiryPropose { .. } => "memory_set_expiry_not_negotiated",
+                    Request::MemoryRenamePropose { .. } => "memory_rename_not_negotiated",
+                    Request::MemoryKindPropose { .. } => "memory_set_kind_not_negotiated",
                     _ => unreachable!(),
                 };
-                // A missing or out-of-scope ID never substitutes a nearby entry.
-                let original = s
-                    .get(*id)
-                    .map_err(error)?
-                    .filter(|entry| entry.scope == scope_db && entry.revision == *expected_revision)
-                    .ok_or("memory_conflict")?;
-                if matches!(&change, memory::Change::SetExpiry { expires_at, .. } if original.expires_at == *expires_at)
-                    || matches!(&change, memory::Change::Rename { new_key, .. } if original.key == *new_key)
-                {
-                    return Err("memory_unchanged".into());
+                let scope_db = metadata_scope(context, scope, unsupported)?;
+                if let Request::MemoryExpiryPropose { expiry, .. } = request {
+                    if expiry.deadline().is_some_and(|at| at <= now) {
+                        return Err("memory_expiry_passed".into());
+                    }
                 }
+                let (id, expected_revision) = (*id, *expected_revision);
+                let original = s
+                    .get(id)
+                    .map_err(error)?
+                    .filter(|entry| entry.scope == scope_db && entry.revision == expected_revision)
+                    .ok_or("memory_conflict")?;
                 let metadata = s
                     .entry_metadata(&original)
                     .map_err(error)?
                     .ok_or("memory_conflict")?;
+                let change = match request {
+                    Request::MemoryExpiryPropose { expiry, .. } => {
+                        let expires_at = expiry.deadline();
+                        if original.expires_at == expires_at {
+                            return Err("memory_unchanged".into());
+                        }
+                        memory::Change::SetExpiry {
+                            id,
+                            expected_revision,
+                            expires_at,
+                        }
+                    }
+                    Request::MemoryRenamePropose { new_key, .. } => {
+                        if original.key == *new_key {
+                            return Err("memory_unchanged".into());
+                        }
+                        memory::Change::Rename {
+                            id,
+                            expected_revision,
+                            new_key: new_key.clone(),
+                        }
+                    }
+                    Request::MemoryKindPropose { new_kind, .. } => {
+                        // The old kind is in provenance, outside the stored Entry.
+                        // Bind it to the review so it is rechecked during commit.
+                        let expected_kind = metadata.provenance.kind;
+                        let new_kind = convert(new_kind)?;
+                        if expected_kind == new_kind {
+                            return Err("memory_unchanged".into());
+                        }
+                        memory::Change::SetKind {
+                            id,
+                            expected_revision,
+                            expected_kind,
+                            new_kind,
+                        }
+                    }
+                    _ => unreachable!(),
+                };
                 let review = s.propose(change).map_err(error)?;
                 // Keep the complete target in the daemon. Only the metadata
                 // belonging to the exact reviewed entry may leave this socket.
@@ -607,6 +633,15 @@ impl Gateway {
                 );
                 let entry = index_entry(row, confidence_supported, now);
                 Ok(match request {
+                    Request::MemoryKindPropose { new_kind, .. } => Reply::MemoryKindReview {
+                        context: context.clone(),
+                        scope: scope.clone(),
+                        review_id: review.id,
+                        digest: review.digest,
+                        as_of_ms: now,
+                        entry,
+                        new_kind: *new_kind,
+                    },
                     Request::MemoryRenamePropose { new_key, .. } => Reply::MemoryRenameReview {
                         context: context.clone(),
                         scope: scope.clone(),

@@ -305,7 +305,8 @@ access and does not freeze the database between requests.
 
 ## Rename a memory key
 
-Append `memory_rename_v1` last. It requires `memory_management_metadata_v1`
+Place `memory_rename_v1` before `memory_set_kind_v1` when both are present.
+It requires `memory_management_metadata_v1`
 and is independent of expiry edits and duplicate lookup. Send
 `MemoryRenamePropose` with the current `context`, one authorized `scope`,
 a positive `id`, `expected_revision` from 1 through 2⁶³ − 2 and `new_key`.
@@ -328,3 +329,27 @@ and a free key in this scope. A committed `MemoryResult` advances the
 revision by one and refreshes the update time. Expiry, provenance and
 confidence remain intact. After an unknown outcome, refresh the list
 before considering another write.
+
+## Change a memory kind
+
+Append `memory_set_kind_v1` last. It requires `memory_management_metadata_v1`
+and works independently of typed puts, key changes and expiry edits.
+Send `MemoryKindPropose` with the current `context`, one authorized `scope`,
+a positive `id`, `expected_revision` from 1 through 2⁶³ − 2 and `new_kind`.
+The five accepted values are `note`, `preference`, `project_knowledge`,
+`experience` and `procedure`. Without negotiation, the coordinator returns
+`memory_set_kind_not_negotiated`. A matching current kind returns
+`memory_unchanged`. The same scope and conflict checks apply as for renames.
+
+`MemoryKindReview` echoes `context`, `scope` and `new_kind` and supplies
+`as_of_ms`, `review_id`, `digest` and the original `entry` as a
+`MemoryIndexEntry`. Only hosts with `memory_confidence_v1` receive the
+assessment. The original body, source ID and evidence remain local to the
+coordinator. Check the target, display `entry.kind` and `new_kind`, then
+use the same `MemoryApprove` or `MemoryCancel` flow as for renames.
+
+The review binds both kinds to the original entry. Commit checks the
+previous kind again inside the write transaction. Lock or context loss
+withdraws the review. A successful commit increments the revision, updates
+the modification time and preserves the origin, evidence, confidence and
+deadline. Setting `procedure` grants no execution or recall permissions.

@@ -139,6 +139,8 @@ pub enum HostFeature {
     MemoryDuplicatesV1,
     /// Review a change to a single key using metadata only.
     MemoryRenameV1,
+    /// Reclassify an existing entry after reviewing metadata only.
+    MemorySetKindV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -216,7 +218,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         || features.contains(&MemoryExpiringV1)
         || features.contains(&MemorySetExpiryV1)
         || features.contains(&MemoryDuplicatesV1)
-        || features.contains(&MemoryRenameV1))
+        || features.contains(&MemoryRenameV1)
+        || features.contains(&MemorySetKindV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -262,6 +265,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemorySetExpiryV1,
         MemoryDuplicatesV1,
         MemoryRenameV1,
+        MemorySetKindV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1113,6 +1117,13 @@ pub enum Request {
         id: i64,
         expected_revision: u64,
         new_key: String,
+    },
+    MemoryKindPropose {
+        context: ContextRef,
+        scope: MemoryScope,
+        id: i64,
+        expected_revision: u64,
+        new_kind: MemoryManagementKind,
     },
     MemoryDuplicates {
         context: ContextRef,
@@ -2051,6 +2062,15 @@ pub enum Reply {
         entry: MemoryIndexEntry,
         new_key: String,
     },
+    MemoryKindReview {
+        context: ContextRef,
+        scope: MemoryScope,
+        review_id: u64,
+        digest: String,
+        as_of_ms: u64,
+        entry: MemoryIndexEntry,
+        new_kind: MemoryManagementKind,
+    },
     MemoryTypedReview {
         context: ContextRef,
         kind: MemoryManagementKind,
@@ -2916,6 +2936,19 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_query".into())
         }
+        Request::MemoryKindPropose {
+            context,
+            scope,
+            id,
+            expected_revision,
+            ..
+        } if !valid_context(context)
+            || !valid_scope(scope)
+            || *id <= 0
+            || !(1..i64::MAX as u64).contains(expected_revision) =>
+        {
+            return Err("invalid_memory_kind".into())
+        }
         Request::MemoryRenamePropose {
             context,
             scope,
@@ -3342,6 +3375,64 @@ mod tests {
             ("as_of_ms", json!(1)),
         ] {
             assert!(!accepts(field, value), "{field}");
+        }
+    }
+
+    #[test]
+    fn kind_review_requires_metadata_and_a_known_kind_without_content() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemorySetKindV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemoryRenameV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features[7] = MemorySetKindV1;
+        assert!(!valid_host_features(&features));
+        let mut envelope = json!({
+            "protocol_version":1,"event_id":"kind","source_id":"host","source_seq":1,
+            "boot_id":"boot","session_id":"session","body":{
+                "type":"memory_kind_propose","context":{"host_id":"host","pane_id":"p","revision":1},
+                "scope":{"kind":"task","id":"alpha"},"id":1,"expected_revision":1
+            }
+        });
+        let accepts = |msg: &serde_json::Value| decode(&serde_json::to_vec(msg).unwrap()).is_ok();
+        assert!(!accepts(&envelope));
+        for kind in [
+            "note",
+            "experience",
+            "procedure",
+            "preference",
+            "project_knowledge",
+        ] {
+            envelope["body"]["new_kind"] = json!(kind);
+            assert!(accepts(&envelope));
+        }
+        for (field, value) in [
+            ("context", json!(null)),
+            ("scope", json!({"kind":"project","id":""})),
+            ("id", json!(-1)),
+            ("expected_revision", json!(0)),
+            ("expected_revision", json!(i64::MAX)),
+            ("new_kind", json!(null)),
+            ("new_kind", json!("unknown")),
+            ("value", json!("body")),
+            ("origin", json!("user")),
+            ("expected_kind", json!("note")),
+        ] {
+            let mut bad = envelope.clone();
+            bad["body"][field] = value;
+            assert!(!accepts(&bad), "{field}");
         }
     }
 

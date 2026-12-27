@@ -105,6 +105,7 @@ struct Peer {
     memory_set_expiry: bool,
     memory_duplicates: bool,
     memory_rename: bool,
+    memory_set_kind: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_repair_evidence_supported: bool,
@@ -713,6 +714,7 @@ fn main() {
         Some("--memory-expiring") => memory_operator::expiring(arguments),
         Some("--memory-set-expiry") => memory_operator::set_expiry(arguments),
         Some("--memory-rename") => memory_operator::rename(arguments),
+        Some("--memory-set-kind") => memory_operator::set_kind(arguments),
         Some("--memory-duplicates") => {
             memory_operator::read(memory_operator::ReadMode::Duplicates, arguments)
         }
@@ -736,6 +738,8 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-add --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-edit ID --revision N --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-rename ID --revision N --scope global|project:ID|task:ID [--socket PATH]
+       jcompaniond --memory-set-kind ID --revision N --scope global|project:ID|task:ID
+                    --kind KIND [--socket PATH]
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
        jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
@@ -761,6 +765,8 @@ Add --probe to verify a running local coordinator against its checkpoint.
 --memory-edit replaces the reviewed value, preserving its key, kind and expiry by default.
 --memory-rename reads the new key from stdin and changes only the reviewed key.
 The body, expiry, provenance and confidence are preserved. Existing keys are never overwritten.
+--memory-set-kind changes only the reviewed category. Kinds match the write options.
+It preserves the original text, evidence, expiry and confidence.
 --memory-delete removes one reviewed revision after a separate confirmation code.
 Write options: [--socket PATH] [--multiline] [--expires-in 45s|30m|2h|7d|never]
                [--kind note|preference|project_knowledge|experience|procedure]
@@ -1117,6 +1123,7 @@ fn start(
                             memory_set_expiry: false,
                             memory_duplicates: false,
                             memory_rename: false,
+                            memory_set_kind: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_repair_evidence_supported: false,
@@ -1411,6 +1418,8 @@ fn start(
                                 p.memory_duplicates =
                                     features.contains(&HostFeature::MemoryDuplicatesV1);
                                 p.memory_rename = features.contains(&HostFeature::MemoryRenameV1);
+                                p.memory_set_kind =
+                                    features.contains(&HostFeature::MemorySetKindV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
@@ -2461,6 +2470,7 @@ fn start(
                                     | Request::MemoryExpiryPropose { .. }
                                     | Request::MemoryDuplicates { .. }
                                     | Request::MemoryRenamePropose { .. }
+                                    | Request::MemoryKindPropose { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
                                     | Request::MemoryProposeTyped { .. }
@@ -2942,6 +2952,13 @@ fn start(
                                 }
                                 None
                             }
+                            Request::MemoryKindPropose { .. } if !p.memory_set_kind => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_kind_propose".into(),
+                                    reason: "memory_set_kind_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemoryRenamePropose { .. } if !p.memory_rename => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_rename_propose".into(),
@@ -3002,6 +3019,7 @@ fn start(
                             | Request::MemoryExpiryPropose { .. }
                             | Request::MemoryDuplicates { .. }
                             | Request::MemoryRenamePropose { .. }
+                            | Request::MemoryKindPropose { .. }
                             | Request::MemoryPropose { .. }
                             | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }

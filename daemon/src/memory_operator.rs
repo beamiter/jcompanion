@@ -5,7 +5,7 @@ mod stats;
 mod write;
 pub use expiring::expiring;
 pub use stats::stats;
-pub use write::{add, delete, edit, rename, set_expiry};
+pub use write::{add, delete, edit, rename, set_expiry, set_kind};
 
 use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
@@ -33,6 +33,7 @@ enum Action {
     SetExpiry,
     Duplicates,
     Rename,
+    SetKind,
     ReadOnly(&'static str),
 }
 
@@ -314,6 +315,8 @@ fn connect_management(
             requested.push(HostFeature::MemoryDuplicatesV1);
         } else if matches!(action, Action::Rename) {
             requested.push(HostFeature::MemoryRenameV1);
+        } else if matches!(action, Action::SetKind) {
+            requested.push(HostFeature::MemorySetKindV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -347,6 +350,7 @@ fn connect_management(
                     | Action::SetExpiry
                     | Action::Duplicates
                     | Action::Rename
+                    | Action::SetKind
             ) && matches!(
                 error.to_string().as_str(),
                 "invalid_schema" | "invalid_host_features"
@@ -433,6 +437,7 @@ fn management_client(
             Action::SetExpiry => prompt("set_expiry")?,
             Action::Duplicates => prompt("duplicates")?,
             Action::Rename => prompt("rename")?,
+            Action::SetKind => prompt("set_kind")?,
         };
         if !approved {
             return Ok(None);

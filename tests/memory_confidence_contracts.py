@@ -829,10 +829,12 @@ class Confidence(CognitionContracts):
                                      ("--memory-expiring", "memory_expiring_v1"),
                                      ("--memory-set-expiry", "memory_set_expiry_v1"),
                                      ("--memory-rename", "memory_rename_v1"),
+                                     ("--memory-set-kind", "memory_set_kind_v1"),
                                      ("--memory-duplicates", "memory_duplicates_v1")]:
                 extra = {
                     "--memory-set-expiry": ["1", "--revision", "1", "--expires-in", "1d"],
                     "--memory-rename": ["1", "--revision", "1"],
+                    "--memory-set-kind": ["1", "--revision", "1", "--kind", "procedure"],
                     "--memory-duplicates": ["1", "--revision", "1"],
                 }.get(command, [])
                 for reason in ("invalid_schema", "invalid_host_features"):
@@ -1186,6 +1188,147 @@ class Confidence(CognitionContracts):
             declined = self.read_cli(*args, answer=answer)
             self.assertEqual((declined.returncode, declined.stdout), (0, ""))
         self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
+    def test_set_kind_negotiates_metadata_only_and_binds_the_review(self):
+        host = self.host("categorize", LEGACY + ["memory_set_kind_v1"])
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "topic", "private body")
+        request = {
+            "type": "memory_kind_propose", "context": ctx, "scope": row["entry"]["scope"],
+            "id": 1, "expected_revision": 1, "new_kind": "preference",
+        }
+        other = self.host("other", FEATURES + ["memory_set_expiry_v1", "memory_rename_v1"])
+        alt = other.context(project="alpha")
+        other.send({**request, "context": alt})
+        self.assertEqual(other.until("operation_error")["reason"], "memory_set_kind_not_negotiated")
+        for options, error in [
+            ({"scope": {"kind": "project", "id": "beta"}}, "memory_scope_denied"),
+            ({"scope": {"kind": "global"}}, "memory_conflict"),
+            ({"context": {**ctx, "revision": ctx["revision"] + 1}}, "memory_stale_context"),
+            ({"expected_revision": 2}, "memory_conflict"),
+            ({"id": 2}, "memory_conflict"),
+            ({"new_kind": "note"}, "memory_unchanged"),
+        ]:
+            host.send({**request, **options})
+            self.assertEqual(host.until("memory_result")["status"], error)
+        host.send(request)
+        review = host.until("memory_kind_review")
+        self.assertEqual((review["context"], review["scope"]), (ctx, request["scope"]))
+        self.assertEqual((review["entry"]["kind"], review["new_kind"]), ("note", "preference"))
+        self.assertIsNone(review["entry"]["confidence"])
+        for field in ("value", "private body", "source", "explicit-confidence-fixture", "target"):
+            self.assertNotIn(field, json.dumps(review))
+        approval = {"type": "memory_approve", "context": ctx,
+                    "review_id": review["review_id"], "digest": review["digest"]}
+        other.send({**approval, "context": alt})
+        self.assertEqual(other.until("memory_result")["status"], "memory_review_not_owned")
+        host.send({**approval, "digest": "0" * 64})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_review")
+        self.assertEqual(self.row(host, ctx, 1), row)
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "committed")
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "memory_review_not_owned")
+        self.assertEqual(self.row(host, ctx, 1)["metadata"]["kind"], "preference")
+        self.assertFalse(self.requests())
+
+    def test_set_kind_cli_preserves_source_assessment_and_expiry_across_all_kinds(self):
+        host = self.host("kind-cli")
+        ctx = host.context(project="alpha")
+        scope = ["--scope", "project:alpha"]
+        row = self.put(host, ctx, "typed", "private body", expires_at=int(time.time() * 1000) + 86_400_000)
+        row = self.assess(host, ctx, row, 870, 86_400_000)
+        kinds = ["preference", "experience", "procedure", "project_knowledge", "note"]
+        for revision, kind in enumerate(kinds, 2):
+            args = ["--memory-set-kind", "1", *scope, "--revision", str(revision), "--kind", kind]
+            result = self.save_cli(args, "y\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                "status": "committed", "action": "set_kind", "id": 1, "revision": revision + 1,
+                "kind": kind,
+            })
+            self.assertIn(f'"kind": "{row["metadata"]["kind"]}"', result.stderr)
+            self.assertIn(f'"new_kind": "{kind}"', result.stderr)
+            self.assertIn('"model_retrieval_granted": false', result.stderr)
+            for private in ("private body", "source_event_id", "source_refs", "explicit-confidence-fixture"):
+                self.assertNotIn(private, result.stderr)
+            after = self.row(host, ctx, 1)
+            self.assertEqual(after["entry"], {**row["entry"], "revision": revision + 1})
+            self.assertEqual(after["metadata"], {
+                **row["metadata"], "kind": kind, "updated_at": after["metadata"]["updated_at"],
+            })
+            filtered = self.read_cli("--memory-expiring", *scope, "--kind", kind, answer="y\n")
+            self.assertEqual([e["id"] for e in json.loads(filtered.stdout)["entries"]], [1])
+            stats = self.read_cli("--memory-stats", *scope, answer="y\n")
+            active = [e["kind"] for e in json.loads(stats.stdout)["by_kind"] if e["active"]]
+            self.assertEqual(active, [kind])
+            row = after
+        self.assertFalse(self.requests())
+
+    def test_set_kind_cli_requires_one_explicit_kind_and_current_consent(self):
+        host = self.host("kind-decline")
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "private-key", "private body")
+        base = ["--memory-set-kind", "1", "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        valid = [*args, "--kind", "procedure"]
+        for invalid in [args, [*base, "--kind", "procedure"], [*args, "--kind", "bogus"],
+                        [*valid, "--kind", "note"], [*valid, "--expires-in", "never"],
+                        [*valid, "--multiline"], [*valid, "--revision", "1"],
+                        [*args, "--kind", "note"], [*base, "--revision", "2", "--kind", "preference"]]:
+            result = self.read_cli(*invalid, answer="y\n")
+            self.assertNotEqual(result.returncode, 0, invalid)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Type ", result.stderr)
+            self.assertNotIn("private", result.stderr)
+        for answer in ("n\n", "y\n", "y\n\n", "y\nwrong\n"):
+            result = self.read_cli(*valid, answer=answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertNotIn("private body", result.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        paused = self.read_cli(*valid, answer="y\n")
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertIn("memory_paused", paused.stderr)
+        self.assertEqual(self.row(host, ctx, 1), row)
+        self.assertFalse(self.requests())
+
+    def test_set_kind_withdraws_on_lock_and_rejects_concurrent_reclassification(self):
+        host = self.host("kind-lock", FEATURES + ["memory_set_kind_v1"])
+        ctx = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "kind-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, ctx, False)
+        row = self.put(host, ctx, "topic", "private body")
+
+        def propose():
+            host.send({"type": "memory_kind_propose", "context": ctx, "scope": row["entry"]["scope"],
+                       "id": 1, "expected_revision": 1, "new_kind": "experience"})
+            review = host.until("memory_kind_review")
+            return {"id": review["review_id"], "digest": review["digest"]}
+
+        stale = propose()
+        for locked in (True, False):
+            desktop.lock(locked)
+            self.wait_for_lock(host, ctx, locked)
+        self.assertIn(self.approve(host, ctx, stale), ("memory_review_not_owned", "memory_stale_review"))
+        self.assertEqual(self.row(host, ctx, 1), row)
+
+        def reclassify():
+            self.assertEqual(self.approve(host, ctx, propose()), "committed")
+
+        args = ["--memory-set-kind", "1", "--scope", "project:alpha", "--revision", "1", "--kind", "procedure"]
+        result = self.save_cli(args, "y\n", during_review=reclassify)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("memory review expired", result.stderr)
+        self.assertNotIn("private body", result.stderr)
+        after = self.row(host, ctx, 1)
+        self.assertEqual(after["entry"], {**row["entry"], "revision": 2})
+        self.assertEqual(after["metadata"]["kind"], "experience")
         self.assertFalse(self.requests())
 
     def test_rename_requires_its_own_feature_scope_revision_and_review(self):

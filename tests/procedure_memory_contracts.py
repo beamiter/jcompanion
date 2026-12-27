@@ -15,6 +15,45 @@ class ProcedureContracts(goals.GoalMemoryContracts):
     def host(self, name, features=None):
         return super().host(name, features or goals.FULL + ["memory_management_metadata_v1"])
 
+    def test_reclassifying_an_eva_suggestion_preserves_evidence_without_granting_recall(self):
+        text = "Inspect the fixture report before packaging."
+        refs = ["evt:task:build:3:succeeded"]
+        proposal = goals.reply(memory_candidates=[goals.candidate(
+            text, scope="project", kind="experience", refs=refs)])
+        self.provider([{"status": 200, "body": goals.cog.envelope(reply)}
+                       for reply in [proposal, goals.reply(), goals.reply()]])
+        features = goals.FULL + ["memory_management_metadata_v1", "memory_set_kind_v1"]
+        host = self.host("reclassify", features)
+        context = host.context("build", "alpha")
+        scope = dict(kind="project", id="alpha")
+        host.task("build", 3, "succeeded")
+        self.assertEqual(self.ask(host, context, "suggest")["status"], "generated")
+        self.assertEqual(self.approve(host, host.until("cognition_proposal")["proposal"]), "remembered")
+        [original] = self.entries()
+        self.assertEqual(original[2:6], (text, 1, "eva_suggestion", "experience"))
+        self.assertEqual(json.loads(original[6]), refs)
+        host.send(dict(type="memory_kind_propose", context=context, scope=scope,
+                       id=1, expected_revision=1, new_kind="procedure"))
+        review = host.until("memory_kind_review")
+        self.assertEqual(review["entry"]["origin"], "eva_suggestion")
+        self.assertNotIn(text, json.dumps(review))
+        self.assertNotIn(refs[0], json.dumps(review))
+        self.assertEqual(self.entries(), [original])
+        host.send(dict(type="memory_approve", context=context,
+                       review_id=review["review_id"], digest=review["digest"]))
+        self.assertEqual(host.until("memory_result")["status"], "committed")
+        self.assertEqual(self.entries(), [(*original[:3], 2, "eva_suggestion", "procedure", original[6])])
+        self.assertEqual(len(self.requests()), 1)
+        self.assertEqual(self.ask(host, context, "before-consent")["status"], "generated")
+        self.assertNotIn(text, json.dumps(self.requests()[-1]))
+        host.send(dict(type="memory_use", context=context, scopes=[scope]))
+        self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.assertEqual(self.ask(host, context, "after-consent")["status"], "generated")
+        request = self.requests()[-1]["input"][2]["content"][0]["text"]
+        self.assertIn(text, request)
+        self.assertIn('"kind":"procedure"', request.replace(" ", ""))
+        self.assertIn("eva_suggestion", request)
+
     def test_eva_procedure_needs_exact_review_then_enters_authorized_context(self):
         text = "Run the fixture checks, inspect their report, then package the reviewed revision."
         proposal = goals.reply(memory_candidates=[goals.candidate(
