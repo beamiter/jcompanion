@@ -928,32 +928,36 @@ fn assistant_text(status: u16, bytes: &[u8]) -> Result<String, Error> {
     if output.len() > 16 {
         return Err(Error::TooLarge);
     }
-    let mut text = String::new();
-    let mut messages = 0;
+    let mut text = None;
     for item in output {
         match item["type"].as_str() {
             Some("reasoning") => {}
-            Some("message") => {
-                messages += 1;
-                if messages > 1 || item["role"] != "assistant" || item["status"] != "completed" {
-                    return Err(Error::Malformed);
-                }
-                let parts = item["content"].as_array().ok_or(Error::Malformed)?;
-                if parts.len() > 16 {
+            Some("message") if text.is_none() => text = Some(assistant_message(item)?),
+            _ => return Err(Error::Malformed),
+        }
+    }
+    text.ok_or(Error::Malformed)
+}
+
+// The final text has the same limits and refusal semantics with or without tools.
+fn assistant_message(item: &Value) -> Result<String, Error> {
+    if item["role"] != "assistant" || item["status"] != "completed" {
+        return Err(Error::Malformed);
+    }
+    let parts = item["content"].as_array().ok_or(Error::Malformed)?;
+    if parts.len() > 16 {
+        return Err(Error::TooLarge);
+    }
+    let mut text = String::new();
+    for part in parts {
+        match part["type"].as_str() {
+            Some("refusal") => return Err(Error::Refused),
+            Some("output_text") => {
+                let piece = part["text"].as_str().ok_or(Error::Malformed)?;
+                if text.len() + piece.len() > MAX_REPLY {
                     return Err(Error::TooLarge);
                 }
-                for p in parts {
-                    match p["type"].as_str() {
-                        Some("refusal") => return Err(Error::Refused),
-                        Some("output_text") => {
-                            text.push_str(p["text"].as_str().ok_or(Error::Malformed)?)
-                        }
-                        _ => return Err(Error::Malformed),
-                    }
-                    if text.len() > MAX_REPLY {
-                        return Err(Error::TooLarge);
-                    }
-                }
+                text.push_str(piece);
             }
             _ => return Err(Error::Malformed),
         }
@@ -1370,19 +1374,25 @@ impl Conversation {
         output: &str,
     ) -> Result<Vec<u8>, Error> {
         if self.rounds >= tools::MAX_ROUNDS
-            || !self.call_ids.insert(call.call_id.clone())
+            || self.call_ids.contains(&call.call_id)
             || output.len() > tools::MAX_OUTPUT
             || self.input.len() + carried.len() + 1 > MAX_CARRIED_ITEMS + self.fixed_items
         {
             return Err(Error::ToolLoop);
         }
+        // A rejected continuation must neither consume a call ID nor leave
+        // unsubmitted tool output in the next request.
+        let previous_len = self.input.len();
         self.input.extend(carried);
         self.input.push(json!({
             "type": "function_call_output",
             "call_id": call.call_id,
             "output": output,
         }));
-        let bytes = self.body(config)?;
+        let bytes = self
+            .body(config)
+            .inspect_err(|_| self.input.truncate(previous_len))?;
+        self.call_ids.insert(call.call_id.clone());
         self.rounds += 1;
         Ok(bytes)
     }
@@ -1520,26 +1530,7 @@ pub fn response_step(status: u16, bytes: &[u8]) -> Result<(Step, Vec<Value>), Er
                     arguments: arguments.into(),
                 });
             }
-            Some("message") => {
-                if text.is_some() || item["role"] != "assistant" || item["status"] != "completed" {
-                    return Err(Error::Malformed);
-                }
-                let parts = item["content"].as_array().ok_or(Error::Malformed)?;
-                let mut t = String::new();
-                for p in parts {
-                    match p["type"].as_str() {
-                        Some("refusal") => return Err(Error::Refused),
-                        Some("output_text") => {
-                            t.push_str(p["text"].as_str().ok_or(Error::Malformed)?)
-                        }
-                        _ => return Err(Error::Malformed),
-                    }
-                    if t.len() > MAX_REPLY {
-                        return Err(Error::TooLarge);
-                    }
-                }
-                text = Some(t);
-            }
+            Some("message") if text.is_none() => text = Some(assistant_message(item)?),
             _ => return Err(Error::Malformed),
         }
     }

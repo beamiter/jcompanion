@@ -45,6 +45,7 @@ Optional fields preserve the v1 decision contract for existing files.
 
 `tools: true` (v2 only; default off) lets an explicit turn call the read-only local catalog from `companion-cognition::tools` through `start_tools` / `response_step` / `Conversation::continue_with`: strict function tools, `parallel_tool_calls: false`, at most one call per response, `store: false` with encrypted reasoning items and the model's own function_call items carried forward, and `tool_choice: "none"` on the last of at most 4 requests. Tool output goes back only as `function_call_output` data.
 
+The adapter records a call ID and advances the conversation only after it successfully encodes the next request. A failed continuation leaves the previous input intact. With or without tools, a final assistant message can contain up to 16 parts and 8,192 UTF-8 bytes of text in total.
 
 `decision: "v2"` sends a scoped world snapshot and requests the strict decision schema. It requires `structured_outputs: true` and a known price. The daemon validates evidence, targets and task claims against current facts.
 
@@ -55,6 +56,8 @@ For the default **Analyze failure with Eva** question, the coordinator sends the
 The daemon requires a built-in Standard short-context price or a `price_usd_per_mtok` override whenever network access is enabled. Overrides can supply a `cache` object with `read_usd_per_mtok`, `write_30m_usd_per_mtok` and `write_12h_usd_per_mtok`. The local ledger reserves for the most expensive configured input category and all allowed output before dispatch. Settlement uses the disjoint ordinary input, cache read, 30-minute write, 12-hour write and output counts. Missing or unusable usage retains the full reservation. The ledger supports UTC daily and monthly limits. Monthly accounting starts with the spend available in the existing ledger. The default daily cap is USD 2.
 
 Use `stream: true` for bounded Responses SSE. Eva uses the final event and validates the complete result before displaying it or offering actions. `disable_prompt_cache: true` requests explicit caching mode without breakpoints on supported models. Both settings default off for compatibility.
+
+The SSE decoder accepts an initial UTF-8 byte order mark even when it spans multiple reads. Supplied sequence numbers must be strictly increasing unsigned integers. Response IDs must agree across events. A decoding error invalidates the entire stream, even after a terminal event.
 
 ## Model choices and cloud mode
 

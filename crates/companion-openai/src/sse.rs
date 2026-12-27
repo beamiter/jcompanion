@@ -17,6 +17,8 @@ pub struct ResponseStream {
     bytes: usize,
     events: usize,
     skip_lf: bool,
+    started: bool,
+    failure: Option<Error>,
 }
 
 impl ResponseStream {
@@ -27,6 +29,14 @@ impl ResponseStream {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Result<(), Error> {
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        self.decode(chunk)
+            .inspect_err(|e| self.failure = Some(e.clone()))
+    }
+
+    fn decode(&mut self, chunk: &[u8]) -> Result<(), Error> {
         self.bytes = self.bytes.saturating_add(chunk.len());
         if self.bytes > MAX_STREAM_BYTES {
             return Err(Error::TooLarge);
@@ -50,6 +60,13 @@ impl ResponseStream {
 
     fn read_line(&mut self) -> Result<(), Error> {
         let line = std::str::from_utf8(&self.line).map_err(|_| Error::Malformed)?;
+        // SSE permits one initial UTF-8 BOM. Resolve it only after the
+        // first line is assembled so transport chunks may split its bytes.
+        let line = if std::mem::replace(&mut self.started, true) {
+            line
+        } else {
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        };
         if line.is_empty() {
             return self.dispatch();
         }
@@ -100,15 +117,24 @@ impl ResponseStream {
         {
             return Err(Error::Malformed);
         }
-        if let Some(sequence) = event["sequence_number"].as_u64() {
+        if let Some(value) = event.get("sequence_number") {
+            let sequence = value.as_u64().ok_or(Error::Malformed)?;
             if self.last_sequence.is_some_and(|last| sequence <= last) {
                 return Err(Error::Malformed);
             }
             self.last_sequence = Some(sequence);
         }
         let response = &event["response"];
-        if let Some(id) = response["id"].as_str() {
-            if id.len() > 128 || self.response_id.as_deref().is_some_and(|known| known != id) {
+        for value in event
+            .get("response_id")
+            .into_iter()
+            .chain(response.get("id"))
+        {
+            let id = value.as_str().ok_or(Error::Malformed)?;
+            if id.is_empty()
+                || id.len() > 128
+                || self.response_id.as_deref().is_some_and(|known| known != id)
+            {
                 return Err(Error::Malformed);
             }
             self.response_id.get_or_insert_with(|| id.to_owned());
@@ -139,6 +165,9 @@ impl ResponseStream {
     }
 
     pub fn finish(self) -> Result<Vec<u8>, Error> {
+        if let Some(error) = self.failure {
+            return Err(error);
+        }
         if !self.line.is_empty() || !self.data.is_empty() {
             return Err(Error::Incomplete);
         }
@@ -189,5 +218,56 @@ mod tests {
         ] {
             assert_eq!(ResponseStream::default().feed(malformed), Err(Error::Malformed));
         }
+    }
+    const TERMINAL: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n";
+
+    #[test]
+    fn accepts_a_split_utf8_bom_only_on_the_first_line() {
+        let text = format!("\u{feff}{TERMINAL}");
+        for split in 0..=text.len() {
+            let mut stream = ResponseStream::default();
+            stream.feed(&text.as_bytes()[..split]).unwrap();
+            stream.feed(&text.as_bytes()[split..]).unwrap();
+            let value: Value = serde_json::from_slice(&stream.finish().unwrap()).unwrap();
+            assert_eq!(value["id"], "resp_1");
+        }
+        let mut stream = ResponseStream::default();
+        stream
+            .feed(format!(": heartbeat\n\n{text}").as_bytes())
+            .unwrap();
+        assert_eq!(stream.finish(), Err(Error::Incomplete));
+    }
+
+    #[test]
+    fn a_sequence_number_must_be_an_unsigned_integer_if_present() {
+        for bad in ["null", "-1", "2.5", "\"2\"", "true", "[]", "{}"] {
+            let event =
+                format!("data: {{\"type\":\"response.created\",\"sequence_number\":{bad}}}\n\n");
+            assert_eq!(
+                ResponseStream::default().feed(event.as_bytes()),
+                Err(Error::Malformed)
+            );
+        }
+        let mut stream = ResponseStream::default();
+        stream
+            .feed(b"data: {\"type\":\"response.created\",\"sequence_number\":1}\n\n")
+            .unwrap();
+        assert_eq!(stream.feed(b"data: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"status\":\"completed\"}}\n\n"), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn conflicting_response_references_cannot_finish_another_response() {
+        let mut stream = ResponseStream::default();
+        stream.feed(b"data: {\"type\":\"response.output_text.delta\",\"response_id\":\"resp_2\",\"delta\":\"draft\"}\n\n").unwrap();
+        assert_eq!(stream.feed(TERMINAL.as_bytes()), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn a_failed_feed_cannot_be_recovered_by_skipping_a_frame() {
+        let mut stream = ResponseStream::default();
+        stream.feed(TERMINAL.as_bytes()).unwrap();
+        let too_long = vec![0; MAX_STREAM_BYTES];
+        assert_eq!(stream.feed(&too_long), Err(Error::TooLarge));
+        assert_eq!(stream.finish(), Err(Error::TooLarge));
     }
 }

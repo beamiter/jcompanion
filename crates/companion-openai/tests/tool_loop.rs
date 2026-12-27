@@ -226,3 +226,96 @@ fn final_decision_and_fail_closed_shapes() {
         Error::Malformed
     );
 }
+
+#[test]
+fn rejected_continuations_leave_no_call_or_output_in_the_next_request() {
+    let (_, mut conv) = start();
+    let (step, carried) = response_step(200, &call_envelope("call_a", vec![])).unwrap();
+    let Step::Call(call) = step else {
+        panic!("expected a call")
+    };
+    assert_eq!(
+        conv.continue_with(
+            &config(),
+            carried.clone(),
+            &call,
+            &"x".repeat(companion_cognition::tools::MAX_OUTPUT + 1)
+        ),
+        Err(Error::ToolLoop)
+    );
+    assert_eq!(conv.rounds(), 1);
+    let bytes = conv
+        .continue_with(&config(), carried, &call, "short")
+        .unwrap();
+    let next: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        next["input"].as_array().unwrap().last().unwrap()["output"],
+        "short"
+    );
+    assert_eq!(conv.rounds(), 2);
+}
+
+#[test]
+fn failed_wire_size_check_rolls_back_encrypted_reasoning_and_output() {
+    let (_, mut conv) = start();
+    let large_step = |id: &str| {
+        let mut envelope: Value = serde_json::from_slice(&call_envelope(id, vec![])).unwrap();
+        for index in 0..3 {
+            envelope["output"].as_array_mut().unwrap().insert(
+                0,
+                json!({
+                    "type":"reasoning","id":format!("rs_{id}_{index}"),
+                    "summary":[],"encrypted_content":"x".repeat(32768)
+                }),
+            );
+        }
+        let (step, carried) = response_step(200, &serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let Step::Call(call) = step else {
+            panic!("expected a call")
+        };
+        (call, carried)
+    };
+    let (first, carried) = large_step("call_a");
+    let prior: Value = serde_json::from_slice(
+        &conv
+            .continue_with(&config(), carried, &first, "first")
+            .unwrap(),
+    )
+    .unwrap();
+    let (second, carried) = large_step("call_b");
+    assert_eq!(
+        conv.continue_with(&config(), carried, &second, "discarded"),
+        Err(Error::TooLarge)
+    );
+    assert_eq!(conv.rounds(), 2);
+    let (_, smaller) = response_step(200, &call_envelope("call_b", vec![])).unwrap();
+    let bytes = conv
+        .continue_with(&config(), smaller.clone(), &second, "accepted")
+        .unwrap();
+    let next: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut expected = prior["input"].as_array().unwrap().clone();
+    expected.extend(smaller);
+    expected.push(json!({"type":"function_call_output","call_id":"call_b","output":"accepted"}));
+    assert_eq!(next["input"], json!(expected));
+    assert_eq!(conv.rounds(), 3);
+}
+
+#[test]
+fn tool_mode_observes_the_same_assistant_part_limit_as_normal_dialogue() {
+    let mut body: Value = serde_json::from_slice(&final_envelope()).unwrap();
+    let parts = body["output"][0]["content"].as_array_mut().unwrap();
+    parts.resize(16, json!({"type":"output_text","text":""}));
+    let at_limit = serde_json::to_vec(&body).unwrap();
+    assert!(matches!(
+        response_step(200, &at_limit),
+        Ok((Step::Final(_), _))
+    ));
+    assert!(response_v2(200, &at_limit).is_ok());
+    body["output"][0]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"output_text","text":""}));
+    let over = serde_json::to_vec(&body).unwrap();
+    assert_eq!(response_v2(200, &over), Err(Error::TooLarge));
+    assert_eq!(response_step(200, &over), Err(Error::TooLarge));
+}
