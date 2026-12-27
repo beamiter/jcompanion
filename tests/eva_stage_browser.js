@@ -33,7 +33,8 @@ try {
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
           cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
           cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount &&
-          el('cut-shift').hidden && cutStep.disabled, 'initial cut controls');
+          el('cut-shift').hidden && cutStep.disabled && favoriteSave.disabled &&
+          el('cut-favorites').hidden === play.disabled && !favorites.length, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -197,6 +198,17 @@ try {
   check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
   for (const control of [cutBand, cutStep, cutLeft, cutRight]) fitInside(control, el('cut'));
   const openMark = cutIndex;
+  favoriteToggle.click();
+  favoriteSave.click();
+  check(favorites.length === 1 && favorites[0].name === '选段 1' && favorites[0].fromMs === 120 &&
+    favorites[0].untilMs === 6000 && !cutEnd.value && cutIndex === openMark && favoriteSave.disabled,
+    'favorite resolves open endpoint without touching marks or history');
+  for (const control of [favoriteToggle, favoriteName, favoriteSave, ...favoriteList.querySelectorAll('button')]) {
+    fitInside(control, el('cut'));
+  }
+  favoriteList.querySelector('button').click();
+  check(cutIndex === openMark + 1 && cutEnd.value === '6.000', 'recover concrete endpoints');
+  cutUndo.click();
   check(!cutLeft.disabled && cutRight.disabled && cutBand.tabIndex === 0 &&
     cutBand.getAttribute('aria-valuemax') === '120', 'open end uses the full source duration');
   check(!press(cutBand, 'End') && press(cutBand, 'ArrowLeft', {ctrlKey:true}) &&
@@ -282,11 +294,25 @@ try {
   check(!cutFrames.hidden && cutFrames.firstElementChild.value === '102', 'redraw after collapsed edits');
   markStart.click();
   check(cutRedo.disabled && !cutUndo.disabled, 'edit after undo discards redo');
+  for (let ms = 153; ms <= 160; ms++) {
+    seek(ms);
+    markStart.click();
+    favoriteSave.click();
+  }
+  check(favorites.length === 8 && favoriteSave.disabled && favoriteName.disabled &&
+    favorites.at(-1).fromMs === 159 && currentProject().format === 'eva-project/v2', 'bounded favorite list');
+  favoriteList.lastElementChild.lastElementChild.click();
+  check(favorites.length === 7 && !favoriteName.disabled && !favoriteSave.disabled &&
+    cutStart.value === '0.160' && document.activeElement === favoriteList.lastElementChild.firstElementChild,
+    'removal leaves marks alone and preserves keyboard access');
+  favoriteName.value = 'draft';
   // Begin in the middle of the picker. A single program visits every
   // performance exactly once without letting a late timer drift the clock.
   const choose = name => el('choices').querySelector('[value="' + name + '"]').click();
   choose('moon_boat');
   check(!cutEnd.value && cutExport.disabled && cutUndo.disabled && cutRedo.disabled, 'new clip clears selection');
+  check(!favorites.length && !favoriteList.childElementCount && !favoriteName.value && favoriteBody.hidden &&
+    currentProject().format === 'eva-project/v1', 'new clip clears favorites and unsaved labels');
   all.click();
   check(playing && program.length === 12 && new Set(program.map(t => t.id)).size === 12 &&
     !el('program').hidden && el('earlier').disabled && !el('later').disabled, 'start program');
@@ -322,6 +348,8 @@ try {
   markEnd.click();
   check(cutStart.value === '4.357' && cutEnd.value === '8.071' &&
     cutExport.disabled === !window.CompressionStream && !playing, 'cross-scene cut');
+  favoriteToggle.click();
+  favoriteSave.click();
   check(cutBand.querySelectorAll('b').length === program.length - 1, 'scene boundaries on slider');
   press(cutBand, 'End');
   check(cutRight.disabled && cutBounds().from === total - 3714 && cutBounds().until === total &&
@@ -353,6 +381,8 @@ try {
   cards[0].click();
   check(!playing && key === 'moon_boat' && elapsed === 4357 && programScrub.value === '4357' &&
     cards[0].getAttribute('aria-current') === 'time', 'jump to a different clip');
+  check(favorites.length === 1 && favoriteList.querySelector('[aria-current=true]') &&
+    favorites[0].fromMs === 4357 && favorites[0].untilMs === 8071, 'favorites follow the full program');
   seekAll(8071);
   check(!cutFrames.querySelector('[aria-current]') && cards.every((card, i) =>
     card.isConnected && card.querySelector('canvas') === images[i]), 'seek keeps navigation and clears marker');
@@ -629,12 +659,15 @@ try {
   check(program && playing, 'program before motion freeze');
   cutEnd.value = '1';
   cutEnd.oninput();
+  favoriteSave.click();
+  check(favorites.length === 1, 'store before freeze');
   cutPreview.click();
   check(preview && playing, 'preview before motion freeze');
   const change = new Event('change');
   Object.defineProperty(change, 'matches', {value: true});
   reduced.dispatchEvent(change);
   check(mode.value === 'Static' && !playing && !program && !preview && cutPreview.disabled && el('preview').hidden &&
+    !favorites.length && el('cut-favorites').hidden &&
     all.disabled && animation.disabled && programExport.hidden && play.disabled && speed.disabled && loop.disabled &&
     el('next').disabled && el('prev').disabled && comparison.disabled &&
     el('compare-play').disabled && compareAnimation.disabled && !comparePNG.disabled &&

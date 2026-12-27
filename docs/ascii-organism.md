@@ -204,20 +204,26 @@ ends the preview and restores the saved position.
 Open **工程文件** at the top of the page. Playback pauses while the dialog
 is open. **保存当前工程** downloads `eva-project.json`. It records the tab,
 scene, position within that scene, both selection marks, skin, motion,
-layout, contrast, speed and loop setting. It also keeps the active program
-and the last custom playlist separately. An unfinished playlist draft can
-be saved in **节目单**. Nothing is saved to browser storage.
+layout, contrast, speed and loop setting. It includes saved favorites
+with their names and times. Check the names before sharing the file.
+The active program and the last custom playlist are stored separately.
+An unfinished playlist draft can be saved in **节目单**. Nothing is
+saved to browser storage.
 
-Choose **打开工程** to inspect the file. Check the scene, time, settings
-and both lists before choosing **恢复工程**. This replaces the current
+Choose **打开工程** to inspect the file. Check the scene, time, settings,
+favorites and both lists before choosing **恢复工程**. This replaces the current
 session, so save the current one first if you need it. Restoration always
 pauses on the source timeline. A project saved during a selection preview
 opens at the displayed position with the marks intact. **返回** or Esc
 closes the dialog without applying the file and resumes any previous
 playback. Finish or cancel an animation export before opening a project.
 
-The player accepts UTF-8 JSON files up to 4 KiB with format
-`eva-project/v1`. Positions are integer milliseconds at 1×. Marks refer
+The player accepts UTF-8 JSON files up to 4 KiB. Without favorites it
+writes the original `eva-project/v1` format. With favorites it writes
+`eva-project/v2`, which adds a `favorites` array of one to eight objects.
+Each has exactly three fields, `name`, `fromMs` and `untilMs`. Both versions
+open in this player. Older players require v1. Opening a v1 project clears
+any current favorites. Positions are integer milliseconds at 1×. Marks refer
 to the entire program when present. A blank endpoint stays blank.
 Invalid files leave the current session intact. With system reduced motion
 enabled, only Static projects can be restored. Select a scene again to save
@@ -326,6 +332,32 @@ timeline, even when looping. A move fills in both times, including a
 previously blank endpoint. Undo restores the blank. A full-length
 selection has no room to move, so its movement controls are disabled.
 
+#### Keep several selections on the same timeline
+
+Expand **选段收藏** in **选段导出**. Enter an optional name and press
+Enter or **收藏当前**. Leave the name blank to use a numbered label.
+The list holds up to eight distinct ranges. Each saves both times at
+1×, using the start or end of the timeline for a blank field. Names
+must be unique and fit the input's 24 UTF-16 code units.
+
+Click or tap a name to restore both marks. With the name focused, press
+Enter or Space. Playback stays at the current position. Restoring different
+marks during a preview ends it and pauses on the displayed frame.
+**撤销** reverses the change in one step. Use **预览选段** to play
+the restored range or choose an export button to save it.
+
+The highlighted range matches the current selection. To rename it, enter
+a new name and choose **重命名**. The × beside a name removes that entry
+and leaves the current marks intact. **清除选段** clears the marks and keeps
+the list. Adding, renaming and removing entries leave mark history alone.
+
+Favorites stay available across scenes in the same program. Changing
+timelines, starting another program, switching to static motion or
+closing the page clears them. Save the project first to keep them.
+The playlist and image downloads exclude favorite names.
+
+#### Preview, export and undo
+
 The thumbnails and PNG use the same samples. They include the first and
 last milliseconds of the selection. The remaining samples are evenly
 spaced, rounded to the nearest millisecond. Cuts shorter than six
@@ -365,7 +397,7 @@ Undoing during preview pauses at the displayed source frame. A running
 export keeps its original selection. A new edit replaces the redo history.
 History follows the current timeline across scene changes in a program.
 Changing timelines, switching to static motion or restoring a project
-clears it. Project files keep only the current marks.
+clears it. Project files keep the current marks and saved favorites.
 
 The preview and file include the start and stop just before the end. A cut inside
 a frame saves only the portion within the selection. For example, start
@@ -435,8 +467,8 @@ To check the preview at four viewport widths, run
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
 For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check reloads a downloaded project
-and playlist, including selection boundaries and reduced motion, and checks
-that invalid files and late reads leave edits intact. It also uses
+and playlist, including favorites, selection boundaries and reduced motion,
+and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
 in the downloaded animations, including partial frame delays and cuts
 across scene boundaries. The comparison checks verify skin labels

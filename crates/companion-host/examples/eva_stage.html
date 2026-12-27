@@ -92,11 +92,29 @@
   #cut-export,#cut-board{color:var(--accent);border-color:#377a69}
   #cut-export{background:#1a3736}
   #cut-board[aria-disabled=true]{opacity:.6;cursor:progress}
-  #cut-nav{container-type:inline-size;border-top:1px solid var(--line)}
-  #cut #cut-nav-toggle{width:100%;justify-content:flex-start;gap:7px;padding:11px 0;border:0;background:none}
-  #cut-nav-toggle::before{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
-  #cut-nav-toggle[aria-expanded=true]::before{transform:translateY(-2px) rotate(45deg)}
-  #cut-nav-toggle span{margin-left:auto;color:var(--muted);font-size:12px}
+  #cut-nav,#cut-favorites{container-type:inline-size;border-top:1px solid var(--line)}
+  #cut .disclosure{width:100%;justify-content:flex-start;gap:7px;padding:11px 0;border:0;background:none}
+  .disclosure::before{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+  .disclosure[aria-expanded=true]::before{transform:translateY(-2px) rotate(45deg)}
+  .disclosure span{margin-left:auto;color:var(--muted);font-size:12px}
+  #favorite-body{padding-bottom:12px}
+  #favorite-body .exports{align-items:stretch}
+  #favorite-name{flex:1;min-width:0;padding:7px 10px;color:inherit;background:#10161e;border:1px solid var(--line);border-radius:7px;font:inherit}
+  #favorite-name::placeholder{color:var(--muted)}
+  #favorite-save{flex:none;color:var(--accent);border-color:#377a69}
+  #favorite-status{margin:6px 0 0;color:var(--muted);font-size:12px}
+  #favorite-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0;padding:0;list-style:none}
+  #favorite-list:not(:empty){margin-top:10px}
+  #favorite-list li{display:flex;align-items:center;gap:4px}
+  #favorite-list button:first-child{flex:1;display:grid;justify-content:stretch;text-align:left;gap:3px}
+  #favorite-list bdi{overflow-wrap:anywhere}
+  #favorite-list small{font-size:12px}
+  #favorite-list [aria-current=true]{background:#1a3736;border-color:#66ccae;color:var(--accent)}
+  #favorite-list [aria-current=true] small{color:inherit}
+  #favorite-list button:last-child{background:none;min-height:40px;color:var(--muted)}
+  #favorite-list button:last-child:hover{border-color:#ffb99c;color:#ffb99c}
+  @container(max-width:540px){#favorite-list{grid-template-columns:minmax(0,1fr)}}
+  @media(forced-colors:active){#favorite-list [aria-current=true]{border:2px solid Highlight}}
   #cut-nav-toggle[aria-expanded=false] span{display:none}
   #cut-frames{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;padding:2px 0 16px}
   #cut-frames button{display:block;position:relative;align-content:start;overflow:hidden;padding:0 0 7px;font-size:12px}
@@ -375,8 +393,22 @@
           <button id="cut-pause" hidden>暂停选段导出</button>
           <button id="cut-export">导出选段动图</button>
         </div>
+        <div id="cut-favorites" hidden>
+          <button id="favorite-toggle" class="disclosure" aria-controls="favorite-body" aria-expanded="false">
+            选段收藏<span id="favorite-count"></span>
+          </button>
+          <div id="favorite-body" hidden>
+            <div class="exports">
+              <input id="favorite-name" type="text" aria-label="收藏名称" maxlength="24" autocomplete="off"
+                spellcheck="false" placeholder="名称（留空自动命名）" aria-describedby="favorite-status">
+              <button id="favorite-save">收藏当前</button>
+            </div>
+            <p id="favorite-status" role="status"></p>
+            <ul id="favorite-list" aria-label="已收藏的选段"></ul>
+          </div>
+        </div>
         <div id="cut-nav" hidden>
-          <button id="cut-nav-toggle" aria-controls="cut-frames" aria-expanded="true">
+          <button id="cut-nav-toggle" class="disclosure" aria-controls="cut-frames" aria-expanded="true">
             分镜导航<span>原速时间 · 点击定位并暂停</span>
           </button>
           <div id="cut-frames" role="group" aria-label="选段分镜，左右方向键选帧，回车或空格定位并暂停"></div>
@@ -432,7 +464,7 @@
 <dialog id="project" aria-labelledby="project-title" aria-describedby="project-note">
   <div id="project-body">
     <h2 id="project-title">工程文件</h2>
-    <p id="project-note">将当前进度保存为本地 JSON 文件。浏览器不会自动保存。只想保存表情顺序时，请使用「节目单」。</p>
+    <p id="project-note">将当前进度和已收藏的选段名称、时间保存为本地 JSON 文件。浏览器不会自动保存。只想保存表情顺序时，请使用「节目单」。</p>
     <div class="exports">
       <button id="save-project">保存当前工程</button>
       <button id="open-project">打开工程</button>
@@ -446,13 +478,14 @@
         <dt>画面</dt><dd id="project-look"></dd>
         <dt>播放</dt><dd id="project-play"></dd>
         <dt>选段</dt><dd id="project-cut"></dd>
+        <dt>选段收藏</dt><dd id="project-favorites"></dd>
         <dt>当前连播</dt><dd id="project-order"></dd>
         <dt>自选节目单</dt><dd id="project-playlist"></dd>
       </dl>
     </div>
   </div>
   <footer>
-    <p id="project-warning" hidden>恢复将替换当前进度、选段、外观和节目单，并停在原时间轴。可先保存当前工程。</p>
+    <p id="project-warning" hidden>恢复将替换当前进度、选段、收藏、外观和节目单，并停在原时间轴。可先保存当前工程。</p>
     <button id="cancel-project">返回</button>
     <button id="apply-project" aria-describedby="project-warning" disabled>恢复工程</button>
   </footer>
@@ -1569,6 +1602,7 @@ document.addEventListener('visibilitychange', () => {
     render();
   }
 });
+/*FAVORITES*/
 /*PROJECTS*/
 new ResizeObserver(fit).observe(stage);
 selectGroup('choices');

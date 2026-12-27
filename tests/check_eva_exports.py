@@ -369,6 +369,67 @@ def verify_cut_shift(page):
     print("selection drag, cancellation, boundaries, keyboard and touch nudges passed", flush=True)
 
 
+def verify_favorites(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.click('#choices [value="moon_boat"]')
+    page.click("#all")
+    page.click("#cut summary")
+    page.tap("#favorite-toggle")
+    assert page.evaluate("favoriteName.disabled && favoriteSave.disabled")
+    page.fill("#cut-start", "4.357")
+    page.fill("#cut-end", "8.071")
+    label = "<b>初雪 & 月光</b>"
+    page.fill("#favorite-name", label)
+    page.keyboard.press("Enter")
+    page.tap("#cut-right")
+    page.tap("#favorite-save")
+    assert page.evaluate("favorites.length === 2 && favorites[1].name === '选段 1' && favoriteSave.disabled")
+    page.fill("#favorite-name", label)
+    assert page.evaluate("favoriteSave.disabled && favoriteStatus.textContent.includes('已用')")
+    page.fill("#favorite-name", "  雪夜 🌙  ")
+    page.get_by_role("button", name="重命名").tap()
+    expected = [{"name": label, "fromMs": 4357, "untilMs": 8071},
+                {"name": "雪夜 🌙", "fromMs": 4457, "untilMs": 8171}]
+    assert page.evaluate("favorites") == expected
+    assert page.evaluate("el('cut').scrollWidth === el('cut').clientWidth")
+    page.click("#cut-preview")
+    page.keyboard.press("End")
+    page.tap("#favorite-list li:first-child button:first-child")
+    assert page.evaluate("""!preview && !playing && key === 'snow_day' && +programScrub.value === 8170 &&
+        cutStart.value === '4.357' && cutEnd.value === '8.071' && cutFrames.firstElementChild.value === '4357'""")
+    page.click("#cut-undo")
+    assert page.evaluate("cutStart.value === '4.457' && cutEnd.value === '8.171' && +programScrub.value === 8170")
+    page.click("#cut-redo")
+    assert page.evaluate("cutStart.value === '4.357' && cutEnd.value === '8.071'")
+    page.fill("#favorite-name", "未提交")
+    page.click("#cut-clear")
+    page.click("#projects")
+    raw = download(page, "#save-project")
+    saved = json.loads(raw)
+    assert saved["format"] == "eva-project/v2" and saved["favorites"] == expected
+    assert saved["fromMs"] is None and saved["untilMs"] is None and "未提交" not in raw.decode()
+    page.click("#cancel-project")
+    page.click("#daily")
+    page.click("#projects")
+    page.locator("#project-file").set_input_files(
+        {"name": "clips.json", "mimeType": "application/json", "buffer": raw})
+    page.wait_for_selector("#project-preview")
+    assert label in page.inner_text("#project-favorites") and not page.locator("#project-favorites b").count()
+    page.click("#apply-project")
+    assert page.evaluate("currentProject()") == saved
+    assert page.evaluate("""el('cut').open && !favoriteBody.hidden && cutUndo.disabled &&
+        cutPreview.disabled && !playing && !favoriteName.value && !favoriteList.querySelector('b')""")
+    page.get_by_role("button", name="恢复选段 雪夜 🌙", exact=False).press("Enter")
+    page.tap("#favorite-list li:last-child button:last-child")
+    assert page.evaluate("favorites.length === 1 && cutStart.value === '4.457' && cutEnd.value === '8.171'")
+    page.click("#cut-undo")
+    assert page.evaluate("cutClear.disabled && favorites.length === 1 && !cutRedo.disabled")
+    page.tap("#favorite-list li button:last-child")
+    assert page.evaluate("""currentProject().format === 'eva-project/v1' && !('favorites' in currentProject()) &&
+        document.activeElement === favoriteToggle && !cutRedo.disabled""")
+    print("favorites touch, keyboard, names, cross-scene preview, undo, project and safe text passed", flush=True)
+
+
 def verify_selection(page):
     page.set_viewport_size({"width": 320, "height": 568})
     page.click("#cut summary")
@@ -695,6 +756,18 @@ def verify_projects(page):
         (raw, "project.txt"), (raw, "project.json", "text/html"), (b"",), (b"\xff",),
         (b"{",), (raw.ljust(4097),), (b'["eva-playlist/v1",["quiet"]]',),
     ]
+    favorite = {"name": "片段", "fromMs": 4357, "untilMs": 8071}
+    invalid_files.append((json.dumps({**saved, "favorites": [favorite]}).encode(),))
+    for items in [
+        None, [], {}, [None], [{**favorite, "extra": 1}], [{**favorite, "name": ""}],
+        [{**favorite, "name": "x"*25}], [{**favorite, "name": "ab\u202ecd"}],
+        [{**favorite, "name": "a\nb"}], [{**favorite, "name": "\ud800"}],
+        [{**favorite, "fromMs": None}], [{**favorite, "untilMs": 16901}],
+        [{**favorite, "fromMs": 0.001}], [{**favorite, "fromMs": 8071}],
+        [favorite, {**favorite, "name": "不同名称"}], [favorite, {**favorite, "fromMs": 0}],
+        [{"name": str(i), "fromMs": i, "untilMs": i+1} for i in range(9)],
+    ]:
+        invalid_files.append((json.dumps({**saved, "format": "eva-project/v2", "favorites": items}).encode(),))
     for patch in [
         {"format": "eva-project/v2"}, {"extra": True}, {"group": "__proto__"},
         {"key": "constructor"}, {"skin": "unknown"}, {"mode": "Static"},
@@ -752,11 +825,15 @@ def verify_projects(page):
     page.click("#cancel-project")
     page.fill("#cut-end", "1.902")
     page.click("#cut-undo")
+    page.click("#favorite-toggle")
+    page.click("#favorite-save")
+    assert page.evaluate("favorites.length === 1")
     assert page.evaluate("!program && !cutRedo.disabled && !cutUndo.disabled")
     page.click("#projects")
     upload(same_clip)
     page.click("#apply-project")
-    assert page.evaluate("cutStart.value === '0.387' && !cutEnd.value && cutUndo.disabled && cutRedo.disabled")
+    assert page.evaluate("""cutStart.value === '0.387' && !cutEnd.value && cutUndo.disabled &&
+        cutRedo.disabled && !favorites.length && favoriteBody.hidden""")
     page.click("#projects")
     upload(raw)
     page.emulate_media(reduced_motion="reduce")
@@ -897,10 +974,11 @@ if __name__ == "__main__":
         chromium = api.chromium.launch(executable_path=browser)
         try:
             preview = args.preview.read_text(encoding="utf-8")
-            for check in [verify_cut_shift, verify_storyboard, verify_projects, verify, verify_lineup,
+            for check in [verify_favorites, verify_cut_shift, verify_storyboard, verify_projects, verify, verify_lineup,
                           verify_lineup_animation, verify_selection]:
                 page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference",
-                                         has_touch=check in (verify_cut_shift, verify_storyboard), offline=True)
+                                         has_touch=check in (verify_favorites, verify_cut_shift, verify_storyboard),
+                                         offline=True)
                 page.set_content(preview)
                 check(page)
                 page.close()

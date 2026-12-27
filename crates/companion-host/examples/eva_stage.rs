@@ -324,6 +324,7 @@ fn main() {
         include_str!("eva_stage.html")
             .replace("/*ANIMATED_PNG*/", include_str!("eva_apng.js"))
             .replace("/*STORYBOARD*/", include_str!("eva_storyboard.js"))
+            .replace("/*FAVORITES*/", include_str!("eva_favorites.js"))
             .replace("/*PROJECTS*/", include_str!("eva_project.js"))
             .replace("/*FRAMES*/", &data)
     );

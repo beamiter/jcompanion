@@ -204,6 +204,7 @@ function updateCut(grid) {
     cutLength = length;
     cutStart.value = cutEnd.value = '';
     resetCutHistory();
+    resetFavorites();
     cutStart.max = cutEnd.max = cutEnd.placeholder = seconds(length);
     const thumb = cutBand.lastElementChild;
     cutBand.replaceChildren(thumb);
@@ -223,6 +224,7 @@ function updateCut(grid) {
   const {from, until} = cutBounds();
   const selected = !invalid && !empty && until > from;
   cutPreview.disabled = play.disabled || !selected;
+  updateFavorites();
   updateStoryboard();
   cutBoard.disabled = cutPreview.disabled || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
     el('png').hasAttribute('aria-disabled');

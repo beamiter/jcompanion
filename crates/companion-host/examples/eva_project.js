@@ -2,7 +2,7 @@
 // or a command to start playing. Preview and comparison are temporary views.
 const projectFile = el('project-file'), projectStatus = el('project-status');
 const saveProject = el('save-project'), applyProject = el('apply-project');
-const projectFormat = 'eva-project/v1';
+const projectFormat = 'eva-project/v1', favoritesFormat = 'eva-project/v2';
 const projectFields = ['format','group','key','skin','mode','layout','highContrast',
   'speed','loop','scenes','playlist','positionMs','fromMs','untilMs'];
 let pendingProject = null, projectRevision = 0, resumeProject = false;
@@ -12,12 +12,14 @@ function currentProject() {
   if (!cutStart.validity.valid || !cutEnd.validity.valid) throw Error('请先修正选段时间再保存。');
   const {from, until} = cutBounds();
   return {
-    format:projectFormat, group, key, skin:skin.value, mode:mode.value, layout, highContrast:high,
+    format:favorites.length ? favoritesFormat : projectFormat,
+    group, key, skin:skin.value, mode:mode.value, layout, highContrast:high,
     speed:rate, loop:loop.getAttribute('aria-pressed') === 'true',
     scenes:program?.map(scene => scene.id) ?? [], playlist:playlist.slice(),
     // Don't round across the end of the last visible frame.
     positionMs:Math.floor(elapsed), fromMs:cutStart.value ? from : null,
-    untilMs:cutEnd.value ? until : null
+    untilMs:cutEnd.value ? until : null,
+    ...(favorites.length ? {favorites:favorites.map(item => ({...item}))} : {})
   };
 }
 
@@ -25,8 +27,10 @@ function currentProject() {
 // are clip-relative. Marks are absolute on the proposed program, if present.
 function checkProject(data) {
   if (Array.isArray(data) && data[0] === orderFormat) throw Error('这是节目单，请在「节目单」中导入。');
-  if (data?.format !== projectFormat || Object.keys(data).length !== projectFields.length ||
-      !projectFields.every(field => Object.hasOwn(data, field))) {
+  const savedCuts = data?.format === favoritesFormat;
+  const fields = savedCuts ? [...projectFields, 'favorites'] : projectFields;
+  if ((!savedCuts && data?.format !== projectFormat) || Object.keys(data).length !== fields.length ||
+      !fields.every(field => Object.hasOwn(data, field))) {
     throw Error('工程格式或版本不受支持。');
   }
   const {group, key, skin, mode:motion, layout, speed, scenes, positionMs, fromMs, untilMs} = data;
@@ -53,6 +57,9 @@ function checkProject(data) {
       !valid(untilMs ?? length, length) || (fromMs ?? 0) >= (untilMs ?? length))) {
     throw Error('选段时间无效，请检查起点和终点。');
   }
+  if (savedCuts && (still || !validFavorites(data.favorites, length))) {
+    throw Error('选段收藏无效，请检查名称、时间和数量。');
+  }
   if (mode.disabled && motion !== 'Static') throw Error('系统已减少动态效果，目前只能恢复静态工程。');
   return {...data, program, length};
 }
@@ -71,6 +78,7 @@ function describeProject(p) {
   el('project-cut').textContent = p.fromMs === null && p.untilMs === null ? '无' :
     (p.program ? '全程 ' : '本段 ') + projectSeconds(p.fromMs ?? 0) + ' – ' +
     projectSeconds(p.untilMs ?? p.length) + ' 秒';
+  el('project-favorites').textContent = p.favorites?.map(f => f.name).join(' · ') || '无';
   el('project-order').textContent = labels(p.scenes);
   el('project-playlist').textContent = p.scenes.length && p.playlist.join() === p.scenes.join()
     ? '同当前连播' : labels(p.playlist);
@@ -149,7 +157,8 @@ applyProject.onclick = () => {
   cutStart.value = p.fromMs === null ? '' : projectSeconds(p.fromMs);
   cutEnd.value = p.untilMs === null ? '' : projectSeconds(p.untilMs);
   resetCutHistory();
-  el('cut').open = p.fromMs !== null || p.untilMs !== null;
+  resetFavorites(p.favorites);
+  el('cut').open = p.fromMs !== null || p.untilMs !== null || favorites.length > 0;
   updateAnimationButton();
   stage.focus();
 };
