@@ -10,8 +10,8 @@ output, files, credentials, old application profiles or a network endpoint.
 2. `Store::propose` returns a bounded in-memory review, with a SHA-256 digest of
    the exact change and generation. Nothing has been persisted yet.
 3. The UI displays the scope, target and proposed change. It keeps the
-   digest for approval. Expiry
-   reviews identify the target by metadata and show the old and new deadlines.
+   digest for approval. Expiry and rename reviews identify the target by
+   metadata and show both the existing and proposed deadline or key.
    Only a real user approval action may call `approve`. It returns a private,
    single-use value.
 4. `commit` checks the originating store, generation and record revision inside
@@ -195,6 +195,24 @@ back the binary disables memory instead of corrupting it. The wire
 `MemoryEntry` keeps its original fields. Hosts can request provenance through
 `MemoryManagementMetadataV1`.
 
+## Reviewed key changes
+
+`Change::Rename { id, expected_revision, new_key }` changes the key of one
+entry. Use `propose`, `approve` and `commit` with the current revision.
+Keys are case-sensitive and allow 1–128 ASCII letters, digits, underscores,
+hyphens, periods or colons. The new key must differ from the current one.
+A key already used in the same scope causes `Error::Conflict`, even when
+its entry is expired. The same key in another scope is allowed.
+
+The review digest covers the complete original entry and the proposed key.
+Commit verifies the original entry and checks the key again inside the
+transaction. The ID stays fixed, the revision and generation advance, the
+update time changes and derived rows are cleared. Searches use the new key.
+The body, deadline, creation time, provenance and evidence stay intact.
+The original confidence, assessment time and decay policy follow the new
+revision. Renaming an expired entry leaves it expired. Pausing memory
+blocks renames and invalidates outstanding reviews.
+
 ## Reviewed expiry changes
 
 `Change::SetExpiry { id, expected_revision, expires_at }` changes one
@@ -243,13 +261,13 @@ scopes use the existing management permission flow.
 
 Confidence and its assessment timestamp are stored beside the exact entry
 revision. A confidence edit advances that revision and preserves the recorded
-body-update time. The review contains the exact target body, and commit checks
+update time. The review contains the exact target body, and commit checks
 that body again. A body correction clears its prior assessment and derived
 state. An older schema-2 writer's revision change makes any older assessment
 ineligible for retrieval. The additive sidecar keeps the database at schema 2.
 
-Literal retrieval sorts confidence weight first, then the most recent body
-or expiry update time and stable ID. Unknown confidence has neutral weight
+Literal retrieval sorts confidence weight first, then the most recent body,
+key or expiry update time and stable ID. Unknown confidence has neutral weight
 500 and remains unknown in metadata. The confidence weight never changes
 expiry or scope.
 Management pagination keeps its stable descending-ID cursor. Consented text
@@ -308,6 +326,8 @@ pagination through 4,096 entries with maximum-size bodies.
 Expiry review tests cover reactivation, explicit removal, deadline
 boundaries, reused IDs, stale approvals, preservation of assessed confidence
 and decay, stale sidecars and transaction rollback on a write failure.
+Rename tests cover key validation, same-scope conflicts during review or
+commit, cross-scope names, ID reuse, expired entries and preserved metadata.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and

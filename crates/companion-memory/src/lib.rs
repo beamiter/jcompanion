@@ -246,6 +246,11 @@ pub enum Change {
         #[serde(deserialize_with = "Option::deserialize")]
         expires_at: Option<u64>,
     },
+    Rename {
+        id: i64,
+        expected_revision: u64,
+        new_key: String,
+    },
     Clear {
         scope: Scope,
     },
@@ -293,6 +298,21 @@ fn database_paused(db: &Connection) -> Result<bool> {
         1 => Ok(true),
         _ => Err(Error::Invalid("corrupt memory settings")),
     }
+}
+
+fn check_rename(db: &Connection, entry: &Entry, new_key: &str) -> Result<()> {
+    if entry.key == new_key {
+        return Err(Error::Invalid("unchanged memory key"));
+    }
+    let taken: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM entries WHERE scope=?1 AND key=?2)",
+        params![entry.scope.key()?, new_key],
+        |row| row.get(0),
+    )?;
+    if taken {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 // Install only the metadata selected for this revision. Old writers may
@@ -567,6 +587,17 @@ impl Store {
             {
                 return Err(Error::Invalid("memory expiry target"));
             }
+            Change::Rename {
+                id,
+                expected_revision,
+                new_key,
+            } if *id <= 0
+                || *expected_revision == 0
+                || *expected_revision >= i64::MAX as u64
+                || !identifier(new_key) =>
+            {
+                return Err(Error::Invalid("memory rename target"));
+            }
             Change::Clear { scope } => {
                 scope.key()?;
             }
@@ -582,6 +613,11 @@ impl Store {
                 id,
                 expected_revision,
                 ..
+            }
+            | Change::Rename {
+                id,
+                expected_revision,
+                ..
             } => {
                 let entry = self.get(*id)?.ok_or(Error::Conflict)?;
                 if entry.revision != *expected_revision {
@@ -590,6 +626,9 @@ impl Store {
                 if matches!(&change, Change::SetExpiry { expires_at, .. } if *expires_at == entry.expires_at)
                 {
                     return Err(Error::Invalid("unchanged memory expiry"));
+                }
+                if let Change::Rename { new_key, .. } = &change {
+                    check_rename(&self.db, &entry, new_key)?;
                 }
                 Some(entry)
             }
@@ -601,10 +640,10 @@ impl Store {
             .ok_or(Error::Invalid("review id exhausted"))?;
         // Default provenance keeps the original digest shape.
         let bytes = if target.is_some() {
-            let tag = if matches!(change, Change::SetExpiry { .. }) {
-                "expiry_target"
-            } else {
-                "confidence_target"
+            let tag = match change {
+                Change::SetExpiry { .. } => "expiry_target",
+                Change::Rename { .. } => "rename_target",
+                _ => "confidence_target",
             };
             serde_json::to_vec(&(self.next, self.generation, &change, tag, &target))
         } else if provenance == Provenance::default() {
@@ -644,6 +683,29 @@ impl Store {
         self.pending.remove(&id);
         self.provenance.remove(&id);
     }
+    // The original entry was compared inside this transaction. Retain only
+    // the assessment bound to its current revision when editing key or expiry.
+    fn edit_metadata(
+        tx: &rusqlite::Transaction<'_>,
+        target: Option<&Entry>,
+        now: u64,
+        update: impl FnOnce(&Entry) -> Result<usize>,
+    ) -> Result<()> {
+        let target = target.ok_or(Error::StaleReview)?;
+        let metadata = Self::entry_metadata_at(tx, target)?.ok_or(Error::Conflict)?;
+        if update(target)? != 1 {
+            return Err(Error::Conflict);
+        }
+        tx.execute("DELETE FROM derived WHERE entry_id=?1", [target.id])?;
+        write_revision_metadata(
+            tx,
+            target.id,
+            target.revision as i64 + 1,
+            Some(now as i64),
+            metadata.confidence,
+        )
+    }
+
     pub fn commit(&mut self, approved: Approved, now: u64) -> Result<()> {
         let tx = self.db.transaction()?;
         if !approved.review.change.allowed_while_paused() && database_paused(&tx)? {
@@ -720,31 +782,26 @@ impl Store {
                 };
                 write_revision_metadata(&tx, id, revision, Some(now as i64), None)?;
             }
-            Change::SetExpiry {
-                id,
-                expected_revision,
-                expires_at,
-            } => {
+            Change::SetExpiry { expires_at, .. } => {
                 if expires_at.is_some_and(|t| t <= now) {
                     return Err(Error::Invalid("expired proposal"));
                 }
-                let target = approved.review.target.as_ref().ok_or(Error::StaleReview)?;
-                let metadata = Self::entry_metadata_at(&tx, target)?.ok_or(Error::Conflict)?;
-                if tx.execute(
-                    "UPDATE entries SET expires=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
-                    params![expires_at.map(|at| at as i64), id, expected_revision as i64],
-                )? != 1
-                {
-                    return Err(Error::Conflict);
-                }
-                tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
-                write_revision_metadata(
-                    &tx,
-                    id,
-                    expected_revision as i64 + 1,
-                    Some(now as i64),
-                    metadata.confidence,
-                )?;
+                Self::edit_metadata(&tx, approved.review.target.as_ref(), now, |target| {
+                    Ok(tx.execute(
+                        "UPDATE entries SET expires=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
+                        params![expires_at.map(|at| at as i64), target.id, target.revision as i64],
+                    )?)
+                })?;
+            }
+            Change::Rename { new_key, .. } => {
+                Self::edit_metadata(&tx, approved.review.target.as_ref(), now, |target| {
+                    // Another writer may have occupied the key after review.
+                    check_rename(&tx, target, &new_key)?;
+                    Ok(tx.execute(
+                        "UPDATE entries SET key=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
+                        params![new_key, target.id, target.revision as i64],
+                    )?)
+                })?;
             }
             Change::SetConfidence {
                 id,
@@ -2412,6 +2469,215 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.id, 1);
+    }
+
+    fn rename(revision: u64, new_key: &str) -> Change {
+        Change::Rename {
+            id: 1,
+            expected_revision: revision,
+            new_key: new_key.into(),
+        }
+    }
+
+    #[test]
+    fn rename_keeps_an_expired_target_expired_and_preserves_revision_metadata() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        let review = store
+            .propose_with(
+                put(scope.clone(), "retained body"),
+                suggested(&["evt:a", "evt:b"]),
+            )
+            .unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 10).unwrap();
+        commit_change(&mut store, expiry(1, Some(25)), 12);
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 2,
+                confidence_permille: Some(920),
+                half_life_ms: Some(10),
+            },
+            15,
+        );
+        store
+            .db
+            .execute("INSERT INTO derived VALUES (1,'cache')", [])
+            .unwrap();
+        let original = store.get(1).unwrap().unwrap();
+        let mut expected_metadata = store.entry_metadata(&original).unwrap().unwrap();
+        let review = store.propose(rename(3, "renamed.key")).unwrap();
+        assert_eq!(review.target.as_ref(), Some(&original));
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 35).unwrap();
+        assert!(store.entry_metadata(&original).unwrap().is_none());
+        let mut expected = original;
+        expected.revision = 4;
+        expected.key = "renamed.key".into();
+        let current = store.get(1).unwrap().unwrap();
+        assert_eq!(current, expected);
+        expected_metadata.updated_at = Some(35);
+        let metadata = store.entry_metadata(&current).unwrap().unwrap();
+        assert_eq!(metadata, expected_metadata);
+        assert_eq!(metadata.confidence.unwrap().effective_permille(35), 230);
+        assert!(store.retrieve(&scope, "", 35, 1).unwrap().is_empty());
+        assert_eq!(
+            store
+                .index_page(&scope, 35, None, 1, None, Some(true))
+                .unwrap()
+                .entries[0]
+                .key,
+            "renamed.key"
+        );
+        assert_eq!(store.db.execute("DELETE FROM derived", []).unwrap(), 0);
+    }
+
+    #[test]
+    fn rename_checks_collisions_at_review_and_commit_and_only_in_the_target_scope() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "first"));
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (2,'global','taken','second','s',1,1,2),
+             (3,'project:x','other','third','s',1,1,NULL);",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.propose(rename(1, "taken")),
+            Err(Error::Conflict)
+        ));
+        let review = store.propose(rename(1, "late")).unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        // An older writer occupies the reviewed name without bumping generation.
+        store
+            .db
+            .execute("UPDATE entries SET key='late' WHERE id=2", [])
+            .unwrap();
+        let other = store.get(2).unwrap();
+        assert!(matches!(store.commit(approved, 20), Err(Error::Conflict)));
+        assert_eq!(store.get(1).unwrap(), review.target);
+        assert_eq!(store.get(2).unwrap(), other);
+        assert_eq!(store.generation, review.generation);
+        let foreign = store.get(3).unwrap();
+        commit_change(&mut store, rename(1, "other"), 30);
+        assert_eq!(store.get(3).unwrap(), foreign);
+        assert!(store
+            .search(&Scope::Global, "preference", 31, 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.search(&Scope::Global, "other", 31, 1).unwrap()[0].id,
+            1
+        );
+        commit_change(&mut store, rename(2, "Other"), 32);
+        assert_eq!(store.get(1).unwrap().unwrap().key, "Other");
+    }
+
+    #[test]
+    fn rename_rejects_invalid_targets_keys_and_provenance() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        for key in [
+            "preference",
+            "",
+            "two words",
+            "a/b",
+            "中文",
+            "line\nbreak",
+            &"x".repeat(129),
+        ] {
+            assert!(matches!(
+                store.propose(rename(1, key)),
+                Err(Error::Invalid(_))
+            ));
+        }
+        for revision in [0, i64::MAX as u64, u64::MAX] {
+            assert!(matches!(
+                store.propose(rename(revision, "fresh")),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            store.propose(rename(2, "fresh")),
+            Err(Error::Conflict)
+        ));
+        assert!(store
+            .propose_with(rename(1, "fresh"), suggested(&[]))
+            .is_err());
+        let mut wire = serde_json::to_value(rename(1, "fresh")).unwrap();
+        assert_eq!(wire["operation"], "rename");
+        wire["id"] = serde_json::json!(0);
+        assert!(store
+            .propose(serde_json::from_value(wire.clone()).unwrap())
+            .is_err());
+        wire.as_object_mut().unwrap().remove("new_key");
+        assert!(serde_json::from_value::<Change>(wire).is_err());
+        let longest = "x".repeat(128);
+        commit_change(&mut store, rename(1, &longest), 30);
+        assert_eq!(store.get(1).unwrap().unwrap().key, longest);
+    }
+
+    #[test]
+    fn rename_binds_the_new_key_and_original_entry_even_after_id_reuse() {
+        let mut store = Store::in_memory().unwrap();
+        let mut other = Store::in_memory().unwrap();
+        for s in [&mut store, &mut other] {
+            save(s, put(Scope::Global, "original"));
+        }
+        let review = store.propose(rename(1, "new")).unwrap();
+        let different = other.propose(rename(1, "changed")).unwrap();
+        assert_eq!(
+            (review.id, review.generation),
+            (different.id, different.generation)
+        );
+        assert_ne!(review.digest, different.digest);
+        assert!(matches!(
+            store.approve(review.id, &different.digest),
+            Err(Error::StaleReview)
+        ));
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store
+            .db
+            .execute_batch(
+                "DELETE FROM entries WHERE id=1;
+             INSERT INTO entries(id,scope,key,value,source,revision,created)
+             VALUES(1,'global','preference','replacement','explicit-user-1',1,10);",
+            )
+            .unwrap();
+        let replacement = store.get(1).unwrap();
+        assert!(matches!(store.commit(approved, 20), Err(Error::Conflict)));
+        assert_eq!(store.get(1).unwrap(), replacement);
+    }
+
+    #[test]
+    fn rename_respects_cancellation_pause_and_generation_invalidation() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        let cancelled = store.propose(rename(1, "new")).unwrap();
+        store.cancel(cancelled.id);
+        assert!(matches!(
+            store.approve(cancelled.id, &cancelled.digest),
+            Err(Error::StaleReview)
+        ));
+        let review = store.propose(rename(1, "new")).unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.set_paused(true).unwrap();
+        assert!(matches!(
+            store.propose(rename(1, "new")),
+            Err(Error::Paused)
+        ));
+        assert!(matches!(store.commit(approved, 20), Err(Error::Paused)));
+        store.set_paused(false).unwrap();
+        assert_eq!(store.get(1).unwrap(), review.target);
+        let old = store.propose(rename(1, "old")).unwrap();
+        let stale = store.approve(old.id, &old.digest).unwrap();
+        commit_change(&mut store, rename(1, "current"), 30);
+        assert!(matches!(store.commit(stale, 31), Err(Error::StaleReview)));
+        assert_eq!(store.get(1).unwrap().unwrap().key, "current");
     }
 
     fn expiry(revision: u64, at: Option<u64>) -> Change {
