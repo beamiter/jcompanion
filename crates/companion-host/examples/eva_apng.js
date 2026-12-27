@@ -44,11 +44,14 @@ function favoritePlan(grid) {
   for (const {fromMs, untilMs} of favorites) animationPlan(clips, grid, high, fromMs, untilMs, plan);
   return plan;
 }
-function updateFavoriteActions(grid) {
+function updateFavoriteActions(grid, busy) {
   const active = exporting?.button === favoriteExport;
   const empty = !favorites.length || play.disabled;
   el('favorite-actions').hidden = empty && !active;
   favoritePlay.disabled = empty;
+  favoriteBoard.hidden = active;
+  favoriteBoard.disabled = empty || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
+    cutBoard.hasAttribute('aria-disabled') || el('png').hasAttribute('aria-disabled');
   if (empty && !active) {
     favoriteExport.disabled = true;
     return;
@@ -58,7 +61,6 @@ function updateFavoriteActions(grid) {
   favoritePause.hidden = !active;
   favoritePause.textContent = exporting?.paused ? '继续导出' : '暂停导出';
   favoriteExport.textContent = active ? '取消导出' : '导出收藏动图';
-  const busy = comparePNG.hasAttribute('aria-disabled') || cutBoard.hasAttribute('aria-disabled');
   const plan = exporting ? [] : favoritePlan(grid);
   const still = !plan.some(f => f.id !== plan[0].id || f.background !== plan[0].background);
   favoriteExport.disabled = exporting ? !active : busy || !window.CompressionStream || still;
@@ -261,7 +263,7 @@ function updateCut(grid) {
   updateFavorites();
   updateStoryboard();
   cutBoard.disabled = cutPreview.disabled || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
-    el('png').hasAttribute('aria-disabled');
+    favoriteBoard.hasAttribute('aria-disabled') || el('png').hasAttribute('aria-disabled');
   cutPreview.textContent = preview && !preview.sequence ? '重新预览' : '预览选段';
   updateCutShift(from, until);
   let warning = '', plan;
@@ -477,11 +479,12 @@ function showExportStatus(text, busy = false) {
 function updateAnimationButton() {
   const grid = mini ? 3 : compact ? 2 : 1;
   const selection = updateCut(grid);
-  updateFavoriteActions(grid);
+  const busy = comparePNG.hasAttribute('aria-disabled') || cutBoard.hasAttribute('aria-disabled') ||
+    favoriteBoard.hasAttribute('aria-disabled');
+  updateFavoriteActions(grid, busy);
   const still = clip => clip.frames.every(frame => frame[grid] === clip.frames[0][grid]);
   const stillClip = play.disabled || still(track);
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
-  const busy = comparePNG.hasAttribute('aria-disabled') || cutBoard.hasAttribute('aria-disabled');
   projects.disabled = busy || !!exporting || el('png').hasAttribute('aria-disabled');
   projects.title = projects.disabled ? '请等待导出完成或取消导出' : '保存或恢复本地编辑进度';
   const cutting = exporting?.button === cutExport;

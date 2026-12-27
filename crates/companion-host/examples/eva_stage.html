@@ -100,7 +100,7 @@
   #cut-message.error{color:#ffb99c}
   #cut-export,#cut-board{color:var(--accent);border-color:#377a69}
   #cut-export{background:#1a3736}
-  #cut-board[aria-disabled=true]{opacity:.6;cursor:progress}
+  #cut-board[aria-disabled=true],#favorite-board[aria-disabled=true]{opacity:.6;cursor:progress}
   #cut-nav,#cut-favorites{container-type:inline-size;border-top:1px solid var(--line)}
   #cut .disclosure{width:100%;justify-content:flex-start;gap:7px;padding:11px 0;border:0;background:none}
   .disclosure::before{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
@@ -118,12 +118,15 @@
   #favorite-undo{margin-left:auto}
   #favorite-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px}
   #favorite-duration{margin-right:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-  #favorite-play,#favorite-export{color:var(--accent);border-color:#377a69}
+  #favorite-play,#favorite-export,#favorite-board{color:var(--accent);border-color:#377a69}
   #favorite-play{background:#1a3736}
   #favorite-play::before{content:'';border-left:8px solid currentColor;border-block:5px solid transparent}
-  @container(max-width:450px){
+  @container(max-width:520px){
     #favorite-duration{flex-basis:100%}
     #favorite-actions button{flex:1;white-space:nowrap}
+  }
+  @container(max-width:370px){
+    #favorite-actions button{font-size:12px;padding:10px 2px;gap:4px}
   }
   #favorite-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0;padding:0;list-style:none}
   #favorite-list:not(:empty){margin-top:10px}
@@ -449,6 +452,7 @@
             <div id="favorite-actions" hidden>
               <span id="favorite-duration"></span>
               <button id="favorite-play" aria-controls="screen preview" title="按列表顺序预览所有收藏，保留当前选段">连播收藏</button>
+              <button id="favorite-board" disabled title="按连播顺序保存各条首帧、原时间和连播位置，图片不含收藏名称">收藏分镜 PNG</button>
               <button id="favorite-pause" hidden>暂停导出</button>
               <button id="favorite-export">导出收藏动图</button>
             </div>

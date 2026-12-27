@@ -36,7 +36,8 @@ try {
           favoriteUndo.disabled && favoriteRedo.disabled && el('favorite-tools').hidden &&
           el('cut-shift').hidden && cutStep.disabled && favoriteSave.disabled &&
           el('cut-favorites').hidden === play.disabled && !favorites.length &&
-          favoritePlay.disabled && favoriteExport.disabled && el('favorite-nav').hidden, 'initial cut controls');
+          favoritePlay.disabled && favoriteBoard.disabled && favoriteExport.disabled &&
+          el('favorite-nav').hidden, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -331,6 +332,10 @@ try {
   }
   check(favorites.length === 8 && favoriteSave.disabled && favoriteName.disabled &&
     favorites.at(-1).fromMs === 159 && currentProject().format === 'eva-project/v2', 'bounded favorite list');
+  const sheet = favoriteStoryboardPlan();
+  check(!favoriteBoard.disabled && sheet.samples.length === 8 &&
+    sheet.samples.every(({at, from, until}, i) => at === (i ? sheet.parts[i-1].end : 0) &&
+      from === favorites[i].fromMs && until === favorites[i].untilMs), 'all eight saved ranges in playback order');
   favoriteList.lastElementChild.lastElementChild.click();
   check(favorites.length === 7 && !favoriteName.disabled && !favoriteSave.disabled &&
     cutStart.value === '0.160' && document.activeElement === favoriteList.lastElementChild.firstElementChild,
@@ -433,11 +438,26 @@ try {
     cutBoard.click();
     const first = complete;
     cutBoard.click();
+    favoriteBoard.click();
     check(complete && first === complete && cutBoard.hasAttribute('aria-disabled') &&
-      projects.disabled && cutExport.disabled, 'one storyboard at a time');
+      projects.disabled && cutExport.disabled && favoriteBoard.disabled, 'one storyboard at a time');
     complete(null);
     check(!cutBoard.disabled && !cutBoard.hasAttribute('aria-disabled') && !projects.disabled &&
       el('cut-message').textContent.includes('失败') && elapsed === 1671 && !playing, 'recover from PNG failure');
+    favoriteBoard.click();
+    const second = complete;
+    favoriteBoard.click();
+    cutBoard.click();
+    check(second !== first && second === complete && favoriteBoard.hasAttribute('aria-disabled') &&
+      cutBoard.disabled && favoriteExport.disabled && projects.disabled, 'single collection sheet export');
+    complete(null);
+    check(!favoriteBoard.hasAttribute('aria-disabled') && !cutBoard.disabled && !projects.disabled &&
+      favoriteStatus.textContent.includes('失败'), 'recover from favorite sheet failure');
+    favoriteBoard.click();
+    favoriteList.lastElementChild.lastElementChild.click();
+    complete(null);
+    check(favoriteBoard.disabled && !favoriteStatus.textContent.includes('失败'), 'ignore stale sheet status');
+    favoriteUndo.click();
   } finally {
     HTMLCanvasElement.prototype.toBlob = originalBlob;
   }
@@ -463,7 +483,10 @@ try {
     for (const control of [favoritePart, el('favorite-prev'), el('favorite-next'), el('exit-preview')]) {
       fitInside(control, el('preview'));
     }
-    for (const control of [favoritePlay, favoriteExport, el('favorite-duration')]) fitInside(control, el('cut'));
+    for (const control of [favoritePlay, favoriteBoard, favoriteExport, el('favorite-duration')]) {
+      fitInside(control, el('cut'));
+      check(control.scrollWidth <= control.clientWidth, 'collection actions fit');
+    }
     check(playing && preview.index === 0 && +scrub.max === 3819 && elapsed === 4357 &&
       favoriteUndo.disabled && favoriteRedo.disabled && el('favorite-tools').hidden &&
       favoritePart.length === 3 && favoriteName.disabled && favoriteSave.disabled &&

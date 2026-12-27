@@ -1,6 +1,6 @@
 // The sheet uses source milliseconds. Reading the rendered atlas directly
 // keeps the player's clock, selection, preview bookmark and history intact.
-const cutBoard = el('cut-board');
+const cutBoard = el('cut-board'), favoriteBoard = el('favorite-board');
 const sceneColors = ['#85f2cc','#a3baff','#ffcf8f','#f3a9d6'];
 function storyboardPlan(from, until) {
   const column = mini ? 3 : compact ? 2 : 1;
@@ -114,9 +114,21 @@ cutFrames.onkeydown = e => {
   next?.focus();
 };
 
-function storyboardSheet({from, until, parts, samples}) {
+// Sheet positions use the gapless playback clock. Each image is
+// independently resolved on the source clock, never at the exclusive end.
+function favoriteStoryboardPlan() {
+  const parts = [], samples = [];
+  for (const {from, until, offset, end} of favoriteSequence()) {
+    const first = storyboardPlan(from, from + 1);
+    samples.push({...first.samples[0], at:offset, part:parts.length, from, until});
+    parts.push({clip:first.parts[0].clip, start:offset, end});
+  }
+  return {from:0, until:parts.at(-1).end, parts, samples, collection:true};
+}
+
+function storyboardSheet({from, until, parts, samples, collection}) {
   const sheet = document.createElement('canvas'), tile = document.createElement('canvas');
-  const width = 912, gap = 42, margin = 72, heading = 256, caption = 100;
+  const width = 912, gap = 42, margin = 72, heading = 256, caption = collection ? 158 : 100;
   const rows = samples.length > 3 ? 2 : 1;
   const cols = Math.ceil(samples.length/rows);
   const first = samples[0].indices;
@@ -129,7 +141,6 @@ function storyboardSheet({from, until, parts, samples}) {
   const ink = high ? '#fff' : '#f1f5fa', muted = high ? '#fff' : '#b2c2d6';
   const rule = high ? '#fff' : '#354357';
   const accent = i => high ? '#fff' : sceneColors[i % sceneColors.length];
-  const seconds = ms => (ms / 1000).toFixed(3);
   const right = sheet.width - margin;
   function text(value, x, y, size, color, align = 'left', mono = false) {
     ctx.font = '600 ' + size + 'px ' + (mono ? '"DejaVu Sans Mono", monospace' :
@@ -150,13 +161,16 @@ function storyboardSheet({from, until, parts, samples}) {
   }
   ctx.restore();
   text('Eva', margin+98, 80, 66, accent(0));
-  text('选段分镜', margin+252, 80, 52, ink);
-  text(seconds(from) + ' – ' + seconds(until) + ' s', right, 80, cols === 1 ? 36 : 46, ink, 'right', true);
+  text(collection ? '收藏分镜' : '选段分镜', margin+252, 80, 52, ink);
+  const range = (a, b) => seconds(a) + ' – ' + seconds(b) + ' s';
+  const timing = collection ? '原速连播 ' + seconds(until) + ' s' : range(from, until);
+  text(timing, right, 80, cols === 1 ? 36 : 46, ink, 'right', true);
   const look = [track.skin, mode.selectedOptions[0].textContent, el('grid').textContent];
   if (high) look.push('高对比度');
   text(look.join('   ·   '), margin, 151, cols === 1 ? 28 : 34, muted);
-  const duration = seconds(until - from) + ' 秒   ·   ' + samples.length + ' 帧';
-  text((cols === 1 ? '' : '原速时间轴   ·   ') + duration, right, 151, cols === 1 ? 28 : 34, muted, 'right');
+  const details = collection ? samples.length + ' 个选段   ·   各取首帧' :
+    (cols === 1 ? '' : '原速时间轴   ·   ') + seconds(until - from) + ' 秒   ·   ' + samples.length + ' 帧';
+  text(details, right, 151, cols === 1 ? 28 : 34, muted, 'right');
 
   // The colored spans show actual scene boundaries, even for a long
   // playlist in which not every scene receives a sample.
@@ -189,37 +203,47 @@ function storyboardSheet({from, until, parts, samples}) {
     ctx.lineWidth = 2;
     ctx.strokeStyle = rule;
     ctx.strokeRect(x-1, y-1, width+2, height+caption+2);
-    const mid = y+height+caption/2;
+    const mid = y+height+50;
     text('0'+(i+1), x+30, mid, 36, accent(part), 'left', true);
     ctx.fillStyle = rule;
     ctx.fillRect(x+96, mid-21, 2, 42);
     text(label, x+124, mid, 36, ink);
-    text(seconds(at)+' s', x+width-30, mid, 34, muted, 'right', true);
+    if (collection) {
+      const {from, until} = samples[i];
+      text('连播 ' + seconds(at)+' s', x+width-30, mid, 34, accent(part), 'right', true);
+      text('原片 ' + range(from, until), x+30, mid+60, 32, muted, 'left', true);
+      text('时长 ' + seconds(until-from)+' s', x+width-30, mid+60, 32, muted, 'right', true);
+    } else {
+      text(seconds(at)+' s', x+width-30, mid, 34, muted, 'right', true);
+    }
   });
   return sheet;
 }
 
-cutBoard.onclick = () => {
-  if (cutBoard.disabled || cutBoard.hasAttribute('aria-disabled') || project.open || lineup.open) return;
-  const {from, until} = cutBounds(), source = cutSource;
+cutBoard.onclick = favoriteBoard.onclick = ({currentTarget:button}) => {
+  if (button.disabled || button.hasAttribute('aria-disabled') || project.open || lineup.open) return;
+  const collection = button === favoriteBoard;
+  const {from, until} = cutBounds(), source = cutSource, list = favorites;
   const layout = mini ? 'mini' : compact ? 'compact' : 'wide';
-  const name = ['eva', track.skin, 'storyboard', from+'-'+until+'ms', layout].join('-') + '.png';
-  cutBoard.setAttribute('aria-disabled', 'true');
+  const subject = collection ? 'favorites-'+list.length : from+'-'+until+'ms';
+  const name = ['eva', track.skin, 'storyboard', subject, layout].join('-') + '.png';
+  button.setAttribute('aria-disabled', 'true');
   updateAnimationButton();
-  const message = el('cut-message');
+  const message = collection ? favoriteStatus : el('cut-message');
   message.textContent = '正在生成分镜图…';
   const finish = blob => {
-    cutBoard.removeAttribute('aria-disabled');
+    button.removeAttribute('aria-disabled');
     updateAnimationButton();
     if (blob) download(blob, name);
     const current = cutBounds();
-    if (source === cutSource && current.from === from && current.until === until) {
-      message.textContent = blob ? '已生成选段分镜图。' : '分镜图生成失败，请重试。';
-      message.classList.toggle('error', !blob);
+    if (source === cutSource && (collection ? list === favorites : current.from === from && current.until === until)) {
+      const success = collection ? '已生成收藏分镜图，未包含收藏名称。' : '已生成选段分镜图。';
+      message.textContent = blob ? success : '分镜图生成失败，请重试。';
+      if (!collection) message.classList.toggle('error', !blob);
     }
   };
   try {
-    storyboardSheet(storyboardPlan(from, until)).toBlob(finish);
+    storyboardSheet(collection ? favoriteStoryboardPlan() : storyboardPlan(from, until)).toBlob(finish);
   } catch {
     finish(null);
   }

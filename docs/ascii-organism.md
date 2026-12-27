@@ -418,9 +418,27 @@ can share a hold, including at a join. The filename includes the number
 of favorites. The separate clip, program and selection export buttons
 keep their usual ranges.
 
+#### Save one image of the favorite list
+
+Choose **收藏分镜 PNG** in **选段收藏** to download a contact sheet of
+one to eight favorites in their current order. Every panel shows the
+first frame of its range and the built-in scene or task step. The image
+and filename omit your favorite names.
+
+- **原片** gives the start and end on the original timeline.
+- **连播** gives the start on the combined timeline. The strip above
+  the panels marks these positions in order.
+- **时长** gives the duration of that range. All times are at 1×,
+  regardless of playback speed.
+
+The sheet uses the current skin, motion, layout and contrast. It works
+even with no active marks, a one-millisecond favorite or a browser without
+animation compression. Saving leaves the playhead, preview and both undo
+histories intact. Finish or cancel an animation export before saving a sheet.
+
 #### Preview, export and undo
 
-The thumbnails and PNG use the same samples. They include the first and
+The selection thumbnails and **选段分镜 PNG** use the same samples. They include the first and
 last milliseconds of the selection. The remaining samples are evenly
 spaced, rounded to the nearest millisecond. Cuts shorter than six
 milliseconds include each millisecond once. A held pose can appear more
@@ -538,7 +556,9 @@ across scene boundaries and overlapping favorites. The comparison checks verify 
 and compare all eight portraits pixel by pixel against their respective
 frames in the still and animation. Storyboard checks compare each sampled
 grid with the original pixels and verify scene labels, times and very short
-cuts across boundaries. The animation checks also cover pausing, resuming,
+cuts across boundaries. For favorites, the checks also cover list order,
+source and combined times, and exclusion of private names from the image
+and filename. The animation checks also cover pausing, resuming,
 cancelling and changing settings during export.
 
 ```sh

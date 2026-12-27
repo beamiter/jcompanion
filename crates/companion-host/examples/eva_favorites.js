@@ -231,17 +231,23 @@ favoriteSave.onclick = () => {
   if (!typing) favoriteList.querySelector('[aria-current]').focus();
 };
 
-favoritePlay.onclick = () => {
-  if (!favorites.length || play.disabled) return;
+// One timeline for playback and the printable sheet. Keep private labels
+// out of the export plan, including when a favorite jumps back in time.
+function favoriteSequence() {
   let end = 0;
-  favoritePart.replaceChildren();
-  const sequence = favorites.map(({name, fromMs:from, untilMs:until}, index) => {
-    favoritePart.add(new Option((index+1) + ' / ' + favorites.length + ' · ' + name, index));
+  return favorites.map(({fromMs:from, untilMs:until}) => {
     const offset = end;
     end += until - from;
     return {from, until, offset, end};
   });
-  startPreview(sequence);
+}
+favoritePlay.onclick = () => {
+  if (!favorites.length || play.disabled) return;
+  favoritePart.replaceChildren();
+  for (const [index, {name}] of favorites.entries()) {
+    favoritePart.add(new Option((index+1) + ' / ' + favorites.length + ' · ' + name, index));
+  }
+  startPreview(favoriteSequence());
 };
 function selectFavoritePart() {
   const {index, sequence} = preview;

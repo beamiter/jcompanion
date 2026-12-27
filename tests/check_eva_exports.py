@@ -223,46 +223,63 @@ def verify_storyboard(page):
         };
     }""")
 
-    def check(times, labels, column, cell):
+    def check(times, labels, column, cell, ends=None):
         # Independently resolve the sample through the original clip tables
         # and compare every cell, including spaces and the background.
-        expected = page.evaluate("""([times, column, cell]) => {
+        expected = page.evaluate("""([times, column, cell, collection]) => {
             boardLabels.length = 0;
             const sources = program ? program.map(({id}) => tracks.find(clip =>
                 clip.skin === skin.value && clip.mode === mode.value && clip.key === id)) : [track];
             return times.map((ms, i) => {
                 const card = cutFrames.children[i];
-                if (cutNav.hidden || cutFrames.hidden || +card.value !== ms)
+                if (!collection && (cutNav.hidden || cutFrames.hidden || +card.value !== ms))
                     throw Error('missing navigation sample');
                 for (const clip of sources) {
                     const frame = clip.frames.find(([end]) => ms < end);
                     if (frame) {
-                        const rows = grids[frame[column]], thumb = card.querySelector('canvas');
+                        const rows = grids[frame[column]];
                         const style = {cell, palette:palettes[+high], background:high?'#000':rgb(clip.bg)};
-                        const ref = drawGrid(document.createElement('canvas'), rows, {
-                            ...style, cell:thumb.width/(gridColumns(rows[0])+4), thumbnail:true
-                        });
-                        if (ref.toDataURL() !== thumb.toDataURL()) throw Error('wrong thumbnail at ' + ms);
+                        if (!collection) {
+                            const thumb = card.querySelector('canvas');
+                            const ref = drawGrid(document.createElement('canvas'), rows, {
+                                ...style, cell:thumb.width/(gridColumns(rows[0])+4), thumbnail:true
+                            });
+                            if (ref.toDataURL() !== thumb.toDataURL()) throw Error('wrong thumbnail at ' + ms);
+                        }
                         return drawGrid(document.createElement('canvas'), rows, style).toDataURL();
                     }
                     ms -= clip.frames.at(-1)[0];
                 }
                 throw Error('sample past timeline');
             });
-        }""", [times, column, cell])
-        names = page.locator("#cut-frames button").evaluate_all("cards => cards.map(b => b.getAttribute('aria-label'))")
-        assert len(names) == len(labels) and all(label in name for label, name in zip(labels, names))
-        page.focus("#cut-board")
-        state = "() => [currentProject(), preview, playing, cutHistory, cutIndex, art.textContent]"
+        }""", [times, column, cell, bool(ends)])
+        if not ends:
+            names = page.locator("#cut-frames button").evaluate_all("cards => cards.map(b => b.getAttribute('aria-label'))")
+            assert len(names) == len(labels) and all(label in name for label, name in zip(labels, names))
+        page.focus("#favorite-board" if ends else "#cut-board")
+        state = "() => [currentProject(), preview, playing, cutHistory, cutIndex, favoriteHistory, favoriteIndex, art.textContent]"
         before = page.evaluate(state)
         with page.expect_download() as pending:
             page.keyboard.press("Enter")
         assert page.evaluate(state) == before
-        assert page.evaluate("!cutBoard.disabled && !cutBoard.hasAttribute('aria-disabled')")
-        assert f"storyboard-{times[0]}-{times[-1]+1}ms-" in pending.value.suggested_filename
+        assert page.evaluate("!document.activeElement.disabled && !document.activeElement.hasAttribute('aria-disabled')")
+        name = pending.value.suggested_filename
         text = page.evaluate("boardLabels")
         assert [s for s in text if s in labels] == labels
-        assert [s for s in text if s.endswith(" s") and "–" not in s] == [f"{ms/1000:.3f} s" for ms in times]
+        if ends:
+            assert f"storyboard-favorites-{len(times)}-" in name
+            assert all(f["name"] not in name + "".join(text) for f in before[0]["favorites"])
+            offset = 0
+            for i, (start, end) in enumerate(zip(times, ends)):
+                assert text[5 + i*5:10 + i*5] == [
+                    f"{i+1:02}", labels[i], f"连播 {offset/1000:.3f} s",
+                    f"原片 {start/1000:.3f} – {end/1000:.3f} s", f"时长 {(end-start)/1000:.3f} s",
+                ], text
+                offset += end - start
+            assert f"原速连播 {offset/1000:.3f} s" in text
+        else:
+            assert f"storyboard-{times[0]}-{times[-1]+1}ms-" in name
+            assert [s for s in text if s.endswith(" s") and "–" not in s] == [f"{ms/1000:.3f} s" for ms in times]
         with Image.open(pending.value.path()) as sheet:
             assert sheet.format == "PNG" and not sheet.is_animated
             nrows = 1 if len(times) <= 3 else 2
@@ -270,11 +287,12 @@ def verify_storyboard(page):
             for i, url in enumerate(expected):
                 with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as grid:
                     w, h = grid.size
-                    assert sheet.size == (102 + cols*954, 286 + nrows*(h + 142))
+                    pitch = h + (200 if ends else 142)
+                    assert sheet.size == (102 + cols*954, 286 + nrows*pitch)
                     row, col = divmod(i, cols)
                     skip = max(0, (row+1)*cols - len(times))
                     x = 72 + col*954 + skip*477 + (912-w)//2
-                    y = 256 + row*(h + 142)
+                    y = 256 + row*pitch
                     crop = sheet.crop((x, y, x+w, y+h))
                     assert crop.convert("RGBA").tobytes() == grid.convert("RGBA").tobytes(), times[i]
 
@@ -299,6 +317,10 @@ def verify_storyboard(page):
     page.click("#cut-preview")
     page.keyboard.press("End")
     check([4000, 5120, 6240, 7359, 8479, 9599], ["月下泛舟"]*3 + ["初雪"]*3, 1, 12)
+    page.tap("#favorite-toggle")
+    page.fill("#favorite-name", "private-alias")
+    page.tap("#favorite-save")
+    check([4000], ["月下泛舟"], 1, 12, [9600])
     page.locator('#cut-frames [value="7359"]').press("Space")
     assert page.evaluate("""!playing && !preview.ended && key === 'snow_day' && elapsed === 959 &&
         +scrub.value === 3359 && cutFrames.querySelector('[aria-current=time]').value === '7359'""")
@@ -317,9 +339,29 @@ def verify_storyboard(page):
     page.tap("#cut-right")
     assert page.evaluate("cutStart.value === '6.400' && cutEnd.value === '6.401' && elapsed === 0")
     check([6400], ["初雪"], 2, 19)
+    page.tap("#favorite-save")
+    page.tap("#favorite-manage")
+    page.tap("#favorite-list li:last-child .up")
+    assert page.evaluate("favoriteExport.disabled && !favoriteBoard.disabled && rate === 2")
+    check([6400, 4000], ["初雪", "月下泛舟"], 2, 19, [6401, 9600])
+    page.tap("#favorite-undo")
+    page.tap("#favorite-manage")
     page.locator("#cut-band").press("ArrowLeft")
     page.fill("#cut-end", "6.404")
     check([6399, 6400, 6401, 6402, 6403], ["月下泛舟"] + ["初雪"]*4, 2, 19)
+    page.evaluate("""() => {
+        for (let i = 0; i < 6; i++) {
+            editCut(seconds(6394+i), seconds(6395+i));
+            favoriteSave.click();
+        }
+    }""")
+    page.tap("#cut-clear")
+    assert page.evaluate("cutBoard.disabled && favoriteExport.disabled && !favoriteBoard.disabled")
+    check([4000, 6400, *range(6394, 6400)], ["月下泛舟", "初雪"] + ["月下泛舟"]*6,
+          2, 19, [9600, 6401, *range(6395, 6401)])
+    for _ in range(7):
+        page.tap("#cut-undo")
+    print("favorite sheet order, private labels, source and playback clocks and PNG pixels passed", flush=True)
     page.tap("#play")
     page.tap('#cut-frames [value="6400"] canvas')
     assert page.evaluate("""!playing && key === 'snow_day' && elapsed === 0 && +programScrub.value === 6400 &&
@@ -439,7 +481,7 @@ def verify_collection(page):
     raw = verify_animation(page, 4952, 0, whole=True, collection=True)
     with page.expect_download(timeout=90_000) as pending:
         page.evaluate("favoriteExport.click(); favoritePause.click()")
-        assert page.evaluate("!!exporting.paused && !favoritePause.hidden && projects.disabled && cutBoard.disabled")
+        assert page.evaluate("!!exporting.paused && !favoritePause.hidden && projects.disabled && cutBoard.disabled && favoriteBoard.disabled")
         # Reordering while the encoder is paused affects only future exports.
         page.tap("#favorite-sort")
         assert page.evaluate("favorites[0].fromMs === 4357 && !!exporting.paused && favoriteRedo.disabled")
