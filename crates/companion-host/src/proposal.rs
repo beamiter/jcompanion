@@ -16,6 +16,9 @@ pub const MAX_PROPOSALS: usize = 4;
 #[derive(Default)]
 pub struct ProposalBoard {
     items: VecDeque<CognitionProposal>,
+    // Approving or declining removes the displayed item before the result
+    // arrives. Retain just its ID until the reply or a context boundary.
+    pending_results: VecDeque<String>,
     goals: Vec<GoalView>,
     context: Option<ContextRef>,
     status: String,
@@ -96,6 +99,7 @@ impl ProposalBoard {
                 if valid_proposal(proposal)
                     && self.context.as_ref() == Some(&proposal.context)
                     && !self.consumed_plan_proposals.contains(&proposal.proposal_id)
+                    && !self.pending_results.contains(&proposal.proposal_id)
                     && !self
                         .items
                         .iter()
@@ -120,6 +124,16 @@ impl ProposalBoard {
                 status,
             } => {
                 if let Some(id) = proposal_id {
+                    if let Some(at) = self
+                        .pending_results
+                        .iter()
+                        .position(|pending| pending == id)
+                    {
+                        self.pending_results.remove(at);
+                    } else if !self.items.iter().any(|item| &item.proposal_id == id) {
+                        // A previous pane's result or a duplicate acknowledgement.
+                        return true;
+                    }
                     if self.is_plan_bound(id) {
                         if matches!(status.as_str(), "declined" | "proposal_stale") {
                             self.consume_plan_proposal();
@@ -196,6 +210,7 @@ impl ProposalBoard {
         }
         self.context = Some(context.clone());
         self.status.clear();
+        self.pending_results.clear();
         self.items.clear();
         self.goals.clear();
         self.plan_binding = None;
@@ -206,6 +221,7 @@ impl ProposalBoard {
     /// The coordinator cancels session-only proposals on desktop lock.
     /// Approved goals remain active and can still be stopped after unlock.
     pub(crate) fn withdrawn(&mut self) {
+        self.pending_results.clear();
         if !self.items.is_empty() || !self.status.is_empty() || self.plan_binding.is_some() {
             self.items.clear();
             self.status.clear();
@@ -234,6 +250,7 @@ impl ProposalBoard {
             .iter()
             .position(|p| p.proposal_id == proposal_id)?;
         let p = self.items.remove(at)?;
+        self.await_result(proposal_id);
         self.changed();
         Some(Request::CognitionProposalApprove {
             proposal_id: p.proposal_id,
@@ -248,6 +265,7 @@ impl ProposalBoard {
             .iter()
             .position(|p| p.proposal_id == proposal_id)?;
         self.items.remove(at);
+        self.await_result(proposal_id);
         if self.is_plan_bound(proposal_id) {
             self.consume_plan_proposal();
         }
@@ -255,6 +273,13 @@ impl ProposalBoard {
         Some(Request::CognitionProposalDecline {
             proposal_id: proposal_id.into(),
         })
+    }
+
+    fn await_result(&mut self, id: &str) {
+        if self.pending_results.len() == crate::WORKER_QUEUE_CAPACITY {
+            self.pending_results.pop_front();
+        }
+        self.pending_results.push_back(id.to_owned());
     }
 
     pub fn local_status(&mut self, status: &str) {
@@ -447,6 +472,46 @@ mod tests {
         b.context_changed(&ctx(2));
         assert!(b.latest().is_none());
         assert!(b.decline("p2").is_none());
+    }
+
+    #[test]
+    fn named_results_belong_to_the_current_pane_and_are_consumed_once() {
+        let mut board = ProposalBoard::default();
+        let result = |id: &str, status: &str| Reply::CognitionProposalResult {
+            proposal_id: Some(id.into()),
+            status: status.into(),
+        };
+        board.context_changed(&ctx(1));
+        board.observe(&proposal("old", ctx(1)));
+        board.approve("old").unwrap();
+        board.context_changed(&ctx(2));
+        board.observe(&proposal("current", ctx(2)));
+        let revision = board.revision();
+        board.observe(&result("old", "remembered"));
+        assert_eq!(board.revision(), revision);
+        assert!(board.status().is_empty());
+        board.approve("current").unwrap();
+        board.observe(&proposal("current", ctx(2)));
+        assert!(board.latest().is_none());
+        board.observe(&result("current", "goal_active"));
+        assert!(board.status().starts_with("Eva is watching"));
+        board.observe(&proposal("other", ctx(2)));
+        board.decline("other").unwrap();
+        board.observe(&result("other", "declined"));
+        board.observe(&result("current", "goal_active"));
+        assert!(board.status().starts_with("Declined"));
+
+        board.observe(&proposal("locked", ctx(2)));
+        board.decline("locked").unwrap();
+        board.withdrawn();
+        board.observe(&result("locked", "declined"));
+        assert!(board.status().is_empty());
+        // Direct task actions have no proposal ID.
+        board.observe(&Reply::CognitionProposalResult {
+            proposal_id: None,
+            status: "goal_cancelled".into(),
+        });
+        assert!(board.status().starts_with("Stopped watching"));
     }
 
     #[test]

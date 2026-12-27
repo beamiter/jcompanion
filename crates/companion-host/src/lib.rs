@@ -1656,19 +1656,16 @@ impl SharedHost {
     }
     /// Explicit button: watch this context's task until it finishes.
     pub fn watch_task(&mut self, context: &ContextRef) -> Result<(), &'static str> {
-        if self.failed || !self.gate.admitted {
-            return Err("Eva is not connected.");
-        }
+        self.require_current_card(context)?;
         if !self.gate.proposals_supported {
             return Err("Update the Eva coordinator to watch tasks.");
         }
         if context.task_id.is_none() {
             return Err("This pane has no task to watch.");
         }
-        self.send(Request::WatchTask {
+        self.send_card_request(Request::WatchTask {
             context: context.clone(),
-        });
-        Ok(())
+        })
     }
     pub fn cancel_goal(&mut self, goal_id: &str) {
         if self.gate.proposals_supported
@@ -1776,6 +1773,8 @@ impl SharedHost {
                         self.voice_text.withdrawn();
                         self.history.withdraw_transferred_history();
                         self.card_context = None;
+                        self.notices.disconnected();
+                        self.proposals.disconnected();
                         self.plans.disconnected();
                         self.owner_diagnostics = Default::default();
                         #[cfg(target_os = "linux")]
@@ -1827,6 +1826,8 @@ impl SharedHost {
                     if matches!(r, Reply::DialogueHistoryWithdrawn { .. }) {
                         // Lock cancels proposals on the coordinator, but keeps the
                         // admitted pane. Unlock may not send another ContextObserved.
+                        // The notice withdrawal can arrive in a later poll.
+                        self.notices.withdrawn();
                         self.proposals.withdrawn();
                         self.voice_text.withdrawn();
                         self.clear_work_card();
@@ -2046,7 +2047,8 @@ impl SharedHost {
                             | Reply::CognitionProposalResult { .. }
                             | Reply::Goals { .. }
                     ) {
-                        if self.gate.proposals_supported {
+                        // Proposal outcomes carry no pane of their own.
+                        if self.gate.proposals_supported && self.card_context.is_some() {
                             self.proposals.observe(&r);
                         }
                         continue;
@@ -2254,6 +2256,14 @@ impl SharedHost {
         self.retire_turn();
         self.conversation_transfer = Default::default();
         self.proactivity = None;
+    }
+
+    fn unbind_card_context(&mut self) {
+        self.card_context = None;
+        self.history.withdraw_transferred_history();
+        self.plans.withdrawn();
+        self.notices.unbind_context();
+        self.proposals.disconnected();
     }
 
     fn retire_context(&mut self) {
@@ -2515,11 +2525,9 @@ impl SharedHost {
                 self.send_control(request);
             }
             Request::Withdraw => {
-                self.history.withdraw_transferred_history();
-                self.card_context = None;
+                self.unbind_card_context();
                 self.retire_context();
                 self.dialogue = Default::default();
-                self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
             }
@@ -2550,15 +2558,14 @@ impl SharedHost {
                         self.gate.bind_work_context(Some(&context));
                     }
                     self.history.context_changed(Some(&context));
+                    self.plans.context_changed(&context);
+                    self.notices.context_changed(&context);
+                    self.proposals.context_changed(&context);
                     self.card_context = Some(context.clone());
                 } else {
                     self.gate.bind_work_context(None);
-                    self.history.withdraw_transferred_history();
-                    self.card_context = None;
+                    self.unbind_card_context();
                 }
-                self.plans.context_changed(&context);
-                self.notices.context_changed(&context);
-                self.proposals.context_changed(&context);
                 self.send_metadata(HostMetadata::ContextObserved { context })
             }
             request => self.send_control(request),

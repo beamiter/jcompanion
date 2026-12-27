@@ -71,7 +71,7 @@ impl NoticeBoard {
                 true
             }
             Reply::CognitionNoticeWithdrawn { .. } => {
-                self.clear();
+                self.withdrawn();
                 true
             }
             Reply::CognitionNoticeRevoked { notice_id } => {
@@ -99,16 +99,21 @@ impl NoticeBoard {
         }
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn withdrawn(&mut self) {
         if !self.items.is_empty() {
             self.items.clear();
             self.changed();
         }
     }
 
-    pub fn disconnected(&mut self) {
+    // Resuming the same connection must not acknowledge a notice twice.
+    pub(crate) fn unbind_context(&mut self) {
         self.context = None;
-        self.clear();
+        self.withdrawn();
+    }
+
+    pub fn disconnected(&mut self) {
+        self.unbind_context();
         self.acknowledged.clear();
     }
 
@@ -281,6 +286,27 @@ mod tests {
         assert!(text.contains("\nOffer: 交给 Agent 检查"));
         assert!(text.contains("\nWhy: 收到失败回执。"));
         assert!(text.ends_with("Evidence: evt:task:build:3:failed"));
+    }
+
+    #[test]
+    fn same_connection_remembers_display_ack_across_window_withdrawal() {
+        let mut board = NoticeBoard::default();
+        let ctx = context(Some("alpha"), "p", 1);
+        let reply = notice("n1", ctx.clone());
+        board.context_changed(&ctx);
+        board.observe(&reply);
+        assert!(board.displayed("n1").is_some());
+        board.unbind_context();
+        board.observe(&reply);
+        assert!(board.is_empty());
+        board.context_changed(&ctx);
+        board.observe(&reply);
+        assert!(!board.is_empty());
+        assert!(board.displayed("n1").is_none());
+        board.disconnected();
+        board.context_changed(&ctx);
+        board.observe(&reply);
+        assert!(board.displayed("n1").is_some());
     }
 
     #[test]

@@ -31,6 +31,21 @@ fn proposal(context: &ContextRef) -> Reply {
     }
 }
 
+fn notice(ctx: &ContextRef) -> Reply {
+    Reply::CognitionNotice {
+        notice: Notice {
+            notice_id: "notice-1".into(),
+            context: ctx.clone(),
+            task_ref: "task:build".into(),
+            mode: "report_status".into(),
+            text: "Build failed".into(),
+            explanation: "Task status".into(),
+            evidence_refs: vec![],
+            offer: None,
+        },
+    }
+}
+
 fn handoff(context: &ContextRef, id: &str) -> Reply {
     Reply::AgentHandoff {
         handoff: AgentHandoff {
@@ -62,18 +77,7 @@ fn reconnect_in_one_poll_drops_unopened_cards_but_keeps_created_tasks() {
         proposal(&ctx),
         handoff(&ctx, "opened"),
         handoff(&ctx, "pending"),
-        Reply::CognitionNotice {
-            notice: Notice {
-                notice_id: "notice-1".into(),
-                context: ctx.clone(),
-                task_ref: "task:build".into(),
-                mode: "report_status".into(),
-                text: "Build failed".into(),
-                explanation: "Task status".into(),
-                evidence_refs: vec![],
-                offer: None,
-            },
-        },
+        notice(&ctx),
     ] {
         events.send(WorkerEvent::Reply(reply)).unwrap();
     }
@@ -95,6 +99,84 @@ fn reconnect_in_one_poll_drops_unopened_cards_but_keeps_created_tasks() {
         ["linked-task"]
     );
     assert_eq!(host.gate.possible_body_token(), Some(&held));
+}
+
+#[test]
+fn withdrawing_clears_notices_and_proposals_before_any_worker_ack() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.notices_supported = true;
+    host.gate.proposals_supported = true;
+    let ctx = observe(&mut host, 1);
+    events.send(WorkerEvent::Reply(notice(&ctx))).unwrap();
+    events.send(WorkerEvent::Reply(proposal(&ctx))).unwrap();
+    assert!(host.poll());
+    assert!(!host.notices.is_empty() && host.proposals.latest().is_some());
+    requests.try_iter().for_each(drop);
+
+    host.send(Request::Withdraw);
+    assert!(host.notices.is_empty());
+    assert!(host.proposals.latest().is_none());
+    host.approve_proposal("suggestion");
+    host.notice_displayed("notice-1");
+    host.dismiss_notice("notice-1");
+    assert!(host.watch_task(&ctx).is_err());
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::WithdrawIntent { .. })
+    ));
+    assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn unregistered_panes_cannot_bind_late_notices_or_proposals() {
+    for withdrawing in [false, true] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.notices_supported = true;
+        host.gate.proposals_supported = true;
+        let mut ctx = observe(&mut host, 1);
+        if withdrawing {
+            host.send(Request::Withdraw);
+        } else {
+            ctx.host_id = "another-host".into();
+        }
+        host.send(Request::ContextObserved {
+            context: ctx.clone(),
+        });
+        events.send(WorkerEvent::Reply(notice(&ctx))).unwrap();
+        events.send(WorkerEvent::Reply(proposal(&ctx))).unwrap();
+        assert!(host.poll());
+        assert!(host.notices.is_empty());
+        assert!(host.proposals.latest().is_none());
+        if !withdrawing {
+            let current = observe(&mut host, 2);
+            events.send(WorkerEvent::Reply(notice(&current))).unwrap();
+            events.send(WorkerEvent::Reply(proposal(&current))).unwrap();
+            assert!(host.poll());
+            assert!(!host.notices.is_empty());
+            assert!(host.proposals.latest().is_some());
+        }
+    }
+}
+
+#[test]
+fn watch_task_requires_the_current_pane_and_a_live_worker() {
+    let (mut host, requests, _events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    let old = observe(&mut host, 1);
+    let ctx = observe(&mut host, 2);
+    requests.try_iter().for_each(drop);
+    assert!(host.watch_task(&old).is_err());
+    assert!(requests.try_recv().is_err());
+    host.watch_task(&ctx).unwrap();
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        Request::WatchTask {
+            context: ctx.clone()
+        }
+    );
+    drop(requests);
+    assert!(host.watch_task(&ctx).is_err());
+    assert!(host.failed);
 }
 
 #[test]
@@ -130,6 +212,7 @@ fn lock_discards_revoked_approvals_and_unlock_restores_controls_without_refocusi
     let (mut host, requests, events) = unthreaded_native_host();
     host.gate.history_supported = true;
     host.gate.proposals_supported = true;
+    host.gate.notices_supported = true;
     host.gate.proactivity_supported = true;
     let ctx = observe(&mut host, 1);
     let state = |remaining| {
@@ -144,8 +227,10 @@ fn lock_discards_revoked_approvals_and_unlock_restores_controls_without_refocusi
         })
     };
     events.send(WorkerEvent::Reply(proposal(&ctx))).unwrap();
+    events.send(WorkerEvent::Reply(notice(&ctx))).unwrap();
     events.send(state(1000)).unwrap();
     assert!(host.poll());
+    assert!(!host.notices.is_empty());
     assert!(host.proposals.latest().is_some() && host.proactivity(&ctx).is_some());
     events
         .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
@@ -154,12 +239,15 @@ fn lock_discards_revoked_approvals_and_unlock_restores_controls_without_refocusi
         .unwrap();
     assert!(host.poll());
     assert!(host.proactivity(&ctx).is_none());
+    assert!(host.notices.is_empty());
     host.approve_proposal("suggestion");
     assert!(!requests
         .try_iter()
         .any(|r| matches!(r, Request::CognitionProposalApprove { .. })));
     events.send(state(800)).unwrap();
+    events.send(WorkerEvent::Reply(notice(&ctx))).unwrap();
     assert!(host.poll());
+    assert!(!host.notices.is_empty());
     assert_eq!(
         host.proactivity(&ctx).unwrap().focus_remaining_ms,
         Some(800)
