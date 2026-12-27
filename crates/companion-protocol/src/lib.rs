@@ -127,6 +127,8 @@ pub enum HostFeature {
     LocalCalmIdleV1,
     /// Bounded, metadata-only memory pages. Requires memory management metadata.
     MemoryIndexV1,
+    /// Literal memory search pages with optional bounded excerpts.
+    MemorySearchV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -198,7 +200,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     }
     if (features.contains(&MemoryConfidenceV1)
         || features.contains(&MemoryTypedV1)
-        || features.contains(&MemoryIndexV1))
+        || features.contains(&MemoryIndexV1)
+        || features.contains(&MemorySearchV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -238,6 +241,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         WorkPoseV1,
         LocalCalmIdleV1,
         MemoryIndexV1,
+        MemorySearchV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -796,6 +800,15 @@ pub struct MemoryIndexEntry {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct MemorySearchEntry {
+    pub entry: MemoryIndexEntry,
+    pub key_match: bool,
+    pub value_match: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryReview {
     pub id: u64,
     pub digest: String,
@@ -980,6 +993,16 @@ pub enum Request {
         limit: u8,
         kind: Option<MemoryManagementKind>,
         expired: Option<bool>,
+    },
+    MemorySearch {
+        context: ContextRef,
+        scope: MemoryScope,
+        before_id: Option<i64>,
+        limit: u8,
+        kind: Option<MemoryManagementKind>,
+        expired: Option<bool>,
+        query: String,
+        include_excerpt: bool,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1854,6 +1877,13 @@ pub enum Reply {
         next_before_id: Option<i64>,
         paused: bool,
     },
+    MemorySearch {
+        context: ContextRef,
+        scope: MemoryScope,
+        entries: Vec<MemorySearchEntry>,
+        next_before_id: Option<i64>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -2652,7 +2682,19 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_context_selection".into())
         }
-        Request::MemoryIndex {
+        Request::MemorySearch { query, .. }
+            if query.len() > 256 || query.contains('\0') || query.trim().is_empty() =>
+        {
+            return Err("invalid_memory_query".into())
+        }
+        Request::MemorySearch {
+            context,
+            scope,
+            before_id,
+            limit,
+            ..
+        }
+        | Request::MemoryIndex {
             context,
             scope,
             before_id,
@@ -2961,6 +3003,94 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[test]
+    fn memory_search_requires_metadata_a_literal_and_explicit_excerpt_policy() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemorySearchV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemoryIndexV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        let envelope = json!({
+            "protocol_version":1,"event_id":"search","source_id":"host","source_seq":1,
+            "boot_id":"boot","session_id":"session","body":{
+                "type":"memory_search","context":{"host_id":"host","pane_id":"p","revision":1},
+                "scope":{"kind":"global"},"limit":20,"query":"é".repeat(128),"include_excerpt":false
+            }
+        });
+        assert!(decode(&serde_json::to_vec(&envelope).unwrap()).is_ok());
+        for (field, value) in [
+            ("query", json!("é".repeat(129))),
+            ("query", json!("  ")),
+            ("query", json!("a\0b")),
+            ("include_excerpt", json!(null)),
+            ("limit", json!(0)),
+            ("limit", json!(21)),
+            ("before_id", json!(-1)),
+        ] {
+            let mut invalid = envelope.clone();
+            invalid["body"][field] = value;
+            assert!(
+                decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_search_page_with_maximum_json_escaping_fits_one_frame() {
+        let name = "a".repeat(128);
+        let row = MemorySearchEntry {
+            entry: MemoryIndexEntry {
+                id: i64::MAX,
+                revision: u64::MAX,
+                key: name.clone(),
+                created_at: u64::MAX,
+                expires_at: Some(u64::MAX),
+                expired: false,
+                updated_at: Some(u64::MAX),
+                kind: MemoryManagementKind::ProjectKnowledge,
+                origin: MemoryManagementOrigin::EvaSuggestion,
+                confidence: Some(MemoryConfidence {
+                    permille: 1000,
+                    assessed_at: u64::MAX,
+                    half_life_ms: Some(u64::MAX),
+                    effective_permille: Some(1000),
+                }),
+            },
+            key_match: false,
+            value_match: true,
+            excerpt: Some(format!("…{}…", "\u{1}".repeat(256 + 64))),
+        };
+        let reply = Reply::MemorySearch {
+            context: ContextRef {
+                host_id: name.clone(),
+                pane_id: name.clone(),
+                project_id: Some(name.clone()),
+                task_id: Some(name.clone()),
+                revision: u64::MAX,
+            },
+            scope: MemoryScope::Project(name),
+            entries: vec![row; 20],
+            next_before_id: Some(i64::MAX),
+            paused: false,
+        };
+        let frame = serde_json::to_vec(&reply).unwrap();
+        assert!(frame.len() <= MAX_FRAME, "{}", frame.len());
+        assert_eq!(serde_json::from_slice::<Reply>(&frame).unwrap(), reply);
     }
 
     #[test]

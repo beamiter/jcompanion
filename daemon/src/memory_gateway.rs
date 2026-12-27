@@ -140,6 +140,28 @@ fn management_metadata(
         },
     }
 }
+fn index_entry(
+    row: memory::index::IndexEntry,
+    confidence_supported: bool,
+    now: u64,
+) -> MemoryIndexEntry {
+    MemoryIndexEntry {
+        id: row.id,
+        revision: row.revision,
+        key: row.key,
+        created_at: row.created_at,
+        expires_at: row.expires_at,
+        expired: row.expires_at.is_some_and(|t| t <= now),
+        updated_at: row.updated_at,
+        kind: management_kind(row.kind),
+        origin: management_origin(row.origin),
+        confidence: row
+            .confidence
+            .filter(|_| confidence_supported)
+            .map(|value| confidence_view(value, now)),
+    }
+}
+
 fn allowed(scope: &MemoryScope, c: &ContextRef) -> bool {
     match scope {
         MemoryScope::Global => true,
@@ -269,6 +291,15 @@ impl Gateway {
                 limit,
                 kind,
                 expired,
+            }
+            | Request::MemorySearch {
+                context,
+                scope,
+                before_id,
+                limit,
+                kind,
+                expired,
+                ..
             } => {
                 validate(context)?;
                 if !list_metadata {
@@ -277,34 +308,51 @@ impl Gateway {
                 if !allowed(scope, context) && !granted.contains(scope) {
                     return Err("memory_scope_denied".into());
                 }
-                let page = s
-                    .index_page(
-                        &convert(scope)?,
-                        now,
-                        *before_id,
-                        usize::from(*limit),
-                        convert(kind)?,
-                        *expired,
-                    )
-                    .map_err(error)?;
-                let mut entries = Vec::with_capacity(page.entries.len());
-                for row in page.entries {
-                    entries.push(MemoryIndexEntry {
-                        id: row.id,
-                        revision: row.revision,
-                        key: row.key,
-                        created_at: row.created_at,
-                        expires_at: row.expires_at,
-                        expired: row.expires_at.is_some_and(|t| t <= now),
-                        updated_at: row.updated_at,
-                        kind: management_kind(row.kind),
-                        origin: management_origin(row.origin),
-                        confidence: row
-                            .confidence
-                            .filter(|_| confidence_supported)
-                            .map(|value| confidence_view(value, now)),
+                let scope_db = convert(scope)?;
+                let kind = convert(kind)?;
+                let limit = usize::from(*limit);
+                if let Request::MemorySearch {
+                    query,
+                    include_excerpt,
+                    ..
+                } = request
+                {
+                    let options = memory::index::SearchOptions {
+                        filters: memory::index::IndexFilters {
+                            kind,
+                            expired: *expired,
+                        },
+                        include_excerpt: *include_excerpt,
+                    };
+                    let page = s
+                        .search_index_page(&scope_db, now, *before_id, limit, query, options)
+                        .map_err(error)?;
+                    let entries = page
+                        .entries
+                        .into_iter()
+                        .map(|row| MemorySearchEntry {
+                            entry: index_entry(row.entry, confidence_supported, now),
+                            key_match: row.key_match,
+                            value_match: row.value_match,
+                            excerpt: row.excerpt,
+                        })
+                        .collect();
+                    return Ok(Reply::MemorySearch {
+                        context: context.clone(),
+                        scope: scope.clone(),
+                        entries,
+                        next_before_id: page.next_before_id,
+                        paused: page.paused,
                     });
                 }
+                let page = s
+                    .index_page(&scope_db, now, *before_id, limit, kind, *expired)
+                    .map_err(error)?;
+                let entries = page
+                    .entries
+                    .into_iter()
+                    .map(|row| index_entry(row, confidence_supported, now))
+                    .collect();
                 Ok(Reply::MemoryIndex {
                     context: context.clone(),
                     scope: scope.clone(),

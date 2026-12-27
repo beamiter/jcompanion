@@ -1095,6 +1095,97 @@ class Confidence(CognitionContracts):
                     self.assertIn(b"missing or changed", err)
         self.assertFalse(self.requests())
 
+    def test_search_pages_negotiate_excerpts_and_never_forward_source_data(self):
+        host = self.host("search-index", FEATURES + ["memory_search_v1"])
+        context = host.context(project="alpha")
+        self.put(host, context, "rust-build", "key-only private")
+        note = self.put(host, context, "guide", "private-prefix" + "前" * 80 + "RuSt" + "后" * 80)
+        self.assess(host, context, note, 775)
+        self.put(host, context, "rust-all", "also rust")
+        request = {
+            "type": "memory_search", "context": context,
+            "scope": {"kind": "project", "id": "alpha"},
+            "query": "Rust", "limit": 2, "kind": "note", "expired": False,
+            "include_excerpt": False,
+        }
+        host.send(request)
+        page = host.until("memory_search")
+        self.assertEqual(page["next_before_id"], 2)
+        newest, middle = page["entries"]
+        self.assertTrue(newest["key_match"] and newest["value_match"])
+        self.assertFalse(middle["key_match"])
+        self.assertTrue(middle["value_match"])
+        self.assertEqual(middle["entry"]["confidence"]["permille"], 775)
+        for private in ["excerpt", "private-prefix", "also rust", '"value"', "source_refs",
+                        "source_event_id", "explicit-confidence-fixture", '"query"']:
+            self.assertNotIn(private, json.dumps(page))
+        host.send({**request, "include_excerpt": True, "before_id": 3})
+        page = host.until("memory_search")
+        self.assertIsNone(page["next_before_id"])
+        middle, first = page["entries"]
+        self.assertEqual(middle["excerpt"], "…" + "前" * 32 + "RuSt" + "后" * 32 + "…")
+        self.assertTrue(first["key_match"])
+        self.assertFalse(first["value_match"])
+        self.assertNotIn("private-prefix", json.dumps(page))
+        host.send({**request, "scope": {"kind": "project", "id": "elsewhere"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        legacy = self.host("no-search", FEATURES + ["memory_index_v1"])
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_search_not_negotiated")
+        desktop = history_contracts.DesktopPeer(self.path, "search-page-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        self.assertFalse(self.requests())
+
+    def test_filtered_search_cli_suppresses_excerpts_and_keeps_only_matching_cursors(self):
+        host = self.host("search-filter")
+        context = host.context(project="alpha")
+        self.put(host, context, "first", "private needle")
+        created = self.save_cli(
+            ["--memory-add", "--scope", "project:alpha", "--kind", "preference"],
+            "middle\nprivate NEEdle\ny\n",
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.put(host, context, "third", "irrelevant")
+        self.put(host, context, "needle", "key only")
+        self.put(host, context, "unrelated", "private needle", scope={"kind": "global"})
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        args = ["--kind", "note", "--status", "active", "--no-excerpt", "--limit", "1"]
+        result = self.search_cli("needle\ny\n", "project:alpha", *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        page = json.loads(result.stdout)
+        self.assertTrue(page["paused"])
+        self.assertEqual(page["next_before_id"], 4)
+        self.assertEqual(page["entries"][0]["matched_fields"], ["key"])
+        rest = self.search_cli("needle\ny\n", "project:alpha", *args, "--before-id", "4")
+        self.assertEqual(rest.returncode, 0, rest.stderr)
+        page = json.loads(rest.stdout)
+        self.assertIsNone(page["next_before_id"])
+        [entry] = page["entries"]
+        self.assertEqual((entry["key"], entry["matched_fields"]), ("first", ["value"]))
+        for output in [result, rest]:
+            for private in ["excerpt", "private", "key only", "middle", "unrelated"]:
+                self.assertNotIn(private, output.stdout + output.stderr)
+        typed = self.search_cli("needle\ny\n", "project:alpha", "--kind", "preference")
+        self.assertEqual(typed.returncode, 0, typed.stderr)
+        self.assertEqual(json.loads(typed.stdout)["entries"][0]["excerpt"], "private NEEdle")
+        expired = self.search_cli("needle\ny\n", "project:alpha", "--status", "expired")
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        self.assertEqual(json.loads(expired.stdout)["entries"], [])
+        for options in [["--no-excerpt"] * 2, ["--kind", "bogus"], ["--status", "unknown"],
+                        ["--kind", "note"] * 2, ["--status", "active"] * 2]:
+            invalid = self.search_cli("needle\ny\n", "project:alpha", *options)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertEqual(invalid.stdout, "")
+        for cmd in [["--memory-show", "1"], ["--memory-list"]]:
+            invalid = self.read_cli(*cmd, "--scope", "global", "--no-excerpt")
+            self.assertNotEqual(invalid.returncode, 0)
+        self.assertFalse(self.requests())
+
     def test_search_cli_reviews_one_scope_pages_and_limits_visible_text(self):
         host = self.host("search-cli-observer")
         context = host.context(project="alpha", task="alpha")

@@ -153,8 +153,8 @@ it uses the original coordinator-driven Calm gesture cadence.
 
 ## Local memory index
 
-Append `memory_index_v1` to the ordered feature list after any other
-options. It requires `memory_management_metadata_v1`. A host can then
+Append `memory_index_v1` after the earlier options and before
+`memory_search_v1` when both are present. It requires `memory_management_metadata_v1`. A host can then
 request `MemoryIndex` for its exact current context and one authorized
 scope. The existing management-only scope grants and desktop withdrawal
 rules also apply here. The request takes an exclusive positive `before_id`
@@ -167,3 +167,24 @@ last returned ID if another match exists. Rows exclude bodies, source
 event IDs and evidence references. Confidence requires `memory_confidence_v1`.
 Legacy `MemoryList` messages and replies are unchanged. Neither operation
 grants model access.
+
+## Local memory search
+
+Append `memory_search_v1` last. This feature requires
+`memory_management_metadata_v1` and works independently of `memory_index_v1`.
+`MemorySearch` uses the same context, scope, cursor, filters, limit and
+withdrawal rules as `MemoryIndex`. It also requires a literal `query` of
+1 to 256 UTF-8 bytes, with some non-whitespace text and no NUL, and an
+explicit `include_excerpt` boolean. Matching folds ASCII case only. Both
+keys and values are searched before pagination.
+
+The reply echoes the context and scope, with `paused`, `next_before_id`
+and descending entries from one snapshot. Each row contains an index
+`entry`, `key_match` and `value_match`. At least one flag is true. If
+requested, `excerpt` preserves the first matching value text and up to
+32 Unicode scalar values on each side, or the first 64 for a key-only hit.
+An ellipsis marks each truncated side. Short values can fit in full.
+With `include_excerpt: false` the store skips excerpt construction and the
+field is absent. The reply excludes the query, source IDs and evidence.
+Search grants no model access. An unnegotiated request fails with
+`memory_search_not_negotiated`.

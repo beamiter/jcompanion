@@ -99,6 +99,7 @@ struct Peer {
     memory_management_metadata: bool,
     memory_confidence: bool,
     memory_index: bool,
+    memory_search: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_repair_evidence_supported: bool,
@@ -730,6 +731,7 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-show ID --scope global|project:ID|task:ID
                     [--revision N] [--socket PATH]
        jcompaniond --memory-search --scope global|project:ID|task:ID
+                    [--status active|expired] [--kind KIND] [--no-excerpt]
                     [--limit 1..20] [--before-id ID] [--socket PATH]
 
 --doctor prints redacted JSON by default. Add --zh for a Chinese summary.
@@ -745,6 +747,7 @@ End multiline input with a single dot. Double a leading dot to keep it.
 --memory-list prints keys and metadata without values. Kinds match the write options.
 --memory-show asks before printing one full value. Use --revision to reject edits.
 --memory-search reads a literal query from stdin and prints matching excerpts.
+Use --no-excerpt to keep value text out of the reply and the terminal.
 Project and task scopes require confirmation. Results include expired entries by default.
 
 Operator commands (run without arguments for usage):
@@ -1077,6 +1080,7 @@ fn start(
                             memory_management_metadata: false,
                             memory_confidence: false,
                             memory_index: false,
+                            memory_search: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_repair_evidence_supported: false,
@@ -1362,6 +1366,7 @@ fn start(
                                 p.memory_confidence =
                                     features.contains(&HostFeature::MemoryConfidenceV1);
                                 p.memory_index = features.contains(&HostFeature::MemoryIndexV1);
+                                p.memory_search = features.contains(&HostFeature::MemorySearchV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
@@ -2406,6 +2411,7 @@ fn start(
                                     | Request::TaskShareApprove { .. }
                                     | Request::MemoryList { .. }
                                     | Request::MemoryIndex { .. }
+                                    | Request::MemorySearch { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
                                     | Request::MemoryProposeTyped { .. }
@@ -2887,6 +2893,13 @@ fn start(
                                 }
                                 None
                             }
+                            Request::MemorySearch { .. } if !p.memory_search => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_search".into(),
+                                    reason: "memory_search_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemoryIndex { .. } if !p.memory_index => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_index".into(),
@@ -2899,6 +2912,7 @@ fn start(
                             | Request::MemoryScopeApprove { .. }
                             | Request::MemoryList { .. }
                             | Request::MemoryIndex { .. }
+                            | Request::MemorySearch { .. }
                             | Request::MemoryPropose { .. }
                             | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }

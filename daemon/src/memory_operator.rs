@@ -22,6 +22,7 @@ enum Action {
     Edit,
     Delete,
     Index,
+    Search,
     ReadOnly(&'static str),
 }
 
@@ -286,6 +287,8 @@ fn connect_management(
         }
         if matches!(action, Action::Index) {
             requested.push(HostFeature::MemoryIndexV1);
+        } else if matches!(action, Action::Search) {
+            requested.push(HostFeature::MemorySearchV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -309,8 +312,8 @@ fn connect_management(
     } = action
         .wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))
         .map_err(|error| {
-            // Only a schema rejection before admission permits a legacy list.
-            if matches!(action, Action::Index)
+            // Only a schema rejection before admission permits a legacy read.
+            if matches!(action, Action::Index | Action::Search)
                 && matches!(
                     error.to_string().as_str(),
                     "invalid_schema" | "invalid_host_features"
@@ -392,6 +395,7 @@ fn management_client(
             Action::Edit => prompt("edit")?,
             Action::Delete => prompt("delete")?,
             Action::Index => prompt("list")?,
+            Action::Search => prompt("search")?,
         };
         if !approved {
             return Ok(None);
@@ -483,7 +487,7 @@ fn scope_names(
 }
 
 fn search_usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --memory-search --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--socket PATH]\nRead one literal search phrase from stdin (1–256 UTF-8 bytes).")
+    io::Error::other("usage: jcompaniond --memory-search --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--no-excerpt] [--limit 1..20] [--before-id ID] [--socket PATH]\nRead one literal search phrase from stdin (1–256 UTF-8 bytes).")
 }
 
 // Keep private terms out of argv and reject a truncated line instead of
@@ -556,20 +560,24 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
     let (mut scope, mut socket, mut limit, mut before, mut revision) =
         (None, None, None, None, None);
     while let Some(flag) = arguments.next() {
+        if matches!(mode, ReadMode::Search) && flag == "--no-excerpt" && !filters.no_excerpt {
+            filters.no_excerpt = true;
+            continue;
+        }
         let argument = arguments.next().ok_or_else(usage)?;
         match flag.to_str() {
             Some("--scope") if scope.is_none() => {
                 scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
-            Some("--status") if matches!(mode, ReadMode::List) && filters.expired.is_none() => {
+            Some("--status") if id.is_none() && filters.expired.is_none() => {
                 filters.expired = Some(match argument.to_str() {
                     Some("expired") => true,
                     Some("active") => false,
                     _ => return Err(usage()),
                 });
             }
-            Some("--kind") if matches!(mode, ReadMode::List) && filters.kind.is_none() => {
+            Some("--kind") if id.is_none() && filters.kind.is_none() => {
                 filters.kind = Some(parse_kind(argument).ok_or_else(usage)?);
             }
             Some("--limit") if id.is_none() && limit.is_none() => {
@@ -601,21 +609,27 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
         }
     };
     let limit = limit.unwrap_or(8);
-    if matches!(mode, ReadMode::List) {
-        match management_client(socket.clone(), &scope, Action::Index) {
+    if id.is_none() {
+        let action = if query.is_empty() {
+            Action::Index
+        } else {
+            Action::Search
+        };
+        match management_client(socket.clone(), &scope, action) {
             Ok(Some((mut client, context))) => {
-                let report = read_index(&mut client, context, scope, filters, before, limit)
-                    .map_err(read_error)?;
+                let report =
+                    read_index(&mut client, context, scope, filters, before, limit, &query)
+                        .map_err(read_error)?;
                 return writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report));
             }
             Ok(None) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 if filters != IndexFilters::default() {
                     return Err(io::Error::other(
-                        "upgrade the coordinator to filter memory lists",
+                        "upgrade the coordinator to use filters or suppress excerpts",
                     ));
                 }
-                // An older coordinator can still serve the original unfiltered view.
+                // Only the original unfiltered commands may receive legacy full records.
             }
             Err(e) => return Err(read_error(e)),
         }
@@ -644,6 +658,39 @@ fn parse_kind(argument: OsString) -> Option<MemoryManagementKind> {
 struct IndexFilters {
     kind: Option<MemoryManagementKind>,
     expired: Option<bool>,
+    no_excerpt: bool,
+}
+
+impl IndexFilters {
+    // Validate all rows and the exclusive cursor before printing any part of the page.
+    fn validate<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a MemoryIndexEntry>,
+        mut before: Option<i64>,
+        next: Option<i64>,
+        limit: usize,
+    ) -> io::Result<()> {
+        if rows.len() > limit || next.is_some() && rows.len() != limit {
+            return Err(changed());
+        }
+        for entry in rows {
+            if entry.id <= 0
+                || entry.revision == 0
+                || !identifier(&entry.key)
+                || before.is_some_and(|id| entry.id >= id)
+                || self.kind.is_some_and(|kind| entry.kind != kind)
+                || self.expired.is_some_and(|expired| entry.expired != expired)
+                || entry.expired && entry.expires_at.is_none()
+            {
+                return Err(changed());
+            }
+            before = Some(entry.id);
+        }
+        if next.is_some() && next != before {
+            return Err(changed());
+        }
+        Ok(())
+    }
 }
 
 fn read_index(
@@ -653,52 +700,134 @@ fn read_index(
     filters: IndexFilters,
     before_id: Option<i64>,
     limit: usize,
+    query: &str,
 ) -> io::Result<serde_json::Value> {
-    client.send(Request::MemoryIndex {
-        context: context.clone(),
-        scope: scope.clone(),
-        before_id,
-        limit: limit as u8,
-        kind: filters.kind,
-        expired: filters.expired,
-    })?;
-    let Reply::MemoryIndex {
-        context: returned_context,
-        scope: returned_scope,
-        entries,
-        next_before_id,
-        paused,
-    } = Action::Index.wait(client, |r| matches!(r, Reply::MemoryIndex { .. }))?
-    else {
-        unreachable!()
+    let request = if query.is_empty() {
+        Request::MemoryIndex {
+            context: context.clone(),
+            scope: scope.clone(),
+            before_id,
+            limit: limit as u8,
+            kind: filters.kind,
+            expired: filters.expired,
+        }
+    } else {
+        Request::MemorySearch {
+            context: context.clone(),
+            scope: scope.clone(),
+            before_id,
+            limit: limit as u8,
+            kind: filters.kind,
+            expired: filters.expired,
+            query: query.to_owned(),
+            include_excerpt: !filters.no_excerpt,
+        }
     };
-    if returned_context != context
-        || returned_scope != scope
-        || entries.len() > limit
-        || next_before_id.is_some()
-            && (entries.len() != limit || entries.last().map(|e| e.id) != next_before_id)
+    client.send(request)?;
+    let action = if query.is_empty() {
+        Action::Index
+    } else {
+        Action::Search
+    };
+    let reply = action.wait(client, |r| {
+        matches!(r, Reply::MemoryIndex { .. } | Reply::MemorySearch { .. })
+    })?;
+    let (entries, next_before_id, paused) = match reply {
+        Reply::MemoryIndex {
+            context: ctx,
+            scope: returned,
+            entries,
+            next_before_id,
+            paused,
+        } if query.is_empty() && ctx == context && returned == scope => {
+            filters.validate(entries.iter(), before_id, next_before_id, limit)?;
+            (serde_json::json!(entries), next_before_id, paused)
+        }
+        Reply::MemorySearch {
+            context: ctx,
+            scope: returned,
+            entries,
+            next_before_id,
+            paused,
+        } if !query.is_empty() && ctx == context && returned == scope => {
+            filters.validate(
+                entries.iter().map(|row| &row.entry),
+                before_id,
+                next_before_id,
+                limit,
+            )?;
+            let needle = query.to_ascii_lowercase();
+            let rows = entries
+                .into_iter()
+                .map(|row| search_summary(row, &needle, filters.no_excerpt))
+                .collect::<io::Result<Vec<_>>>()?;
+            (serde_json::Value::Array(rows), next_before_id, paused)
+        }
+        _ => return Err(changed()),
+    };
+    let mut report = serde_json::json!({
+        "scope": scope, "paused": paused, "next_before_id": next_before_id
+    });
+    report["entries"] = entries;
+    Ok(report)
+}
+
+fn matched_fields(key: bool, value: bool) -> &'static [&'static str] {
+    match (key, value) {
+        (true, true) => &["key", "value"],
+        (true, false) => &["key"],
+        (false, true) => &["value"],
+        _ => &[],
+    }
+}
+
+fn valid_excerpt(text: &str, needle: &str, value_match: bool) -> bool {
+    if text.is_empty() || text.contains('\0') {
+        return false;
+    }
+    let len = text.chars().count();
+    if !value_match {
+        return len <= 64 || len == 65 && text.ends_with('…');
+    }
+    if len > needle.chars().count() + 66 {
+        return false;
+    }
+    let folded = text.to_ascii_lowercase();
+    let fits = |body: &str| {
+        body.split_once(needle).is_some_and(|(left, right)| {
+            left.chars().count() <= 32
+                && right.strip_suffix('…').unwrap_or(right).chars().count() <= 32
+        })
+    };
+    // A truncation mark may itself be the first character of the literal.
+    fits(&folded) || folded.strip_prefix('…').is_some_and(fits)
+}
+
+fn search_summary(
+    row: MemorySearchEntry,
+    needle: &str,
+    no_excerpt: bool,
+) -> io::Result<serde_json::Value> {
+    let entry = row.entry;
+    let fields = matched_fields(row.key_match, row.value_match);
+    if fields.is_empty()
+        || row.key_match != entry.key.to_ascii_lowercase().contains(needle)
+        || row.excerpt.is_none() != no_excerpt
     {
         return Err(changed());
     }
-    let mut cursor = before_id;
-    for entry in &entries {
-        if entry.id <= 0
-            || entry.revision == 0
-            || !identifier(&entry.key)
-            || cursor.is_some_and(|id| entry.id >= id)
-            || filters.kind.is_some_and(|kind| entry.kind != kind)
-            || filters
-                .expired
-                .is_some_and(|expired| entry.expired != expired)
-            || entry.expired && entry.expires_at.is_none()
-        {
+    let mut summary = serde_json::json!({
+        "id": entry.id, "revision": entry.revision, "key": entry.key,
+        "matched_fields": fields, "expired": entry.expired,
+        "kind": entry.kind, "origin": entry.origin, "confidence": entry.confidence,
+    });
+    if let Some(excerpt) = row.excerpt {
+        if !valid_excerpt(&excerpt, needle, row.value_match) {
             return Err(changed());
         }
-        cursor = Some(entry.id);
+        summary["excerpt"] = serde_json::Value::String(excerpt);
     }
-    Ok(serde_json::json!({
-        "scope": scope, "paused": paused, "entries": entries, "next_before_id": next_before_id
-    }))
+    Ok(summary)
 }
 
 fn read_error(error: io::Error) -> io::Error {
@@ -781,14 +910,13 @@ fn read_page(
     // Bound the entire walk and print nothing after a withdrawal.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut results = Vec::with_capacity(limit);
-    let needle = query.to_ascii_lowercase();
     let paused = loop {
         let page = fetch_page(client, &context, &scope, &query, before, deadline)?;
         if let Some(row) = page.row {
-            results.push(if needle.is_empty() {
+            results.push(if query.is_empty() {
                 summary(&row)
             } else {
-                search_result(&row, &needle)?
+                search_result(&row, &query)?
             });
         }
         before = page.next;
@@ -898,42 +1026,10 @@ fn show(
 
 fn search_result(row: &MemoryManagementEntry, needle: &str) -> io::Result<serde_json::Value> {
     let entry = &row.entry;
-    let mut fields = Vec::new();
-    if entry.key.to_ascii_lowercase().contains(needle) {
-        fields.push("key");
-    }
-    // SQLite lower() changes ASCII only, so offsets are valid in the original.
-    let value = &entry.value;
-    let (start, end) = if let Some(at) = value.to_ascii_lowercase().find(needle) {
-        fields.push("value");
-        let start = value[..at]
-            .char_indices()
-            .rev()
-            .nth(31)
-            .map_or(0, |(i, _)| i);
-        let after = at + needle.len();
-        let end = value[after..]
-            .char_indices()
-            .nth(32)
-            .map_or(value.len(), |(i, _)| after + i);
-        (start, end)
-    } else {
-        (
-            0,
-            value.char_indices().nth(64).map_or(value.len(), |(i, _)| i),
-        )
-    };
-    if fields.is_empty() {
-        return Err(io::Error::other("memory query mismatch"));
-    }
-    let mut excerpt = String::new();
-    if start > 0 {
-        excerpt.push('…');
-    }
-    excerpt.push_str(&value[start..end]);
-    if end < value.len() {
-        excerpt.push('…');
-    }
+    let hit = companion_memory::index::literal_match(&entry.key, &entry.value, needle)
+        .ok_or_else(|| io::Error::other("memory query mismatch"))?;
+    let fields = matched_fields(hit.key_match, hit.value_match);
+    let excerpt = hit.excerpt;
     let metadata = row.metadata.as_ref();
     Ok(serde_json::json!({
         "id": entry.id, "revision": entry.revision, "key": entry.key,
@@ -989,6 +1085,51 @@ mod tests {
         let mut input = long.as_slice();
         assert!(read_query(&mut input).is_err());
         assert!(input.len() > 3800);
+    }
+
+    #[test]
+    fn search_excerpts_respect_each_side_of_the_match_even_with_literal_ellipses() {
+        let side = "中".repeat(32);
+        assert!(valid_excerpt(&format!("…{side}RuSt{side}…"), "rust", true));
+        assert!(valid_excerpt(&format!("…{side}…{side}…"), "…", true));
+        assert!(!valid_excerpt(&format!("a{side}rust"), "rust", true));
+        assert!(!valid_excerpt(&format!("rust{side}b"), "rust", true));
+        assert!(!valid_excerpt("unrelated", "rust", true));
+        assert!(valid_excerpt(&format!("{side}{side}…"), "rust", false));
+        assert!(!valid_excerpt(&format!("{side}{side}a"), "rust", false));
+        assert!(!valid_excerpt("rust\0", "rust", true));
+    }
+
+    #[test]
+    fn suppressed_search_refuses_unexpected_text_and_inconsistent_match_flags() {
+        let mut row = MemorySearchEntry {
+            entry: MemoryIndexEntry {
+                id: 1,
+                revision: 1,
+                key: "Rust".into(),
+                created_at: 1,
+                expires_at: None,
+                updated_at: None,
+                expired: false,
+                kind: MemoryManagementKind::Note,
+                origin: MemoryManagementOrigin::EvaSuggestion,
+                confidence: None,
+            },
+            key_match: true,
+            value_match: false,
+            excerpt: Some("private".into()),
+        };
+        assert!(search_summary(row.clone(), "rust", true).is_err());
+        row.excerpt = None;
+        assert!(search_summary(row.clone(), "rust", false).is_err());
+        assert!(search_summary(row.clone(), "rust", true)
+            .unwrap()
+            .get("excerpt")
+            .is_none());
+        row.key_match = false;
+        assert!(search_summary(row.clone(), "rust", true).is_err());
+        row.value_match = true;
+        assert!(search_summary(row, "rust", true).is_err());
     }
 
     #[test]
