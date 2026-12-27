@@ -7,6 +7,7 @@ const favoriteUpdate = el('favorite-update'), favoriteReview = el('favorite-revi
 const favoriteTarget = el('favorite-target'), favoriteApply = el('favorite-apply');
 const favoriteList = el('favorite-list'), favoriteStatus = el('favorite-status');
 const favoritePart = el('favorite-part'), favoritePlay = el('favorite-play');
+const favoritePick = el('favorite-pick'), favoriteAll = el('favorite-all'), favoriteNone = el('favorite-none');
 const favoriteManage = el('favorite-manage'), favoriteSort = el('favorite-sort');
 const favoriteUndo = el('favorite-undo'), favoriteRedo = el('favorite-redo');
 favoriteUndo.prepend(icon('cut-undo'));
@@ -14,6 +15,22 @@ favoriteRedo.prepend(icon('cut-redo'));
 const favoriteHistory = [];
 let favorites = [], favoriteIndex = 0, arrangingFavorites = false;
 const sourceOrder = (a, b) => a.fromMs - b.fromMs || a.untilMs - b.untilMs;
+
+// A temporary filter over immutable entries. An empty selection must never
+// fall back to the full list. Project files and edit history keep every entry.
+let favoritePicks = null;
+function outputFavorites() {
+  return favoritePicks ? favorites.filter(item => favoritePicks.has(item)) : favorites;
+}
+favoritePick.onclick = () => {
+  favoritePicks = favoritePicks ? null : new Set();
+  updateAnimationButton();
+};
+favoriteAll.onclick = favoriteNone.onclick = ({currentTarget}) => {
+  favoritePicks = currentTarget === favoriteAll ? new Set(favorites) : new Set();
+  updateAnimationButton();
+  (currentTarget === favoriteAll ? favoriteNone : favoriteAll).focus();
+};
 
 // Keep the list history separate from the selection's two time fields.
 // Entries are immutable, so an edit only needs a new array and changed items.
@@ -119,23 +136,33 @@ function updateFavorites() {
   const current = matchingFavorite(), name = favoriteName.value.trim();
   const sequence = preview?.sequence;
   const arranging = arrangingFavorites && !sequence;
-  el('favorite-tools').hidden = !!sequence || (!favorites.length && favoriteHistory.length < 2);
-  favoriteManage.disabled = !!sequence || !favorites.length;
+  const picking = !!favoritePicks, editing = !sequence && !picking;
+  const locked = exporting?.button === favoriteExport || favoriteBoard.hasAttribute('aria-disabled');
+  favoritePick.hidden = arranging || !!sequence;
+  favoritePick.disabled = favoritePick.hidden || locked || !favorites.length;
+  favoritePick.textContent = picking ? '退出挑选' : '挑选收藏';
+  favoritePick.setAttribute('aria-pressed', picking);
+  favoriteAll.hidden = favoriteNone.hidden = !picking || !!sequence;
+  favoriteAll.disabled = favoriteAll.hidden || locked || favoritePicks.size === favorites.length;
+  favoriteNone.disabled = favoriteNone.hidden || locked || !favoritePicks.size;
+  el('favorite-tools').hidden = !editing || (!favorites.length && favoriteHistory.length < 2);
+  favoriteManage.disabled = !editing || !favorites.length;
   favoriteManage.textContent = arranging ? '完成整理' : '整理收藏';
   favoriteManage.setAttribute('aria-pressed', arranging);
   favoriteSort.hidden = !arranging;
   favoriteSort.disabled = !arranging || !favorites.some((f, i) => i && sourceOrder(favorites[i-1], f) > 0);
-  favoriteUndo.disabled = !!sequence || favoriteIndex === 0;
-  favoriteRedo.disabled = !!sequence || favoriteIndex === favoriteHistory.length - 1;
-  el('favorite-fields').hidden = arranging;
+  favoriteUndo.disabled = !editing || favoriteIndex === 0;
+  favoriteRedo.disabled = !editing || favoriteIndex === favoriteHistory.length - 1;
+  el('favorite-fields').hidden = arranging || picking;
   favoriteList.classList.toggle('arranging', arranging);
   const full = !current && favorites.length >= favoriteLimit;
-  favoriteName.disabled = arranging || !!sequence || cutPreview.disabled || full;
+  favoriteName.disabled = arranging || !editing || cutPreview.disabled || full;
   favoriteName.placeholder = current ? '新名称' : '名称（留空自动命名）';
   favoriteSave.textContent = current ? '重命名' : '收藏当前';
-  favoriteUpdate.hidden = !favorites.length || !!sequence;
+  favoriteUpdate.hidden = !favorites.length || !editing;
   favoriteUpdate.disabled = favoriteUpdate.hidden || arranging || cutPreview.disabled || !!current;
-  const problem = sequence ? '点名称跳转。退出预览后可编辑收藏。' :
+  const problem = sequence ? (picking ? '点名称跳转。退出预览后可重新挑选。' : '点名称跳转。退出预览后可编辑收藏。') :
+    picking ? '按列表顺序连播或导出勾选项。保存工程仍包含全部收藏。' :
     arranging ? '用箭头调整顺序，或聚焦条目后按 Alt + ↑ / ↓。' :
     cutPreview.disabled ? '请先选取有效时间段。' :
     full ? '已达收藏上限，可更新已有收藏或先移除一条。' :
@@ -151,16 +178,21 @@ function updateFavorites() {
   }
   for (const [i, item] of favorites.entries()) {
     const row = favoriteList.children[i], button = row.firstElementChild;
-    row.lastElementChild.disabled = !!sequence;
+    row.hidden = !!sequence && picking && !favoritePicks.has(item);
+    row.lastElementChild.hidden = picking;
+    row.lastElementChild.disabled = !editing;
+    button.disabled = row.hidden || (picking && locked && !sequence);
+    if (picking && !sequence) button.setAttribute('aria-pressed', favoritePicks.has(item));
+    else button.removeAttribute('aria-pressed');
     for (const move of row.querySelectorAll('.up,.down')) move.hidden = !arranging;
-    if (arranging && button.dataset.view !== view) {
+    if ((arranging || (picking && !sequence)) && button.dataset.view !== view) {
       button.querySelector('canvas')?.remove();
       button.prepend(favoriteThumbnail(item.fromMs));
       button.dataset.view = view;
     }
-    button.title = sequence ? '跳至收藏' : '恢复选段';
+    button.title = sequence ? '跳至收藏' : picking ? '选择收藏' : '恢复选段';
     button.setAttribute('aria-label', button.title + ' ' + item.name + '，' + button.lastElementChild.textContent);
-    if (item === current) button.setAttribute('aria-current', 'true');
+    if (editing && item === current) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
   }
   if (sequence) selectFavoritePart();
@@ -180,9 +212,13 @@ function renderFavorites() {
     time.textContent = favoriteRange(item.fromMs, item.untilMs);
     restore.append(name, time);
     restore.onclick = () => {
-      if (!preview?.sequence) return restoreFavorite(item);
-      jumpFavorite(i);
-      stage.focus();
+      if (preview?.sequence) {
+        jumpFavorite(outputFavorites().indexOf(item));
+        stage.focus();
+      } else if (favoritePicks) {
+        if (!favoritePicks.delete(item)) favoritePicks.add(item);
+        updateAnimationButton();
+      } else restoreFavorite(item);
     };
     row.append(restore);
     for (const [direction, delta, label] of [['up',-1,'上移'], ['down',1,'下移']]) {
@@ -214,6 +250,7 @@ function resetFavorites(items = []) {
   favoriteHistory.push(items);
   favoriteIndex = 0;
   arrangingFavorites = false;
+  favoritePicks = null;
   favorites = items;
   favoritePart.replaceChildren();
   favoriteName.value = '';
@@ -311,17 +348,18 @@ favoriteApply.onclick = () => {
 // out of the export plan, including when a favorite jumps back in time.
 function favoriteSequence() {
   let end = 0;
-  return favorites.map(({fromMs:from, untilMs:until}) => {
+  return outputFavorites().map(({fromMs:from, untilMs:until}) => {
     const offset = end;
     end += until - from;
     return {from, until, offset, end};
   });
 }
 favoritePlay.onclick = () => {
-  if (!favorites.length || play.disabled) return;
+  const items = outputFavorites();
+  if (!items.length || play.disabled) return;
   favoritePart.replaceChildren();
-  for (const [index, {name}] of favorites.entries()) {
-    favoritePart.add(new Option((index+1) + ' / ' + favorites.length + ' · ' + name, index));
+  for (const [index, {name}] of items.entries()) {
+    favoritePart.add(new Option((index+1) + ' / ' + items.length + ' · ' + name, index));
   }
   startPreview(favoriteSequence());
 };
@@ -330,8 +368,9 @@ function selectFavoritePart() {
   favoritePart.selectedIndex = index;
   el('favorite-prev').disabled = index === 0;
   el('favorite-next').disabled = index === sequence.length - 1;
+  const current = outputFavorites()[index];
   for (const [i, row] of [...favoriteList.children].entries()) {
-    if (i === index) row.firstElementChild.setAttribute('aria-current', 'true');
+    if (favorites[i] === current) row.firstElementChild.setAttribute('aria-current', 'true');
     else row.firstElementChild.removeAttribute('aria-current');
   }
 }

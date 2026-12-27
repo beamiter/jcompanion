@@ -370,6 +370,35 @@ try {
   favoriteRedo.click();
   check(favorites === updatedList && favoriteUpdate.disabled, 'redo update');
   favoriteUndo.click();
+  favoritePick.click();
+  check(favoritePlay.disabled && favoriteBoard.disabled && favoriteExport.disabled &&
+    favoriteManage.disabled && favoriteUndo.disabled && favoriteRedo.disabled &&
+    favoriteUpdate.disabled && favoriteSave.disabled, 'empty subset never plays or exports everything');
+  favoriteAll.click();
+  check(favoriteAll.disabled && favoriteSequence().length === 8, 'select every favorite');
+  favoriteNone.click();
+  const pickedRows = [...favoriteList.children].map(row => row.firstElementChild);
+  pickedRows[5].click();
+  pickedRows[1].click();
+  for (const control of [favoritePick, favoriteAll, favoriteNone, favoritePlay, favoriteExport,
+    favoriteBoard, ...pickedRows, ...favoriteList.querySelectorAll('canvas')]) fitInside(control, el('cut'));
+  const pickedSheet = favoriteStoryboardPlan();
+  check(pickedSheet.samples.length === 2 && pickedSheet.samples[0].from === fullList[1].fromMs &&
+    pickedSheet.samples[1].from === fullList[5].fromMs && pickedSheet.samples[1].at === 241 - fullList[1].fromMs &&
+    el('favorite-duration').textContent.includes('2 / 8'), 'picked subset follows list order, not click order');
+  favoritePlay.click();
+  check(favoritePart.length === 2 && previewLength() === pickedSheet.until && favoritePick.disabled &&
+    loop.title === '循环播放所选收藏' && loop.getAttribute('aria-label') === loop.title &&
+    pickedRows[0].parentElement.hidden && pickedRows[1].hasAttribute('aria-current'), 'only picked ranges in preview');
+  pickedRows[5].click();
+  check(preview.index === 1 && pickedRows[5].hasAttribute('aria-current') &&
+    +scrub.value === pickedSheet.samples[1].at, 'nonadjacent favorite maps to second playback position');
+  el('exit-preview').click();
+  check(pickedRows[1].getAttribute('aria-pressed') === 'true' &&
+    pickedRows[0].getAttribute('aria-pressed') === 'false', 'preserve picks after preview');
+  favoritePick.click();
+  check(favorites === fullList && favoriteIndex === beforeUpdate && !favoriteRedo.disabled &&
+    cutIndex === unchangedCut && favoriteSequence().length === 8, 'exit picking without touching edit history');
   favoriteList.lastElementChild.lastElementChild.click();
   check(favorites.length === 7 && !favoriteName.disabled && !favoriteSave.disabled &&
     cutStart.value === '0.160' && document.activeElement === favoriteList.lastElementChild.firstElementChild,

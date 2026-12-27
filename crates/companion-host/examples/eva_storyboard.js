@@ -225,7 +225,7 @@ cutBoard.onclick = favoriteBoard.onclick = ({currentTarget:button}) => {
   const collection = button === favoriteBoard;
   const {from, until} = cutBounds(), source = cutSource, list = favorites;
   const layout = mini ? 'mini' : compact ? 'compact' : 'wide';
-  const subject = collection ? 'favorites-'+list.length : from+'-'+until+'ms';
+  const subject = collection ? 'favorites-'+outputFavorites().length : from+'-'+until+'ms';
   const name = ['eva', track.skin, 'storyboard', subject, layout].join('-') + '.png';
   button.setAttribute('aria-disabled', 'true');
   updateAnimationButton();

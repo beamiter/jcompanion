@@ -122,12 +122,14 @@
   #favorite-tools svg{width:16px;height:16px}
   #favorite-undo{margin-left:auto}
   #favorite-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px}
+  #favorite-choose{flex:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  #favorite-choose button{padding:7px 9px}
   #favorite-duration{margin-right:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
   #favorite-play,#favorite-export,#favorite-board{color:var(--accent);border-color:#377a69}
   #favorite-play{background:#1a3736}
   #favorite-play::before{content:'';border-left:8px solid currentColor;border-block:5px solid transparent}
   @container(max-width:520px){
-    #favorite-duration{flex-basis:100%}
+    #favorite-duration,#favorite-choose{flex-basis:100%}
     #favorite-actions button{flex:1;white-space:nowrap}
   }
   @container(max-width:370px){
@@ -141,6 +143,10 @@
   #favorite-list small{font-size:12px}
   #favorite-list [aria-current=true]{background:#1a3736;border-color:#66ccae;color:var(--accent)}
   #favorite-list [aria-current=true] small{color:inherit}
+  #favorite-list button[aria-pressed]{grid-template-columns:60px minmax(0,1fr) auto;gap:3px 9px;padding:5px 10px 5px 5px}
+  #favorite-list button[aria-pressed] canvas{display:block;width:100%;height:52px;object-fit:contain;grid-row:span 2;border-radius:4px}
+  #favorite-list button[aria-pressed]::after{content:'';grid-row:1/3;grid-column:3;width:18px;height:18px;border:1px solid currentColor;border-radius:5px;display:grid;place-content:center}
+  #favorite-list button[aria-pressed=true]::after{content:'✓';background:var(--accent);color:#10161e;font-weight:bold}
   #favorite-list button:last-child{background:none;min-height:40px;color:var(--muted)}
   #favorite-list button:last-child:hover{border-color:#ffb99c;color:#ffb99c}
   #favorite-list.arranging{grid-template-columns:minmax(0,1fr);counter-reset:favorite}
@@ -475,7 +481,12 @@
           </button>
           <div id="favorite-body" hidden>
             <div id="favorite-actions" hidden>
-              <span id="favorite-duration"></span>
+              <div id="favorite-choose">
+                <button id="favorite-pick" aria-controls="favorite-list" aria-pressed="false">挑选收藏</button>
+                <button id="favorite-all" hidden>全选</button>
+                <button id="favorite-none" hidden>清空选择</button>
+                <span id="favorite-duration" role="status"></span>
+              </div>
               <button id="favorite-play" aria-controls="screen preview" title="按列表顺序预览所有收藏，保留当前选段">连播收藏</button>
               <button id="favorite-board" disabled title="按连播顺序保存各条首帧、原时间和连播位置，图片不含收藏名称">收藏分镜 PNG</button>
               <button id="favorite-pause" hidden>暂停导出</button>
@@ -1113,7 +1124,8 @@ function updateProgram() {
   const positionLabel = queue ? '收藏连播位置' : preview ? '选段播放位置' : '播放位置';
   scrub.setAttribute('aria-label', positionLabel);
   comparison.setAttribute('aria-label', '对照' + positionLabel);
-  loop.title = queue ? '循环播放全部收藏' : preview ? '循环播放选段' : active ? '循环整场表演' : '循环播放';
+  loop.title = queue ? (favoritePicks ? '循环播放所选收藏' : '循环播放全部收藏') :
+    preview ? '循环播放选段' : active ? '循环整场表演' : '循环播放';
   loop.setAttribute('aria-label', loop.title);
   if (!active) return;
   programScrub.max = program.at(-1).end;

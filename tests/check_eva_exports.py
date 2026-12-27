@@ -122,7 +122,8 @@ def verify_lineup(page):
     print("eight-skin PNG pixels, labels, keyboard, playback, held poses and static steps passed", flush=True)
 
 
-def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None, collection=False):
+def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None, collection=False,
+                     picked=None):
     state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate, !!preview]"
     before = page.evaluate(state)
     selector = "#compare-animation" if comparison else "#program-export" if whole else "#animation"
@@ -158,7 +159,9 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False, sele
         # the source time for each frame, including overlapping favorites.
         joined = []
         offset = 0
-        for favorite in page.evaluate("currentProject().favorites"):
+        for i, favorite in enumerate(page.evaluate("currentProject().favorites")):
+            if picked is not None and i not in picked:
+                continue
             previous = 0
             for end, grid in timeline:
                 left, right = max(previous, favorite["fromMs"]), min(end, favorite["untilMs"])
@@ -359,6 +362,11 @@ def verify_storyboard(page):
     assert page.evaluate("cutBoard.disabled && favoriteExport.disabled && !favoriteBoard.disabled")
     check([4000, 6400, *range(6394, 6400)], ["月下泛舟", "初雪"] + ["月下泛舟"]*6,
           2, 19, [9600, 6401, *range(6395, 6401)])
+    page.tap("#favorite-pick")
+    page.tap("#favorite-list li:last-child button:first-child")
+    page.locator("#favorite-list li:nth-child(2) button:first-child").press("Space")
+    check([6400, 6399], ["初雪", "月下泛舟"], 2, 19, [6401, 6400])
+    page.tap("#favorite-pick")
     for _ in range(7):
         page.tap("#cut-undo")
     print("favorite sheet order, private labels, source and playback clocks and PNG pixels passed", flush=True)
@@ -479,6 +487,22 @@ def verify_collection(page):
     page.select_option("#speed", "1.5")
     page.click("#loop")
     raw = verify_animation(page, 4952, 0, whole=True, collection=True)
+    page.tap("#favorite-manage")
+    page.locator("#favorite-pick").press("Enter")
+    page.tap("#favorite-list li:last-child button:first-child")
+    assert page.evaluate("favoriteSequence().length === 1 && favoriteSequence()[0].from === 4357")
+    page.evaluate("favoriteExport.click(); favoritePause.click()")
+    assert page.evaluate("""exporting.paused && favoriteDuration.getAttribute('aria-busy') === 'true' &&
+        favoritePick.disabled && favoriteAll.disabled &&
+        favoriteNone.disabled && [...favoriteList.children].every(row => row.firstElementChild.disabled)""")
+    page.tap("#favorite-export")
+    page.wait_for_function("!exporting && !favoritePick.disabled")
+    assert page.evaluate("favoriteDuration.getAttribute('aria-busy') === 'false'")
+    verify_animation(page, 2476, 0, whole=True, collection=True, picked={1})
+    assert page.evaluate("favoriteDuration.getAttribute('aria-busy') === 'false'")
+    assert page.evaluate("currentProject().favorites") == before["favorites"]
+    page.tap("#favorite-pick")
+    page.tap("#favorite-manage")
     with page.expect_download(timeout=90_000) as pending:
         page.evaluate("favoriteExport.click(); favoritePause.click()")
         assert page.evaluate("!!exporting.paused && !favoritePause.hidden && projects.disabled && cutBoard.disabled && favoriteBoard.disabled")

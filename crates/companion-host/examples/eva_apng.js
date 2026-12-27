@@ -7,6 +7,7 @@ const cutExport = el('cut-export'), cutStart = el('cut-start'), cutEnd = el('cut
 const cutPreview = el('cut-preview'), cutScene = el('cut-scene');
 const cutPause = el('cut-pause'), cutProgress = el('cut-progress');
 const favoriteExport = el('favorite-export'), favoritePause = el('favorite-pause');
+const favoriteDuration = el('favorite-duration');
 const markStart = el('mark-start'), markEnd = el('mark-end'), cutClear = el('cut-clear');
 const exportMessage = el('export-message');
 let exporting = null;
@@ -41,36 +42,45 @@ function programClips() {
 
 function favoritePlan(grid) {
   const plan = [], clips = program ? programClips() : [track];
-  for (const {fromMs, untilMs} of favorites) animationPlan(clips, grid, high, fromMs, untilMs, plan);
+  for (const {from, until} of favoriteSequence()) animationPlan(clips, grid, high, from, until, plan);
   return plan;
 }
 function updateFavoriteActions(grid, busy) {
   const active = exporting?.button === favoriteExport;
-  const empty = !favorites.length || play.disabled;
-  el('favorite-actions').hidden = empty && !active;
+  const items = outputFavorites(), empty = !items.length || play.disabled;
+  const actions = el('favorite-actions');
+  actions.hidden = (!favorites.length || play.disabled) && !active;
+  // The shared export status already announces pauses and completion.
+  // Keep this live region quiet while it displays per-frame progress.
+  favoriteDuration.setAttribute('aria-busy', active);
   favoritePlay.disabled = empty;
   favoriteBoard.hidden = active;
   favoriteBoard.disabled = empty || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
     cutBoard.hasAttribute('aria-disabled') || el('png').hasAttribute('aria-disabled');
-  if (empty && !active) {
+  if (actions.hidden) {
     favoriteExport.disabled = true;
     return;
   }
-  favoritePlay.textContent = preview?.sequence ? '重播收藏' : '连播收藏';
+  const subject = favoritePicks ? '所选' : '收藏';
+  favoritePlay.textContent = (preview?.sequence ? '重播' : '连播') + subject;
+  favoritePlay.title = '按列表顺序预览' + (favoritePicks ? '所选' : '全部') + '收藏，保留当前选段';
+  favoriteBoard.textContent = subject + '分镜 PNG';
   favoritePlay.hidden = active;
   favoritePause.hidden = !active;
   favoritePause.textContent = exporting?.paused ? '继续导出' : '暂停导出';
-  favoriteExport.textContent = active ? '取消导出' : '导出收藏动图';
+  favoriteExport.textContent = active ? '取消导出' : '导出' + subject + '动图';
   const plan = exporting ? [] : favoritePlan(grid);
   const still = !plan.some(f => f.id !== plan[0].id || f.background !== plan[0].background);
-  favoriteExport.disabled = exporting ? !active : busy || !window.CompressionStream || still;
-  favoriteExport.title = active ? '停止本次导出' : exporting ? '请等待当前动图导出结束' :
+  favoriteExport.disabled = exporting ? !active : empty || busy || !window.CompressionStream || still;
+  favoriteExport.title = active ? '停止本次导出' : empty ? '请先挑选收藏' : exporting ? '请等待当前动图导出结束' :
     !window.CompressionStream ? '此浏览器不支持动图导出' :
-    still ? '收藏画面没有变化' : '按列表顺序导出全部收藏，使用当前速度和循环设置';
+    still ? '收藏画面没有变化' : '按列表顺序导出' + (favoritePicks ? '所选' : '全部') + '收藏，使用当前速度和循环设置';
   if (!active) {
-    const total = favorites.reduce((sum, item) => sum + item.untilMs - item.fromMs, 0);
-    el('favorite-duration').textContent = '原速 ' + seconds(total) + ' 秒 · ' +
-      (still && !exporting ? '画面无变化' : rate + '×');
+    const total = items.reduce((sum, item) => sum + item.untilMs - item.fromMs, 0);
+    const count = favoritePicks ? '已选 ' + items.length + ' / ' + favorites.length + ' · ' : '';
+    const summary = count + (empty ? '请先勾选' : '原速 ' + seconds(total) + ' 秒 · ' +
+      (still && !exporting ? '画面无变化' : rate + '×'));
+    if (favoriteDuration.textContent !== summary) favoriteDuration.textContent = summary;
   }
 }
 
@@ -468,7 +478,7 @@ async function animatedPng(plan, lineupClips, speed, repeat, job) {
 
 function showExportStatus(text, busy = false) {
   if (exporting?.button === cutExport) cutProgress.textContent = text;
-  if (exporting?.button === favoriteExport) el('favorite-duration').textContent = text;
+  if (exporting?.button === favoriteExport) favoriteDuration.textContent = text;
   // Announce a pause or result once instead of reading every frame.
   for (const message of [exportMessage, compareStatus]) {
     message.setAttribute('aria-busy', busy);
@@ -541,6 +551,7 @@ animation.onclick = programExport.onclick = compareAnimation.onclick = cutExport
   }
   const whole = button === programExport, compare = button === compareAnimation;
   const collection = button === favoriteExport;
+  if (collection && !outputFavorites().length) return;
   if (compare && !lineup.open) return;
   const grid = mini ? 3 : compact ? 2 : 1;
   const selection = button === cutExport ? updateCut(grid) : null;
@@ -550,7 +561,7 @@ animation.onclick = programExport.onclick = compareAnimation.onclick = cutExport
     selection?.plan ?? (compare ? lineupPlan(clips, grid) : animationPlan(clips, grid, high));
   const repeat = loop.getAttribute('aria-pressed') === 'true';
   let scene = whole || (selection && program) ? 'program-' + program[0].id : key;
-  if (collection) scene = 'favorites-' + favorites.length;
+  if (collection) scene = 'favorites-' + outputFavorites().length;
   if (selection) scene += '-' + selection.from + '-' + selection.until + 'ms';
   const name = ['eva',compare?'8-skins':track.skin,scene,mini?'mini':compact?'compact':'wide',rate+'x','animated'].join('-')+'.png';
   const job = {button, controller:new AbortController()};

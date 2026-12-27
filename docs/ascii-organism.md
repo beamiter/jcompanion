@@ -340,7 +340,7 @@ The list holds up to eight distinct ranges. Each saves both times at
 1×, using the start or end of the timeline for a blank field. Names
 must be unique and fit the input's 24 UTF-16 code units.
 
-Outside **连播收藏**, click or tap a name to restore both marks. With the name focused, press
+Outside **连播收藏** and **挑选收藏**, click or tap a name to restore both marks. With the name focused, press
 Enter or Space. Playback stays at the current position. Restoring different
 marks during a preview ends it and pauses on the displayed frame.
 **撤销** reverses the change in one step. Use **预览选段** to play
@@ -389,6 +389,23 @@ stage shortcuts still control the separate selection history.
 Saving a project keeps the current list in order. Neither undo history
 is saved. Restoring a project, changing timelines or switching to static
 motion clears both histories.
+
+#### Play or export a subset
+
+Choose **挑选收藏** after finishing any arrangement. Tap a thumbnail or
+focus its button and press Space or Enter. **全选** checks every entry
+and **清空选择** clears the checks. You start with nothing checked and
+all three output buttons disabled. The count and duration reflect only
+the checked ranges.
+
+**连播所选**, **所选分镜 PNG** and **导出所选动图** use list order,
+even if you check the last range first. Preview navigation skips unchecked
+entries. Leaving preview or cancelling an export keeps your checks.
+Choose **退出挑选** to return to the complete list and edit it again.
+
+Picking leaves both undo histories intact. The project file still saves
+every favorite. Restoring a project, changing timelines or switching to
+static motion clears the checks.
 
 #### Play or export all favorites in order
 
@@ -565,7 +582,8 @@ and compare all eight portraits pixel by pixel against their respective
 frames in the still and animation. Storyboard checks compare each sampled
 grid with the original pixels and verify scene labels, times and very short
 cuts across boundaries. For favorites, the checks also cover updating
-a range in a full list, cancellation, undo, redo, list order,
+a range in a full list, picking nonadjacent entries, empty selections,
+cancellation, undo, redo, list order,
 source and combined times, and exclusion of private names from the image
 and filename. The animation checks also cover pausing, resuming,
 cancelling and changing settings during export.
