@@ -27,6 +27,16 @@ function storyboardPlan(from, until) {
   return {from, until, parts, samples};
 }
 
+function stageThumbnail(indices, bg) {
+  const canvas = document.createElement('canvas');
+  canvas.setAttribute('aria-hidden', 'true');
+  drawGrid(canvas, indices, {
+    cell:Math.floor(456/(gridColumns(indices[0])+4)), thumbnail:true,
+    palette:palettes[Number(high)], background:high ? '#000' : rgb(bg)
+  });
+  return canvas;
+}
+
 // The time on a card always refers to the source, even in a preview.
 const cutNav = el('cut-nav'), navToggle = el('cut-nav-toggle'), cutFrames = el('cut-frames');
 let navSource, navView, currentSample;
@@ -56,13 +66,7 @@ function updateStoryboard() {
     for (const [i, {at, part, indices, label, step}] of samples.entries()) {
       // Reuse the focus target when a resize switches grid or palette.
       const button = cutFrames.children[i] || document.createElement('button');
-      const canvas = document.createElement('canvas');
-      canvas.setAttribute('aria-hidden', 'true');
-      const {bg} = parts[part].clip;
-      drawGrid(canvas, indices, {
-        cell:Math.floor(456/(gridColumns(indices[0])+4)), thumbnail:true,
-        palette:palettes[Number(high)], background:high ? '#000' : rgb(bg)
-      });
+      const canvas = stageThumbnail(indices, parts[part].clip.bg);
       const caption = document.createElement('span'), time = document.createElement('small');
       caption.textContent = step || label;
       time.textContent = (at/1000).toFixed(3) + 's';

@@ -386,21 +386,51 @@ def verify_cut_shift(page):
     print("selection drag, cancellation, boundaries, keyboard and touch nudges passed", flush=True)
 
 
+def verify_favorite_order(page):
+    saved = page.evaluate("currentProject()")
+    reversed_list = {**saved, "favorites": saved["favorites"][::-1]}
+    assert page.evaluate("favoriteUndo.disabled && favoriteRedo.disabled && !arrangingFavorites")
+    page.tap("#favorite-manage")
+    assert page.evaluate("favoriteSort.disabled && favoriteList.querySelectorAll('canvas').length === 2")
+    page.tap("#favorite-list li:last-child .up")
+    assert page.evaluate("currentProject()") == reversed_list
+    assert page.evaluate("document.activeElement === favoriteList.firstElementChild.firstElementChild")
+    page.keyboard.press("Alt+ArrowDown")
+    assert page.evaluate("currentProject()") == saved
+    page.keyboard.press("Control+z")
+    assert page.evaluate("currentProject()") == reversed_list
+    page.keyboard.press("Control+Shift+z")
+    assert page.evaluate("currentProject()") == saved
+    page.keyboard.press("Alt+ArrowUp")
+    assert page.evaluate("currentProject()") == reversed_list
+    page.tap("#favorite-sort")
+    assert page.evaluate("currentProject()") == saved
+    page.tap("#favorite-undo")
+    assert page.evaluate("currentProject()") == reversed_list
+    assert page.evaluate("cutUndo.disabled && cutRedo.disabled && el('cut').scrollWidth === el('cut').clientWidth")
+    page.click("#projects")
+    raw = download(page, "#save-project")
+    assert json.loads(raw) == reversed_list
+    page.click("#cancel-project")
+    print("favorite order touch, keyboard, separate history, source sort and project order passed", flush=True)
+
+
 def verify_collection(page):
     # Two overlapping, cross-scene favorites restored with no active marks.
+    verify_favorite_order(page)
     before = page.evaluate("currentProject()")
     page.tap("#favorite-play")
     page.keyboard.press("Home")
-    assert page.evaluate("""!playing && +scrub.max === 7428 && +programScrub.value === 4357 &&
-        favoriteName.disabled && cutPreview.disabled && !favoriteExport.disabled""")
+    assert page.evaluate("""!playing && +scrub.max === 7428 && +programScrub.value === 4457 &&
+        favoriteName.disabled && cutPreview.disabled && !favoriteExport.disabled && favoriteUndo.disabled""")
     page.tap("#favorite-next")
-    assert page.evaluate("!playing && +scrub.value === 3714 && +programScrub.value === 4457")
+    assert page.evaluate("!playing && +scrub.value === 3714 && +programScrub.value === 4357")
     page.select_option("#favorite-part", index=0)
     assert page.evaluate("+scrub.value === 0 && el('favorite-prev').disabled")
     page.tap("#favorite-list li:last-child button:first-child")
     assert page.evaluate("preview.index === 1 && !playing && document.activeElement === stage")
     page.keyboard.press("End")
-    assert page.evaluate("preview.ended && +programScrub.value === 8170 && +scrub.value === 7428")
+    assert page.evaluate("preview.ended && +programScrub.value === 8070 && +scrub.value === 7428")
     page.keyboard.press("Escape")
     assert page.evaluate("!preview && !playing && cutUndo.disabled && cutRedo.disabled")
     assert page.evaluate("currentProject()") == before
@@ -410,11 +440,15 @@ def verify_collection(page):
     with page.expect_download(timeout=90_000) as pending:
         page.evaluate("favoriteExport.click(); favoritePause.click()")
         assert page.evaluate("!!exporting.paused && !favoritePause.hidden && projects.disabled && cutBoard.disabled")
+        # Reordering while the encoder is paused affects only future exports.
+        page.tap("#favorite-sort")
+        assert page.evaluate("favorites[0].fromMs === 4357 && !!exporting.paused && favoriteRedo.disabled")
         page.select_option("#speed", "1")
         page.click("#loop")
         page.tap("#favorite-pause")
     assert "favorites-2" in pending.value.suggested_filename
     assert pending.value.path().read_bytes() == raw
+    page.tap("#favorite-manage")
     print("favorite sequence touch, bookmark, APNG pixels, timing and pause/resume passed", flush=True)
 
 
@@ -477,6 +511,20 @@ def verify_favorites(page):
     page.tap("#favorite-list li button:last-child")
     assert page.evaluate("""currentProject().format === 'eva-project/v1' && !('favorites' in currentProject()) &&
         document.activeElement === favoriteToggle && !cutRedo.disabled""")
+    page.tap("#favorite-undo")
+    assert page.evaluate("favorites.length === 1 && !favoriteRedo.disabled && !cutRedo.disabled")
+    page.tap("#favorite-list li button:first-child")
+    page.evaluate("""() => {
+        for (let i = 0; i < 53; i++) {
+            favoriteName.value = 'name ' + i;
+            favoriteName.oninput();
+            favoriteSave.click();
+        }
+    }""")
+    assert page.evaluate("""favoriteHistory.length === 51 && favoriteHistory[0][0].name === 'name 2' &&
+        favorites[0].name === 'name 52' && favoriteRedo.disabled""")
+    page.tap("#favorite-undo")
+    assert page.evaluate("favorites[0].name === 'name 51' && !favoriteRedo.disabled")
     print("favorites touch, keyboard, names, cross-scene preview, undo, project and safe text passed", flush=True)
 
 
@@ -883,7 +931,7 @@ def verify_projects(page):
     upload(same_clip)
     page.click("#apply-project")
     assert page.evaluate("""cutStart.value === '0.387' && !cutEnd.value && cutUndo.disabled &&
-        cutRedo.disabled && !favorites.length && favoriteBody.hidden""")
+        cutRedo.disabled && !favorites.length && favoriteBody.hidden && favoriteUndo.disabled && favoriteRedo.disabled""")
     page.click("#projects")
     upload(raw)
     page.emulate_media(reduced_motion="reduce")

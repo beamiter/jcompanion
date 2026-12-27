@@ -33,6 +33,7 @@ try {
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
           cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
           cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount &&
+          favoriteUndo.disabled && favoriteRedo.disabled && el('favorite-tools').hidden &&
           el('cut-shift').hidden && cutStep.disabled && favoriteSave.disabled &&
           el('cut-favorites').hidden === play.disabled && !favorites.length &&
           favoritePlay.disabled && favoriteExport.disabled && el('favorite-nav').hidden, 'initial cut controls');
@@ -210,7 +211,7 @@ try {
     el('favorite-prev').disabled && el('favorite-next').disabled && elapsed === 120,
     'single favorite needs no program');
   press(stage, 'Escape');
-  for (const control of [favoriteToggle, favoriteName, favoriteSave, ...favoriteList.querySelectorAll('button')]) {
+  for (const control of [favoriteToggle, favoriteName, favoriteSave, ...favoriteList.querySelectorAll('button:not([hidden])')]) {
     fitInside(control, el('cut'));
   }
   favoriteList.querySelector('button').click();
@@ -234,6 +235,28 @@ try {
   check(!cutPreview.disabled && !cutBoard.disabled && cutExport.disabled, 'exclusive end includes only one frame');
   check(!cutNav.hidden && cutFrames.childElementCount === 6, 'held poses can still be navigated');
   const marked = cutIndex;
+  favoriteSave.click();
+  check(!favoriteList.querySelector('canvas'), 'no thumbnails until arranging');
+  favoriteManage.click();
+  const favoriteRows = [...favoriteList.children];
+  for (const control of [favoriteManage, favoriteSort, favoriteUndo, favoriteRedo,
+    ...favoriteList.querySelectorAll('canvas, button')]) fitInside(control, el('cut'));
+  check(favoriteRows[0].querySelector('.up').disabled && favoriteRows[1].querySelector('.down').disabled &&
+    !favoriteSort.disabled && favoriteName.disabled && !favoriteUndo.disabled, 'order controls at bounds');
+  const still = favoriteRows[1].querySelector('canvas');
+  check(still.toDataURL() === cutFrames.querySelector('canvas').toDataURL(), 'first source frame in favorite row');
+  contrast.click();
+  check(still !== favoriteRows[1].querySelector('canvas'), 'refresh favorite image with palette');
+  contrast.click();
+  favoriteSort.click();
+  check(favorites[0].untilMs === 240 && favorites[1].untilMs === 6000 && favoriteSort.disabled,
+    'sort equal starts by end');
+  favoriteUndo.click();
+  check(favorites[0].untilMs === 6000 && favorites[1].untilMs === 240, 'undo sorting as one step');
+  favoriteManage.click();
+  favoriteUndo.click();
+  check(favorites.length === 1 && !favoriteRedo.disabled && cutIndex === marked && elapsed === 240,
+    'undoing a favorite does not touch marks or playhead');
   cutFrames.lastElementChild.click();
   check(!playing && elapsed === 239 && scrub.value === '239' && cutIndex === marked, 'jump inside a single frame');
   seek(119);
@@ -312,6 +335,10 @@ try {
   check(favorites.length === 7 && !favoriteName.disabled && !favoriteSave.disabled &&
     cutStart.value === '0.160' && document.activeElement === favoriteList.lastElementChild.firstElementChild,
     'removal leaves marks alone and preserves keyboard access');
+  check(!press(document.activeElement, 'z', {ctrlKey:true}) && favorites.length === 8 &&
+    favorites.at(-1).fromMs === 159 && !favoriteRedo.disabled, 'undo removal in list');
+  check(!press(document.activeElement, 'z', {metaKey:true, shiftKey:true}) && favorites.length === 7 &&
+    press(favoriteName, 'z', {ctrlKey:true}), 'redo removal without capturing native text shortcuts');
   favoriteName.value = 'draft';
   // Begin in the middle of the picker. A single program visits every
   // performance exactly once without letting a late timer drift the clock.
@@ -319,6 +346,7 @@ try {
   choose('moon_boat');
   check(!cutEnd.value && cutExport.disabled && cutUndo.disabled && cutRedo.disabled, 'new clip clears selection');
   check(!favorites.length && !favoriteList.childElementCount && !favoriteName.value && favoriteBody.hidden &&
+    favoriteUndo.disabled && favoriteRedo.disabled && favoriteHistory.length === 1 &&
     currentProject().format === 'eva-project/v1', 'new clip clears favorites and unsaved labels');
   all.click();
   check(playing && program.length === 12 && new Set(program.map(t => t.id)).size === 12 &&
@@ -437,6 +465,7 @@ try {
     }
     for (const control of [favoritePlay, favoriteExport, el('favorite-duration')]) fitInside(control, el('cut'));
     check(playing && preview.index === 0 && +scrub.max === 3819 && elapsed === 4357 &&
+      favoriteUndo.disabled && favoriteRedo.disabled && el('favorite-tools').hidden &&
       favoritePart.length === 3 && favoriteName.disabled && favoriteSave.disabled &&
       favoriteList.lastElementChild.lastElementChild.disabled, 'start collection at first saved mark');
     advance(3714);

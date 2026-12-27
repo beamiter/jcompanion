@@ -356,6 +356,32 @@ timelines, starting another program, switching to static motion or
 closing the page clears them. Save the project first to keep them.
 The playlist and image downloads exclude favorite names.
 
+#### Arrange favorites and recover edits
+
+Choose **整理收藏** to see a numbered list with the first frame of
+each range. Use the up and down buttons to move an entry one place.
+With a row button focused, **Alt+↑** or **Alt+↓** moves the entry and
+keeps focus with it. Choose **按起点排序** to put the whole list in source
+time order. When two ranges begin together, the shorter one comes first.
+Choose **完成整理** to return to the name field.
+
+Changes take effect immediately. Playback, project files and new
+**导出收藏动图** downloads use the displayed order. An export already
+in progress keeps the order it captured, even while paused. During
+**连播收藏** the list is for navigation. Exit the preview to resume editing.
+
+Use **撤销收藏** and **重做收藏** to reverse or reapply up to 50 changes,
+including additions, renames, removals and moves. Sorting the entire
+list counts as one change. You can undo removing the last entry.
+With focus on a list button, the collection heading or the arrangement
+controls, use **Ctrl+Z** and **Ctrl+Shift+Z** or **Ctrl+Y**. On a Mac use
+**⌘Z** and **⌘⇧Z**. The name field keeps its own text shortcuts. The
+stage shortcuts still control the separate selection history.
+
+Saving a project keeps the current list in order. Neither undo history
+is saved. Restoring a project, changing timelines or switching to static
+motion clears both histories.
+
 #### Play or export all favorites in order
 
 With at least one favorite, choose **连播收藏** in **选段收藏**. Each
@@ -504,7 +530,7 @@ To check the preview at four viewport widths, run
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
 For environments that block local file URLs, the optional Python Playwright
 mode loads the HTML in memory. The second check reloads a downloaded project
-and playlist, including favorites, selection boundaries and reduced motion,
+and playlist, including favorite order, selection boundaries and reduced motion,
 and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
 in the downloaded animations, including partial frame delays and cuts
