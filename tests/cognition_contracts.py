@@ -203,11 +203,15 @@ class CognitionContracts(legacy.DaemonContracts):
         host.send(dict(type="dialogue_start", turn_id="t1", context=context,
                        text="哪里出错了？", approved_selection=None))
         self.assertEqual(host.until("dialogue")["status"], "generating")
-        host.context(None, None, 2, "pane-b")
+        # Idle Calm can legitimately choose the same "sit" as the delayed
+        # decision. Pin the new pane to a different, observable work pose.
+        host.context("build-b", "beta", 2, "pane-b")
+        host.task("build-b", 1, "running")
+        host.pose("look_at")
         reply = host.until("dialogue", lambda r: r["turn_id"] == "t1", timeout=8)
         self.assertEqual(reply["status"], "generated_for_previous_context")
         self.assertEqual(reply["context"], context)
-        self.assertNotEqual(host.reply_pose(), "sit")
+        self.assertEqual(host.reply_pose(), "look_at")
 
     def dialogue_fixture(self, message, **options):
         d = decision(mode="reply", utterance=message, gesture=None, attention_ref=None,
