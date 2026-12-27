@@ -489,6 +489,10 @@ impl DialogueStatus {
                 NeedsYou,
                 "Memory is paused. Clear memory sources to continue without memory, or resume memory and send again.",
             ),
+            "memory_context_budget_narrow_scope" => (
+                NeedsYou,
+                "The selected memories are too large for this reply. Choose fewer memory sources or clear them, then send again.",
+            ),
             "provider_RoleUnavailable" => (NeedsYou, "That model choice is unavailable."),
             "provider_CredentialMissing" => (Offline, "No cloud credential is configured."),
             "provider_CredentialUnsafe" => (
@@ -824,6 +828,15 @@ mod tests {
             DialogueStatus::from_wire("unexpected_internal_code").state,
             DialogueState::Unavailable
         );
+    }
+
+    #[test]
+    fn memory_budget_failure_explains_how_to_send_again() {
+        let status = DialogueStatus::from_wire("memory_context_budget_narrow_scope");
+        assert_eq!(status.state, DialogueState::NeedsYou);
+        assert!(!status.pending());
+        assert!(status.text.contains("memory sources"));
+        assert!(status.text.contains("send again"));
     }
 
     #[test]

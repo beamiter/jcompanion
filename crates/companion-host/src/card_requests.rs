@@ -146,6 +146,8 @@ impl CardRequests {
 #[derive(Default)]
 pub(super) struct DialogueQueue {
     pub ready: VecDeque<Reply>,
+    // There is at most one turn whose progress the card will accept.
+    stopping: bool,
     // Only identifiers of unanswered turns. An unknown completion can still
     // be delivered to its source card, never presented as a new answer here.
     outstanding: VecDeque<(ContextRef, String)>,
@@ -165,6 +167,28 @@ impl DialogueQueue {
         });
     }
 
+    pub fn stop_progress(&mut self) {
+        self.stopping = true;
+        self.clear_progress();
+    }
+
+    /// A successful move is ordered after the old conversation's answers.
+    /// The host may already have sent a new turn before polling this receipt.
+    pub fn retire_answers(&mut self, context: &ContextRef) {
+        for reply in &mut self.ready {
+            if let Reply::Dialogue {
+                context: ctx,
+                status,
+                ..
+            } = reply
+            {
+                if ctx == context && status == "generated" {
+                    *status = "generated_for_previous_context".into();
+                }
+            }
+        }
+    }
+
     pub fn request(&mut self, request: &Request) {
         match request {
             Request::DialogueStart {
@@ -176,6 +200,7 @@ impl DialogueQueue {
             | Request::DialogueStartWorkspace {
                 context, turn_id, ..
             } => {
+                self.stopping = false;
                 if self.outstanding.len() == super::WORKER_QUEUE_CAPACITY {
                     self.outstanding.pop_front();
                 }
@@ -187,18 +212,7 @@ impl DialogueQueue {
                 action: ConversationAction::New | ConversationAction::Clear,
             } => {
                 self.outstanding.retain(|(ctx, _)| ctx != context);
-                for reply in &mut self.ready {
-                    if let Reply::Dialogue {
-                        context: ctx,
-                        status,
-                        ..
-                    } = reply
-                    {
-                        if ctx == context && status == "generated" {
-                            *status = "generated_for_previous_context".into();
-                        }
-                    }
-                }
+                self.retire_answers(context);
             }
             _ => {}
         }
@@ -218,7 +232,7 @@ impl DialogueQueue {
                 if id == turn_id && ctx == context && DialogueStatus::from_wire(old).pending())
         });
         if pending {
-            return !self.full();
+            return !self.stopping && !self.full();
         }
         if self.full() {
             self.clear_progress();

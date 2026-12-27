@@ -1884,6 +1884,9 @@ impl SharedHost {
                     {
                         if self.gate.conversation_transfer_supported {
                             if !self.current_card(context) {
+                                if status == "moved" {
+                                    self.dialogue.retire_answers(context);
+                                }
                                 self.history.transfers.observe(context, status);
                                 continue;
                             }
@@ -1895,6 +1898,7 @@ impl SharedHost {
                                 continue;
                             }
                             if matches!(status.as_str(), "imported" | "moved") {
+                                self.dialogue.retire_answers(context);
                                 self.card_requests = Default::default();
                                 self.retire_turn();
                             }
@@ -2505,6 +2509,12 @@ impl SharedHost {
                 .observe_local_work(task_id, *context_revision, *status);
         }
         match request {
+            Request::DialogueCancel { ref turn_id } if self.card_requests.current_turn(turn_id) => {
+                // Keep the actual outcome and source receipt. Cancellation
+                // can race an answer the provider has already completed.
+                self.dialogue.stop_progress();
+                self.send_control(request);
+            }
             Request::Withdraw => {
                 self.history.withdraw_transferred_history();
                 self.card_context = None;

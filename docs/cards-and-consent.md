@@ -28,6 +28,10 @@ The shared host keeps only the newest unread progress update for a turn.
 When the answer arrives it replaces that update. Starting a new conversation
 or clearing the current one routes earlier answers to their original cards
 even in the same pane and revision. This includes answers waiting to be displayed.
+After cancellation the host suppresses pending updates for that turn and
+keeps the actual outcome, including an answer already completed. A successful
+conversation move or import also retires unread answers from the previous
+conversation. A subsequent turn can still display its own progress and answer.
 
 DialogueStart carries explicit user text <=8192 bytes. A missing or invalid private `PROFILE/provider.json` leaves the work card in local mode. Enabled config rejects duplicate and unknown fields and checks the file owner and mode. The worker resolves credentials when dispatching an enabled provider request. The provider adapter README lists the exact configuration. The [implementation record](evidence/eva-plan-2026-11-30.md) includes the real connection, usage, and dialogue results.
 
@@ -171,6 +175,28 @@ The preview stores no question and makes no model request. Both
 Dialogue needs its own scope grants and checks the 4096-byte memory
 budget across scopes. Paused memory blocks previews. An old coordinator
 requires an upgrade before the CLI will prompt for a question.
+
+#### Understand the matches and check the size limit
+
+Add `--explain` to the preview command. Each entry gains a `reason` object
+with `term_hits`, `phrase_hits`, `v1_bytes` and `v2_bytes`. Adding the two
+hit counts gives the relevance score. A fallback has zero hits. The CLI
+never prints matched words or excerpts. Byte counts can disclose approximate
+text lengths, so treat this report as private.
+
+The `budget` object gives the sums for this scope, `limit_bytes` (4096),
+`v1_fits` and `v2_fits`. Check the column matching your provider's
+`decision` setting. v1 counts the serialized memory entries including
+JSON escapes. v2 counts the UTF-8 text of each `key: value`. These are
+separate memory limits for the respective routes. Neither measures the
+whole request or tokens. `context_budget_applied` stays false because
+an oversized candidate is still visible in the preview.
+
+For several scopes, preview the same question in each and add that route's
+bytes across distinct scopes. Changes in content, expiry or confidence can
+change the result between reads. If the total exceeds 4096, the work card
+asks you to select fewer memory sources or clear the selection and resend.
+The saved records stay intact.
 
 ### Count memories by kind
 

@@ -1689,3 +1689,145 @@ fn pausing_or_inspecting_keeps_completed_answers_on_the_same_conversation() {
         assert!(host.take_dialogue().is_none());
     }
 }
+
+#[test]
+fn cancelling_retires_only_the_named_turns_progress_and_waits_for_its_actual_result() {
+    for terminal in ["provider_Cancelled", "generated", "provider_Timeout"] {
+        let (mut host, requests, events) = unthreaded_native_host();
+        host.gate.dialogue_progress_supported = true;
+        host.gate.conversation_supported = true;
+        host.gate.conversation_sources_supported = true;
+        let ctx = observe(&mut host, 1);
+        host.send(dialogue_request(&ctx, "first"));
+        let waiting = dialogue_event(&ctx, "first", "waiting_provider");
+        let send = |reply| events.send(WorkerEvent::Reply(reply)).unwrap();
+        let cancel = |id: &str| Request::DialogueCancel { turn_id: id.into() };
+        send(waiting.clone());
+        host.poll();
+        host.send(cancel("different"));
+        assert_eq!(host.take_dialogue(), Some(waiting.clone()));
+
+        send(waiting);
+        host.poll();
+        host.send(cancel("first"));
+        assert!(requests.try_iter().any(|r| r == cancel("first")));
+        assert!(host.take_dialogue().is_none());
+        let sources = conversation_sources(&ctx, "first");
+        send(sources.clone());
+        for phase in [
+            DialoguePhase::UsingTool {
+                name: "search_memory".into(),
+            },
+            DialoguePhase::WaitingProvider,
+        ] {
+            send(Reply::DialogueProgress {
+                turn_id: "first".into(),
+                context: ctx.clone(),
+                phase,
+            });
+            host.poll();
+            assert!(host.take_dialogue().is_none());
+        }
+        assert_eq!(host.take_conversation(), Some(sources));
+        let result = dialogue_event(&ctx, "first", terminal);
+        send(result.clone());
+        host.poll();
+        host.send(dialogue_request(&ctx, "second"));
+        let next = dialogue_event(&ctx, "second", "generating");
+        send(next.clone());
+        host.poll();
+        host.send(cancel("first"));
+        assert_eq!(host.take_dialogue(), Some(result));
+        assert_eq!(host.take_dialogue(), Some(next));
+        assert!(host.take_dialogue().is_none());
+    }
+}
+
+#[test]
+fn successful_moves_readdress_queued_answers_without_retiring_a_newer_send() {
+    for status in ["moved", "imported", "transfer_unavailable", "revoked"] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.conversation_transfer_supported = true;
+        let ctx = observe(&mut host, 1);
+        let send = |reply| events.send(WorkerEvent::Reply(reply)).unwrap();
+        host.send(dialogue_request(&ctx, "prior"));
+        send(dialogue_event(&ctx, "prior", "generated"));
+        host.poll();
+        match status {
+            "revoked" => host.send(Request::ConversationTransferRevoke {
+                context: ctx.clone(),
+            }),
+            "moved" => {}
+            _ => host.send(Request::ConversationTransferImport {
+                context: ctx.clone(),
+                code: "b".repeat(32),
+            }),
+        }
+        let transfer = Reply::ConversationTransfer {
+            context: ctx.clone(),
+            status: status.into(),
+            code: None,
+        };
+        send(transfer.clone());
+        // The daemon has finished moving the conversation. The renderer
+        // sends again before its next poll processes the movement receipt.
+        host.send(dialogue_request(&ctx, "next"));
+        let fresh = dialogue_event(&ctx, "next", "generated");
+        send(fresh.clone());
+        host.poll();
+        let earlier = if matches!(status, "moved" | "imported") {
+            "generated_for_previous_context"
+        } else {
+            "generated"
+        };
+        assert_eq!(host.take_conversation_transfer(), Some(transfer));
+        assert_eq!(
+            host.take_dialogue(),
+            Some(dialogue_event(&ctx, "prior", earlier))
+        );
+        assert_eq!(host.take_dialogue(), Some(fresh));
+        assert!(host.take_dialogue().is_none());
+    }
+}
+
+#[test]
+fn a_move_while_away_readdresses_only_the_original_pane() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.conversation_transfer_supported = true;
+    let source = observe(&mut host, 1);
+    host.send(dialogue_request(&source, "source"));
+    let send = |reply| events.send(WorkerEvent::Reply(reply)).unwrap();
+    send(dialogue_event(&source, "source", "generated"));
+    host.poll();
+    let other = ContextRef {
+        pane_id: "other".into(),
+        ..source.clone()
+    };
+    host.send(Request::ContextObserved {
+        context: other.clone(),
+    });
+    host.send(dialogue_request(&other, "other"));
+    let answer = dialogue_event(&other, "other", "generated");
+    send(answer.clone());
+    send(Reply::ConversationTransfer {
+        context: source.clone(),
+        status: "moved".into(),
+        code: None,
+    });
+    host.poll();
+    assert!(host.take_conversation_transfer().is_none());
+    host.send(Request::ContextObserved {
+        context: source.clone(),
+    });
+    assert_eq!(
+        host.take_dialogue(),
+        Some(dialogue_event(
+            &source,
+            "source",
+            "generated_for_previous_context"
+        ))
+    );
+    host.send(Request::ContextObserved { context: other });
+    assert_eq!(host.take_dialogue(), Some(answer));
+    assert!(host.take_dialogue().is_none());
+}
