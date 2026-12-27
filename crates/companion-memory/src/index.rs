@@ -338,24 +338,28 @@ impl Store {
                 paused,
             });
         }
-        // Rank only timestamps and IDs. Read the full records and sidecars
-        // by primary key for at most one page plus the matching lookahead.
+        // If the clock caught up with the cursor, skip every ID at 'now'
+        // without adding one to a maximum timestamp.
+        let (at, id) = after.filter(|&(at, _)| at > now).unwrap_or((now, i64::MAX));
+        // A tuple comparison can rescan an entire group of equal deadlines.
+        // Seek separately into the rest of that group and all later groups.
+        // Only fetch full records and sidecars for one page plus lookahead.
         let mut statement = tx.prepare_cached(&format!(
             "{INDEX_SELECT}
-             JOIN (SELECT id,expires FROM entries
-                   WHERE scope=?1 AND expires>?2 AND expires<=?3
-                     AND (?4 IS NULL OR kind=?4) AND (expires,id)>(?5,?6)
-                   ORDER BY expires,id LIMIT ?7) p ON p.id=e.id
+             JOIN (SELECT expires,id FROM entries
+                   WHERE scope=?1 AND expires=?2 AND id>?3 AND (?5 IS NULL OR kind=?5)
+                   UNION ALL
+                   SELECT expires,id FROM entries
+                   WHERE scope=?1 AND expires>?2 AND expires<=?4 AND (?5 IS NULL OR kind=?5)
+                   ORDER BY expires,id LIMIT ?6) p ON p.id=e.id
              ORDER BY p.expires,p.id"
         ))?;
-        let (at, id) = after.unwrap_or((0, 0));
         let rows = statement.query(params![
             key,
-            now as i64,
-            before_or_at as i64,
-            kind.map(kind_str),
             at as i64,
             id,
+            before_or_at as i64,
+            kind.map(kind_str),
             (limit + 1) as i64,
         ])?;
         let (entries, next_after) = Self::index_rows(rows, &key, limit, |entry, _| {
@@ -911,6 +915,41 @@ mod tests {
                 break;
             }
             assert_eq!(before, Some(expected_id + 2));
+        }
+    }
+
+    #[test]
+    fn expiring_walk_resumes_within_ties_and_continues_to_later_groups() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+             INSERT INTO entries(id,scope,key,value,source,revision,created,expires,kind)
+             SELECT n,'global',n,'a','s',1,1,10+n%4,
+                    CASE WHEN n%3=0 THEN 'preference' ELSE 'note' END FROM ids",
+                [MAX_ENTRIES],
+            )
+            .unwrap();
+        let mut expected: Vec<_> = (1..=MAX_ENTRIES)
+            .filter(|id| id % 3 == 0 && matches!(id % 4, 1 | 2))
+            .map(|id| (10 + (id % 4) as u64, id))
+            .collect();
+        expected.sort_unstable();
+        let mut cursor = None;
+        let mut groups = expected.chunks(20).peekable();
+        while let Some(group) = groups.next() {
+            let page = store
+                .expiring_page(&Scope::Global, 10, 12, cursor, 20, Some(Kind::Preference))
+                .unwrap();
+            let actual: Vec<_> = page
+                .entries
+                .iter()
+                .map(|entry| (entry.expires_at.unwrap(), entry.id))
+                .collect();
+            assert_eq!(actual, group);
+            cursor = group.last().copied().filter(|_| groups.peek().is_some());
+            assert_eq!(page.next_after, cursor);
         }
     }
 

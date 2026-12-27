@@ -443,7 +443,13 @@ impl Store {
         }
         // A management page can seek directly into one scope in ID order.
         // The unique (scope, key) index would require sorting the matches.
-        db.execute_batch("CREATE INDEX IF NOT EXISTS entries_scope_id ON entries(scope,id);")?;
+        // For deadline pages the implicit rowid suffix is the ID tie-breaker.
+        // Omit permanent entries and keep bodies out of both indexes.
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS entries_scope_id ON entries(scope,id);
+             CREATE INDEX IF NOT EXISTS entries_scope_expiry
+                 ON entries(scope,expires) WHERE expires IS NOT NULL;",
+        )?;
         // Keep schema-2 entries readable by older clients and coordinators.
         // A matching revision is required so an older writer cannot leave a stale date.
         db.execute_batch(
@@ -4585,29 +4591,39 @@ mod tests {
     }
 
     #[test]
-    fn schema_two_adds_the_page_index_without_rewriting_reviewed_memory() {
+    fn schema_two_adds_page_indexes_without_rewriting_reviewed_memory() {
         let mut original = Store::in_memory().unwrap();
         save(&mut original, put(Scope::Global, "existing note"));
+        save(&mut original, expiry(1, Some(50)));
         original.set_paused(true).unwrap();
         let entry = original.get(1).unwrap().unwrap();
         let generation = original.generation;
         // Simulate a schema-2 file from before indexed management paging.
         original
             .db
-            .execute_batch("DROP INDEX entries_scope_id")
+            .execute_batch("DROP INDEX entries_scope_id; DROP INDEX entries_scope_expiry;")
             .unwrap();
         let store = Store::from_connection(original.db).unwrap();
-        let columns = store
-            .db
-            .prepare("PRAGMA index_info(entries_scope_id)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(2))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(columns, ["scope", "id"]);
+        let columns = |name: &str| {
+            store
+                .db
+                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+                .unwrap()
+                .query_map([name], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(columns("entries_scope_id"), ["scope", "id"]);
+        assert_eq!(columns("entries_scope_expiry"), ["scope", "expires"]);
         assert_eq!(store.generation, generation);
         assert!(store.paused());
+        let page = store
+            .expiring_page(&Scope::Global, 10, 50, None, 1, None)
+            .unwrap();
+        assert!(page.paused);
+        assert_eq!(page.entries[0].id, entry.id);
+        assert_eq!(page.entries[0].revision, entry.revision);
         assert_eq!(store.list(&Scope::Global, 10, 1).unwrap(), [entry]);
     }
 

@@ -82,7 +82,7 @@ struct Deadlines {
     paused: bool,
 }
 
-fn deadlines_from_pages(store: &Store, scope: &Scope) -> Result<Deadlines> {
+fn deadlines_from_pages(store: &Store, scope: &Scope, walk: bool) -> Result<Deadlines> {
     let mut cursor = None;
     let mut entries = Vec::new();
     loop {
@@ -95,8 +95,10 @@ fn deadlines_from_pages(store: &Store, scope: &Scope) -> Result<Deadlines> {
         cursor = page.next_before_id;
         if cursor.is_none() {
             entries.sort_unstable();
-            let more = entries.len() > 20;
-            entries.truncate(20);
+            let more = !walk && entries.len() > 20;
+            if more {
+                entries.truncate(20);
+            }
             return Ok(Deadlines {
                 next_after: entries.last().copied().filter(|_| more),
                 entries,
@@ -106,17 +108,25 @@ fn deadlines_from_pages(store: &Store, scope: &Scope) -> Result<Deadlines> {
     }
 }
 
-fn deadlines_direct(store: &Store, scope: &Scope) -> Result<Deadlines> {
-    let page = store.expiring_page(scope, NOW, NOW + WEEK, None, 20, None)?;
-    Ok(Deadlines {
-        entries: page
-            .entries
-            .into_iter()
-            .map(|row| (row.expires_at.unwrap(), row.id))
-            .collect(),
-        next_after: page.next_after,
-        paused: page.paused,
-    })
+fn deadlines_direct(store: &Store, scope: &Scope, walk: bool) -> Result<Deadlines> {
+    let mut cursor = None;
+    let mut entries = Vec::new();
+    loop {
+        let page = store.expiring_page(scope, NOW, NOW + WEEK, cursor, 20, None)?;
+        entries.extend(
+            page.entries
+                .into_iter()
+                .map(|row| (row.expires_at.unwrap(), row.id)),
+        );
+        if !walk || page.next_after.is_none() {
+            return Ok(Deadlines {
+                entries,
+                next_after: page.next_after,
+                paused: page.paused,
+            });
+        }
+        cursor = page.next_after;
+    }
 }
 
 fn measure<T: Eq + std::fmt::Debug>(
@@ -144,24 +154,42 @@ fn measure<T: Eq + std::fmt::Debug>(
 
 fn main() -> Result<()> {
     let expiring = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [] => false,
-        [flag] if flag == "--expiring" => true,
-        _ => return Err(Error::Invalid("usage: stats_benchmark [--expiring]")),
+        [] => None,
+        [flag] if flag == "--expiring" => Some(false),
+        [flag] if flag == "--expiring-walk" => Some(true),
+        _ => {
+            return Err(Error::Invalid(
+                "usage: stats_benchmark [--expiring|--expiring-walk]",
+            ))
+        }
     };
     let scope = Scope::Project("alpha".into());
     for repeats in [16, 1365] {
         let body = "私密".repeat(repeats);
         let store = fixture(&scope, &body)?;
-        let (label, [pages, direct]) = if expiring {
+        let (label, [pages, direct]) = if let Some(walk) = expiring {
             let (expected, times) = measure(
-                || deadlines_from_pages(&store, &scope),
-                || deadlines_direct(&store, &scope),
+                || deadlines_from_pages(&store, &scope, walk),
+                || deadlines_direct(&store, &scope, walk),
             )?;
             assert!(expected.paused);
-            let positions: Vec<_> = (0..20).map(|i| (NOW + WEEK, i * 4 + 3)).collect();
+            // All 1,024 matches share a single timestamp, so the full walk
+            // exercises repeated seeks within that group, including a short last page.
+            let count = if walk { 1024 } else { 20 };
+            let positions: Vec<_> = (0..count).map(|i| (NOW + WEEK, i * 4 + 3)).collect();
             assert_eq!(expected.entries, positions);
-            assert_eq!(expected.next_after, positions.last().copied());
-            ("expiring_page", times)
+            assert_eq!(
+                expected.next_after,
+                positions.last().copied().filter(|_| !walk)
+            );
+            (
+                if walk {
+                    "expiring_walk"
+                } else {
+                    "expiring_page"
+                },
+                times,
+            )
         } else {
             let (expected, times) = measure(
                 || count_pages(&store, &scope),

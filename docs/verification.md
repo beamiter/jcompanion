@@ -46,6 +46,20 @@ escaped input. Each result is the median of nine batches of 20. The
 ordinary unit tests check that both methods produce identical messages.
 No benchmark sends a provider request.
 
+## Memory deadline benchmark
+
+```sh
+cargo run --locked --release -p companion-memory --example stats_benchmark -- --expiring-walk
+```
+
+The fixture contains 4,096 entries, including 1,024 with the same upcoming
+deadline. The benchmark follows every continuation in batches of 20, checks
+the short final page and compares every deadline and ID with a full metadata
+scan. It reports median wall time for 96-byte and 8,190-byte bodies. Run the
+same benchmark source against both libraries to compare versions. The
+coordinator adds a partial SQLite index on scope and expiry at first open.
+These timings exclude opening the store, creating the index and IPC.
+
 ## Dialogue history benchmark
 
 Build each revision in release mode with the same toolchain. Pass one or
