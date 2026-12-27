@@ -73,13 +73,18 @@ between frames, then press **Enter** or **Space** to jump to the stage.
 Choose **选段分镜 PNG** for a single image with up to six evenly spaced
 frames, their original timestamps and scene labels.
 
+Open **选段收藏** and choose **收藏当前** to keep up to eight named ranges
+on this timeline. Select a name to restore its marks in one undoable step.
+Save the project before changing timelines or closing the page. This player
+reads both the original v1 format and v2 projects with saved ranges.
+
 Choose **专注观看** or press **F** with focus on the stage to hide the editor.
 The scene menu jumps to any part of a playlist or the current preview.
 In the editor, press **I** and **O** on the stage to mark the start and end,
 or choose **选中本段** for the exact boundaries of the current scene.
 Choose **撤销** or **重做** to step through the last 50 selection edits.
 With focus on the artwork, use **Ctrl+Z** and **Ctrl+Shift+Z** (⌘ on Mac).
-Project files retain the current marks. Undo history stays in this session.
+Project files retain the marks and favorites. Undo history stays in this session.
 When both views are open, **Esc** leaves focus mode first.
 
 Open **同时看 8 套皮肤**
@@ -180,6 +185,15 @@ in order. The default is seven days. Use `--days` to look further ahead.
 
 To continue, replace `--days 30` with `--after` followed by the returned
 `next_after` string. Keep the same scope and any `--kind` filter.
+
+To [rename a memory key](docs/cards-and-consent.md#rename-a-memory-key),
+use the ID and revision from `--memory-list`. Enter the new key at the
+prompt and check both keys before confirming. The body, evidence, expiry
+and confidence stay intact. An existing key in that scope blocks the edit.
+
+```sh
+./target/debug/jcompaniond --memory-rename 12 --scope project:alpha --revision 3
+```
 
 To [change the deadline](docs/cards-and-consent.md#change-an-expiry)
 without retyping the value or resetting confidence, substitute the

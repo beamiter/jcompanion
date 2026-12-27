@@ -44,6 +44,14 @@ The five-minute code remains valid after the source connection closes. An accept
 
 After a successful move, choose **This pane** and **Load** in the destination's history panel to read the imported exchanges. Hosts that negotiate `transferred_dialogue_history_v1` show those live messages with their original host and pane labels. This view follows the current working conversation. Locking the desktop hides history. After unlocking the same connection, use **Load** to see it again. Task, project and voice history keep their existing scopes.
 
+If you submit two import codes before the first reply arrives, a rejected
+code no longer hides a successful move. The host tracks pending attempts
+for the exact destination without retaining the codes. Clearing the card,
+changing context, locking or disconnecting discards pending imports.
+Protocol v1 identifies the pane and status on a transfer reply. To avoid
+ambiguous failure messages, finish an import before exporting from the
+same pane.
+
 ### Models and connection
 
 Hosts that negotiate `provider_controls_v1` show the daemon's configured model roles, estimated Standard rates, local remaining budget and credential check status. Quick and Deep are per-turn choices. The saved Local, On demand, or Limited suggestions mode is shared across the profile. A local check sends nothing to the provider. The separately labeled live test sends a fixed probe and reserves up to one cent against the profile budget.
@@ -169,6 +177,29 @@ pages. Restart the query to review changes. A null cursor ends the list.
 Each project or task page requires a fresh scope review. This read works
 while recall is paused and grants no model access. It never changes an
 expiry. A coordinator without `memory_expiring_v1` needs an upgrade.
+
+### Rename a memory key
+
+Find the current ID and revision with `--memory-list`. For example, to
+correct a key in project `alpha`, substitute the values from its row.
+
+```sh
+jcompaniond --memory-rename 12 --scope project:alpha --revision 3
+```
+
+Confirm the project or task scope, then type the new key on standard input.
+Use 1 to 128 ASCII letters, digits or characters from `_-.:`. Check the old
+and new keys in the metadata review. Press Enter to cancel or enter the
+six-character code to save. The CLI receives no body or evidence. The
+receipt gives the ID and new revision. If it is lost, refresh the list.
+
+Renaming preserves the ID, body, kind, origin, evidence, deadline and
+confidence assessment, including the original assessment time. An expired
+record stays expired. The new key and update time can affect search and
+recall order. The command grants no model access. It requires
+`memory_rename_v1` and unpaused memory. A key already in use in the same
+scope cannot be overwritten. A lock or intervening edit invalidates the
+review.
 
 ### Change an expiry
 
