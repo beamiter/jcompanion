@@ -22,6 +22,25 @@ pub struct IndexPage {
     pub paused: bool,
 }
 
+const EXPIRING_SOON_MS: u64 = 7 * 86_400_000;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct KindStats {
+    pub kind: Kind,
+    pub active: u64,
+    pub expired: u64,
+    /// A subset of active entries with a deadline in the next seven days.
+    pub expiring_soon: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct IndexStats {
+    pub by_kind: Vec<KindStats>,
+    /// Earliest future deadline in Unix milliseconds, even beyond seven days.
+    pub next_expiry_at: Option<u64>,
+    pub paused: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexFilters {
     pub kind: Option<Kind>,
@@ -148,6 +167,65 @@ struct IndexRequest<'a> {
 }
 
 impl Store {
+    /// Read counts for one explicit scope at a single Unix-millisecond instant.
+    /// The summary checks the fields it counts. It never decodes a memory body.
+    pub fn index_stats(&self, scope: &Scope, now: u64) -> Result<IndexStats> {
+        if now > i64::MAX as u64 {
+            return Err(Error::Invalid("memory timestamp"));
+        }
+        let scope = scope.key()?;
+        let tx = self.db.unchecked_transaction()?;
+        let paused = database_paused(&tx)?;
+        // Stream only the two required columns and check one extra row so
+        // an over-capacity scope cannot silently produce partial totals.
+        let mut statement =
+            tx.prepare_cached("SELECT kind,expires FROM entries WHERE scope=?1 LIMIT ?2")?;
+        let mut rows = statement.query(params![scope, MAX_ENTRIES + 1])?;
+        let mut by_kind = [
+            Kind::Note,
+            Kind::Preference,
+            Kind::ProjectKnowledge,
+            Kind::Experience,
+            Kind::Procedure,
+        ]
+        .map(|kind| KindStats {
+            kind,
+            ..KindStats::default()
+        });
+        let mut next_expiry_at: Option<u64> = None;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            if count > MAX_ENTRIES {
+                return Err(Error::Invalid("memory capacity"));
+            }
+            let kind = row_text(row, 0)?;
+            let stats = by_kind
+                .iter_mut()
+                .find(|item| kind_str(item.kind) == kind)
+                .ok_or(Error::Invalid("memory kind"))?;
+            let expires_at = row
+                .get::<_, Option<i64>>(1)?
+                .map(u64::try_from)
+                .transpose()
+                .map_err(|_| Error::Invalid("memory timestamp"))?;
+            if let Some(at) = expires_at {
+                if at <= now {
+                    stats.expired += 1;
+                    continue;
+                }
+                next_expiry_at = Some(next_expiry_at.map_or(at, |previous| previous.min(at)));
+                stats.expiring_soon += u64::from(at - now <= EXPIRING_SOON_MS);
+            }
+            stats.active += 1;
+        }
+        Ok(IndexStats {
+            by_kind: by_kind.into(),
+            next_expiry_at,
+            paused,
+        })
+    }
+
     /// Management only. The pause flag, filters, revision-specific metadata
     /// and lookahead row all come from the same SQLite snapshot.
     pub fn index_page(
@@ -298,6 +376,142 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_include_all_kinds_and_isolate_scopes_while_paused() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        let now = 1_700_000_000_000_i64;
+        let empty = store.index_stats(&scope, now as u64).unwrap();
+        assert!(!empty.paused);
+        assert_eq!(empty.next_expiry_at, None);
+        assert_eq!(empty.by_kind.len(), 5);
+        assert!(empty
+            .by_kind
+            .iter()
+            .all(|s| (s.active, s.expired, s.expiring_soon) == (0, 0, 0)));
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(scope,key,value,source,revision,created,kind,expires) VALUES
+             ('global','g','v','s',1,1,'note',?1+1),
+             ('task:alpha','t','v','s',1,1,'note',?1+2),
+             ('project:beta','p','v','s',1,1,'note',?1+3),
+             ('project:alpha','a','v','s',1,1,'note',NULL),
+             ('project:alpha','b','v','s',1,1,'note',?1),
+             ('project:alpha','c','v','s',1,1,'preference',?1+4),
+             ('project:alpha','d','v','s',1,1,'project_knowledge',?1+604800000),
+             ('project:alpha','e','v','s',1,1,'experience',?1+604800001),
+             ('project:alpha','f','v','s',1,1,'procedure',?1-1)",
+                [now],
+            )
+            .unwrap();
+        store.set_paused(true).unwrap();
+        store.db.execute_batch("PRAGMA query_only=ON;").unwrap();
+        let stats = store.index_stats(&scope, now as u64).unwrap();
+        assert!(stats.paused);
+        assert_eq!(stats.next_expiry_at, Some(now as u64 + 4));
+        let counts = stats
+            .by_kind
+            .iter()
+            .map(|s| (s.kind, s.active, s.expired, s.expiring_soon))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            counts,
+            [
+                (Kind::Note, 1, 1, 0),
+                (Kind::Preference, 1, 0, 1),
+                (Kind::ProjectKnowledge, 1, 0, 1),
+                (Kind::Experience, 1, 0, 0),
+                (Kind::Procedure, 0, 1, 0),
+            ]
+        );
+        let global = store.index_stats(&Scope::Global, now as u64).unwrap();
+        assert_eq!(global.next_expiry_at, Some(now as u64 + 1));
+        let later = store.index_stats(&scope, now as u64 + 604_800_001).unwrap();
+        assert_eq!(later.next_expiry_at, None);
+        assert_eq!(later.by_kind.iter().map(|s| s.expired).sum::<u64>(), 5);
+        assert_eq!(later.by_kind[0].active, 1);
+    }
+
+    #[test]
+    fn stats_keep_distant_deadlines_and_handle_the_sqlite_time_limit() {
+        let store = Store::in_memory().unwrap();
+        let max = i64::MAX as u64;
+        store
+            .db
+            .execute(
+                "INSERT INTO entries(scope,key,value,source,revision,created,expires)
+             VALUES('global','a','v','s',1,1,?1)",
+                [i64::MAX],
+            )
+            .unwrap();
+        for (now, soon, next) in [
+            (0, 0, Some(max)),
+            (max - 604_800_001, 0, Some(max)),
+            (max - 604_800_000, 1, Some(max)),
+            (max - 1, 1, Some(max)),
+            (max, 0, None),
+        ] {
+            let stats = store.index_stats(&Scope::Global, now).unwrap();
+            assert_eq!(stats.next_expiry_at, next);
+            assert_eq!(stats.by_kind[0].expiring_soon, soon);
+            assert_eq!(stats.by_kind[0].expired, u64::from(now == max));
+        }
+        assert!(store.index_stats(&Scope::Global, max + 1).is_err());
+        assert!(store.index_stats(&Scope::Task("".into()), 0).is_err());
+    }
+
+    #[test]
+    fn stats_validate_only_the_projected_fields_and_the_pause_flag() {
+        let store = Store::in_memory().unwrap();
+        // A summary must not decode keys, values, source IDs or provenance.
+        store.db.execute_batch(
+            "INSERT INTO entries(scope,key,value,source,revision,created,kind,source_refs)
+             VALUES('global',CAST(x'FF' AS TEXT),CAST(x'FF' AS TEXT),CAST(x'FF' AS TEXT),1,1,'note','invalid');"
+        ).unwrap();
+        assert_eq!(
+            store.index_stats(&Scope::Global, 10).unwrap().by_kind[0].active,
+            1
+        );
+        for update in [
+            "UPDATE entries SET kind='unknown'",
+            "UPDATE entries SET kind='note', expires=-1",
+            "UPDATE entries SET expires='invalid'",
+            "UPDATE entries SET expires=1.5",
+            "UPDATE entries SET expires=NULL; UPDATE settings SET value=2 WHERE key='paused'",
+        ] {
+            store.db.execute_batch(update).unwrap();
+            assert!(store.index_stats(&Scope::Global, 10).is_err(), "{update}");
+        }
+    }
+
+    #[test]
+    fn stats_reject_an_overfull_scope_instead_of_returning_partial_counts() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute(
+                "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?1)
+             INSERT INTO entries(scope,key,value,source,revision,created)
+             SELECT 'global',n,'v','s',1,1 FROM ids",
+                [MAX_ENTRIES],
+            )
+            .unwrap();
+        let stats = store.index_stats(&Scope::Global, 10).unwrap();
+        assert_eq!(stats.by_kind[0].active, MAX_ENTRIES as u64);
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(scope,key,value,source,revision,created)
+             VALUES('global','extra','v','s',1,1);",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.index_stats(&Scope::Global, 10),
+            Err(Error::Invalid("memory capacity"))
+        ));
+    }
 
     #[test]
     fn excerpts_preserve_the_first_literal_match_and_count_unicode_characters() {

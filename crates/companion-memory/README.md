@@ -49,6 +49,24 @@ characters. An ellipsis marks each omitted end. The store borrows the
 body to build the excerpt and returns no source ID or evidence references.
 Treat excerpts as private because a short value can fit in full.
 
+`index_stats` counts one scope using the same SQLite snapshot for entries
+and the pause flag. It returns five rows in a fixed order, including zero
+counts for missing kinds. The order is `note`, `preference`,
+`project_knowledge`, `experience`, `procedure`.
+
+Times are Unix milliseconds. A deadline at or before `now` is expired.
+Entries without deadlines stay active. The `expiring_soon` count is part
+of `active` and covers deadlines strictly after `now` and through
+`now + 604800000` (seven days). `next_expiry_at` is the earliest future
+deadline even if it falls outside that window. It is absent if none remain.
+
+The summary query selects only kind and expiry. It never decodes entry
+keys, bodies, source IDs or evidence. It checks the selected fields and
+the pause setting, so a successful summary does not verify stored text.
+Invalid scopes, unknown kinds, invalid timestamps, a corrupt pause setting
+or more than 4,096 rows in the requested scope cause an error. No partial
+counts are returned.
+
 Scope discovery, page and metadata lookups, pause checks and retrieval reuse
 prepared statements. Each call binds the scope and other parameters again,
 so later pages see edits and deletions. After the first scope page, SQLite
@@ -213,6 +231,8 @@ SQLite's `instr(lower(value),lower(query))`, including embedded NULs, binary
 values and oversized rows. Tests also exercise both trusted schema settings.
 Search page tests cover combined filters, literal wildcard characters,
 multibyte excerpts, JSON escaping and corrupt matching lookahead rows.
+Summary tests cover empty and paused scopes, expiry boundaries through
+SQLite's maximum integer timestamp, invalid inputs and the capacity limit.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
@@ -241,5 +261,22 @@ It walks all scope pages nine times, using the daemon's page size of 16 and
 checking every name and continuation cursor. Each mode reports median wall
 time excluding setup, insertion and result checks. Compare the same example
 on the same machine under a similar workload. No real profile is opened.
+
+### Measuring scope statistics
+
+```sh
+cargo run --locked --release -p companion-memory --example stats_benchmark
+```
+
+The example compares counting 205 metadata pages (up to 20 entries each)
+with one `index_stats` call. It fills two in-memory stores with 4,096
+synthetic entries each, using 96-byte and 8,190-byte values. Each store
+contains all five kinds, with deadlines at the expiry and seven-day
+boundaries, just beyond the window, or absent.
+
+After warming both paths, the example alternates their order over 21 pairs.
+It checks all counts, the next expiry and pause state after every read.
+Median wall times exclude setup and result checks. This measures storage
+calls only, without daemon IPC or CLI startup.
 
 Dependency API: <https://docs.rs/rusqlite/0.41.1/rusqlite/>.
