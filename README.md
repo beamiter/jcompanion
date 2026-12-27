@@ -63,6 +63,9 @@ enter seconds to three decimal places, then choose **导出选段动图**.
 A selection can cross scene boundaries. Choose **预览选段** to play
 just that range. Turn on looping to rehearse the cut. **退出预览** or
 **Esc** restores the position where you started the preview.
+In **分镜导航**, click a thumbnail to pause at that frame. With a thumbnail
+focused, use the left and right arrows or **Home** and **End** to move
+between frames, then press **Enter** or **Space** to jump to the stage.
 Choose **选段分镜 PNG** for a single image with up to six evenly spaced
 frames, their original timestamps and scene labels.
 
@@ -173,6 +176,18 @@ in order. The default is seven days. Use `--days` to look further ahead.
 
 To continue, replace `--days 30` with `--after` followed by the returned
 `next_after` string. Keep the same scope and any `--kind` filter.
+
+To [change the deadline](docs/cards-and-consent.md#change-an-expiry)
+without retyping the value or resetting confidence, substitute the
+entry's current ID and revision in this example.
+
+```sh
+./target/debug/jcompaniond --memory-set-expiry 12 --scope project:alpha --revision 3 --expires-in 7d
+```
+
+Review the key and both deadlines, then enter the displayed code to save.
+The seven days start at review time. Use `never` to remove the deadline.
+Renewing an expired record makes it eligible for consented retrieval again.
 
 List the expired preferences in a project. Omit `--kind` for all kinds,
 or use `--status active` for entries that have not expired.
