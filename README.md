@@ -77,6 +77,9 @@ Open **选段收藏** and choose **收藏当前** to keep up to eight named rang
 on this timeline. Select a name to restore its marks in one undoable step.
 Save the project before changing timelines or closing the page. This player
 reads both the original v1 format and v2 projects with saved ranges.
+Choose **整理收藏** to move a range with the arrow buttons or **Alt+↑/↓**.
+**按起点排序** sorts the list by start time. **撤销收藏** and **重做收藏**
+keep the last 50 list edits separate from your clip marks.
 Choose **连播收藏** to play just the saved ranges in list order.
 Use **导出收藏动图** to export that sequence as one APNG. Gaps are
 skipped and overlapping portions play once for each range that includes them.
@@ -164,6 +167,20 @@ expiry, then type the displayed code to save. A correction clears the
 previous confidence and evidence. By default it keeps the kind and expiry.
 Both `--memory-add` and `--memory-edit` accept [multi-line input and
 expiry options](docs/cards-and-consent.md#correct-a-saved-memory).
+
+## Preview what Eva might recall
+
+To check which memories match a question in one scope, run
+
+```sh
+./target/debug/jcompaniond --memory-preview --scope project:alpha
+```
+
+Confirm the project, then type your question on one line. Add `--zh` for
+a Chinese summary. The [local preview](docs/cards-and-consent.md#preview-recall-for-a-question)
+shows up to four keys and their metadata in recall order. It flags a
+fallback when no question terms match. The preview runs before the
+dialogue size check. It makes no model call and grants no model access.
 
 ## Review expired memories
 
