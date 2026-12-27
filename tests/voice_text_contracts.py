@@ -125,6 +125,56 @@ class VoiceTextContracts(HistoryContracts):
             self.assertNotIn(reply, (self.profile / ledger).read_text())
         self.record('save', source=saved[0]['source'], scope=saved[0]['scope'])
 
+    def test_identical_replies_on_different_turns_keep_their_own_reviewed_captions(self):
+        eva = self.voice()
+        eva.until('voice_text_retention')
+        host = self.text_host('spoken-repeats')
+        context = host.context(project='p')
+        reply = '好的。'
+
+        def review(activation, turn, caption):
+            request_id = self.request(host, context)
+            asked = eva.until('voice_text_request')
+            self.assertEqual((asked['voice_session_id'], asked['turn_id']), (activation, turn))
+            eva.answer(dict(type='voice_text_offer', request_id=asked['request_id'],
+                            voice_session_id=activation, turn_id=turn, reply=reply, caption=caption))
+            return self.status(host, request_id)
+
+        keys = []
+        for i, caption in enumerate(('移到右边', '移到左边'), 1):
+            activation, turn = f'session-{i}', f'turn-{i}'
+            eva.spoken_turn(activation, turn, reply)
+            self.assertEqual(review(activation, turn, caption), 'voice_text_review_ready')
+            proposal = host.until('memory_review')['review']
+            change = proposal['change']
+            self.assertEqual(change['source_event_id'], f'voice:{activation}:{turn}')
+            self.assertIn(caption, change['value'])
+            self.assertIn('Eva: ' + reply, change['value'])
+            self.assertNotIn(activation, change['key'])
+            self.assertNotIn(turn, change['key'])
+            self.assertNotIn(caption, change['key'])
+            self.assertNotIn(reply, change['key'])
+            self.assertEqual(len(self.entries()), i - 1)
+            host.send(dict(type='memory_approve', context=context, review_id=proposal['id'],
+                           digest=proposal['digest']))
+            self.assertEqual(host.until('memory_result')['status'], 'committed')
+            self.assertNotIn(change['key'], keys)
+            keys.append(change['key'])
+        saved = self.entries()
+        self.assertEqual([row['key'] for row in saved], keys)
+        self.assertNotIn('移到左边', saved[0]['value'])
+        self.assertNotIn('移到右边', saved[1]['value'])
+        for caption in ('移到左边', '另一种转写', None):
+            self.assertEqual(review('session-2', 'turn-2', caption), 'voice_text_review_ready')
+            proposal = host.until('memory_review')['review']
+            self.assertEqual(proposal['change']['key'], keys[-1])
+            host.send(dict(type='memory_approve', context=context, review_id=proposal['id'],
+                           digest=proposal['digest']))
+            self.assertEqual(host.until('memory_result')['status'], 'memory_conflict')
+        self.assertEqual(self.entries(), saved)
+        self.assertFalse(any(r['type'] == 'memory_review' for r in host.pending))
+        self.record('repeated_reply', approved=len(keys), retried_without_overwrite=True)
+
     def test_unrequested_mismatched_or_wrong_turn_text_is_never_proposed(self):
         eva = self.voice()
         eva.until('voice_text_retention')

@@ -34,12 +34,8 @@ pub struct Pending {
 
 /// Same digest Eva records for `ReplyGenerated`: SHA-256 of the JSON string.
 pub fn reply_digest(reply: &str) -> String {
-    let bytes = serde_json::to_vec(&serde_json::Value::String(reply.into()))
-        .expect("a string is serializable");
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let bytes = serde_json::to_vec(reply).expect("a string is serializable");
+    format!("{:x}", Sha256::digest(bytes))
 }
 
 /// Builds the proposal only for the exact turn that was requested and only
@@ -79,9 +75,13 @@ pub fn proposal(
     if value.len() > MAX_VALUE_BYTES {
         return Err("voice_text_too_large");
     }
+    // Common replies repeat across turns. Keep the key stable across retries
+    // even if a caption changes. A JSON pair keeps embedded ':' unambiguous.
+    let turn = serde_json::to_vec(&(voice_session_id, turn_id)).expect("strings are serializable");
+    let turn_digest = format!("{:x}", Sha256::digest(turn));
     Ok(MemoryChange::Put {
         scope,
-        key: format!("voice-reply-{}", &digest[..16]),
+        key: format!("voice-reply-{}-{}", &digest[..16], &turn_digest[..16]),
         value,
         source_event_id: source,
         expected_revision: None,
@@ -110,6 +110,28 @@ mod tests {
             .collect();
         assert_eq!(reply_digest("好的"), expected);
         assert_ne!(reply_digest("a\"b"), reply_digest("a'b"));
+    }
+    #[test]
+    fn repeated_replies_are_distinct_per_turn_even_with_embedded_separators() {
+        let key = |session: &str, turn: &str, caption: Option<&str>| {
+            let mut spoken = offer("好的。");
+            spoken.voice_session_id = session.into();
+            spoken.turn_id = turn.into();
+            spoken.caption = caption.map(String::from);
+            let digests = [reply_digest(&spoken.reply)];
+            let Ok(MemoryChange::Put { key, .. }) =
+                proposal(&spoken, MemoryScope::Global, session, turn, &digests)
+            else {
+                panic!("put")
+            };
+            key
+        };
+        let first = key("a:b", "c", Some("右边"));
+        assert_eq!(first, key("a:b", "c", None));
+        assert_eq!(first, key("a:b", "c", Some("右侧")));
+        assert_ne!(first, key("a:b", "d", None));
+        assert_ne!(first, key("a", "c", None));
+        assert_ne!(first, key("a", "b:c", None));
     }
     #[test]
     fn only_the_recorded_reply_of_the_requested_turn_becomes_a_proposal() {

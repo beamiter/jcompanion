@@ -448,7 +448,29 @@ also clears pending review status. An explicit request to forget all retained
 speech can still finish while locked. If that connection drops before its
 reply, the host reports the outcome as unconfirmed.
 
-`VoiceTextReview{request_id, context, scope}` needs the host's exact current context, an unlocked desktop, unpaused memory and a scope allowed for that context (Global must be chosen explicitly). The coordinator picks the newest turn of the connected Eva in this coordinator session that recorded a generated reply and asks Eva for exactly that turn. The offered reply must hash to a `ReplyGenerated` digest recorded for that turn; otherwise nothing is proposed. A verified offer becomes an ordinary `MemoryPropose` bound to the requesting host connection: key `voice-reply-<digest prefix>`, source `voice:<activation>:<turn>`, a value that labels the source and whether the request was transcribed, no overwrite, no truncation (over 8192 bytes is refused). It is saved only if the user approves the exact review. `VoiceTextForget` asks Eva to drop its retained text. One relay runs at a time; a missing answer times out after 5 seconds. `Reply::VoiceText{request_id, status}` reports each outcome and never claims a save.
+`VoiceTextReview{request_id, context, scope}` needs the host's exact current
+context, an unlocked desktop, unpaused memory and an allowed scope. The user
+must choose Global explicitly. The coordinator asks the connected Eva for its
+newest turn with a recorded reply in this coordinator session. Only an exact
+match to a `ReplyGenerated` digest for that turn can become a `MemoryPropose`
+on the requesting host connection.
+
+Each review shows the source `voice:<activation>:<turn>` and whether the
+request was transcribed. The digest verifies Eva's reply only. It does not
+verify the provider caption. The coordinator refuses values over 8192 bytes
+without truncating them. Saving requires approval of the exact review.
+
+New entries use `voice-reply-<reply digest prefix>-<turn digest prefix>`.
+Each prefix is 16 hex digits of SHA-256. The turn digest covers the JSON pair
+`[activation, turn]`. Two turns with the same reply can keep distinct captions.
+Retrying the same reply on the same turn keeps the same key even if the
+caption changes or disappears. Approval cannot overwrite an existing entry in
+that scope. Earlier entries keep their original keys.
+
+`VoiceTextForget` asks Eva to drop retained text. Only one request runs at a
+time. The host checks both the request ID and the action before reporting
+success from `Reply::VoiceText{request_id, status}`. A five-second timeout or
+an unexpected answer leaves forgetting unconfirmed.
 
 ## Proactive notices
 Off by default. With provider `decision: "v2"` and `proactivity: "companion"`, a new failed, needs-review or succeeded task receipt goes through the cognition wake filter (`companion-cognition::trigger`): quiet setting, unlocked and known desktop, background budget below 80% of the day, the body's host negotiated notices and its current context can see that task (same explicit project, or the exact current task), same cause not seen within 30 minutes (4 hours after a dismissal), at most 2 per hour. Typing, a voice lease or another request in flight defers it; a deferred fact older than 5 minutes or superseded by a newer revision is dropped. Duplicate receipts never wake anything.

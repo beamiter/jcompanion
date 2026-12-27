@@ -26,12 +26,26 @@ pub struct VoiceTextStatus {
     revision: u64,
 }
 
-fn message(status: &str) -> String {
+fn message(action: Action, status: &str) -> String {
+    if action == Action::Forget {
+        return match status {
+            "voice_text_forgotten" => "Eva dropped every retained spoken reply.",
+            "voice_text_timeout" => {
+                "Eva did not answer in time. Forgetting could not be confirmed. Try again."
+            }
+            "voice_text_busy" => "Another spoken-text request is in progress. Try again.",
+            "voice_text_eva_unavailable" => {
+                "Eva voice is unavailable. Forgetting could not be confirmed."
+            }
+            "voice_text_not_negotiated" => "Update the Eva coordinator to forget spoken replies.",
+            _ => "Forgetting could not be confirmed. Try again.",
+        }
+        .into();
+    }
     match status {
         "voice_text_review_ready" => {
             "Verified against the recorded reply and sent to Memory review. Only your approval there saves it."
         }
-        "voice_text_forgotten" => "Eva dropped every retained spoken reply.",
         "voice_text_not_retained" => {
             "Eva no longer holds that reply. It expired or was never kept."
         }
@@ -46,6 +60,7 @@ fn message(status: &str) -> String {
             "Eva's text did not match the recorded reply. Nothing was proposed."
         }
         "voice_text_too_large" => "That reply is too long for one memory entry.",
+        "voice_text_source_too_long" => "The voice source identifier is too long for memory.",
         "desktop_locked_or_unknown" => "Unavailable while the session is locked or unknown.",
         "stale_context" => "The pane or task changed. Try again.",
         "memory_scope_denied" => "Choose the current task/project or explicitly choose Global.",
@@ -53,7 +68,7 @@ fn message(status: &str) -> String {
         "voice_text_timeout" => "Eva did not answer in time. Nothing was proposed.",
         "voice_text_not_negotiated" => "Update the Eva coordinator to review spoken replies.",
         "memory_conflict" => "A memory entry for this reply already exists.",
-        other => return format!("Spoken text unavailable: {other}"),
+        _ => "Eva could not confirm this review. Try again.",
     }
     .into()
 }
@@ -90,12 +105,11 @@ impl VoiceTextStatus {
         let Reply::VoiceText { request_id, status } = reply else {
             return false;
         };
-        if self.pending.is_some()
-            && self.request_id == *request_id
-            && status != "voice_text_requested"
-        {
-            self.pending = None;
-            self.set(message(status));
+        if self.request_id != *request_id || status == "voice_text_requested" {
+            return true;
+        }
+        if let Some(action) = self.pending.take() {
+            self.set(message(action, status));
         }
         true
     }
@@ -147,6 +161,32 @@ mod tests {
         assert!(!view.observe(&Reply::Ack));
     }
     #[test]
+    fn only_the_requested_action_can_report_success() {
+        let mut view = VoiceTextStatus::default();
+        let review = view.begin(Action::Review).unwrap();
+        view.observe(&reply(review, "voice_text_forgotten"));
+        assert!(view.status().contains("could not confirm this review"));
+        for status in [
+            "voice_text_review_ready",
+            "voice_text_not_retained",
+            "voice_text_unexpected_answer",
+            "voice_text_timeout",
+            "voice_text_retention_paused",
+        ] {
+            let forget = view.begin(Action::Forget).unwrap();
+            view.observe(&reply(forget, status));
+            assert!(!view.pending());
+            assert!(view.status().contains("Forgetting could not be confirmed"));
+            assert!(!view.status().contains("proposed"));
+            let revision = view.revision();
+            view.observe(&reply(forget, "voice_text_forgotten"));
+            assert_eq!(view.revision(), revision);
+        }
+        let retry = view.begin(Action::Forget).unwrap();
+        view.observe(&reply(retry, "voice_text_forgotten"));
+        assert!(view.status().contains("dropped"));
+    }
+    #[test]
     fn failures_never_claim_a_save_and_disconnect_clears_pending() {
         let mut view = VoiceTextStatus::default();
         for status in [
@@ -165,6 +205,9 @@ mod tests {
         assert!(!view.pending() && view.status().contains("Nothing was proposed"));
         let id = view.begin(Action::Review).unwrap();
         view.observe(&reply(id, "surprise"));
-        assert_eq!(view.status(), "Spoken text unavailable: surprise");
+        assert_eq!(
+            view.status(),
+            "Eva could not confirm this review. Try again."
+        );
     }
 }
