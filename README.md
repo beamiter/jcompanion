@@ -23,6 +23,17 @@ profile unchanged. After startup, use `--doctor PROFILE --probe` to check
 that the local socket answers with the session and boot ID recorded in
 this profile. Add `--zh` for the same check in Chinese.
 
+Use `jcompaniond --usage PROFILE` for a [local text budget snapshot](docs/deployment.md#local-text-budget).
+It counts pending reservations against the daily and monthly limits without
+settling them. Add `--zh` for a Chinese summary. The command also works while
+the coordinator is running.
+
+To see why a plan is waiting, run
+`jcompaniond --plan-review PLAN_ID --context FILE --state blocked`.
+The [plan summary](docs/organism-plan-runtime.md) shows each blocked node's
+unfinished direct dependencies and totals for the whole plan. Omit the state
+and use `--summary` to list every node.
+
 The default socket is `$XDG_RUNTIME_DIR/jcompanion/eva.sock`, falling back to
 `PROFILE/companion.sock` without a runtime directory. `EVA_COMPANION_SOCKET`
 overrides both ends. Use an existing, owned 0700 parent for an override.
