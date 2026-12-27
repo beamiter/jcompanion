@@ -65,12 +65,14 @@ enum WriteMode {
     Add,
     Edit,
     Delete,
+    SetExpiry,
 }
 
 fn usage(mode: WriteMode) -> io::Error {
     let command = match mode {
         WriteMode::Add => "--memory-add",
         WriteMode::Edit => "--memory-edit ID --revision N",
+        WriteMode::SetExpiry => return io::Error::other("usage: jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID --expires-in 45s|30m|2h|7d|never [--socket PATH]"),
         WriteMode::Delete => return io::Error::other("usage: jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
     };
     io::Error::other(format!("usage: jcompaniond {command} --scope global|project:ID|task:ID [--kind note|preference|project_knowledge|experience|procedure] [--expires-in 45s|30m|2h|7d|never] [--multiline] [--socket PATH]"))
@@ -78,7 +80,7 @@ fn usage(mode: WriteMode) -> io::Error {
 
 fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Result<Options> {
     let usage = || usage(mode);
-    let writing_value = mode != WriteMode::Delete;
+    let writing_value = matches!(mode, WriteMode::Add | WriteMode::Edit);
     let (mut scope, mut socket, mut revision, mut kind) = (None, None, None, None);
     let mut expiry = Expiry::Keep;
     let mut multiline = false;
@@ -105,7 +107,7 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--expires-in") if writing_value && expiry == Expiry::Keep => {
+            Some("--expires-in") if mode != WriteMode::Delete && expiry == Expiry::Keep => {
                 expiry = argument
                     .to_str()
                     .and_then(Expiry::parse)
@@ -114,7 +116,9 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
             _ => return Err(usage()),
         }
     }
-    if mode != WriteMode::Add && revision.is_none() {
+    if mode != WriteMode::Add && revision.is_none()
+        || mode == WriteMode::SetExpiry && expiry == Expiry::Keep
+    {
         return Err(usage());
     }
     Ok(Options {
@@ -304,9 +308,108 @@ pub fn delete(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     if current.entry != row.entry {
         return Err(changed());
     }
-    commit_review(&mut client, context, review).map_err(|error| write_error(error, true))?;
+    commit_review(&mut client, context, review.id, review.digest)
+        .map_err(|error| write_error(error, true))?;
     let receipt = json!({"status":"committed","action":"delete","id":id,"revision":revision});
     writeln!(io::stdout().lock(), "{receipt}")
+}
+
+/// Change only the deadline. No memory body or evidence is needed for this review.
+pub fn set_expiry(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let id = target_id(&mut args, WriteMode::SetExpiry)?;
+    let opts = options(args, WriteMode::SetExpiry)?;
+    let revision = opts.revision.ok_or_else(|| usage(WriteMode::SetExpiry))?;
+    let Some((mut client, context)) =
+        management_client(opts.socket, &opts.scope, Action::SetExpiry).map_err(|e| {
+            if e.kind() == io::ErrorKind::Unsupported {
+                io::Error::other("upgrade the coordinator to use --memory-set-expiry")
+            } else {
+                prepare_error(e)
+            }
+        })?
+    else {
+        return Ok(());
+    };
+    // Resolve once after scope consent. A long review cannot move this deadline.
+    let expires_at = opts.expiry.resolve(None, crate::unix_millis())?;
+    let expiry = expires_at.map_or(MemoryExpiry::Never, MemoryExpiry::At);
+    client
+        .send(Request::MemoryExpiryPropose {
+            context: context.clone(),
+            scope: opts.scope.clone(),
+            id,
+            expected_revision: revision,
+            expiry,
+        })
+        .map_err(prepare_error)?;
+    let Reply::MemoryExpiryReview {
+        context: returned,
+        scope,
+        review_id,
+        digest,
+        as_of_ms,
+        entry,
+        expiry: reviewed,
+    } = Action::SetExpiry
+        .wait(&mut client, |r| {
+            matches!(r, Reply::MemoryExpiryReview { .. })
+        })
+        .map_err(prepare_error)?
+    else {
+        unreachable!()
+    };
+    if returned != context
+        || scope != opts.scope
+        || entry.id != id
+        || entry.revision != revision
+        || reviewed != expiry
+        || !identifier(&entry.key)
+        || as_of_ms == 0
+        || as_of_ms > i64::MAX as u64
+        || expires_at.is_some_and(|at| at <= as_of_ms)
+        || entry.expires_at == expires_at
+        || entry.expired != entry.expires_at.is_some_and(|at| at <= as_of_ms)
+    {
+        return Err(changed());
+    }
+    let mut prompt = json!({
+        "action": "set_expiry", "scope": scope, "entry": entry, "as_of_ms": as_of_ms,
+        "new_expires_at": expires_at, "remove_deadline": expires_at.is_none(),
+        "reactivate_expired_entry": entry.expired, "model_retrieval_granted": false,
+    });
+    if let Expiry::After(ms) = opts.expiry {
+        prompt["expires_in_seconds_at_review"] = json!(ms / 1000);
+    }
+    if !confirm_code(&mut client, review_id, &digest, &prompt, "save")? {
+        return Ok(());
+    }
+    // Observe withdrawals before approval. The daemon rechecks the target,
+    // including ID reuse, and the store generation inside its transaction.
+    if check_pause(&mut client, &context, &scope)? {
+        return Err(io::Error::other("memory_paused"));
+    }
+    if expires_at.is_some_and(|at| at <= crate::unix_millis()) {
+        return Err(io::Error::other("memory expiry passed during review"));
+    }
+    commit_review(&mut client, context, review_id, digest).map_err(|e| write_error(e, true))?;
+    let receipt = json!({"status":"committed", "action":"set_expiry", "id":id,
+        "revision":revision+1, "expires_at": expires_at});
+    writeln!(io::stdout().lock(), "{receipt}")
+}
+
+// IDs start at 1. An empty page observes lock withdrawals and pause changes
+// without requesting any existing entry.
+fn check_pause(client: &mut Client, context: &ContextRef, scope: &MemoryScope) -> io::Result<bool> {
+    fetch_page(
+        client,
+        context,
+        scope,
+        "",
+        Some(1),
+        Instant::now() + Duration::from_secs(10),
+    )
+    .map(|page| page.paused)
+    .map_err(prepare_error)
 }
 
 fn confirm_change(
@@ -315,11 +418,20 @@ fn confirm_change(
     prompt: &serde_json::Value,
     verb: &str,
 ) -> io::Result<bool> {
-    if review.target.is_some()
-        || review.id == 0
-        || review.digest.len() != 64
-        || !review.digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if review.target.is_some() {
+        return Err(io::Error::other("memory write review changed"));
+    }
+    confirm_code(client, review.id, &review.digest, prompt, verb)
+}
+
+fn confirm_code(
+    client: &mut Client,
+    review_id: u64,
+    digest: &str,
+    prompt: &serde_json::Value,
+    verb: &str,
+) -> io::Result<bool> {
+    if review_id == 0 || digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::other("memory write review changed"));
     }
     // A delete digest can recur after a restart. Use a fresh prompt code
@@ -335,9 +447,7 @@ fn confirm_change(
         return Ok(true);
     }
     client
-        .send(Request::MemoryCancel {
-            review_id: review.id,
-        })
+        .send(Request::MemoryCancel { review_id })
         .map_err(prepare_error)?;
     Ok(false)
 }
@@ -419,18 +529,7 @@ fn submit(
         }
         paused
     } else {
-        // IDs start at 1. An empty page observes lock withdrawals without
-        // requesting any existing entry.
-        fetch_page(
-            client,
-            &context,
-            &opts.scope,
-            "",
-            Some(1),
-            Instant::now() + Duration::from_secs(10),
-        )
-        .map_err(prepare_error)?
-        .paused
+        check_pause(client, &context, &opts.scope)?
     };
     if paused {
         return Err(io::Error::other("memory_paused"));
@@ -438,7 +537,8 @@ fn submit(
     if expires_at.is_some_and(|end| end <= crate::unix_millis()) {
         return Err(io::Error::other("memory expiry passed during review"));
     }
-    commit_review(client, context, review).map_err(|error| write_error(error, true))?;
+    commit_review(client, context, review.id, review.digest)
+        .map_err(|error| write_error(error, true))?;
     let mut receipt = json!({"status":"committed","kind":kind});
     if let Some(old) = previous {
         receipt["id"] = json!(old.id);
@@ -460,6 +560,8 @@ fn write_error(error: io::Error, submitted: bool) -> io::Error {
     let message = match error.to_string().as_str() {
         "memory_conflict" => "memory_conflict: key already exists or the review changed",
         "memory_paused" => "memory_paused",
+        "memory_unchanged" => "memory unchanged",
+        "memory_expiry_passed" => "memory expiry passed during review",
         "memory_review_not_owned" | "memory_stale_review" => "memory review expired",
         "desktop_locked_or_unknown" => "desktop_locked_or_unknown",
         "memory_invalid_or_limit" => "memory_invalid_or_limit",

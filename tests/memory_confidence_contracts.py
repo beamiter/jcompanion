@@ -826,10 +826,13 @@ class Confidence(CognitionContracts):
             listener.listen(1)
             listener.settimeout(3)
             for command, feature in [("--memory-stats", "memory_stats_v1"),
-                                     ("--memory-expiring", "memory_expiring_v1")]:
+                                     ("--memory-expiring", "memory_expiring_v1"),
+                                     ("--memory-set-expiry", "memory_set_expiry_v1")]:
+                extra = (["1", "--revision", "1", "--expires-in", "1d"]
+                         if command == "--memory-set-expiry" else [])
                 for reason in ("invalid_schema", "invalid_host_features"):
                     with self.subTest(command=command, reason=reason), subprocess.Popen(
-                        [str(ipc.BINARY), command, "--scope", "project:alpha", "--socket", str(self.path)],
+                        [str(ipc.BINARY), command, *extra, "--scope", "project:alpha", "--socket", str(self.path)],
                         env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE, text=True,
                     ) as cli:
@@ -1059,6 +1062,171 @@ class Confidence(CognitionContracts):
             declined = self.read_cli(*args, answer=answer)
             self.assertEqual((declined.returncode, declined.stdout), (0, ""))
         self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
+    def test_set_expiry_requires_own_feature_scope_and_exact_approved_review(self):
+        host = self.host("expiry-writer", LEGACY + ["memory_set_expiry_v1"])
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "renew", "never forward")
+        original = row["entry"]
+        request = {
+            "type": "memory_expiry_propose", "context": ctx, "scope": original["scope"],
+            "id": original["id"], "expected_revision": 1,
+            "expiry": {"at": int(time.time() * 1000) + 86_400_000},
+        }
+        legacy = self.host("read-expiries", FEATURES + ["memory_expiring_v1"])
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_set_expiry_not_negotiated")
+        for options, error in [
+            ({"scope": {"kind": "project", "id": "beta"}}, "memory_scope_denied"),
+            ({"scope": {"kind": "global"}}, "memory_conflict"),
+            ({"context": {**ctx, "revision": ctx["revision"] + 1}}, "memory_stale_context"),
+            ({"expected_revision": 2}, "memory_conflict"),
+            ({"id": original["id"] + 1}, "memory_conflict"),
+            ({"expiry": {"at": 1}}, "memory_expiry_passed"),
+            ({"expiry": "never"}, "memory_unchanged"),
+        ]:
+            host.send({**request, **options})
+            self.assertEqual(host.until("memory_result")["status"], error)
+        host.send(request)
+        review = host.until("memory_expiry_review")
+        self.assertEqual(review["entry"]["key"], "renew")
+        self.assertEqual(review["expiry"], request["expiry"])
+        self.assertEqual(review["context"], ctx)
+        self.assertEqual(review["scope"], original["scope"])
+        self.assertEqual(review["entry"]["revision"], 1)
+        self.assertIsNone(review["entry"]["expires_at"])
+        self.assertIsNone(review["entry"]["confidence"])
+        for field in ("value", "never forward", "source", "explicit-confidence-fixture", "target"):
+            self.assertNotIn(field, json.dumps(review))
+        approval = {"type": "memory_approve", "context": ctx,
+                    "review_id": review["review_id"], "digest": review["digest"]}
+        other = self.host("wrong-writer", FEATURES + ["memory_set_expiry_v1"])
+        other.send({**approval, "context": other.context(project="alpha")})
+        self.assertEqual(other.until("memory_result")["status"], "memory_review_not_owned")
+        host.send({**approval, "digest": "0" * 64})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_review")
+        self.assertEqual(self.row(host, ctx, original["id"]), row)
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "committed")
+        host.send(approval)
+        self.assertEqual(host.until("memory_result")["status"], "memory_review_not_owned")
+        self.assertEqual(self.row(host, ctx, original["id"])["entry"],
+                         {**original, "revision": 2, "expires_at": request["expiry"]["at"]})
+        self.assertFalse(self.requests())
+
+    def test_set_expiry_cli_reactivates_keeps_confidence_and_can_remove_deadline(self):
+        host = self.host("renew-cli")
+        ctx = host.context(project="alpha")
+        scope = ["--scope", "project:alpha"]
+        added = self.save_cli(
+            ["--memory-add", *scope, "--kind", "experience", "--expires-in", "2d"],
+            "renew-key\nprivate experience\ny\n",
+        )
+        self.assertEqual(added.returncode, 0, added.stderr)
+        row = self.assess(host, ctx, self.row(host, ctx, 1), 910, 86_400_000)
+        args = ["--memory-set-expiry", "1", *scope, "--expires-in"]
+        for revision, duration in [(2, "2s"), (3, "3d"), (4, "never")]:
+            start = int(time.time() * 1000)
+            result = self.save_cli([*args, duration, "--revision", str(revision)], "y\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"model_retrieval_granted": false', result.stderr)
+            self.assertIn('"renew-key"', result.stderr)
+            self.assertIn('"reactivate_expired_entry": ' + str(revision == 3).lower(), result.stderr)
+            self.assertIn('"remove_deadline": ' + str(duration == "never").lower(), result.stderr)
+            for private in ("private experience", "source_event_id", "source_refs", "memory-review-"):
+                self.assertNotIn(private, result.stdout + result.stderr)
+            receipt = json.loads(result.stdout)
+            end = receipt["expires_at"]
+            self.assertEqual(receipt, {"action": "set_expiry", "status": "committed",
+                                       "id": 1, "revision": revision + 1, "expires_at": end})
+            after = self.row(host, ctx, 1)
+            self.assertEqual(after["entry"], {**row["entry"], "revision": revision + 1, "expires_at": end})
+            self.assertEqual(after["metadata"], {**row["metadata"], "updated_at": after["metadata"]["updated_at"]})
+            self.assertGreaterEqual(after["metadata"]["updated_at"], start)
+            if duration == "never":
+                self.assertIsNone(end)
+            else:
+                delta = 2000 if duration == "2s" else 3 * 86_400_000
+                self.assertLessEqual(start + delta, end)
+                self.assertLessEqual(end, int(time.time() * 1000) + delta)
+            if duration == "2s":
+                time.sleep(max(0, end / 1000 - time.time()) + 0.05)
+            upcoming = self.read_cli("--memory-expiring", *scope, answer="y\n")
+            self.assertEqual(upcoming.returncode, 0, upcoming.stderr)
+            self.assertEqual([e["id"] for e in json.loads(upcoming.stdout)["entries"]],
+                             [1] if duration == "3d" else [])
+        self.assertFalse(self.requests())
+
+    def test_set_expiry_cli_rejects_invalid_stale_unconfirmed_or_paused_changes(self):
+        host = self.host("expiry-decline")
+        ctx = host.context(project="alpha")
+        row = self.put(host, ctx, "original", "hidden-value")
+        base = ["--memory-set-expiry", "1", "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        valid = [*args, "--expires-in", "3d"]
+        for invalid in [args, [*base, "--expires-in", "1d"], [*valid, "--kind", "note"],
+                        [*valid, "--multiline"], [*valid, "--revision", "1"],
+                        [*valid, "--expires-in", "never"], [*args, "--expires-in", "never"],
+                        [*args, "--expires-in", "0s"], [*args, "--expires-in", "forever"],
+                        [*base, "--revision", "2", "--expires-in", "1d"],
+                        ["--memory-set-expiry", "1", "--scope", "global", *valid[4:]]]:
+            result = self.read_cli(*invalid, answer="y\ny\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("hidden-value", result.stderr)
+            self.assertNotIn("Type ", result.stderr)
+        for answer in ("n\n", "y\n", "y\ny\n", "y\n\n"):
+            result = self.read_cli(*valid, answer=answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertNotIn("hidden-value", result.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        paused = self.read_cli(*valid, answer="y\n")
+        self.assertNotEqual(paused.returncode, 0)
+        self.assertIn("memory_paused", paused.stderr)
+        self.assertEqual(paused.stdout, "")
+        self.assertEqual(self.row(host, ctx, 1), row)
+        self.assertFalse(self.requests())
+
+    def test_set_expiry_rechecks_lock_elapsed_deadline_and_reused_id(self):
+        host = self.host("expiry-race")
+        ctx = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "expiry-race-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, ctx, False)
+        row = self.put(host, ctx, "same", "old-private")
+        args = ["--memory-set-expiry", "1", "--scope", "project:alpha", "--revision", "1", "--expires-in"]
+
+        def lock():
+            for locked in (True, False):
+                desktop.lock(locked)
+                self.wait_for_lock(host, ctx, locked)
+
+        def replace():
+            deletion = self.propose(host, ctx, {
+                "operation": "delete", "id": 1, "expected_revision": 1,
+            })
+            self.assertEqual(self.approve(host, ctx, deletion), "committed")
+            self.assertEqual(self.put(host, ctx, "same", "new-private")["entry"]["id"], 1)
+
+        for event, duration, error in [(lock, "1d", "desktop_locked_or_unknown"),
+                                       (lambda: time.sleep(1.1), "1s", "expiry passed"),
+                                       (replace, "1d", "memory review expired")]:
+            result = self.save_cli([*args, duration], "y\n", during_review=event)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(error, result.stderr)
+            self.assertNotIn("-private", result.stderr)
+            actual = self.row(host, ctx, 1)
+            if event != replace:
+                self.assertEqual(actual, row)
+            else:
+                self.assertEqual(actual["entry"]["value"], "new-private")
+                self.assertIsNone(actual["entry"]["expires_at"])
+                self.assertEqual(actual["entry"]["revision"], 1)
         self.assertFalse(self.requests())
 
     def test_index_is_negotiated_scoped_batched_and_body_free(self):

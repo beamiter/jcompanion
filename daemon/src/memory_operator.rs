@@ -4,7 +4,7 @@ mod stats;
 mod write;
 pub use expiring::expiring;
 pub use stats::stats;
-pub use write::{add, delete, edit};
+pub use write::{add, delete, edit, set_expiry};
 
 use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
@@ -29,6 +29,7 @@ enum Action {
     Search,
     Stats,
     Expiring,
+    SetExpiry,
     ReadOnly(&'static str),
 }
 
@@ -223,16 +224,21 @@ pub fn run(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
         })?;
         return Ok(());
     }
-    commit_review(&mut client, context, review)?;
+    commit_review(&mut client, context, review.id, review.digest)?;
     println!("memory_confidence_committed {id}");
     Ok(())
 }
 
-fn commit_review(client: &mut Client, context: ContextRef, review: MemoryReview) -> io::Result<()> {
+fn commit_review(
+    client: &mut Client,
+    context: ContextRef,
+    id: u64,
+    digest: String,
+) -> io::Result<()> {
     client.send(Request::MemoryApprove {
         context,
-        review_id: review.id,
-        digest: review.digest,
+        review_id: id,
+        digest,
     })?;
     let Reply::MemoryResult { status, review_id } = wait_until(
         client,
@@ -243,7 +249,7 @@ fn commit_review(client: &mut Client, context: ContextRef, review: MemoryReview)
     else {
         unreachable!()
     };
-    if status != "committed" || review_id != Some(review.id) {
+    if status != "committed" || review_id != Some(id) {
         return Err(io::Error::other("invalid memory commit receipt"));
     }
     Ok(())
@@ -299,6 +305,8 @@ fn connect_management(
             requested.push(HostFeature::MemoryStatsV1);
         } else if matches!(action, Action::Expiring) {
             requested.push(HostFeature::MemoryExpiringV1);
+        } else if matches!(action, Action::SetExpiry) {
+            requested.push(HostFeature::MemorySetExpiryV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -325,7 +333,11 @@ fn connect_management(
             // Only a schema rejection before admission permits a legacy read.
             if matches!(
                 action,
-                Action::Index | Action::Search | Action::Stats | Action::Expiring
+                Action::Index
+                    | Action::Search
+                    | Action::Stats
+                    | Action::Expiring
+                    | Action::SetExpiry
             ) && matches!(
                 error.to_string().as_str(),
                 "invalid_schema" | "invalid_host_features"
@@ -409,6 +421,7 @@ fn management_client(
             Action::Search => prompt("search")?,
             Action::Stats => prompt("stats")?,
             Action::Expiring => prompt("expiring")?,
+            Action::SetExpiry => prompt("set_expiry")?,
         };
         if !approved {
             return Ok(None);

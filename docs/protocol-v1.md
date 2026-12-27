@@ -221,7 +221,8 @@ evidence are returned. No retrieval grant is created.
 
 ## Upcoming memory expirations
 
-Append `memory_expiring_v1` last. It requires `memory_management_metadata_v1`.
+Place `memory_expiring_v1` before `memory_set_expiry_v1` when both are
+present. It requires `memory_management_metadata_v1`.
 Index, search, statistics and confidence support are optional. Each
 `MemoryExpiring` request requires the current `context` and one authorized
 `scope` under the same management and withdrawal rules as `MemoryIndex`.
@@ -244,3 +245,30 @@ Continue strictly after the cursor even if its row was deleted or expired.
 A null cursor means no more matches in this snapshot. A cursor conveys
 no permissions. This operation exposes no body or evidence and grants
 no retrieval access.
+
+## Reviewed memory expiry changes
+
+Append `memory_set_expiry_v1` last. It requires
+`memory_management_metadata_v1` and is independent of expiry listing.
+Each `MemoryExpiryPropose` must supply the current `context`, one authorized
+`scope`, a positive entry `id`, its `expected_revision` and an explicit
+`expiry`. Use `{"at":1900000000000}` for an absolute future deadline in Unix
+milliseconds or `"never"` to remove a deadline. The timestamp must fit a
+signed 64-bit integer. Missing or null expiry is invalid. The ordinary
+`MemoryPropose` change set is unchanged. Unnegotiated requests fail with
+`memory_set_expiry_not_negotiated`.
+
+`MemoryExpiryReview` echoes the context, scope and expiry and supplies
+`as_of_ms`, the original `entry` as a `MemoryIndexEntry`, `review_id` and
+`digest`. Confidence data requires `memory_confidence_v1`. No body, source ID
+or evidence is transmitted. The coordinator binds the full original entry
+to this one review. Show the old and proposed deadlines to the user.
+Only after explicit approval send `MemoryApprove` with the same context,
+review ID and digest on this connection. Decline with `MemoryCancel`.
+
+The write requires unpaused memory, the original revision and generation,
+and a deadline that is still in the future if set. Lock or context loss
+withdraws the review. On a matching committed `MemoryResult`, the revision
+has advanced by one. The original provenance and confidence assessment
+survive the change. Hosts must refresh their metadata after an unknown
+outcome and never automatically retry the write.

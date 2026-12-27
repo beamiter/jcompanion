@@ -133,6 +133,8 @@ pub enum HostFeature {
     MemoryStatsV1,
     /// Metadata for active entries ordered by their upcoming expiry.
     MemoryExpiringV1,
+    /// Review a change to a single expiry without transmitting the memory body.
+    MemorySetExpiryV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -207,7 +209,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         || features.contains(&MemoryIndexV1)
         || features.contains(&MemorySearchV1)
         || features.contains(&MemoryStatsV1)
-        || features.contains(&MemoryExpiringV1))
+        || features.contains(&MemoryExpiringV1)
+        || features.contains(&MemorySetExpiryV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -250,6 +253,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemorySearchV1,
         MemoryStatsV1,
         MemoryExpiringV1,
+        MemorySetExpiryV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -824,6 +828,22 @@ pub struct MemoryExpiryCursor {
     pub expires_at: u64,
     pub id: i64,
 }
+/// Removing a deadline must be explicit. Missing/null fields are not "never".
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MemoryExpiry {
+    At(u64),
+    Never,
+}
+
+impl MemoryExpiry {
+    pub fn deadline(self) -> Option<u64> {
+        match self {
+            Self::At(at) => Some(at),
+            Self::Never => None,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MemoryExpiryWindow {
@@ -1071,6 +1091,13 @@ pub enum Request {
         window: MemoryExpiryWindow,
         limit: u8,
         kind: Option<MemoryManagementKind>,
+    },
+    MemoryExpiryPropose {
+        context: ContextRef,
+        scope: MemoryScope,
+        id: i64,
+        expected_revision: u64,
+        expiry: MemoryExpiry,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1974,6 +2001,15 @@ pub enum Reply {
         context: ContextRef,
         review: MemoryReview,
     },
+    MemoryExpiryReview {
+        context: ContextRef,
+        scope: MemoryScope,
+        review_id: u64,
+        digest: String,
+        as_of_ms: u64,
+        entry: MemoryIndexEntry,
+        expiry: MemoryExpiry,
+    },
     MemoryTypedReview {
         context: ContextRef,
         kind: MemoryManagementKind,
@@ -2823,6 +2859,22 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_query".into())
         }
+        Request::MemoryExpiryPropose {
+            context,
+            scope,
+            id,
+            expected_revision,
+            expiry,
+        } if !valid_context(context)
+            || !valid_scope(scope)
+            || *id <= 0
+            || !(1..i64::MAX as u64).contains(expected_revision)
+            || expiry
+                .deadline()
+                .is_some_and(|at| at == 0 || at > i64::MAX as u64) =>
+        {
+            return Err("invalid_memory_expiry".into())
+        }
         Request::MemoryProposeTyped { change, .. }
             if !matches!(change, MemoryChange::Put { .. }) =>
         {
@@ -3220,6 +3272,64 @@ mod tests {
         ] {
             assert!(!accepts(field, value), "{field}");
         }
+    }
+
+    #[test]
+    fn changing_expiry_requires_negotiation_scope_identity_and_explicit_deadline() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemorySetExpiryV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemoryExpiringV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features[7] = MemorySetExpiryV1;
+        assert!(!valid_host_features(&features));
+
+        let envelope = json!({
+            "protocol_version":1,"event_id":"expiry","source_id":"host","source_seq":1,
+            "boot_id":"boot","session_id":"session","body":{
+                "type":"memory_expiry_propose","context":{"host_id":"host","pane_id":"p","revision":1},
+                "scope":{"kind":"task","id":"build"},"id":1,"expected_revision":1
+            }
+        });
+        let accepts = |msg: &serde_json::Value| decode(&serde_json::to_vec(msg).unwrap()).is_ok();
+        assert!(!accepts(&envelope));
+        let mut msg = envelope;
+        msg["body"]["expiry"] = json!({"at":i64::MAX});
+        assert!(accepts(&msg));
+        msg["body"]["expiry"] = json!("never");
+        assert!(accepts(&msg));
+        for (name, value) in [
+            ("context", json!(null)),
+            ("scope", json!({"kind":"task","id":""})),
+            ("id", json!(0)),
+            ("expected_revision", json!(0)),
+            ("expected_revision", json!(i64::MAX)),
+            ("expiry", json!(null)),
+            ("expiry", json!({"at":0})),
+            ("expiry", json!({"at":u64::MAX})),
+            ("expiry", json!({"at":1,"never":true})),
+            ("value", json!("new")),
+            ("kind", json!("note")),
+            ("source_refs", json!([])),
+        ] {
+            let mut invalid = msg.clone();
+            invalid["body"][name] = value;
+            assert!(!accepts(&invalid), "{name}");
+        }
+        msg["body"]["type"] = json!("memory_propose");
+        assert!(!accepts(&msg));
     }
 
     #[test]

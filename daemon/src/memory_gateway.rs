@@ -475,6 +475,66 @@ impl Gateway {
                     paused: s.paused(),
                 })
             }
+            Request::MemoryExpiryPropose {
+                context,
+                scope,
+                id,
+                expected_revision,
+                expiry,
+            } => {
+                let scope_db = metadata_scope(context, scope, "memory_set_expiry_not_negotiated")?;
+                let expires_at = expiry.deadline();
+                if expires_at.is_some_and(|at| at <= now) {
+                    return Err("memory_expiry_passed".into());
+                }
+                // A missing or out-of-scope ID never substitutes a nearby entry.
+                let original = s
+                    .get(*id)
+                    .map_err(error)?
+                    .filter(|entry| entry.scope == scope_db && entry.revision == *expected_revision)
+                    .ok_or("memory_conflict")?;
+                if original.expires_at == expires_at {
+                    return Err("memory_unchanged".into());
+                }
+                let metadata = s
+                    .entry_metadata(&original)
+                    .map_err(error)?
+                    .ok_or("memory_conflict")?;
+                let review = s
+                    .propose(memory::Change::SetExpiry {
+                        id: *id,
+                        expected_revision: *expected_revision,
+                        expires_at,
+                    })
+                    .map_err(error)?;
+                // Keep the complete target in the daemon. Only the metadata
+                // belonging to the exact reviewed entry may leave this socket.
+                if review.target.as_ref() != Some(&original) {
+                    s.cancel(review.id);
+                    return Err("memory_conflict".into());
+                }
+                let row = memory::index::IndexEntry {
+                    id: original.id,
+                    revision: original.revision,
+                    key: original.key,
+                    created_at: original.created_at,
+                    expires_at: original.expires_at,
+                    updated_at: metadata.updated_at,
+                    kind: metadata.provenance.kind,
+                    origin: metadata.provenance.origin,
+                    confidence: metadata.confidence,
+                };
+                self.reviews.insert((peer, review.id), context.clone());
+                Ok(Reply::MemoryExpiryReview {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    review_id: review.id,
+                    digest: review.digest,
+                    as_of_ms: now,
+                    entry: index_entry(row, confidence_supported, now),
+                    expiry: *expiry,
+                })
+            }
             Request::MemoryPropose { context, change }
             | Request::MemoryProposeTyped {
                 context, change, ..

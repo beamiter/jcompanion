@@ -159,6 +159,26 @@ Each project or task page requires a fresh scope review. This read works
 while recall is paused and grants no model access. It never changes an
 expiry. A coordinator without `memory_expiring_v1` needs an upgrade.
 
+### Change an expiry
+
+Use `jcompaniond --memory-set-expiry ID --revision N --scope SCOPE --expires-in 7d`
+with one current ID and revision. Project and task scopes need a separate
+management review. Check the key, the previous deadline in `entry.expires_at`
+and the proposed `new_expires_at`. The CLI receives metadata only. Enter the
+six-character code to confirm or press Enter to cancel.
+
+Durations replace the current deadline and start when preparing the review.
+Use a positive integer followed by `s`, `m`, `h` or `d`. Use `never` to remove
+a deadline. A renewed entry becomes eligible for existing retrieval grants
+again. This command grants no new access. It preserves the body, evidence,
+origin, kind, confidence and original assessment time. The update time and
+revision advance, which can affect recency ranking. The JSON receipt includes
+the new revision and absolute expiry in Unix milliseconds, or null for no expiry.
+
+Writes require `memory_set_expiry_v1` and unpaused memory. Stale reviews,
+unchanged deadlines and deadlines that pass before saving are rejected.
+If a receipt is lost, check the current revision before trying again.
+
 ### Browse by key
 
 Run `jcompaniond --memory-list --scope global|project:ID|task:ID` to list
