@@ -57,6 +57,12 @@ A selection can cross scene boundaries. Choose **预览选段** to play
 just that range. Turn on looping to rehearse the cut. **退出预览** or
 **Esc** restores the position where you started the preview.
 
+Choose **专注观看** or press **F** with focus on the stage to hide the editor.
+The scene menu jumps to any part of a playlist or the current preview.
+In the editor, press **I** and **O** on the stage to mark the start and end,
+or choose **选中本段** for the exact boundaries of the current scene.
+When both views are open, **Esc** leaves focus mode first.
+
 Open **同时看 8 套皮肤**
 and choose **保存对照图 PNG** to capture the same instant across all eight
 skins in one labeled image. Choose **导出对照动图** to save the entire
@@ -123,6 +129,26 @@ expiry, then type the displayed code to save. A correction clears the
 previous confidence and evidence. By default it keeps the kind and expiry.
 Both `--memory-add` and `--memory-edit` accept [multi-line input and
 expiry options](docs/cards-and-consent.md#correct-a-saved-memory).
+
+## Review expired memories
+
+List the expired preferences in a project. Omit `--kind` for all kinds,
+or use `--status active` for entries that have not expired.
+
+```sh
+./target/debug/jcompaniond --memory-list --scope project:alpha --status expired --kind preference
+```
+
+With the updated coordinator the list requests one page of metadata and
+receives no values. To [delete one entry](docs/cards-and-consent.md#delete-one-memory),
+replace both numbers below with the ID and revision you just checked.
+
+```sh
+./target/debug/jcompaniond --memory-delete 12 --scope project:alpha --revision 3
+```
+
+Check the key and creation time before typing the six-character code.
+Press Enter to cancel. Deletion is permanent and works while recall is paused.
 
 ## Packages
 - `companion-host` and `eva-character-atlas` share the resident renderer, expressions and work cards across hosts.
