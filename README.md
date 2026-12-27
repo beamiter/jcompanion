@@ -47,7 +47,14 @@ of all eight skins and three motion settings with this command. The preview
 includes Moon boat and Snow day. Select **连播全部** to watch all twelve
 performances from the current selection, or open **节目单** to pick and
 reorder a subset. Save the playlist to a local JSON file and import it
-later to edit or replay the same selection. The player supports frame
+later to edit or replay the same selection.
+
+To continue editing after closing the page, open **工程文件** and choose
+**保存当前工程**. The local `eva-project.json` file keeps playback position,
+in/out marks, playlist and appearance. Choose **打开工程**, review the
+summary and press **恢复工程** to resume editing on a paused frame.
+
+The player supports frame
 stepping, looping and 0.5× to 2× playback. Scrub across the program or
 within a single scene. Save a frame as PNG or plain text, or export a
 clip or the chosen program as an animated PNG (APNG). For a shorter
@@ -101,8 +108,16 @@ prompted. For the search, enter `answer.style` before confirming.
 
 The first command lists saved scope names, including `global`, `project:ID`
 or `task:ID` when present. The list command shows keys and metadata.
-Search also prints an excerpt. To see a full value, replace `12` and
-`1` with the ID and revision from the same result.
+Search prints an excerpt by default. To keep value text out of the
+reply, add `--no-excerpt`. For example, search only active preferences
+with the following command and enter the phrase at the prompt.
+
+```sh
+./target/debug/jcompaniond --memory-search --scope project:alpha --kind preference --status active --no-excerpt
+```
+
+To see a full value, replace `12` and `1` with the ID and revision from
+the same result.
 
 ```sh
 ./target/debug/jcompaniond --memory-show 12 --scope project:alpha --revision 1

@@ -202,10 +202,19 @@ command works while retrieval is paused and marks expired entries.
 
 Prompts go to standard error. Standard output contains one JSON report
 with the scope, pause state, entries and `next_before_id`. Each entry
-includes its key, matched fields, an excerpt and available metadata.
-The excerpt shows up to 32 characters on either side of the first match
-or the first 64 characters for a key-only match. Treat these as private
-data. Pages use descending IDs. The default limit is eight and
+includes its key, matched fields and available metadata. By default an
+excerpt shows up to 32 characters on either side of the first value match
+or the first 64 characters for a key-only match. This can reveal an entire
+short value. Use `--no-excerpt` to search both fields while keeping value
+text out of the reply and terminal. Keys and match flags are still private.
+
+Use `--status active|expired` and `--kind` as for the list command. Filters
+apply before pagination. The coordinator needs `memory_search_v1` for
+either filter or `--no-excerpt`. An older coordinator can still handle
+ordinary search. In that case the local CLI receives complete records
+and computes the excerpts. No filtered or excerpt-free request falls back.
+
+Pages use descending IDs. The default limit is eight and
 `--limit` accepts 1 to 20. Repeat the search with the same query and
 `--before-id` set to the returned cursor until it is null. Each invocation
 reads the current state, so intervening edits may change results.
