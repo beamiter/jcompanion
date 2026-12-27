@@ -251,6 +251,12 @@ pub enum Change {
         expected_revision: u64,
         new_key: String,
     },
+    SetKind {
+        id: i64,
+        expected_revision: u64,
+        expected_kind: Kind,
+        new_kind: Kind,
+    },
     Clear {
         scope: Scope,
     },
@@ -598,6 +604,13 @@ impl Store {
             {
                 return Err(Error::Invalid("memory rename target"));
             }
+            Change::SetKind {
+                id,
+                expected_revision,
+                ..
+            } if *id <= 0 || *expected_revision == 0 || *expected_revision >= i64::MAX as u64 => {
+                return Err(Error::Invalid("memory kind target"));
+            }
             Change::Clear { scope } => {
                 scope.key()?;
             }
@@ -618,6 +631,11 @@ impl Store {
                 id,
                 expected_revision,
                 ..
+            }
+            | Change::SetKind {
+                id,
+                expected_revision,
+                ..
             } => {
                 let entry = self.get(*id)?.ok_or(Error::Conflict)?;
                 if entry.revision != *expected_revision {
@@ -629,6 +647,20 @@ impl Store {
                 }
                 if let Change::Rename { new_key, .. } = &change {
                     check_rename(&self.db, &entry, new_key)?;
+                }
+                if let Change::SetKind {
+                    expected_kind,
+                    new_kind,
+                    ..
+                } = &change
+                {
+                    let metadata = self.entry_metadata(&entry)?.ok_or(Error::Conflict)?;
+                    if metadata.provenance.kind != *expected_kind {
+                        return Err(Error::Conflict);
+                    }
+                    if expected_kind == new_kind {
+                        return Err(Error::Invalid("unchanged memory kind"));
+                    }
                 }
                 Some(entry)
             }
@@ -643,6 +675,7 @@ impl Store {
             let tag = match change {
                 Change::SetExpiry { .. } => "expiry_target",
                 Change::Rename { .. } => "rename_target",
+                Change::SetKind { .. } => "kind_target",
                 _ => "confidence_target",
             };
             serde_json::to_vec(&(self.next, self.generation, &change, tag, &target))
@@ -684,7 +717,7 @@ impl Store {
         self.provenance.remove(&id);
     }
     // The original entry was compared inside this transaction. Retain only
-    // the assessment bound to its current revision when editing key or expiry.
+    // the assessment bound to its current revision when editing key, kind or expiry.
     fn edit_metadata(
         tx: &rusqlite::Transaction<'_>,
         target: Option<&Entry>,
@@ -800,6 +833,19 @@ impl Store {
                     Ok(tx.execute(
                         "UPDATE entries SET key=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
                         params![new_key, target.id, target.revision as i64],
+                    )?)
+                })?;
+            }
+            Change::SetKind {
+                expected_kind,
+                new_kind,
+                ..
+            } => {
+                Self::edit_metadata(&tx, approved.review.target.as_ref(), now, |target| {
+                    // Kind is stored separately from the reviewed Entry.
+                    Ok(tx.execute(
+                        "UPDATE entries SET kind=?1,revision=revision+1 WHERE id=?2 AND revision=?3 AND kind=?4",
+                        params![kind_str(new_kind), target.id, target.revision as i64, kind_str(expected_kind)],
                     )?)
                 })?;
             }
@@ -2479,8 +2525,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rename_keeps_an_expired_target_expired_and_preserves_revision_metadata() {
+    fn expired_assessed_store() -> (Store, Scope) {
         let mut store = Store::in_memory().unwrap();
         let scope = Scope::Project("alpha".into());
         let review = store
@@ -2506,6 +2551,12 @@ mod tests {
             .db
             .execute("INSERT INTO derived VALUES (1,'cache')", [])
             .unwrap();
+        (store, scope)
+    }
+
+    #[test]
+    fn rename_keeps_an_expired_target_expired_and_preserves_revision_metadata() {
+        let (mut store, scope) = expired_assessed_store();
         let original = store.get(1).unwrap().unwrap();
         let mut expected_metadata = store.entry_metadata(&original).unwrap().unwrap();
         let review = store.propose(rename(3, "renamed.key")).unwrap();
@@ -2678,6 +2729,175 @@ mod tests {
         commit_change(&mut store, rename(1, "current"), 30);
         assert!(matches!(store.commit(stale, 31), Err(Error::StaleReview)));
         assert_eq!(store.get(1).unwrap().unwrap().key, "current");
+    }
+
+    fn set_kind(revision: u64, expected_kind: Kind, new_kind: Kind) -> Change {
+        Change::SetKind {
+            id: 1,
+            expected_revision: revision,
+            expected_kind,
+            new_kind,
+        }
+    }
+
+    #[test]
+    fn kind_change_preserves_expiry_evidence_and_original_decay_clock() {
+        let (mut store, scope) = expired_assessed_store();
+        let mut original = store.get(1).unwrap().unwrap();
+        let mut expected = store.entry_metadata(&original).unwrap().unwrap();
+        let review = store
+            .propose(set_kind(3, Kind::Preference, Kind::ProjectKnowledge))
+            .unwrap();
+        assert_eq!(review.target.as_ref(), Some(&original));
+        assert_eq!(
+            store.entry_metadata(&original).unwrap().as_ref(),
+            Some(&expected)
+        );
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 35).unwrap();
+        assert_eq!(store.generation, review.generation + 1);
+        assert!(store.entry_metadata(&original).unwrap().is_none());
+        original.revision += 1;
+        expected.provenance.kind = Kind::ProjectKnowledge;
+        expected.updated_at = Some(35);
+        assert_eq!(store.get(1).unwrap().as_ref(), Some(&original));
+        let current = store.entry_metadata(&original).unwrap().unwrap();
+        assert_eq!(current, expected);
+        assert_eq!(current.confidence.unwrap().effective_permille(35), 230);
+        assert!(store.retrieve(&scope, "", 35, 1).unwrap().is_empty());
+        let stats = store.index_stats(&scope, 35).unwrap();
+        for row in stats.by_kind {
+            assert_eq!(row.expired, u64::from(row.kind == Kind::ProjectKnowledge));
+        }
+        assert_eq!(store.db.execute("DELETE FROM derived", []).unwrap(), 0);
+    }
+
+    #[test]
+    fn kind_change_requires_a_valid_target_and_two_distinct_explicit_kinds() {
+        let mut store = Store::in_memory().unwrap();
+        let change = set_kind(1, Kind::Note, Kind::Experience);
+        assert!(matches!(
+            store.propose(change.clone()),
+            Err(Error::Conflict)
+        ));
+        save(&mut store, put(Scope::Global, "original"));
+        for revision in [0, i64::MAX as u64, u64::MAX] {
+            assert!(matches!(
+                store.propose(set_kind(revision, Kind::Note, Kind::Experience)),
+                Err(Error::Invalid(_))
+            ));
+        }
+        assert!(matches!(
+            store.propose(set_kind(1, Kind::Note, Kind::Note)),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            store.propose(set_kind(2, Kind::Note, Kind::Experience)),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            store.propose(set_kind(1, Kind::Preference, Kind::Experience)),
+            Err(Error::Conflict)
+        ));
+        assert!(store.propose_with(change.clone(), suggested(&[])).is_err());
+        let mut wire = serde_json::to_value(change).unwrap();
+        assert_eq!(wire["operation"], "set_kind");
+        for field in ["expected_kind", "new_kind"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Change>(missing).is_err());
+        }
+        wire["id"] = serde_json::json!(0);
+        assert!(matches!(
+            store.propose(serde_json::from_value(wire).unwrap()),
+            Err(Error::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn kind_review_binds_both_kinds_and_rechecks_them_against_external_writes() {
+        let review_for = |from, to| {
+            let mut store = Store::in_memory().unwrap();
+            save(&mut store, put(Scope::Global, "original"));
+            store
+                .db
+                .execute("UPDATE entries SET kind=?1", [kind_str(from)])
+                .unwrap();
+            let review = store.propose(set_kind(1, from, to)).unwrap();
+            (store, review)
+        };
+        let (mut store, review) = review_for(Kind::Note, Kind::Procedure);
+        for other in [
+            review_for(Kind::Preference, Kind::Procedure).1,
+            review_for(Kind::Note, Kind::Experience).1,
+        ] {
+            assert_eq!(review.target, other.target);
+            assert_eq!((review.id, review.generation), (other.id, other.generation));
+            assert_ne!(review.digest, other.digest);
+            assert!(matches!(
+                store.approve(review.id, &other.digest),
+                Err(Error::StaleReview)
+            ));
+        }
+        // Kind is outside Entry. An older writer can change it without changing revision.
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store
+            .db
+            .execute("UPDATE entries SET kind='experience'", [])
+            .unwrap();
+        assert!(matches!(store.commit(approved, 20), Err(Error::Conflict)));
+        assert_eq!(store.get(1).unwrap(), review.target);
+        assert_eq!(store.generation, review.generation);
+        let next = store
+            .propose(set_kind(1, Kind::Experience, Kind::Procedure))
+            .unwrap();
+        let approved = store.approve(next.id, &next.digest).unwrap();
+        store
+            .db
+            .execute_batch(
+                "DELETE FROM entries WHERE id=1;
+             INSERT INTO entries(id,scope,key,value,source,revision,created,kind)
+             VALUES(1,'global','preference','replacement','explicit-user-1',1,10,'experience');",
+            )
+            .unwrap();
+        let replacement = store.get(1).unwrap().unwrap();
+        assert!(matches!(store.commit(approved, 21), Err(Error::Conflict)));
+        assert_eq!(store.get(1).unwrap().unwrap(), replacement);
+        assert_eq!(
+            store
+                .entry_metadata(&replacement)
+                .unwrap()
+                .unwrap()
+                .provenance
+                .kind,
+            Kind::Experience
+        );
+    }
+
+    #[test]
+    fn kind_change_respects_cancellation_pause_and_generation() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        let change = set_kind(1, Kind::Note, Kind::Procedure);
+        let cancelled = store.propose(change.clone()).unwrap();
+        store.cancel(cancelled.id);
+        assert!(matches!(
+            store.approve(cancelled.id, &cancelled.digest),
+            Err(Error::StaleReview)
+        ));
+        let review = store.propose(change.clone()).unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.set_paused(true).unwrap();
+        assert!(matches!(store.propose(change.clone()), Err(Error::Paused)));
+        assert!(matches!(store.commit(approved, 20), Err(Error::Paused)));
+        store.set_paused(false).unwrap();
+        let old = store.propose(change.clone()).unwrap();
+        let stale = store.approve(old.id, &old.digest).unwrap();
+        commit_change(&mut store, change, 30);
+        assert!(matches!(store.commit(stale, 31), Err(Error::StaleReview)));
+        let rows = store.retrieve_evidenced(&Scope::Global, "", 31, 1).unwrap();
+        assert_eq!(rows[0].1.kind, Kind::Procedure);
+        assert_eq!(rows[0].0.revision, 2);
     }
 
     fn expiry(revision: u64, at: Option<u64>) -> Change {

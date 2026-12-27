@@ -10,8 +10,8 @@ output, files, credentials, old application profiles or a network endpoint.
 2. `Store::propose` returns a bounded in-memory review, with a SHA-256 digest of
    the exact change and generation. Nothing has been persisted yet.
 3. The UI displays the scope, target and proposed change. It keeps the
-   digest for approval. Expiry and rename reviews identify the target by
-   metadata and show both the existing and proposed deadline or key.
+   digest for approval. Expiry, rename and kind reviews identify the target
+   by metadata and show both the existing and proposed deadline, key or kind.
    Only a real user approval action may call `approve`. It returns a private,
    single-use value.
 4. `commit` checks the originating store, generation and record revision inside
@@ -195,6 +195,23 @@ back the binary disables memory instead of corrupting it. The wire
 `MemoryEntry` keeps its original fields. Hosts can request provenance through
 `MemoryManagementMetadataV1`.
 
+## Reviewed kind changes
+
+`Change::SetKind { id, expected_revision, expected_kind, new_kind }` changes
+one entry's classification through `propose`, `approve` and `commit`. Read the
+current kind from `entry_metadata` for the exact revision. Both kinds are
+required and must differ. The digest binds them to the complete original
+entry. The store checks the original kind at proposal and again inside
+the commit transaction. A mismatch returns `Error::Conflict`, even when
+another writer left the revision unchanged.
+
+The ID, scope, key, body, creation time, deadline, origin, source event
+and evidence stay intact. Confidence retains its assessment time and decay
+policy. The revision and generation advance, the update time changes and
+derived rows are cleared. Kind filters and counts reflect the new kind.
+Expired entries remain expired. Pausing memory blocks kind changes and
+invalidates pending reviews. The database stays at schema 2.
+
 ## Reviewed key changes
 
 `Change::Rename { id, expected_revision, new_key }` changes the key of one
@@ -267,7 +284,7 @@ state. An older schema-2 writer's revision change makes any older assessment
 ineligible for retrieval. The additive sidecar keeps the database at schema 2.
 
 Literal retrieval sorts confidence weight first, then the most recent body,
-key or expiry update time and stable ID. Unknown confidence has neutral weight
+key, kind or expiry update time and stable ID. Unknown confidence has neutral weight
 500 and remains unknown in metadata. The confidence weight never changes
 expiry or scope.
 Management pagination keeps its stable descending-ID cursor. Consented text
@@ -328,6 +345,8 @@ boundaries, reused IDs, stale approvals, preservation of assessed confidence
 and decay, stale sidecars and transaction rollback on a write failure.
 Rename tests cover key validation, same-scope conflicts during review or
 commit, cross-scope names, ID reuse, expired entries and preserved metadata.
+Kind tests cover digest binding, conflicting writes without a revision
+change, ID reuse, pause, cancellation, expiry, evidence and decay.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
