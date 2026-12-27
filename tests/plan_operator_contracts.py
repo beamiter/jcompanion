@@ -27,13 +27,97 @@ class OperatorPeer(legacy.Peer):
 
 
 class OperatorContracts(runtime.PlanContracts):
-    def cli(self, mode, plan_id, context, digest=None):
+    def cli(self, mode, plan_id, context, digest=None, *, options=()):
         context_file = self.root / "operator-context.json"
         context_file.write_text(json.dumps(context))
         command = [str(legacy.BINARY), mode, plan_id, "--context", str(context_file), "--socket", str(self.path)]
         if digest is not None:
             command += ["--confirm-digest", digest]
+        command.extend(options)
         return subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=20)
+
+    def test_summary_filters_rows_and_tracks_only_unfinished_direct_dependencies(self):
+        host, context, proposal, plan_id = self.prepare(tasks=[
+            dict(id="fix", role="coding", description="Investigate build", dependencies=[]),
+            dict(id="check", role="testing", description="Run tests", dependencies=[]),
+            dict(id="merge", role="coding", description="Merge", dependencies=["check", "fix"]),
+            dict(id="verify", role="testing", description="Verify result", dependencies=["merge"]),
+        ])
+        initial = self.cli("--plan-review", plan_id, context, options=["--state", "blocked"])
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        summary = json.loads(initial.stdout)
+        self.assertEqual(summary, dict(
+            plan_id=plan_id, state_filter="blocked", total=4, shown=2,
+            counts=dict(ready=2, blocked=2, in_flight=0, completed=0, failed=0, cancelled=0, unknown=0),
+            nodes=[
+                dict(node_id="merge", state="blocked", waiting_for=[
+                    dict(node_id="check", state="ready"), dict(node_id="fix", state="ready")]),
+                dict(node_id="verify", state="blocked", waiting_for=[dict(node_id="merge", state="blocked")]),
+            ],
+        ))
+        self.assertEqual(self.select(host, context, plan_id, "fix"), "plan_node_selected")
+        self.assertEqual(self.approve(host, context, proposal), "handoff_sent")
+        operation = host.until("agent_handoff")["handoff"]["operation_id"]
+        active = self.cli("--plan-review", plan_id, context, options=["--state", "in_flight"])
+        self.assertEqual(active.returncode, 0, active.stderr)
+        self.assertEqual(json.loads(active.stdout)["nodes"], [
+            dict(node_id="fix", state="in_flight", waiting_for=[])])
+        self.receipt(host, operation, {"outcome": "task_created", "agent_task_id": "summary-task"})
+        self.status(host, operation, "summary-task", "completed", "passed")
+        self.wait_op(operation, "succeeded")
+        before = {name: (self.profile / name).read_bytes() for name in ("plans.json", "operations.json")}
+        requests = self.requests()
+        updated = self.cli("--plan-review", plan_id, context, options=["--summary", "--state", "blocked"])
+        self.assertEqual(updated.returncode, 0, updated.stderr)
+        summary["counts"].update(ready=1, completed=1)
+        summary["nodes"][0]["waiting_for"].pop()
+        self.assertEqual(json.loads(updated.stdout), summary)
+        empty = self.cli("--plan-review", plan_id, context, options=["--state", "failed"])
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(json.loads(empty.stdout), dict(summary, shown=0, nodes=[], state_filter="failed"))
+        self.assertEqual(self.requests(), requests)
+        for name, content in before.items():
+            self.assertEqual((self.profile / name).read_bytes(), content)
+
+    def test_chinese_summary_escapes_ids_and_review_flags_cannot_retire(self):
+        task_id = 'fix"\u202e'
+        host, context, _, plan_id = self.prepare(tasks=[
+            dict(id=task_id, role="coding", description="Private task", dependencies=[]),
+            dict(id="verify", role="testing", description="Private result", dependencies=[task_id]),
+        ])
+        digest = self.read_plan(host, context, plan_id)["retirement_digest"]
+        zh = self.cli("--plan-review", plan_id, context, options=["--zh", "--state", "blocked"])
+        self.assertEqual(zh.returncode, 0, zh.stderr)
+        self.assertEqual(zh.stdout.splitlines(), [
+            f"计划 {plan_id} · 共 2 项 · 显示 1 项 · 筛选 受阻",
+            "就绪 1 · 受阻 1 · 进行中 0 · 已完成 0 · 失败 0 · 已取消 0 · 待核实 0",
+            r'  受阻 "verify" · 等待 就绪 "fix\"\u202e"',
+        ])
+        foreign = self.cli("--plan-review", plan_id, dict(context, project_id="other-project"), options=["--zh"])
+        self.assertNotEqual(foreign.returncode, 0)
+        self.assertEqual(foreign.stdout, "")
+        self.assertIn("plan_scope_mismatch", foreign.stderr)
+        plain = self.cli("--plan-review", plan_id, context, options=["--zh"])
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn('共 2 项 · 显示 2 项', plain.stdout)
+        self.assertNotIn("\u202e", plain.stdout)
+        self.assertNotIn("Private", plain.stdout)
+        self.assertNotIn(digest, plain.stdout)
+        for options in (["--state"], ["--state", "bogus"], ["--state", "ready", "--state", "blocked"],
+                        ["--summary", "--summary"], ["--zh", "--zh"], ["--summary", "--retain-report"]):
+            with self.subTest(options=options):
+                invalid = self.cli("--plan-review", plan_id, context, options=options)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertEqual(invalid.stdout, "")
+                self.assertIn("usage:", invalid.stderr)
+        for options in (["--summary"], ["--zh"], ["--state", "ready"]):
+            with self.subTest(retire_options=options):
+                refused = self.cli("--plan-retire", plan_id, context, digest, options=options)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn("usage:", refused.stderr)
+        self.assertEqual(self.read_plan(host, context, plan_id)["retirement_digest"], digest)
+        self.assertEqual(self.ops(), [])
 
     def test_official_cli_displays_exact_proof_and_requires_observed_digest(self):
         host, context, proposal, plan_id = self.prepare()
@@ -140,6 +224,11 @@ class OperatorContracts(runtime.PlanContracts):
         self.assertEqual(node["proof"]["owner_state"], "unknown")
         self.assertEqual(node["proof"]["origin"], context)
         self.assertIsNone(data["retirement_digest"])
+        unresolved = self.cli("--plan-review", plan_id, context, options=["--state", "unknown"])
+        self.assertEqual(unresolved.returncode, 0, unresolved.stderr)
+        self.assertEqual(json.loads(unresolved.stdout)["nodes"], [
+            dict(node_id="fix", state="unknown", waiting_for=[])])
+        self.assertNotIn(operation, unresolved.stdout)
         refused = self.cli("--plan-retire", plan_id, context, "0" * 64)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("unresolved owner evidence", refused.stderr)
@@ -161,6 +250,13 @@ class OperatorContracts(runtime.PlanContracts):
         data = json.loads(review.stdout)
         self.assertEqual(len(data["nodes"]), 32)
         self.assertEqual(data["plan"], graph)
+        result = self.cli("--plan-review", plan_id, context, options=["--summary"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertIsNone(summary["state_filter"])
+        self.assertEqual(summary["counts"]["ready"], 32)
+        self.assertEqual(summary["nodes"], [
+            dict(node_id=task["id"], state="ready", waiting_for=[]) for task in graph["tasks"]])
         self.assertEqual(self.ops(), [])
 
 

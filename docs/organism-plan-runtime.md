@@ -94,7 +94,16 @@ The command uses `EVA_COMPANION_SOCKET`, then `$XDG_RUNTIME_DIR/jcompanion/eva.s
 
 Stdout contains one review JSON value with the selected context, graph, node state, operation identity, original task binding, owner report revision and executor receipt. Unicode display escapes preserve valid JSON and decode to the original text. Proof pages carry the same observed `evidence_digest` throughout the review. This read-only version also covers unresolved owner facts. `retirement_digest` is present only when the authority can retire the plan.
 
-Copy the observed retirement digest for the explicit retirement command.
+For a quick status check, request a JSON summary, or show only blocked nodes in Chinese.
+
+```sh
+jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json --summary
+jcompaniond --plan-review PLAN_ID --context /path/to/plan-context.json --state blocked --zh
+```
+
+Both `--state` and `--zh` imply `--summary`. Select one state from `ready`, `blocked`, `in_flight`, `completed`, `failed`, `cancelled` or `unknown`. The CLI validates the complete review before filtering. In summary JSON, `counts` and `total` describe the whole plan. `shown` counts the rows in `nodes` matching `state_filter` (null for all states). An empty match succeeds with zero rows. Each row includes the node ID, state and `waiting_for`, a list of its unfinished direct dependencies and their states, even when a dependency falls outside the filter.
+
+Summaries omit task descriptions, operation details, owner proofs and confirmation digests. Node IDs remain visible. For explicit retirement, copy the observed retirement digest from the full review without summary options.
 
 ```sh
 jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json \
@@ -103,7 +112,7 @@ jcompaniond --plan-retire PLAN_ID --context /path/to/plan-context.json \
 
 The retirement command first displays current review JSON. It compares the explicit confirmation byte-for-byte with the observed retirement digest, then forwards that digest and the captured context revision unchanged. A changed scope, missing proof, stale digest or unresolved operation requires a fresh operator review. The common `companion_client::plans::PlanController` provides the same review and confirmation flow for host controllers, through explicit `PlanReview` and digest-bound proof pages. Ordinary `PlanRead` retains its legacy reply shape.
 
-Exit status 0 means the review completed, or the authority confirmed `plan_retired`. The retirement result appears separately on stderr as `plan_retired PLAN_ID`, leaving stdout as a single JSON value. Exit status 1 reports rejected input, unavailable evidence, a stale confirmation or an IPC failure. A timeout after sending retirement reports an unknown outcome. Inspect the same plan identity before retrying.
+Exit status 0 means the review completed, or the authority confirmed `plan_retired`. The retirement result appears separately on stderr as `plan_retired PLAN_ID`, leaving stdout as a single JSON value. Only `--plan-review --zh` selects plain text. Exit status 1 reports rejected input, unavailable evidence, a stale confirmation or an IPC failure. A timeout after sending retirement reports an unknown outcome. Inspect the same plan identity before retrying.
 
 ### Seal a verified plan report
 

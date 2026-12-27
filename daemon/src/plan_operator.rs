@@ -1,11 +1,12 @@
 //! Standard local operator CLI over the same shared plan review controller.
 use companion_client::{
     plan_reports::{ReportBuffer, ReportCatalogBuffer},
-    plans::PlanController,
-    Client,
+    plans::{PlanController, ReviewedPlan},
+    terminal_safe_json, Client,
 };
 use companion_protocol::{ContextRef, Reply};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     io::{self, Read, Write},
     path::PathBuf,
@@ -13,7 +14,7 @@ use std::{
 };
 
 fn usage() -> io::Error {
-    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
+    io::Error::other("usage: jcompaniond --plan-review PLAN_ID --context FILE [--summary] [--state STATE] [--zh] [--socket PATH]\n       STATE: ready|blocked|in_flight|completed|failed|cancelled|unknown\n       jcompaniond --plan-retire PLAN_ID --context FILE --confirm-digest OBSERVED_DIGEST [--socket PATH]\n       jcompaniond --plan-retire PLAN_ID --context FILE --retain-report [--confirm-digest RETENTION_DIGEST] [--socket PATH]")
 }
 
 fn read_context(path: Option<PathBuf>, usage: fn() -> io::Error) -> io::Result<ContextRef> {
@@ -87,6 +88,119 @@ fn retention_review(
     Ok(Some((report_digest.clone(), retention_digest.clone())))
 }
 
+const STATES: [(&str, &str); 7] = [
+    ("ready", "就绪"),
+    ("blocked", "受阻"),
+    ("in_flight", "进行中"),
+    ("completed", "已完成"),
+    ("failed", "失败"),
+    ("cancelled", "已取消"),
+    ("unknown", "待核实"),
+];
+
+fn state_label(state: &str) -> Option<&'static str> {
+    STATES
+        .iter()
+        .find(|(key, _)| *key == state)
+        .map(|(_, label)| *label)
+}
+
+#[derive(serde::Serialize)]
+struct NodeStatus<'a> {
+    node_id: &'a str,
+    state: &'a str,
+}
+
+impl NodeStatus<'_> {
+    fn zh(&self) -> String {
+        format!(
+            "{} {}",
+            state_label(self.state).unwrap_or("未知"),
+            terminal_safe_json(&serde_json::json!(self.node_id))
+        )
+    }
+}
+
+#[derive(serde::Serialize)]
+struct SummaryRow<'a> {
+    #[serde(flatten)]
+    node: NodeStatus<'a>,
+    waiting_for: Vec<NodeStatus<'a>>,
+}
+
+// Summarize only a fully assembled review. Filtering never hides a prerequisite
+// from a displayed node, and the summary cannot supply a confirmation digest.
+fn print_summary(review: &ReviewedPlan, filter: Option<&str>, zh: bool) -> io::Result<()> {
+    let graph =
+        crate::plan_runtime::graph(&review.graph().to_string()).map_err(io::Error::other)?;
+    let mut counts: BTreeMap<_, usize> = STATES.iter().map(|(key, _)| (*key, 0)).collect();
+    let mut states = BTreeMap::new();
+    for node in review.nodes() {
+        *counts
+            .get_mut(node.state.as_str())
+            .ok_or_else(|| io::Error::other("unexpected plan state"))? += 1;
+        states.insert(node.node_id.as_str(), node.state.as_str());
+    }
+    let mut nodes = Vec::new();
+    for task in graph.tasks() {
+        let node_id = task.id().as_str();
+        let state = *states
+            .get(node_id)
+            .ok_or_else(|| io::Error::other("missing plan node"))?;
+        if filter.is_some_and(|selected| selected != state) {
+            continue;
+        }
+        let mut waiting_for = Vec::new();
+        for dependency in task.dependencies() {
+            let node_id = dependency.as_str();
+            let state = *states
+                .get(node_id)
+                .ok_or_else(|| io::Error::other("missing plan dependency"))?;
+            if state != "completed" {
+                waiting_for.push(NodeStatus { node_id, state });
+            }
+        }
+        nodes.push(SummaryRow {
+            node: NodeStatus { node_id, state },
+            waiting_for,
+        });
+    }
+    let total = review.nodes().len();
+    let shown = nodes.len();
+    let plan_id = review.plan_id();
+    let mut out = io::stdout().lock();
+    if !zh {
+        let value = serde_json::json!({
+            "plan_id": plan_id, "state_filter": filter, "total": total, "shown": shown,
+            "counts": counts, "nodes": nodes
+        });
+        return writeln!(out, "{}", terminal_safe_json(&value));
+    }
+    write!(out, "计划 {plan_id} · 共 {total} 项 · 显示 {shown} 项")?;
+    if let Some(label) = filter.and_then(state_label) {
+        write!(out, " · 筛选 {label}")?;
+    }
+    writeln!(out)?;
+    let totals = STATES
+        .iter()
+        .map(|(key, label)| format!("{label} {}", counts[key]))
+        .collect::<Vec<_>>();
+    writeln!(out, "{}", totals.join(" · "))?;
+    for row in nodes {
+        write!(out, "  {}", row.node.zh())?;
+        if !row.waiting_for.is_empty() {
+            let waiting = row
+                .waiting_for
+                .iter()
+                .map(NodeStatus::zh)
+                .collect::<Vec<_>>();
+            write!(out, " · 等待 {}", waiting.join("、"))?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     let plan = arguments
         .next()
@@ -96,7 +210,18 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
     let mut socket = None;
     let mut confirmation = None;
     let mut retain_report = false;
+    let mut summary = false;
+    let mut zh = false;
+    let mut state = None;
     while let Some(flag) = arguments.next() {
+        if !retire && flag == "--summary" && !summary {
+            summary = true;
+            continue;
+        }
+        if !retire && flag == "--zh" && !zh {
+            zh = true;
+            continue;
+        }
         if flag == "--retain-report" {
             if !retire || retain_report {
                 return Err(usage());
@@ -110,6 +235,11 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 context_file = Some(PathBuf::from(value))
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(value)),
+            Some("--state") if !retire && state.is_none() => {
+                let selected = value.into_string().map_err(|_| usage())?;
+                state_label(&selected).ok_or_else(usage)?;
+                state = Some(selected);
+            }
             Some("--confirm-digest") if retire && confirmation.is_none() => {
                 confirmation = Some(value.into_string().map_err(|_| usage())?)
             }
@@ -142,6 +272,13 @@ pub fn run(retire: bool, mut arguments: impl Iterator<Item = OsString>) -> io::R
                 client.send(next)?;
             }
         }
+    }
+    if summary || zh || state.is_some() {
+        return print_summary(
+            controller.reviewed().expect("review completed"),
+            state.as_deref(),
+            zh,
+        );
     }
     let retention = if retain_report {
         client.send(companion_protocol::Request::PlanReportRetentionPreview {
