@@ -143,6 +143,63 @@ class DelegationContracts(cog.CognitionContracts):
         self.assertEqual(host.until("operation_error", timeout=3)["reason"],
                          "handoff_illegal_transition")
 
+    def check_offline_composer(self, outcome, state, *, restart):
+        host, _, handoff = self.handed_off(body=False)
+        op = handoff["operation_id"]
+        self.receipt(host, op, {"outcome": "composer_opened"})
+        host.close()
+        self.peers.remove(host)
+        self.wait_op(op, "unknown")
+        if restart:
+            self.stop()
+            self.start()
+        other = self.host("other")
+        self.receipt(other, op, outcome)
+        self.assertEqual(other.until("operation_error")["reason"], "handoff_unknown_operation")
+        self.wait_op(op, "unknown")
+        again = self.host("anvil")
+        ctx = again.context("build", "alpha")
+        self.receipt(again, op, outcome)
+        settled = self.wait_op(op, state)
+        self.assertIsNone(settled["binding"].get("created"))
+        if state == "failed":
+            self.assertEqual(settled["op"]["receipt"]["reference"], outcome["reason"])
+        # No per-receipt acknowledgement exists. Repeating the same terminal
+        # report must be harmless and must not let a late event create a task.
+        self.receipt(again, op, outcome)
+        self.receipt(again, op, {"outcome": "task_created", "agent_task_id": "late"})
+        self.assertEqual(again.until("operation_error")["reason"], "handoff_illegal_transition")
+        self.assertEqual(self.wait_op(op, state), settled)
+        goals = self.latest_goals(again, ctx)
+        self.assertFalse(any(g["task_ref"] == f"task:{op}" for g in goals))
+
+    def test_closed_while_disconnected_cancels_watch_after_readmission(self):
+        self.check_offline_composer({"outcome": "composer_closed"}, "cancelled", restart=False)
+
+    def test_unavailable_while_disconnected_settles_once_after_restart(self):
+        self.check_offline_composer(
+            {"outcome": "unavailable", "reason": "disabled"}, "failed", restart=True
+        )
+
+    def test_late_composer_reports_cannot_replace_a_task_receipt_even_after_loss(self):
+        host, _, handoff = self.handed_off(body=False)
+        op = handoff["operation_id"]
+        self.receipt(host, op, {"outcome": "task_created", "agent_task_id": "task-one"})
+        for state in ("running", "unknown"):
+            if state == "unknown":
+                host.close()
+                self.peers.remove(host)
+                self.wait_op(op, state)
+                host = self.host("anvil")
+            before = self.wait_op(op, state)
+            for outcome in ({"outcome": "composer_closed"},
+                            {"outcome": "unavailable", "reason": "disabled"}):
+                self.receipt(host, op, outcome)
+                self.assertEqual(host.until("operation_error")["reason"], "handoff_task_mismatch")
+            self.assertEqual(self.wait_op(op, state), before)
+        self.status(host, op, "task-one", "completed", "passed")
+        self.assertTrue(self.wait_op(op, "succeeded")["op"]["receipt"]["verified"])
+
     def test_reports_are_bound_to_the_receiving_host_and_its_task(self):
         host, ctx, h = self.handed_off()
         op = h["operation_id"]

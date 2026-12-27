@@ -60,6 +60,15 @@ With `conversation_sources_v1`, `ConversationContext.used_turns` carries the use
 
 `cognition_delegation_v1` adds `AgentHandoff` replies, `AgentHandoffReceipt` and `AgentTaskStatus` reports. [Agent handoffs](cards-and-consent.md#agent-handoffs)
 
+Send reports only after activation or successful withdrawal resumption.
+Before task creation, the bound host may repeat the exact `composer_closed`
+or `unavailable` outcome on a new admission. An identical final report
+does not advance the operation. A successful report has no dedicated
+acknowledgement. Once `task_created` binds a task ID, closing the editor
+or reporting it unavailable fails with `handoff_task_mismatch`, including
+while the operation is `unknown`. Send the matching `AgentTaskStatus`
+to report the task's own outcome.
+
 `agent_task_progress_v1` requires delegation and proactivity controls and follows `conversation_compaction_v1` in the host feature order. An `AgentTaskProgress` request identifies the operation, the exact native task, its runtime identity, the event stream epoch and the latest accepted activity sequence. Heartbeats repeat the last sequence while the host can still observe a live working task. The daemon uses its monotonic clock to detect sustained inactivity and revokes a reminder when it observes progress, a workflow state change or loss of observation.
 
 `project_notices_v1` requires proactivity controls and follows `agent_task_progress_v1`. It lets a host display a local project notice through `CognitionNotice`. The legacy `task_ref` field carries the subject `project:<id>`, which must match the notice context's project. Project notices use `report_status` and carry evidence references for the observation.

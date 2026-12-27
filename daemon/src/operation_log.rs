@@ -1504,6 +1504,16 @@ impl Log {
                 return Err("handoff_task_mismatch");
             }
         }
+        // Editor closures and unavailability have neither a task ID nor
+        // lifecycle detail. They cannot settle an already bound task, even
+        // while it is Unknown after a restart or a lost host socket.
+        if binding.created.is_some()
+            && created.is_none()
+            && detail.is_none()
+            && matches!(to, State::Cancelled | State::Failed)
+        {
+            return Err("handoff_task_mismatch");
+        }
         if to == State::Succeeded
             && binding.prepared_goal_required
             && !self.prepared_goal_satisfied(id)
@@ -2881,6 +2891,51 @@ mod tests {
             "a finished operation stays finished"
         );
         fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_late_composer_result_cannot_settle_a_bound_task() {
+        let mut log = Log::memory();
+        let id = log
+            .dispatch_bound(
+                "agent.handoff",
+                "goal",
+                Binding {
+                    host_id: "owner".into(),
+                    ..Binding::default()
+                },
+            )
+            .unwrap();
+        log.report(&id, "owner", State::Running, None, Some("task"), None)
+            .unwrap();
+        for state in [State::Running, State::Unknown] {
+            if state == State::Unknown {
+                log.host_disconnected("owner");
+            }
+            let before = log.binding(&id).unwrap().reports;
+            for (to, receipt) in [
+                (State::Cancelled, None),
+                (
+                    State::Failed,
+                    Some(Receipt {
+                        executor: "owner".into(),
+                        reference: "disabled".into(),
+                        verified: false,
+                    }),
+                ),
+            ] {
+                assert_eq!(
+                    log.report(&id, "owner", to, receipt, None, None),
+                    Err("handoff_task_mismatch")
+                );
+            }
+            assert_eq!(log.binding(&id).unwrap().reports, before);
+            assert_eq!(log.get(&id).unwrap().state, state);
+        }
+        let detail = Some((AgentTaskState::Cancelled, AgentValidation::NotRun));
+        log.report(&id, "owner", State::Cancelled, None, Some("task"), detail)
+            .unwrap();
+        assert_eq!(log.get(&id).unwrap().state, State::Cancelled);
     }
 
     #[test]
