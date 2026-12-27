@@ -135,8 +135,11 @@ session before ordinary window close. Background and stopped jobs count.
 An unknown observation keeps the close guarded; existing explicit per-tab
 termination remains available. Natural exit keeps the leader unreaped, drains
 same-session members through pidfds, verifies two empty scans, then reports its
-original status. It never signals a reused numeric PID; detached setsid sessions
-are outside this ownership boundary.
+original status. An empty scan always gets one confirmation scan, even if
+walking `/proc` consumed the 25 ms retry budget. A nonempty result at the
+deadline keeps the exit pending. Cleanup uses process descriptors to avoid
+signalling a reused numeric PID. Detached setsid sessions are outside this
+ownership boundary.
 
 Three baseline native failures are retained: Frost background close and both
 frontends' separate-group descendants after natural shell exit. Ember's original

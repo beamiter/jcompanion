@@ -220,8 +220,12 @@ mod linux {
     }
 
     pub(super) fn drain(session: &PtySession) -> io::Result<()> {
+        drain_with_budget(session, Duration::from_millis(25))
+    }
+
+    fn drain_with_budget(session: &PtySession, budget: Duration) -> io::Result<()> {
         confirm_owned_exit(session)?;
-        let deadline = Instant::now() + Duration::from_millis(25);
+        let deadline = Instant::now() + budget;
         let mut empty = false;
         loop {
             let current = members(session, Path::new("/proc"), true)?;
@@ -238,7 +242,10 @@ mod linux {
                     }
                 }
             }
-            if Instant::now() >= deadline {
+            // Always allow one confirmation scan after an empty observation.
+            // Otherwise a single slow /proc walk can consume the budget on
+            // every poll, leaving an exited child unreapable indefinitely.
+            if !empty && Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "PTY session drain is not complete",
@@ -336,6 +343,23 @@ mod linux {
                 "reaped numeric PID has no cleanup authority"
             );
         }
+        #[test]
+        fn expired_budget_still_confirms_an_empty_session_before_reaping() {
+            let mut child = shell("printf 'ready\\n'; exit 7");
+            let session = PtySession::capture(child.0.id() as i32);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while let Err(error) = confirm_owned_exit(&session) {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Model a first scan that has already exhausted the time slice.
+            drain_with_budget(&session, Duration::ZERO).unwrap();
+            confirm_owned_exit(&session).unwrap();
+            assert_eq!(child.0.wait().unwrap().code(), Some(7));
+            assert!(drain_with_budget(&session, Duration::ZERO).is_err());
+        }
+
         #[test]
         fn idle_identity_mismatch_and_completed_child_are_distinct() {
             let mut child = shell("printf 'ready\\n'; read answer");
