@@ -129,6 +129,8 @@ pub enum HostFeature {
     MemoryIndexV1,
     /// Literal memory search pages with optional bounded excerpts.
     MemorySearchV1,
+    /// Aggregate counts for one authorized scope, without individual records.
+    MemoryStatsV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -201,7 +203,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if (features.contains(&MemoryConfidenceV1)
         || features.contains(&MemoryTypedV1)
         || features.contains(&MemoryIndexV1)
-        || features.contains(&MemorySearchV1))
+        || features.contains(&MemorySearchV1)
+        || features.contains(&MemoryStatsV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -242,6 +245,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         LocalCalmIdleV1,
         MemoryIndexV1,
         MemorySearchV1,
+        MemoryStatsV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -807,6 +811,15 @@ pub struct MemorySearchEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryKindStats {
+    pub kind: MemoryManagementKind,
+    pub active: u64,
+    pub expired: u64,
+    /// Active entries expiring in the next seven days, including the upper bound.
+    pub expiring_soon: u64,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryReview {
@@ -1003,6 +1016,10 @@ pub enum Request {
         expired: Option<bool>,
         query: String,
         include_excerpt: bool,
+    },
+    MemoryStats {
+        context: ContextRef,
+        scope: MemoryScope,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1884,6 +1901,15 @@ pub enum Reply {
         next_before_id: Option<i64>,
         paused: bool,
     },
+    MemoryStats {
+        context: ContextRef,
+        scope: MemoryScope,
+        as_of_ms: u64,
+        by_kind: Vec<MemoryKindStats>,
+        /// Unix milliseconds. The nearest future expiry, even beyond seven days.
+        next_expiry_at: Option<u64>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -2682,6 +2708,11 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_context_selection".into())
         }
+        Request::MemoryStats { context, scope }
+            if !valid_context(context) || !valid_scope(scope) =>
+        {
+            return Err("invalid_memory_stats".into())
+        }
         Request::MemorySearch { query, .. }
             if query.len() > 256 || query.contains('\0') || query.trim().is_empty() =>
         {
@@ -2995,6 +3026,53 @@ mod tests {
             ("kind", serde_json::json!("unknown")),
             ("scope", serde_json::json!({"kind":"task","id":""})),
             ("include_value", serde_json::json!(true)),
+        ] {
+            let mut invalid = envelope.clone();
+            invalid["body"][field] = value;
+            assert!(
+                decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_require_metadata_and_one_explicit_scope_without_entry_options() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryStatsV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemorySearchV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        let envelope = json!({
+            "protocol_version":1,"event_id":"stats","source_id":"host","source_seq":1,
+            "boot_id":"boot","session_id":"session","body":{
+                "type":"memory_stats","context":{"host_id":"host","pane_id":"p","revision":1},
+                "scope":{"kind":"project","id":"alpha"}
+            }
+        });
+        assert!(decode(&serde_json::to_vec(&envelope).unwrap()).is_ok());
+        for (field, value) in [
+            ("scope", json!(null)),
+            ("scope", json!({"kind":"task","id":""})),
+            (
+                "context",
+                json!({"host_id":"host","pane_id":"","revision":1}),
+            ),
+            ("include_excerpt", json!(true)),
+            ("query", json!("secret")),
+            ("as_of_ms", json!(0)),
         ] {
             let mut invalid = envelope.clone();
             invalid["body"][field] = value;

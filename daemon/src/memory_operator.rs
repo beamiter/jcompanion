@@ -1,5 +1,7 @@
 //! Explicit local memory management through authenticated host IPC.
+mod stats;
 mod write;
+pub use stats::stats;
 pub use write::{add, delete, edit};
 
 use companion_client::{terminal_safe_json, Client};
@@ -23,6 +25,7 @@ enum Action {
     Delete,
     Index,
     Search,
+    Stats,
     ReadOnly(&'static str),
 }
 
@@ -282,13 +285,15 @@ fn connect_management(
             HostFeature::CognitionProposalV1,
             HostFeature::MemoryManagementMetadataV1,
         ]);
-        if !matches!(action, Action::Add) {
+        if !matches!(action, Action::Add | Action::Stats) {
             requested.push(HostFeature::MemoryConfidenceV1);
         }
         if matches!(action, Action::Index) {
             requested.push(HostFeature::MemoryIndexV1);
         } else if matches!(action, Action::Search) {
             requested.push(HostFeature::MemorySearchV1);
+        } else if matches!(action, Action::Stats) {
+            requested.push(HostFeature::MemoryStatsV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -313,7 +318,7 @@ fn connect_management(
         .wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))
         .map_err(|error| {
             // Only a schema rejection before admission permits a legacy read.
-            if matches!(action, Action::Index | Action::Search)
+            if matches!(action, Action::Index | Action::Search | Action::Stats)
                 && matches!(
                     error.to_string().as_str(),
                     "invalid_schema" | "invalid_host_features"
@@ -396,6 +401,7 @@ fn management_client(
             Action::Delete => prompt("delete")?,
             Action::Index => prompt("list")?,
             Action::Search => prompt("search")?,
+            Action::Stats => prompt("stats")?,
         };
         if !approved {
             return Ok(None);

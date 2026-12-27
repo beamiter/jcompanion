@@ -120,8 +120,24 @@ including expired ones. It requests one page of names through
 access. The JSON array `scopes` holds up to 16 distinct names in ascending
 order. Pass any one of them to `--scope`. To continue, pass the non-null
 `next_after` string to `--memory-scopes --after`. A null cursor ends the
-list. All four read commands accept `--socket PATH` and stop on desktop
+list. All local memory reads accept `--socket PATH` and stop on desktop
 lock or loss of the desktop observer. Keep scope names private.
+
+### Count memories by kind
+
+Run `jcompaniond --memory-stats --scope global|project:ID|task:ID` for
+one scope. Project and task scopes require a management review. The CLI
+prints JSON by default. Use `--zh` for a Chinese summary. The coordinator
+must support `memory_stats_v1`. The CLI never fetches entries as a fallback.
+
+`total` is the sum of `active` and `expired`. The active count includes
+entries with no deadline and all `expiring_soon` entries. The latter have
+deadlines strictly after `as_of_ms` and within seven 24-hour periods.
+`by_kind` includes all five kinds even when a count is zero.
+`next_expiry_at` is the earliest future deadline in Unix milliseconds,
+or null if there is none. The reply excludes keys, values and evidence.
+Statistics remain available while recall is paused and confer no model
+access. Scope names, counts and deadlines may still be private.
 
 ### Browse by key
 

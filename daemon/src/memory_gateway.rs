@@ -284,6 +284,34 @@ impl Gateway {
                     status: "management_scope_granted_not_model_access".into(),
                 })
             }
+            Request::MemoryStats { context, scope } => {
+                validate(context)?;
+                if !list_metadata {
+                    return Err("memory_stats_not_negotiated".into());
+                }
+                if !allowed(scope, context) && !granted.contains(scope) {
+                    return Err("memory_scope_denied".into());
+                }
+                let stats = s.index_stats(&convert(scope)?, now).map_err(error)?;
+                let by_kind = stats
+                    .by_kind
+                    .into_iter()
+                    .map(|row| MemoryKindStats {
+                        kind: management_kind(row.kind),
+                        active: row.active,
+                        expired: row.expired,
+                        expiring_soon: row.expiring_soon,
+                    })
+                    .collect();
+                Ok(Reply::MemoryStats {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    as_of_ms: now,
+                    by_kind,
+                    next_expiry_at: stats.next_expiry_at,
+                    paused: stats.paused,
+                })
+            }
             Request::MemoryIndex {
                 context,
                 scope,

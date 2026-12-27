@@ -814,6 +814,107 @@ class Confidence(CognitionContracts):
         self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
         self.assertFalse(self.requests())
 
+    def test_stats_use_separate_negotiation_and_disclose_only_aggregate_counts(self):
+        host = self.host("stats", LEGACY + ["memory_stats_v1"])
+        context = host.context(project="alpha")
+        self.put(host, context, "secret-key", "private body")
+        self.put(host, context, "global-key", "global body", scope={"kind": "global"})
+        request = {
+            "type": "memory_stats", "context": context,
+            "scope": {"kind": "project", "id": "alpha"},
+        }
+        host.send(request)
+        stats = host.until("memory_stats")
+        self.assertEqual(set(stats), {
+            "type", "context", "scope", "paused", "as_of_ms", "next_expiry_at", "by_kind",
+        })
+        self.assertEqual(stats["context"], context)
+        self.assertEqual(stats["scope"], request["scope"])
+        self.assertFalse(stats["paused"])
+        self.assertIsNone(stats["next_expiry_at"])
+        self.assertEqual(stats["by_kind"], [
+            {"kind": kind, "active": int(kind == "note"), "expired": 0, "expiring_soon": 0}
+            for kind in ("note", "preference", "project_knowledge", "experience", "procedure")
+        ])
+        for private in ["secret-key", "private body", "global-key", "source_refs",
+                        "explicit-confidence-fixture", "source_event_id", "confidence"]:
+            self.assertNotIn(private, json.dumps(stats))
+        host.send({**request, "scope": {"kind": "project", "id": "other"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        host.send({**request, "context": {**context, "revision": context["revision"] + 1}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_context")
+        legacy = self.host("no-stats", FEATURES + ["memory_index_v1", "memory_search_v1"])
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_stats_not_negotiated")
+        desktop = history_contracts.DesktopPeer(self.path, "stats-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        locked = self.read_cli("--memory-stats", "--scope", "global")
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertEqual(locked.stdout, "")
+        self.assertFalse(self.requests())
+
+    def test_stats_cli_reviews_one_scope_and_counts_expiry_while_paused(self):
+        host = self.host("stats-overview")
+        context = host.context(project="alpha")
+        scope = ["--scope", "project:alpha"]
+        args = ["--memory-stats", *scope]
+        self.put(host, context, "private-note", "secret note")
+        self.put(host, context, "private-global", "other secret", scope={"kind": "global"})
+        deadlines = {}
+        for kind, lifetime in [("preference", "1d"), ("experience", "10d"), ("procedure", "1s")]:
+            created = self.save_cli(
+                ["--memory-add", *scope, "--kind", kind, "--expires-in", lifetime],
+                f"private-{kind}\nsecret {kind}\ny\n",
+            )
+            self.assertEqual(created.returncode, 0, created.stderr)
+            deadlines[kind] = json.loads(created.stdout)["expires_at"]
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        time.sleep(max(0, deadlines["procedure"] / 1000 - time.time()) + 0.05)
+        db = self.profile / "memory.sqlite"
+        snapshot = db.read_bytes()
+        result = self.read_cli(*args, answer="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"model_retrieval_granted": false', result.stderr)
+        stats = json.loads(result.stdout)
+        self.assertTrue(stats["paused"])
+        self.assertEqual(stats["total"], 4)
+        self.assertEqual((stats["active"], stats["expired"], stats["expiring_soon"]), (3, 1, 1))
+        self.assertEqual(stats["window_days"], 7)
+        self.assertEqual(stats["next_expiry_at"], deadlines["preference"])
+        self.assertLessEqual(deadlines["procedure"], stats["as_of_ms"])
+        counts = {r["kind"]: (r["active"], r["expired"], r["expiring_soon"])
+                  for r in stats["by_kind"]}
+        self.assertEqual(counts, {"note": (1, 0, 0), "preference": (1, 0, 1),
+                                  "project_knowledge": (0, 0, 0), "experience": (1, 0, 0),
+                                  "procedure": (0, 1, 0)})
+        zh = self.read_cli(*args, "--zh", answer="y\n")
+        self.assertEqual(zh.returncode, 0, zh.stderr)
+        for label in ["项目 alpha", "共 4 条", "模型检索已暂停", "7 天内到期 1 条", "下次到期"]:
+            self.assertIn(label, zh.stdout)
+        for field in ("private-", "secret", "source_event_id", "explicit-confidence-fixture"):
+            self.assertNotIn(field, result.stdout + result.stderr + zh.stdout + zh.stderr)
+        other = self.read_cli("--memory-stats", "--scope", "global")
+        self.assertEqual(other.returncode, 0, other.stderr)
+        self.assertEqual(json.loads(other.stdout)["total"], 1)
+        empty = self.read_cli("--memory-stats", "--scope", "task:alpha", answer="y\n")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(json.loads(empty.stdout)["total"], 0)
+        for answer in ("", "n\n", "Y\n"):
+            cancelled = self.read_cli(*args, answer=answer)
+            self.assertEqual((cancelled.returncode, cancelled.stdout), (0, ""))
+        for invalid in ([], ["--scope", "project:"], [*scope, *scope], [*scope, "--zh", "--zh"],
+                        [*scope, "--limit", "5"], [*scope, "--kind", "note"]):
+            closed = self.read_cli("--memory-stats", *invalid, answer="y\n")
+            self.assertNotEqual(closed.returncode, 0)
+            self.assertEqual(closed.stdout, "")
+        self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
     def test_index_is_negotiated_scoped_batched_and_body_free(self):
         host = self.host("index", FEATURES + ["memory_index_v1"])
         context = host.context(project="alpha")
@@ -1312,7 +1413,7 @@ class Confidence(CognitionContracts):
             desktop.lock(locked)
             self.wait_for_lock(host, context, locked)
 
-        def interrupt_review(args, search):
+        def interrupt_review(args, read_only):
             with subprocess.Popen(
                 [str(ipc.BINARY), *args, "--scope", "project:alpha"],
                 env=self.env,
@@ -1320,12 +1421,15 @@ class Confidence(CognitionContracts):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             ) as cli:
-                cli.stdin.write(b"private\n" if search else b"y\n")
+                if args[0] == "--memory-search":
+                    cli.stdin.write(b"private\n")
+                elif not read_only:
+                    cli.stdin.write(b"y\n")
                 cli.stdin.flush()
                 # Wait for the exact interactive prompt, without guessing how
                 # long the IPC handshake or the initial scope review took.
-                stream = cli.stderr if search else cli.stdout
-                prompts = 1 if search else 2
+                stream = cli.stderr if read_only else cli.stdout
+                prompts = 1 if read_only else 2
                 seen = b""
                 while seen.count(b"[y/N] ") < prompts:
                     self.assertTrue(select.select([stream], [], [], 3)[0])
@@ -1338,12 +1442,13 @@ class Confidence(CognitionContracts):
                 return cli.returncode, out, err
 
         set_lock(False)
-        code, out, err = interrupt_review(["--memory-search"], search=True)
-        self.assertNotEqual(code, 0)
-        self.assertEqual(out, b"")
-        self.assertIn(b"desktop_locked_or_unknown", err)
+        for operation in ["--memory-search", "--memory-stats"]:
+            code, out, err = interrupt_review([operation], read_only=True)
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, b"")
+            self.assertIn(b"desktop_locked_or_unknown", err)
         code, out, err = interrupt_review(
-            ["--memory-confidence", str(entry_id), "--value", "771"], search=False
+            ["--memory-confidence", str(entry_id), "--value", "771"], read_only=False
         )
         self.assertEqual(code, 0, err)
         self.assertIn(b"memory_confidence_committed", out)

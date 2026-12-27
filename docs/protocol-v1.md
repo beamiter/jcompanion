@@ -170,7 +170,8 @@ grants model access.
 
 ## Local memory search
 
-Append `memory_search_v1` last. This feature requires
+Place `memory_search_v1` after `memory_index_v1` and before
+`memory_stats_v1` when those options are present. This feature requires
 `memory_management_metadata_v1` and works independently of `memory_index_v1`.
 `MemorySearch` uses the same context, scope, cursor, filters, limit and
 withdrawal rules as `MemoryIndex`. It also requires a literal `query` of
@@ -188,3 +189,22 @@ With `include_excerpt: false` the store skips excerpt construction and the
 field is absent. The reply excludes the query, source IDs and evidence.
 Search grants no model access. An unnegotiated request fails with
 `memory_search_not_negotiated`.
+
+## Local memory statistics
+
+Append `memory_stats_v1` last. It requires `memory_management_metadata_v1`
+and works without the index, search or confidence features. A `MemoryStats`
+request names the host's current `context` and one authorized `scope`.
+The same management grants and desktop withdrawal rules apply as for
+`MemoryIndex`. Unnegotiated requests fail with `memory_stats_not_negotiated`.
+
+The reply echoes the context and scope. A single snapshot supplies
+`paused`, `by_kind` and `next_expiry_at`. At the coordinator's `as_of_ms`,
+deadlines at or before that time count as `expired`. All other records count
+as `active`, including records with no deadline. The `expiring_soon`
+subset expires in the next 604,800,000 milliseconds, including the upper
+bound. The five rows in order are `note`, `preference`, `project_knowledge`,
+`experience` and `procedure`, including rows with zero counts.
+`next_expiry_at` gives the earliest future deadline across all five kinds
+in Unix milliseconds, or null. No entry identifiers, keys, values or
+evidence are returned. No retrieval grant is created.

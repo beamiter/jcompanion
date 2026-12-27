@@ -100,6 +100,7 @@ struct Peer {
     memory_confidence: bool,
     memory_index: bool,
     memory_search: bool,
+    memory_stats: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_repair_evidence_supported: bool,
@@ -704,6 +705,7 @@ fn main() {
         Some("--memory-delete") => memory_operator::delete(arguments),
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--memory-scopes") => memory_operator::scopes(arguments),
+        Some("--memory-stats") => memory_operator::stats(arguments),
         Some("--memory-list") => memory_operator::read(memory_operator::ReadMode::List, arguments),
         Some("--memory-search") => {
             memory_operator::read(memory_operator::ReadMode::Search, arguments)
@@ -725,6 +727,7 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-edit ID --revision N --scope global|project:ID|task:ID [write options]
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
+       jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
        jcompaniond --memory-list --scope global|project:ID|task:ID
                     [--status active|expired] [--kind KIND]
                     [--limit 1..20] [--before-id ID] [--socket PATH]
@@ -744,6 +747,8 @@ Write options: [--socket PATH] [--multiline] [--expires-in 45s|30m|2h|7d|never]
                [--kind note|preference|project_knowledge|experience|procedure]
 End multiline input with a single dot. Double a leading dot to keep it.
 --memory-scopes lists names you can pass to --scope without reading entries.
+--memory-stats counts active, expired and next-seven-day expirations by kind.
+It returns no keys or values. Add --zh for a Chinese summary.
 --memory-list prints keys and metadata without values. Kinds match the write options.
 --memory-show asks before printing one full value. Use --revision to reject edits.
 --memory-search reads a literal query from stdin and prints matching excerpts.
@@ -1081,6 +1086,7 @@ fn start(
                             memory_confidence: false,
                             memory_index: false,
                             memory_search: false,
+                            memory_stats: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_repair_evidence_supported: false,
@@ -1367,6 +1373,7 @@ fn start(
                                     features.contains(&HostFeature::MemoryConfidenceV1);
                                 p.memory_index = features.contains(&HostFeature::MemoryIndexV1);
                                 p.memory_search = features.contains(&HostFeature::MemorySearchV1);
+                                p.memory_stats = features.contains(&HostFeature::MemoryStatsV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
@@ -2412,6 +2419,7 @@ fn start(
                                     | Request::MemoryList { .. }
                                     | Request::MemoryIndex { .. }
                                     | Request::MemorySearch { .. }
+                                    | Request::MemoryStats { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
                                     | Request::MemoryProposeTyped { .. }
@@ -2893,6 +2901,13 @@ fn start(
                                 }
                                 None
                             }
+                            Request::MemoryStats { .. } if !p.memory_stats => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_stats".into(),
+                                    reason: "memory_stats_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemorySearch { .. } if !p.memory_search => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_search".into(),
@@ -2913,6 +2928,7 @@ fn start(
                             | Request::MemoryList { .. }
                             | Request::MemoryIndex { .. }
                             | Request::MemorySearch { .. }
+                            | Request::MemoryStats { .. }
                             | Request::MemoryPropose { .. }
                             | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }
