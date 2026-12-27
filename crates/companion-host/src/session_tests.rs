@@ -1202,3 +1202,105 @@ fn transfer_withdraws_sources_and_selection_only_when_the_conversation_moves() {
         );
     }
 }
+
+#[test]
+fn successful_transfer_survives_a_duplicate_import_failure_in_the_same_poll() {
+    for history in [false, true] {
+        for statuses in [
+            ["imported", "transfer_unavailable"],
+            ["transfer_unavailable", "imported"],
+        ] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.conversation_transfer_supported = true;
+            host.gate.transferred_dialogue_history_supported = history;
+            let ctx = observe(&mut host, 1);
+            for _ in 0..2 {
+                host.send(Request::ConversationTransferImport {
+                    context: ctx.clone(),
+                    code: "a".repeat(32),
+                });
+            }
+            let reply = |status: &str| Reply::ConversationTransfer {
+                context: ctx.clone(),
+                status: status.into(),
+                code: None,
+            };
+            for status in statuses {
+                events.send(WorkerEvent::Reply(reply(status))).unwrap();
+            }
+            assert!(host.poll());
+            assert_eq!(host.take_conversation_transfer(), Some(reply("imported")));
+            assert!(host.take_conversation_transfer().is_none());
+            // The next, separate import still reports its own outcome.
+            host.send(Request::ConversationTransferImport {
+                context: ctx.clone(),
+                code: "b".repeat(32),
+            });
+            events
+                .send(WorkerEvent::Reply(reply(
+                    "transfer_destination_has_history",
+                )))
+                .unwrap();
+            host.poll();
+            assert_eq!(
+                host.take_conversation_transfer(),
+                Some(reply("transfer_destination_has_history"))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_retired_import_cannot_clear_the_new_work_card_or_its_selection() {
+    for history in [false, true] {
+        for (action, already_received) in [
+            (Some(ConversationAction::New), false),
+            (Some(ConversationAction::Clear), true),
+            (None, false),
+        ] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.conversation_transfer_supported = true;
+            host.gate.transferred_dialogue_history_supported = history;
+            host.gate.conversation_supported = true;
+            let ctx = observe(&mut host, 1);
+            host.send(Request::ConversationTransferImport {
+                context: ctx.clone(),
+                code: "a".repeat(32),
+            });
+            let imported = || {
+                WorkerEvent::Reply(Reply::ConversationTransfer {
+                    context: ctx.clone(),
+                    status: "imported".into(),
+                    code: None,
+                })
+            };
+            if already_received {
+                events.send(imported()).unwrap();
+                assert!(host.poll());
+            }
+            if let Some(action) = action {
+                host.send(Request::ConversationControl {
+                    context: ctx.clone(),
+                    action,
+                });
+            } else {
+                events
+                    .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                        reason: "desktop_locked_or_unknown".into(),
+                    }))
+                    .unwrap();
+                assert!(host.poll());
+            }
+            let evidence = selection(&ctx, "new selection");
+            request_selection(&mut host, &evidence);
+            if !already_received {
+                events.send(imported()).unwrap();
+            }
+            let expected = Reply::ContextAccessReview { evidence };
+            events.send(WorkerEvent::Reply(expected.clone())).unwrap();
+            assert!(host.poll());
+            assert_eq!(host.take_context_access(), Some(expected));
+            assert!(host.take_conversation_transfer().is_none());
+        }
+    }
+}

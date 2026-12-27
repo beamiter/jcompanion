@@ -1874,12 +1874,25 @@ impl SharedHost {
                     } = &r
                     {
                         if self.gate.conversation_transfer_supported && self.current_card(context) {
+                            if !self.history.observe_transfer(
+                                context,
+                                status,
+                                self.gate.transferred_dialogue_history_supported(),
+                            ) {
+                                continue;
+                            }
                             if matches!(status.as_str(), "imported" | "moved") {
                                 self.card_requests = Default::default();
                                 self.retire_turn();
                             }
-                            if self.gate.transferred_dialogue_history_supported() {
-                                self.history.observe_transfer(context, status);
+                            // The renderer needs the move to reset its own card,
+                            // even if a repeated one-use code failed in this poll.
+                            if history::import_failure(status)
+                                && matches!(&self.conversation_transfer,
+                                    Some(Reply::ConversationTransfer { status, .. })
+                                    if matches!(status.as_str(), "imported" | "moved"))
+                            {
+                                continue;
                             }
                             self.conversation_transfer = Some(r);
                         }
@@ -2451,10 +2464,11 @@ impl SharedHost {
         {
             self.retire_turn();
         }
-        if self.gate.transferred_dialogue_history_supported() && self.gate.admits_work_card() {
+        if self.gate.conversation_transfer_supported() && self.gate.admits_work_card() {
             match &request {
-                Request::ConversationTransferImport { context, .. }
-                    if self.card_context.as_ref() == Some(context) =>
+                Request::ConversationTransferImport { context, code }
+                    if self.card_context.as_ref() == Some(context)
+                        && valid_conversation_transfer_code(code) =>
                 {
                     self.history.begin_transfer_import(context);
                 }
@@ -2465,6 +2479,7 @@ impl SharedHost {
                         | companion_protocol::ConversationAction::Clear,
                 } if self.card_context.as_ref() == Some(context) => {
                     self.history.reset_transferred_context(context);
+                    self.conversation_transfer = None;
                 }
                 _ => {}
             }

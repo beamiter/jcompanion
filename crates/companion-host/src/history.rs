@@ -38,7 +38,9 @@ pub struct HistoryView {
     status: String,
     capped: bool,
     revision: u64,
-    transfer_import: Option<ContextRef>,
+    // v1 replies identify the destination, not an individual import. Keep
+    // only the number of outstanding attempts, never their one-use codes.
+    transfer_import: Option<(ContextRef, usize)>,
     transferred_contexts: Vec<ContextRef>,
     shown_transferred: bool,
 }
@@ -68,30 +70,51 @@ fn belongs(entry: &Entry, context: &ContextRef, scope: Scope) -> bool {
     }
 }
 
+pub(crate) fn import_failure(status: &str) -> bool {
+    matches!(
+        status,
+        "transfer_busy"
+            | "transfer_destination_has_history"
+            | "transfer_unavailable"
+            | "transfer_already_here"
+    )
+}
+
 impl HistoryView {
     /// Called only after a negotiated import has been submitted for this scope.
     pub(crate) fn begin_transfer_import(&mut self, context: &ContextRef) {
-        self.transfer_import = Some(context.clone());
+        match &mut self.transfer_import {
+            Some((pending, count)) if pending == context => *count = count.saturating_add(1),
+            _ => self.transfer_import = Some((context.clone(), 1)),
+        }
     }
-    pub(crate) fn observe_transfer(&mut self, context: &ContextRef, status: &str) {
+    /// Only an outstanding import can replace the current card. A source
+    /// window receives "moved" without submitting an import.
+    pub(crate) fn observe_transfer(
+        &mut self,
+        context: &ContextRef,
+        status: &str,
+        allow_history: bool,
+    ) -> bool {
         if status == "moved" {
             self.reset_transferred_context(context);
-            return;
+            return true;
         }
-        if !matches!(
-            status,
-            "imported"
-                | "transfer_busy"
-                | "transfer_destination_has_history"
-                | "transfer_unavailable"
-        ) {
-            return;
+        if status != "imported" && !import_failure(status) {
+            return true;
         }
-        if self.transfer_import.as_ref() != Some(context) {
-            return;
+        let Some((_, count)) = self
+            .transfer_import
+            .as_mut()
+            .filter(|(ctx, _)| ctx == context)
+        else {
+            return status != "imported";
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.transfer_import = None;
         }
-        self.transfer_import = None;
-        if status == "imported" {
+        if status == "imported" && allow_history {
             self.transferred_contexts
                 .retain(|old| !same_origin(old, context));
             if self.transferred_contexts.len() == MAX_IMPORTED_CONTEXTS {
@@ -100,6 +123,7 @@ impl HistoryView {
             self.transferred_contexts.push(context.clone());
             self.clear();
         }
+        true
     }
     pub(crate) fn reset_transferred_context(&mut self, context: &ContextRef) {
         self.transferred_contexts
@@ -107,7 +131,7 @@ impl HistoryView {
         if self
             .transfer_import
             .as_ref()
-            .is_some_and(|old| same_origin(old, context))
+            .is_some_and(|(old, _)| same_origin(old, context))
         {
             self.transfer_import = None;
         }
@@ -200,7 +224,7 @@ impl HistoryView {
         if self
             .transfer_import
             .as_ref()
-            .is_some_and(|pending| Some(pending) != current)
+            .is_some_and(|(pending, _)| Some(pending) != current)
         {
             self.transfer_import = None;
         }
@@ -876,7 +900,7 @@ mod tests {
         source.host_id = "anvil-original".into();
         let mut view = HistoryView::default();
         // A capability or unsolicited receipt alone supplies no authority.
-        view.observe_transfer(&a, "imported");
+        view.observe_transfer(&a, "imported", true);
         let request = view.request(&a, false).unwrap();
         view.observe(&page(
             &request,
@@ -887,9 +911,9 @@ mod tests {
         view.begin_transfer_import(&a);
         let mut wrong = a.clone();
         wrong.revision += 1;
-        view.observe_transfer(&wrong, "imported");
-        assert_eq!(view.transfer_import, Some(a.clone()));
-        view.observe_transfer(&a, "imported");
+        view.observe_transfer(&wrong, "imported", true);
+        assert_eq!(view.transfer_import, Some((a.clone(), 1)));
+        view.observe_transfer(&a, "imported", true);
         view.clear(); // Successful import handlers may hide the old history UI.
         let request = view.request(&a, false).unwrap();
         let next = "ab".repeat(32);
@@ -919,6 +943,64 @@ mod tests {
     }
 
     #[test]
+    fn each_import_reply_settles_one_attempt_for_the_exact_destination() {
+        let dest = context("receiver", Some("project"));
+        let source = context("source", Some("project"));
+        for failure in [
+            "transfer_unavailable",
+            "transfer_already_here",
+            "transfer_destination_has_history",
+            "transfer_busy",
+        ] {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&dest);
+            view.begin_transfer_import(&dest);
+            view.observe_transfer(&source, failure, true);
+            view.observe_transfer(&dest, failure, true);
+            view.observe_transfer(&dest, "imported", true);
+            let request = view.request(&dest, false).unwrap();
+            view.observe(&page(
+                &request,
+                vec![imported_entry(1, Some(source.clone()))],
+                None,
+            ));
+            assert_eq!(
+                view.entries().len(),
+                1,
+                "{failure} must not settle both imports"
+            );
+            assert!(view.transfer_import.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_or_withdrawn_imports_do_not_authorize_a_late_success() {
+        let dest = context("receiver", Some("project"));
+        let source = context("source", Some("project"));
+        for failure in ["transfer_already_here", "transfer_unavailable"] {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&dest);
+            view.observe_transfer(&dest, failure, true);
+            view.observe_transfer(&dest, "imported", true);
+            assert!(view.transferred_contexts.is_empty(), "{failure}");
+        }
+        for event in ["lock", "switch", "clear", "disconnect"] {
+            let mut view = HistoryView::default();
+            view.begin_transfer_import(&dest);
+            view.begin_transfer_import(&dest);
+            match event {
+                "lock" => view.hide_transferred_history(),
+                "switch" => view.context_changed(Some(&source)),
+                "clear" => view.reset_transferred_context(&dest),
+                _ => view.disconnected(),
+            }
+            view.observe_transfer(&dest, "transfer_unavailable", true);
+            view.observe_transfer(&dest, "imported", true);
+            assert!(view.transferred_contexts.is_empty(), "{event}");
+        }
+    }
+
+    #[test]
     fn transferred_pages_are_bound_to_request_project_task_and_revision() {
         let a = context("destination", Some("project"));
         let source = context("source", Some("project"));
@@ -926,7 +1008,7 @@ mod tests {
         // Permission is snapshotted when requesting, never retroactively granted.
         let old = view.request(&a, false).unwrap();
         view.begin_transfer_import(&a);
-        view.observe_transfer(&a, "imported");
+        view.observe_transfer(&a, "imported", true);
         view.observe(&page(
             &old,
             vec![imported_entry(1, Some(source.clone()))],
@@ -979,7 +1061,7 @@ mod tests {
         );
         let no_project = context("destination", None);
         view.begin_transfer_import(&no_project);
-        view.observe_transfer(&no_project, "imported");
+        view.observe_transfer(&no_project, "imported", true);
         let request = view.request(&no_project, false).unwrap();
         view.observe(&page(
             &request,
@@ -1001,10 +1083,10 @@ mod tests {
         source.pane_id = "source".into();
         let mut view = HistoryView::default();
         view.begin_transfer_import(&destination);
-        view.observe_transfer(&destination, "exported");
-        view.observe_transfer(&destination, "revoked");
-        assert_eq!(view.transfer_import, Some(destination.clone()));
-        view.observe_transfer(&destination, "imported");
+        view.observe_transfer(&destination, "exported", true);
+        view.observe_transfer(&destination, "revoked", true);
+        assert_eq!(view.transfer_import, Some((destination.clone(), 1)));
+        view.observe_transfer(&destination, "imported", true);
         let request = view.request(&destination, false).unwrap();
         view.observe(&page(
             &request,
@@ -1062,7 +1144,7 @@ mod tests {
         for withdrawal_reply in [true, false] {
             let mut view = HistoryView::default();
             view.begin_transfer_import(&destination);
-            view.observe_transfer(&destination, "imported");
+            view.observe_transfer(&destination, "imported", true);
             let request = view.request(&destination, false).unwrap();
             view.observe(&page(
                 &request,
@@ -1120,7 +1202,7 @@ mod tests {
         let mut unconsumed = HistoryView::default();
         unconsumed.begin_transfer_import(&destination);
         unconsumed.hide_transferred_history();
-        unconsumed.observe_transfer(&destination, "imported");
+        unconsumed.observe_transfer(&destination, "imported", true);
         assert!(unconsumed.transferred_contexts.is_empty());
     }
 
@@ -1145,11 +1227,11 @@ mod tests {
         for revoke in 0..4 {
             let mut view = HistoryView::default();
             view.begin_transfer_import(&a);
-            view.observe_transfer(&a, "imported");
+            view.observe_transfer(&a, "imported", true);
             let pending = view.request(&a, false).unwrap();
             match revoke {
                 0 => view.reset_transferred_context(&a),
-                1 => view.observe_transfer(&a, "moved"),
+                1 => assert!(view.observe_transfer(&a, "moved", true)),
                 2 => view.disconnected(),
                 3 => view.withdraw_transferred_history(),
                 _ => unreachable!(),
@@ -1175,7 +1257,7 @@ mod tests {
         for n in 0..33 {
             let destination = context(&format!("pane-{n}"), Some("project"));
             view.begin_transfer_import(&destination);
-            view.observe_transfer(&destination, "imported");
+            view.observe_transfer(&destination, "imported", true);
         }
         assert_eq!(view.transferred_contexts.len(), MAX_IMPORTED_CONTEXTS);
         assert!(!view
@@ -1187,7 +1269,7 @@ mod tests {
             revision: 4,
             ..a.clone()
         }));
-        view.observe_transfer(&a, "imported");
+        view.observe_transfer(&a, "imported", true);
         assert!(!view.transferred_contexts.iter().any(|c| same_origin(c, &a)));
     }
 
