@@ -296,10 +296,27 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
    turn on looping to repeat the selection. With focus on the stage,
    Space pauses and resumes, the arrow keys step between frames and
    Home and End jump to the first and last selected frames.
-4. Choose **导出选段动图** to download an APNG of the selected skin.
-   Export requires a change of frame in the current layout and browser
-   support for compression. Preview works without either.
+4. Choose **选段分镜 PNG** to download a single image with up to six
+   frames, or **导出选段动图** to download an APNG of the selected skin.
+   APNG export requires a change of frame in the current layout and
+   browser support for compression. The storyboard and preview work
+   without either.
    The regular clip, program and eight-skin buttons keep their full ranges.
+
+The storyboard samples the first and last included milliseconds and
+spaces the remaining samples evenly between them, rounded to the nearest
+millisecond. Cuts shorter than six milliseconds include each millisecond
+once. A held pose can appear more than once. Each frame shows the scene,
+the task step if present, and its source time at 1×. For a program, these
+times start at the beginning of the full program. A long program can
+include scenes between samples. The strip above the frames shows where
+the samples fall.
+
+The PNG uses the current skin, motion, grid and contrast. Saving it keeps
+playback and any preview running or paused as they were. It leaves both
+marks and the undo history intact. As with selection playback, the button
+requires a valid mark and an active motion setting. Use **单帧 PNG** to
+save the current picture in Static mode or with system reduced motion.
 
 Without looping, playback stops on the last included frame. **重新预览**
 starts the selection again. **退出预览** or Esc returns to the position
@@ -396,7 +413,9 @@ Pillow to verify timing, every composited frame, changed bounds and looping
 in the downloaded animations, including partial frame delays and cuts
 across scene boundaries. The comparison checks verify skin labels
 and compare all eight portraits pixel by pixel against their respective
-frames in the still and animation. They also cover pausing, resuming,
+frames in the still and animation. Storyboard checks compare each sampled
+grid with the original pixels and verify scene labels, times and very short
+cuts across boundaries. The animation checks also cover pausing, resuming,
 cancelling and changing settings during export.
 
 ```sh

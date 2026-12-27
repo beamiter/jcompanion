@@ -196,6 +196,94 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False, sele
     return raw
 
 
+def verify_storyboard(page):
+    page.evaluate("""() => {
+        window.boardLabels = [];
+        const write = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+            if (this.canvas.width >= 1056 && text.length > 1) boardLabels.push(text);
+            return write.call(this, text, ...args);
+        };
+    }""")
+
+    def check(times, labels, column, cell):
+        # Independently resolve the sample through the original clip tables
+        # and compare every cell, including spaces and the background.
+        expected = page.evaluate("""([times, column, cell]) => {
+            boardLabels.length = 0;
+            const sources = program ? program.map(({id}) => tracks.find(clip =>
+                clip.skin === skin.value && clip.mode === mode.value && clip.key === id)) : [track];
+            return times.map(ms => {
+                for (const clip of sources) {
+                    const frame = clip.frames.find(([end]) => ms < end);
+                    if (frame) return drawGrid(document.createElement('canvas'), grids[frame[column]],
+                        {cell, palette:palettes[+high], background:high?'#000':rgb(clip.bg)}).toDataURL();
+                    ms -= clip.frames.at(-1)[0];
+                }
+                throw Error('sample past timeline');
+            });
+        }""", [times, column, cell])
+        page.focus("#cut-board")
+        state = "() => [currentProject(), preview, playing, cutHistory, cutIndex, art.textContent]"
+        before = page.evaluate(state)
+        with page.expect_download() as pending:
+            page.keyboard.press("Enter")
+        assert page.evaluate(state) == before
+        assert page.evaluate("!cutBoard.disabled && !cutBoard.hasAttribute('aria-disabled')")
+        assert f"storyboard-{times[0]}-{times[-1]+1}ms-" in pending.value.suggested_filename
+        text = page.evaluate("boardLabels")
+        assert [s for s in text if s in labels] == labels
+        assert [s for s in text if s.endswith(" s") and "–" not in s] == [f"{ms/1000:.3f} s" for ms in times]
+        with Image.open(pending.value.path()) as sheet:
+            assert sheet.format == "PNG" and not sheet.is_animated
+            nrows = 1 if len(times) <= 3 else 2
+            cols = (len(times) + nrows - 1) // nrows
+            for i, url in enumerate(expected):
+                with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as grid:
+                    w, h = grid.size
+                    assert sheet.size == (102 + cols*954, 286 + nrows*(h + 142))
+                    row, col = divmod(i, cols)
+                    skip = max(0, (row+1)*cols - len(times))
+                    x = 72 + col*954 + skip*477 + (912-w)//2
+                    y = 256 + row*(h + 142)
+                    crop = sheet.crop((x, y, x+w, y+h))
+                    assert crop.convert("RGBA").tobytes() == grid.convert("RGBA").tobytes(), times[i]
+
+    page.select_option("#skin", "像素小狐狸")
+    page.select_option("#mode", "Calm")
+    page.select_option("#speed", "2")
+    page.click('#choices [value="moon_boat"]')
+    page.click("#all")
+    page.click("#cut summary")
+    page.fill("#cut-start", "4.000")
+    page.fill("#cut-end", "9.600")
+    page.click("#cut-preview")
+    page.keyboard.press("End")
+    check([4000, 5120, 6240, 7359, 8479, 9599], ["月下泛舟"]*3 + ["初雪"]*3, 1, 12)
+    page.click("#exit-preview")
+    page.evaluate("scrub.value=0; scrub.oninput(); window.CompressionStream=undefined")
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.click('#layout [value="compact"]')
+    page.click("#contrast")
+    page.fill("#cut-start", "6.399")
+    page.fill("#cut-end", "6.400")
+    assert page.evaluate("cutExport.disabled && !cutBoard.disabled && el('cut').scrollWidth === el('cut').clientWidth")
+    check([6399], ["月下泛舟"], 2, 19)
+    page.fill("#cut-end", "6.404")
+    check([6399, 6400, 6401, 6402, 6403], ["月下泛舟"] + ["初雪"]*4, 2, 19)
+    page.click("#story")
+    page.click("#tiny")
+    page.click('#stories [value="retry"]')
+    page.evaluate("scrub.value=300; scrub.oninput()")
+    page.fill("#cut-start", "1.600")
+    page.fill("#cut-end", "4.300")
+    check([1600, 2140, 2680, 3219, 3759, 4299],
+          ["失败重试 · 任务运行中"] + ["失败重试 · 任务失败"]*4 + ["失败重试 · 重新运行"], 3, 70)
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("mode.disabled && cutBoard.disabled && !playing")
+    print("storyboard timestamps, labels, cross-scene samples, preview and exact PNG pixels passed", flush=True)
+
+
 def verify_selection(page):
     page.set_viewport_size({"width": 320, "height": 568})
     page.click("#cut summary")
@@ -300,7 +388,7 @@ def verify_selection(page):
     with page.expect_download(timeout=90_000) as pending:
         page.evaluate("cutExport.click(); cutPause.click()")
         assert page.evaluate("!!exporting.paused && !cutPause.hidden && el('cut').scrollWidth === el('cut').clientWidth")
-        assert page.evaluate("projects.disabled && !project.open")
+        assert page.evaluate("projects.disabled && cutBoard.disabled && !project.open")
         page.click("#cut-undo")
         assert page.evaluate("!!exporting.paused && cutEnd.value === '6.401' && !cutRedo.disabled")
         page.click("#daily")
@@ -719,7 +807,7 @@ if __name__ == "__main__":
         chromium = api.chromium.launch(executable_path=browser)
         try:
             preview = args.preview.read_text(encoding="utf-8")
-            for check in [verify_projects, verify, verify_lineup, verify_lineup_animation, verify_selection]:
+            for check in [verify_storyboard, verify_projects, verify, verify_lineup, verify_lineup_animation, verify_selection]:
                 page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference", offline=True)
                 page.set_content(preview)
                 check(page)

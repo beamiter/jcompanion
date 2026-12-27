@@ -73,7 +73,9 @@
   #cut-actions{justify-content:flex-end;flex-wrap:wrap;margin-bottom:14px}
   #cut-message,#cut-progress{color:var(--muted);font-size:12px;margin-right:auto}
   #cut-message.error{color:#ffb99c}
-  #cut-export{color:var(--accent);border-color:#377a69;background:#1a3736}
+  #cut-export,#cut-board{color:var(--accent);border-color:#377a69}
+  #cut-export{background:#1a3736}
+  #cut-board[aria-disabled=true]{opacity:.6;cursor:progress}
   @media(max-width:620px){
     #cut{padding:0 12px}
     #cut-fields{grid-template-columns:1fr auto}
@@ -323,6 +325,7 @@
           <button id="cut-scene" hidden title="用当前场景的完整时段替换选段">选中本段</button>
           <button id="cut-preview" aria-controls="screen preview">预览选段</button>
           <button id="cut-clear">清除选段</button>
+          <button id="cut-board" disabled title="按原时间轴等距取样，最多 6 帧，保存为一张带时间和场景名的图片">选段分镜 PNG</button>
           <button id="cut-pause" hidden>暂停选段导出</button>
           <button id="cut-export">导出选段动图</button>
         </div>
@@ -724,6 +727,7 @@ comparePNG.onclick = () => {
   }
 };
 /*ANIMATED_PNG*/
+/*STORYBOARD*/
 const painted = [];
 const view = el('view');
 const viewing = () => document.body.classList.contains('viewing');

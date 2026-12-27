@@ -127,6 +127,8 @@ function updateCut(grid) {
   const {from, until} = cutBounds();
   const selected = !invalid && !empty && until > from;
   cutPreview.disabled = play.disabled || !selected;
+  cutBoard.disabled = cutPreview.disabled || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
+    el('png').hasAttribute('aria-disabled');
   cutPreview.textContent = preview ? '重新预览' : '预览选段';
   const band = el('cut-band').firstElementChild;
   band.style.marginLeft = selected ? (100*from/length)+'%' : '0';
@@ -137,10 +139,10 @@ function updateCut(grid) {
   if (play.disabled) warning = '静态画面无法播放或导出动图。';
   else if (invalid) warning = '请输入 0 至 ' + seconds(length) + ' 秒，最多三位小数。';
   else if (until <= from) warning = '终点必须晚于起点。';
-  else if (!window.CompressionStream) warning = '此浏览器不支持动图导出。';
+  else if (!window.CompressionStream) warning = '此浏览器不支持动图导出。' + (selected ? '可保存分镜图。' : '');
   else if (selected) {
     plan = animationPlan(program ? programClips() : [track], grid, high, from, until);
-    if (plan.length < 2) warning = '选段画面没有变化，导出请扩大范围或切换布局。';
+    if (plan.length < 2) warning = '选段画面没有变化，可保存分镜图。';
   }
   const message = el('cut-message');
   message.classList.toggle('error', !!warning && !empty);
@@ -348,7 +350,7 @@ function updateAnimationButton() {
   const still = clip => clip.frames.every(frame => frame[grid] === clip.frames[0][grid]);
   const stillClip = play.disabled || still(track);
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
-  const busy = comparePNG.hasAttribute('aria-disabled');
+  const busy = comparePNG.hasAttribute('aria-disabled') || cutBoard.hasAttribute('aria-disabled');
   projects.disabled = busy || !!exporting || el('png').hasAttribute('aria-disabled');
   projects.title = projects.disabled ? '请等待导出完成或取消导出' : '保存或恢复本地编辑进度';
   const cutting = exporting?.button === cutExport;

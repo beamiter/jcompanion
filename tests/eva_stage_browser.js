@@ -31,7 +31,7 @@ try {
           projectClip.positionMs === Math.floor(elapsed), 'saved source timeline');
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
-          cutPreview.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
+          cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
           cutRedo.disabled, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
@@ -51,6 +51,15 @@ try {
             'animation export availability');
           const [w,h] = daily ? mini ? [9,4] : compact ? [16,6] : [40,22]
                               : compact ? [44,20] : [72,27];
+          if (!play.disabled) {
+            // The comparison clock can include a longer hold for Night.
+            const sourceEnd = track.frames.at(-1)[0];
+            const board = storyboardPlan(0, sourceEnd);
+            check(board.samples.length === 6 && board.samples[0].at === 0 &&
+              board.samples.at(-1).at === sourceEnd-1 && board.samples.every(sample =>
+                sample.indices.length === h && gridColumns(sample.indices[0]) === w &&
+                sample.label.startsWith(title())), 'storyboard source and grid');
+          }
           const lines = art.textContent.split('\n');
           check(lines.length === h && lines.every(row => row.length === w), 'grid');
           fitInside(art, stage);
@@ -181,23 +190,23 @@ try {
   speed.value = '1';
   speed.onchange();
   el('cut').open = true;
-  for (const control of [cutStart, cutEnd, markStart, markEnd, cutUndo, cutRedo, cutPreview, cutClear, cutExport]) fitInside(control, el('cut'));
+  for (const control of [cutStart, cutEnd, markStart, markEnd, cutUndo, cutRedo, cutPreview, cutClear, cutBoard, cutExport]) fitInside(control, el('cut'));
   seek(120);
   markStart.click();
   check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
   seek(240);
   markEnd.click();
-  check(!cutPreview.disabled && cutExport.disabled, 'exclusive end includes only one frame');
+  check(!cutPreview.disabled && !cutBoard.disabled && cutExport.disabled, 'exclusive end includes only one frame');
   seek(119);
   markEnd.click();
-  check(cutPreview.disabled && cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
+  check(cutPreview.disabled && cutBoard.disabled && cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
   seek(241);
   markEnd.click();
   check(cutExport.disabled === !window.CompressionStream, 'one millisecond of the next frame');
   try {
     window.CompressionStream = undefined;
     updateAnimationButton();
-    check(!cutPreview.disabled && cutExport.disabled, 'preview independent of compression');
+    check(!cutPreview.disabled && !cutBoard.disabled && cutExport.disabled, 'stills and preview independent of compression');
     cutPreview.click();
     check(playing && document.activeElement === stage && elapsed === 120 &&
       scrub.value === '0' && scrub.max === '121' && !el('preview').hidden, 'start preview');
@@ -288,6 +297,29 @@ try {
   const crop = animationPlan(programClips(), 1, false, 4357, 8071);
   check(crop[0].delay === 123 && crop.at(-1).delay === 21 &&
     crop.reduce((ms, frame) => ms + frame.delay, 0) === 3714, 'partial first and last frames');
+  const samples = storyboardPlan(4357, 8071).samples;
+  check(samples.map(s => s.at).join() === '4357,5100,5842,6585,7327,8070' &&
+    samples.map(s => s.part).join() === '0,0,0,1,1,1', 'even cross-scene samples');
+  for (let n = 1; n <= 6; n++) {
+    const short = storyboardPlan(6399, 6399+n).samples;
+    check(short.length === n && short.every((s,i) => s.at === 6399+i &&
+      s.label === (i ? '初雪' : '月下泛舟')), 'millisecond cut across chapter boundary');
+  }
+  const originalBlob = HTMLCanvasElement.prototype.toBlob;
+  try {
+    let complete;
+    HTMLCanvasElement.prototype.toBlob = done => { complete = done; };
+    cutBoard.click();
+    const first = complete;
+    cutBoard.click();
+    check(complete && first === complete && cutBoard.hasAttribute('aria-disabled') &&
+      projects.disabled && cutExport.disabled, 'one storyboard at a time');
+    complete(null);
+    check(!cutBoard.disabled && !cutBoard.hasAttribute('aria-disabled') && !projects.disabled &&
+      el('cut-message').textContent.includes('失败') && elapsed === 1671 && !playing, 'recover from PNG failure');
+  } finally {
+    HTMLCanvasElement.prototype.toBlob = originalBlob;
+  }
   // Use exact wall times so the browser test can cross multiple loops
   // and interrupt a pending timer without relying on scheduler latency.
   let now = performance.now();
@@ -558,7 +590,7 @@ try {
   checkView();
   press(stage, ' ');
   press(stage, 'O');
-  check(!playing && !cutEnd.value && !program && cutScene.hidden && cutUndo.disabled && cutRedo.disabled,
+  check(!playing && !cutEnd.value && !program && cutScene.hidden && cutBoard.disabled && cutUndo.disabled && cutRedo.disabled,
     'still view respects reduced motion');
   press(stage, 'Escape');
   check(!viewing() && !playing, 'leave still view');
