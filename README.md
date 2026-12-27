@@ -88,6 +88,10 @@ Open **选段收藏** and choose **收藏当前** to keep up to eight named rang
 on this timeline. Select a name to restore its marks in one undoable step.
 Save the project before changing timelines or closing the page. This player
 reads both the original v1 format and v2 projects with saved ranges.
+To trim a favorite, adjust the marks, choose **更新收藏** and select
+the saved range to replace. Compare the two first frames, times and
+durations, then choose **确认更新**. Its name and list position stay
+the same. **撤销收藏** reverses that edit, even with eight saved ranges.
 Choose **整理收藏** to move a range with the arrow buttons or **Alt+↑/↓**.
 **按起点排序** sorts the list by start time. **撤销收藏** and **重做收藏**
 keep the last 50 list edits separate from your clip marks.
@@ -145,6 +149,8 @@ prompted. For the search, enter `answer.style` before confirming.
 
 The first command lists saved scope names, including `global`, `project:ID`
 or `task:ID` when present. The list command shows keys and metadata.
+Add `--zh` to any of these commands for Chinese output and paging hints.
+The Chinese list and search require a coordinator with metadata paging.
 Search prints an excerpt by default. To keep value text out of the
 reply, add `--no-excerpt`. For example, search only active preferences
 with the following command and enter the phrase at the prompt.
@@ -225,6 +231,9 @@ in order. The default is seven days. Use `--days` to look further ahead.
 
 To continue, replace `--days 30` with `--after` followed by the returned
 `next_after` string. Keep the same scope and any `--kind` filter.
+Add `--zh` to show exact UTC deadlines, estimated time remaining and
+the next page argument. The coordinator creates a partial SQLite index
+for entries with deadlines the first time it opens an older memory database.
 
 To [change the kind of a memory](docs/cards-and-consent.md#change-a-memory-kind),
 use its current ID and revision. Review the key and both categories before
