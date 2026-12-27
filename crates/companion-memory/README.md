@@ -67,6 +67,25 @@ Invalid scopes, unknown kinds, invalid timestamps, a corrupt pause setting
 or more than 4,096 rows in the requested scope cause an error. No partial
 counts are returned.
 
+`expiring_page` returns up to 20 metadata entries for one scope and an
+optional kind. Set a page size of 1–20. Only deadlines strictly after
+`now` and at or before `before_or_at` qualify. An upper bound at or before
+`now` yields an empty page with the current pause state. All timestamps
+are Unix milliseconds in the range 0 through SQLite's signed integer
+maximum.
+
+Entries are ordered by earliest deadline, then smallest ID. Start with
+`after = None` and continue with `next_after`, keeping the scope, kind
+and upper bound fixed. The cursor excludes the last returned pair
+`(expires_at, id)` and appears only if another matching entry exists.
+Its ID must be positive and its deadline cannot exceed the upper bound.
+New pages see a fresh snapshot. Advancing `now` skips newly expired rows
+and deleting the cursor entry does not prevent continuation.
+
+SQLite ranks only timestamps and IDs in the requested scope. The store
+checks the selected entries and one matching lookahead using the same
+validation as `index_page`. Bodies, source IDs and evidence stay local.
+
 Scope discovery, page and metadata lookups, pause checks and retrieval reuse
 prepared statements. Each call binds the scope and other parameters again,
 so later pages see edits and deletions. After the first scope page, SQLite
@@ -233,6 +252,8 @@ Search page tests cover combined filters, literal wildcard characters,
 multibyte excerpts, JSON escaping and corrupt matching lookahead rows.
 Summary tests cover empty and paused scopes, expiry boundaries through
 SQLite's maximum integer timestamp, invalid inputs and the capacity limit.
+Deadline pagination tests cover ties, kind filters, expired and deleted
+cursor entries, paused read-only access and corrupt lookahead rows.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
@@ -262,20 +283,28 @@ checking every name and continuation cursor. Each mode reports median wall
 time excluding setup, insertion and result checks. Compare the same example
 on the same machine under a similar workload. No real profile is opened.
 
-### Measuring scope statistics
+### Measuring scope statistics and upcoming deadlines
 
 ```sh
 cargo run --locked --release -p companion-memory --example stats_benchmark
+cargo run --locked --release -p companion-memory --example stats_benchmark -- --expiring
 ```
 
-The example compares counting 205 metadata pages (up to 20 entries each)
-with one `index_stats` call. It fills two in-memory stores with 4,096
-synthetic entries each, using 96-byte and 8,190-byte values. Each store
-contains all five kinds, with deadlines at the expiry and seven-day
-boundaries, just beyond the window, or absent.
+Both modes use in-memory stores with 4,096 synthetic entries each and
+96-byte or 8,190-byte values. Each store contains all five kinds, with
+deadlines at the expiry and seven-day boundaries, just beyond the window,
+or absent.
+
+The default run compares counting 205 metadata pages (up to 20 entries
+each) with one `index_stats` call. It checks all counts and the next expiry.
+With `--expiring`, the baseline reads 154 pages of active entries, selects
+the 1,024 deadlines in the next seven days and sorts them. The example
+compares the first 20 results against a single `expiring_page` call,
+checking each timestamp, ID and the continuation cursor. This comparison
+measures the first page only.
 
 After warming both paths, the example alternates their order over 21 pairs.
-It checks all counts, the next expiry and pause state after every read.
+It checks each result and its pause state outside the timer.
 Median wall times exclude setup and result checks. This measures storage
 calls only, without daemon IPC or CLI startup.
 

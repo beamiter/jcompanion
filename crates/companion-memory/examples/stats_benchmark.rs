@@ -1,7 +1,7 @@
-//! Offline comparison of counting metadata pages and reading one scope summary.
+//! Offline comparison of metadata pages with a summary or a deadline query.
 use companion_memory::{
     index::{IndexStats, KindStats},
-    Change, Kind, Provenance, Result, Scope, Store, MAX_ENTRIES,
+    Change, Error, Kind, Provenance, Result, Scope, Store, MAX_ENTRIES,
 };
 use std::time::Instant;
 
@@ -75,40 +75,108 @@ fn count_pages(store: &Store, scope: &Scope) -> Result<IndexStats> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Deadlines {
+    entries: Vec<(u64, i64)>,
+    next_after: Option<(u64, i64)>,
+    paused: bool,
+}
+
+fn deadlines_from_pages(store: &Store, scope: &Scope) -> Result<Deadlines> {
+    let mut cursor = None;
+    let mut entries = Vec::new();
+    loop {
+        let page = store.index_page(scope, NOW, cursor, 20, None, Some(false))?;
+        for row in page.entries {
+            if let Some(at) = row.expires_at.filter(|&at| at <= NOW + WEEK) {
+                entries.push((at, row.id));
+            }
+        }
+        cursor = page.next_before_id;
+        if cursor.is_none() {
+            entries.sort_unstable();
+            let more = entries.len() > 20;
+            entries.truncate(20);
+            return Ok(Deadlines {
+                next_after: entries.last().copied().filter(|_| more),
+                entries,
+                paused: page.paused,
+            });
+        }
+    }
+}
+
+fn deadlines_direct(store: &Store, scope: &Scope) -> Result<Deadlines> {
+    let page = store.expiring_page(scope, NOW, NOW + WEEK, None, 20, None)?;
+    Ok(Deadlines {
+        entries: page
+            .entries
+            .into_iter()
+            .map(|row| (row.expires_at.unwrap(), row.id))
+            .collect(),
+        next_after: page.next_after,
+        paused: page.paused,
+    })
+}
+
+fn measure<T: Eq + std::fmt::Debug>(
+    pages: impl Fn() -> Result<T>,
+    direct: impl Fn() -> Result<T>,
+) -> Result<(T, [f64; 2])> {
+    // Warm both paths and compare each timed result outside the timer.
+    let expected = pages()?;
+    assert_eq!(direct()?, expected);
+    let mut samples = [Vec::with_capacity(RUNS), Vec::with_capacity(RUNS)];
+    for round in 0..RUNS {
+        for method in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let result = if method == 0 { pages()? } else { direct()? };
+            samples[method].push(start.elapsed());
+            assert_eq!(result, expected);
+        }
+    }
+    let medians = samples.map(|mut times| {
+        times.sort_unstable();
+        times[RUNS / 2].as_secs_f64() * 1000.0
+    });
+    Ok((expected, medians))
+}
+
 fn main() -> Result<()> {
+    let expiring = match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => false,
+        [flag] if flag == "--expiring" => true,
+        _ => return Err(Error::Invalid("usage: stats_benchmark [--expiring]")),
+    };
     let scope = Scope::Project("alpha".into());
     for repeats in [16, 1365] {
         let body = "私密".repeat(repeats);
         let store = fixture(&scope, &body)?;
-        // Warm both paths and independently verify the fixture distribution.
-        let expected = count_pages(&store, &scope)?;
-        assert_eq!(store.index_stats(&scope, NOW)?, expected);
-        assert!(expected.paused);
-        assert_eq!(expected.next_expiry_at, Some(NOW + WEEK));
-        let rows = &expected.by_kind;
-        assert_eq!(rows.iter().map(|s| s.active).sum::<u64>(), 3072);
-        assert_eq!(rows.iter().map(|s| s.expired).sum::<u64>(), 1024);
-        assert_eq!(rows.iter().map(|s| s.expiring_soon).sum::<u64>(), 1024);
-
-        let mut samples = [Vec::with_capacity(RUNS), Vec::with_capacity(RUNS)];
-        for round in 0..RUNS {
-            for method in [round % 2, 1 - round % 2] {
-                let start = Instant::now();
-                let result = if method == 0 {
-                    count_pages(&store, &scope)?
-                } else {
-                    store.index_stats(&scope, NOW)?
-                };
-                samples[method].push(start.elapsed());
-                assert_eq!(result, expected);
-            }
-        }
-        let [pages, stats] = samples.map(|mut times| {
-            times.sort_unstable();
-            times[RUNS / 2].as_secs_f64() * 1000.0
-        });
+        let (label, [pages, direct]) = if expiring {
+            let (expected, times) = measure(
+                || deadlines_from_pages(&store, &scope),
+                || deadlines_direct(&store, &scope),
+            )?;
+            assert!(expected.paused);
+            let positions: Vec<_> = (0..20).map(|i| (NOW + WEEK, i * 4 + 3)).collect();
+            assert_eq!(expected.entries, positions);
+            assert_eq!(expected.next_after, positions.last().copied());
+            ("expiring_page", times)
+        } else {
+            let (expected, times) = measure(
+                || count_pages(&store, &scope),
+                || store.index_stats(&scope, NOW),
+            )?;
+            assert!(expected.paused);
+            assert_eq!(expected.next_expiry_at, Some(NOW + WEEK));
+            let rows = &expected.by_kind;
+            assert_eq!(rows.iter().map(|s| s.active).sum::<u64>(), 3072);
+            assert_eq!(rows.iter().map(|s| s.expired).sum::<u64>(), 1024);
+            assert_eq!(rows.iter().map(|s| s.expiring_soon).sum::<u64>(), 1024);
+            ("index_stats", times)
+        };
         println!(
-            "{MAX_ENTRIES} entries, {} bytes each, {RUNS} pairs | median wall time | pages {pages:.3} ms | index_stats {stats:.3} ms",
+            "{MAX_ENTRIES} entries, {} bytes each, {RUNS} pairs | median wall time | pages {pages:.3} ms | {label} {direct:.3} ms",
             body.len()
         );
     }

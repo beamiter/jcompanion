@@ -22,6 +22,14 @@ pub struct IndexPage {
     pub paused: bool,
 }
 
+#[derive(Debug)]
+pub struct ExpiringPage {
+    pub entries: Vec<IndexEntry>,
+    /// Exclusive (Unix milliseconds, entry ID) cursor for the next page.
+    pub next_after: Option<(u64, i64)>,
+    pub paused: bool,
+}
+
 const EXPIRING_SOON_MS: u64 = 7 * 86_400_000;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -166,6 +174,13 @@ struct IndexRequest<'a> {
     filters: IndexFilters,
 }
 
+const INDEX_SELECT: &str =
+    "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
+            e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms
+     FROM entries e LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
+     LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
+     LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision";
+
 impl Store {
     /// Read counts for one explicit scope at a single Unix-millisecond instant.
     /// The summary checks the fields it counts. It never decodes a memory body.
@@ -222,6 +237,67 @@ impl Store {
         Ok(IndexStats {
             by_kind: by_kind.into(),
             next_expiry_at,
+            paused,
+        })
+    }
+
+    /// Management only. Return the earliest deadlines in (now, before_or_at],
+    /// ordered by expiry in Unix milliseconds and then by ascending entry ID.
+    /// The cursor is a position even if its entry was deleted or has expired.
+    pub fn expiring_page(
+        &self,
+        scope: &Scope,
+        now: u64,
+        before_or_at: u64,
+        after: Option<(u64, i64)>,
+        limit: usize,
+        kind: Option<Kind>,
+    ) -> Result<ExpiringPage> {
+        if !(1..=20).contains(&limit)
+            || now > i64::MAX as u64
+            || before_or_at > i64::MAX as u64
+            || after.is_some_and(|(at, id)| at > before_or_at || id <= 0)
+        {
+            return Err(Error::Invalid("memory index bounds"));
+        }
+        let key = scope.key()?;
+        let tx = self.db.unchecked_transaction()?;
+        let paused = database_paused(&tx)?;
+        if before_or_at <= now {
+            return Ok(ExpiringPage {
+                entries: Vec::new(),
+                next_after: None,
+                paused,
+            });
+        }
+        // Rank only timestamps and IDs. Read the full records and sidecars
+        // by primary key for at most one page plus the matching lookahead.
+        let mut statement = tx.prepare_cached(&format!(
+            "{INDEX_SELECT}
+             JOIN (SELECT id,expires FROM entries
+                   WHERE scope=?1 AND expires>?2 AND expires<=?3
+                     AND (?4 IS NULL OR kind=?4) AND (expires,id)>(?5,?6)
+                   ORDER BY expires,id LIMIT ?7) p ON p.id=e.id
+             ORDER BY p.expires,p.id"
+        ))?;
+        let (at, id) = after.unwrap_or((0, 0));
+        let rows = statement.query(params![
+            key,
+            now as i64,
+            before_or_at as i64,
+            kind.map(kind_str),
+            at as i64,
+            id,
+            (limit + 1) as i64,
+        ])?;
+        let (entries, next_after) = Self::index_rows(rows, &key, limit, |entry, _| {
+            let at = entry.expires_at.ok_or(Error::Invalid("memory timestamp"))?;
+            let cursor = (at, entry.id);
+            Ok((entry, cursor))
+        })?;
+        Ok(ExpiringPage {
+            entries,
+            next_after,
             paused,
         })
     }
@@ -312,21 +388,15 @@ impl Store {
         let key = scope.key()?;
         let tx = self.db.unchecked_transaction()?;
         let paused = database_paused(&tx)?;
-        // Validate visible rows and the matching lookahead alike. Only
-        // project visible rows, borrowing each full body from SQLite.
-        let mut statement = tx.prepare_cached(
-            "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
-                    e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms
-             FROM entries e LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
-             LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
-             LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
+        let mut statement = tx.prepare_cached(&format!(
+            "{INDEX_SELECT}
              WHERE e.scope=?1 AND e.id<=?2 AND (?3 IS NULL OR e.kind=?3)
                AND (?4 IS NULL OR (e.expires IS NOT NULL AND e.expires<=?5)=?4)
                AND (?6 IS NULL OR instr(lower(e.key),lower(?6))>0
                     OR memory_literal(CAST(e.value AS TEXT),?6))
-             ORDER BY e.id DESC LIMIT ?7",
-        )?;
-        let mut rows = statement.query(params![
+             ORDER BY e.id DESC LIMIT ?7"
+        ))?;
+        let rows = statement.query(params![
             key,
             before_id.map_or(i64::MAX, |id| id - 1),
             filters.kind.map(kind_str),
@@ -335,8 +405,23 @@ impl Store {
             query,
             (limit + 1) as i64,
         ])?;
+        let (entries, next_id) = Self::index_rows(rows, &key, limit, |entry, value| {
+            let id = entry.id;
+            Ok((project(entry, value)?, id))
+        })?;
+        Ok((entries, next_id, paused))
+    }
+
+    // Validate visible rows and the matching lookahead alike. Only
+    // project visible rows, borrowing each full body from SQLite.
+    fn index_rows<T, C>(
+        mut rows: rusqlite::Rows<'_>,
+        key: &str,
+        limit: usize,
+        project: impl Fn(IndexEntry, &str) -> Result<(T, C)>,
+    ) -> Result<(Vec<T>, Option<C>)> {
         let mut entries = Vec::with_capacity(limit);
-        let mut last_id = None;
+        let mut last_cursor = None;
         let mut provenance = Provenance::default();
         while let Some(row) = rows.next()? {
             if row_text(row, 1)? != key {
@@ -353,9 +438,8 @@ impl Store {
                 .or_else(|| (entry.revision == 1).then_some(entry.created_at));
             let confidence = decode_confidence(row.get(12)?, row.get(13)?, row.get(14)?)?;
             if entries.len() == limit {
-                return Ok((entries, last_id, paused));
+                return Ok((entries, last_cursor));
             }
-            last_id = Some(entry.id);
             let metadata = IndexEntry {
                 id: entry.id,
                 key: entry.key.to_owned(),
@@ -367,15 +451,190 @@ impl Store {
                 origin: provenance.origin,
                 confidence,
             };
-            entries.push(project(metadata, entry.value)?);
+            let (item, cursor) = project(metadata, entry.value)?;
+            last_cursor = Some(cursor);
+            entries.push(item);
         }
-        Ok((entries, None, paused))
+        Ok((entries, None))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiring_pages_order_ties_and_apply_scope_window_and_kind_before_limiting() {
+        let store = Store::in_memory().unwrap();
+        store.db.execute_batch(
+            "INSERT INTO entries(id,scope,key,value,source,revision,created,expires,kind) VALUES
+             (1,'global','last','a','s',2,1,14,'note'),
+             (2,'global','permanent','b','s',1,1,NULL,'note'),
+             (3,'global','first','c','s',2,1,11,'note'),
+             (4,'project:x','foreign','d','s',1,1,11,'note'),
+             (5,'global','filtered','e','s',1,1,11,'preference'),
+             (6,'global','second','f','s',1,1,11,'note'),
+             (7,'global','expired','g','s',1,1,10,'note'),
+             (8,'global','later','h','s',1,1,15,'note');
+             INSERT INTO entry_updates VALUES(1,1,2),(3,2,4);
+             INSERT INTO entry_confidence VALUES(1,1,800,3),(3,2,950,5);
+             INSERT INTO entry_confidence_decay VALUES(3,2,6);
+             UPDATE settings SET value=1 WHERE key='paused';
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let page = |after, limit, kind| {
+            store
+                .expiring_page(&Scope::Global, 10, 14, after, limit, kind)
+                .unwrap()
+        };
+        let first = page(None, 1, Some(Kind::Note));
+        assert!(first.paused);
+        assert_eq!(first.next_after, Some((11, 3)));
+        let row = &first.entries[0];
+        assert_eq!((row.id, row.revision, row.updated_at), (3, 2, Some(4)));
+        assert_eq!(
+            row.confidence,
+            Some(Confidence {
+                permille: 950,
+                assessed_at: 5,
+                half_life_ms: Some(6),
+            })
+        );
+        let rest = page(first.next_after, 2, Some(Kind::Note));
+        assert_eq!(rest.entries.len(), 2);
+        assert_eq!((rest.entries[0].id, rest.entries[1].id), (6, 1));
+        assert_eq!(rest.entries[1].updated_at, None);
+        assert_eq!(rest.entries[1].confidence, None);
+        assert_eq!(rest.next_after, None);
+        let all = page(None, 20, None);
+        assert_eq!(
+            all.entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [3, 5, 6, 1]
+        );
+        assert!(page(None, 1, Some(Kind::Procedure)).entries.is_empty());
+    }
+
+    #[test]
+    fn expiring_cursor_survives_deletion_and_clock_advance() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (1,'global','last','a','s',1,1,30),
+             (2,'global','first','b','s',1,1,20),
+             (3,'global','second','c','s',1,1,20),
+             (4,'global','third','d','s',1,1,20);",
+            )
+            .unwrap();
+        let page = |now, after| {
+            store
+                .expiring_page(&Scope::Global, now, 30, after, 1, None)
+                .unwrap()
+        };
+        let first = page(10, None);
+        assert_eq!(first.next_after, Some((20, 2)));
+        store
+            .db
+            .execute("DELETE FROM entries WHERE id=2", [])
+            .unwrap();
+        let second = page(10, first.next_after);
+        assert_eq!(second.entries[0].id, 3);
+        assert_eq!(second.next_after, Some((20, 3)));
+        for now in [20, 21] {
+            let next = page(now, second.next_after);
+            assert_eq!(next.entries[0].id, 1);
+            assert_eq!(next.next_after, None);
+        }
+    }
+
+    #[test]
+    fn expiring_bounds_allow_closed_windows_and_maximum_integer_positions() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (1,'global','first','a','s',1,0,9223372036854775807),
+             (9223372036854775807,'global','last','b','s',1,0,9223372036854775807);
+             UPDATE settings SET value=1 WHERE key='paused';",
+            )
+            .unwrap();
+        let page = |now, end, after, limit| {
+            store.expiring_page(&Scope::Global, now, end, after, limit, None)
+        };
+        let max = i64::MAX as u64;
+        let first = page(max - 1, max, None, 1).unwrap();
+        assert_eq!(first.next_after, Some((max, 1)));
+        let second = page(max - 1, max, first.next_after, 1).unwrap();
+        assert_eq!(second.entries[0].id, i64::MAX);
+        assert_eq!(second.next_after, None);
+        assert!(page(0, max, Some((max, i64::MAX)), 1)
+            .unwrap()
+            .entries
+            .is_empty());
+        for (now, end) in [(0, 0), (max, max), (max, 0)] {
+            let empty = page(now, end, None, 20).unwrap();
+            assert!(empty.paused && empty.entries.is_empty() && empty.next_after.is_none());
+        }
+        for limit in [0, 21, usize::MAX] {
+            assert!(page(0, max, None, limit).is_err());
+        }
+        for cursor in [(0, 0), (10, -1), (21, 1), (u64::MAX, 1)] {
+            assert!(page(10, 20, Some(cursor), 1).is_err());
+        }
+        assert!(page(max + 1, max, None, 1).is_err());
+        assert!(page(0, max + 1, None, 1).is_err());
+        assert!(store
+            .expiring_page(&Scope::Task("".into()), 0, 0, None, 1, None)
+            .is_err());
+    }
+
+    #[test]
+    fn expiring_pages_validate_the_matching_lookahead_only() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (1,'global','visible','a','s',1,1,3),
+             (2,'global','lookahead','b','s',1,1,4),
+             (3,'global','after','', 's',1,1,5),
+             (4,'global','expired','', 's',1,1,2);
+             INSERT INTO entry_confidence_decay VALUES(2,1,3);",
+            )
+            .unwrap();
+        let page = || store.expiring_page(&Scope::Global, 2, 5, None, 1, None);
+        assert!(matches!(page(), Err(Error::Invalid("memory confidence"))));
+        store
+            .db
+            .execute_batch(
+                "DELETE FROM entry_confidence_decay;
+             UPDATE entries SET source_refs='invalid' WHERE id=2;",
+            )
+            .unwrap();
+        assert!(matches!(page(), Err(Error::Invalid("memory source refs"))));
+        store
+            .db
+            .execute(
+                "UPDATE entries SET source_refs='[]',value='' WHERE id=2",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            page(),
+            Err(Error::Invalid("corrupt memory record"))
+        ));
+        store
+            .db
+            .execute("UPDATE entries SET value='ok' WHERE id=2", [])
+            .unwrap();
+        let visible = page().unwrap();
+        assert_eq!(visible.next_after, Some((3, 1)));
+        assert!(store
+            .expiring_page(&Scope::Global, 2, 5, visible.next_after, 1, None)
+            .is_err());
+    }
 
     #[test]
     fn stats_include_all_kinds_and_isolate_scopes_while_paused() {
