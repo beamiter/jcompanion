@@ -1831,3 +1831,84 @@ fn a_move_while_away_readdresses_only_the_original_pane() {
     assert_eq!(host.take_dialogue(), Some(answer));
     assert!(host.take_dialogue().is_none());
 }
+
+#[test]
+fn provider_checks_wait_for_the_first_receipt_and_handle_lock_refusals() {
+    use provider::{ConnectionPhase, ConnectionTestView, ModelRole};
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.provider_controls_supported = true;
+    let submit = |host: &mut SharedHost| {
+        host.check_provider(ModelRole::Fast, true).unwrap();
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::ProviderCheck {
+                role: ModelRole::Fast,
+                live: true
+            })
+        ));
+        assert!(host.check_provider(ModelRole::Fast, true).is_err());
+        assert!(host.check_provider(ModelRole::Work, false).is_err());
+        assert!(requests.try_recv().is_err());
+    };
+    let locked = || {
+        WorkerEvent::Reply(Reply::OperationError {
+            operation: "privacy".into(),
+            reason: "desktop_locked_or_unknown".into(),
+        })
+    };
+    submit(&mut host);
+    events.send(locked()).unwrap();
+    host.poll();
+    submit(&mut host);
+    let result = |phase, status: &str| {
+        WorkerEvent::Reply(Reply::ProviderCheckResult {
+            view: ConnectionTestView {
+                role: ModelRole::Fast,
+                phase,
+                status: status.into(),
+                estimated_micro_usd: None,
+                usage_reported: false,
+            },
+        })
+    };
+    events
+        .send(result(ConnectionPhase::Checking, "checking"))
+        .unwrap();
+    events.send(locked()).unwrap();
+    host.poll();
+    assert!(host.check_provider(ModelRole::Work, false).is_err());
+    assert!(requests.try_recv().is_err());
+    events
+        .send(result(ConnectionPhase::Finished, "provider_Cancelled"))
+        .unwrap();
+    host.poll();
+    assert_eq!(
+        host.provider_card.test().unwrap().status,
+        "provider_Cancelled"
+    );
+    submit(&mut host);
+    events
+        .send(result(ConnectionPhase::Finished, "provider_Busy"))
+        .unwrap();
+    host.poll();
+    assert_eq!(host.provider_card.test().unwrap().status, "provider_Busy");
+    submit(&mut host);
+}
+
+#[test]
+fn provider_settings_do_not_report_success_on_queue_failure() {
+    use provider::{CloudMode, ModelRole};
+    for change_mode in [false, true] {
+        let (mut host, requests, _events) = unthreaded_native_host();
+        host.gate.provider_controls_supported = true;
+        drop(requests);
+        let sent = if change_mode {
+            host.set_cloud_mode(CloudMode::Local)
+        } else {
+            host.check_provider(ModelRole::Work, true)
+        };
+        assert!(sent.is_err());
+        assert!(host.failed);
+        assert!(host.provider_card.test().is_none());
+    }
+}

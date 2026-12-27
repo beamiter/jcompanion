@@ -2341,8 +2341,7 @@ impl SharedHost {
         if !self.gate.admits_work_card() || !self.gate.provider_controls_supported {
             return Err("Provider settings are unavailable.");
         }
-        self.send(Request::ProviderSetMode { mode });
-        Ok(())
+        self.send_card_request(Request::ProviderSetMode { mode })
     }
     pub fn proactivity(&self, context: &ContextRef) -> Option<&ProactivityView> {
         if !self.gate.proactivity_supported || !self.current_card(context) {
@@ -2376,8 +2375,8 @@ impl SharedHost {
         if !self.gate.admits_work_card() || !self.gate.provider_controls_supported {
             return Err("Connection checks are unavailable.");
         }
-        self.send(Request::ProviderCheck { role, live });
-        Ok(())
+        self.provider_card.begin_check()?;
+        self.send_card_request(Request::ProviderCheck { role, live })
     }
     pub fn work_card_withdrawal_generation(&self) -> u64 {
         self.withdrawal_generation

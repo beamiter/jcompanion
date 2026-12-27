@@ -67,7 +67,20 @@ code while waiting.
 
 ### Models and connection
 
-Hosts that negotiate `provider_controls_v1` show the daemon's configured model roles, estimated Standard rates, local remaining budget and credential check status. Quick and Deep are per-turn choices. The saved Local, On demand, or Limited suggestions mode is shared across the profile. A local check sends nothing to the provider. The separately labeled live test sends a fixed probe and reserves up to one cent against the profile budget.
+Hosts that negotiate `provider_controls_v1` show the configured model roles,
+estimated Standard rates, remaining local budget and credential status. Quick
+and Deep are per-turn choices. The saved Local, On demand, or Limited
+suggestions mode is shared across the profile.
+
+A local check sends nothing to the provider. The live test sends a fixed
+probe and reserves up to one cent against the profile budget. The card
+accepts one check at a time, including while the host queues the request.
+If the check cannot be queued, reconnect before trying again.
+
+The card preserves amounts down to one millionth of a dollar. Unknown usage
+means the local budget already counts the full reservation for a completed
+attempt. To see how much is still pending, use `jcompaniond --usage PROFILE`.
+Actual charges depend on the provider's bill.
 
 ## Save a new memory
 
