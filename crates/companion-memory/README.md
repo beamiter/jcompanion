@@ -32,8 +32,11 @@ expired entries and a stable descending-ID cursor, so all entries remain
 reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
-The page and metadata lookups reuse prepared statements. Each call binds
-the scope and other parameters again, so later pages see edits and deletions.
+Scope discovery, page and metadata lookups, pause checks and retrieval reuse
+prepared statements. Each call binds the scope and other parameters again,
+so later pages see edits and deletions. After the first scope page, SQLite
+seeks past the cursor in the scope index. A cursor still works after the
+last entry in that scope has been deleted.
 The page query checks one extra matching row to establish the continuation
 cursor. That row must pass the same validation as the entries on the page.
 
@@ -45,6 +48,12 @@ records. SQLite still filters by scope and expiry before returning results.
 Only matching rows are decoded, preserving the original handling of malformed
 text. No search index, user-defined function or query text is saved in the
 database. Schema objects such as views cannot invoke the function.
+
+Literal retrieval and questions with no scoring terms rank IDs and small
+metadata fields after applying scope, expiry and any literal filter. The
+same SQL statement then loads each selected entry by ID. This keeps long
+values and source references out of the sort while preserving one snapshot
+for the pause flag, revision, text and assessment.
 
 For a dialogue question, `retrieve_relevant_assessed` scores distinct whole
 words and adjacent CJK character pairs in the key and value. A question with
@@ -100,7 +109,7 @@ automatically imported or modified.
 
 Schema 2 adds per-entry provenance: origin (`user`, or `eva_suggestion` for an
 entry Eva proposed and the user approved), kind (`note`, `preference`,
-`project_knowledge`, `experience`) and up to 8 cited evidence identifiers.
+`project_knowledge`, `experience`, `procedure`) and up to 8 cited evidence identifiers.
 `propose_with` covers provenance in the review digest; `propose` keeps the
 original digest shape. `retrieve_evidenced` returns entries with provenance
 under the same paused/expiry/scope rules as `retrieve`. A schema-1 database is
@@ -196,17 +205,22 @@ restart, project isolation and retrieval revocation.
 ```sh
 cargo run --locked --release -p companion-memory --example recall_bench
 cargo run --locked --release -p companion-memory --example recall_bench -- --cited
+cargo run --locked --release -p companion-memory --example recall_bench -- --scopes
 ```
 
-Both commands create a fresh in-memory project with 4,096 synthetic
+The first two commands create a fresh in-memory project with 4,096 synthetic
 entries. The default case uses 8,084 bytes of bilingual filler per entry.
 The `--cited` case uses 94 bytes of filler, a unique suffix, and eight
 distinct evidence identifiers per entry. Only the oldest entry includes
-the target phrase. Each of five questions runs nine times with a result
-limit of four. The example checks all returned IDs and, for cited entries,
-their suffixes and evidence identifiers. It prints median wall time for
-each question. Setup, insertion and result checks are outside the timed
-interval. Compare the same example on the same machine under a similar
-workload. No real profile is opened.
+the target phrase. Five questions and two literal requests run nine times
+each with a result limit of four. The `Recent` request has an empty filter
+and `Literal` matches all rows by body text. The example checks all returned
+IDs and, for cited entries, their suffixes and evidence identifiers.
+
+The `--scopes` run puts each of the 4,096 entries in a distinct project.
+It walks all scope pages nine times, using the daemon's page size of 16 and
+checking every name and continuation cursor. Each mode reports median wall
+time excluding setup, insertion and result checks. Compare the same example
+on the same machine under a similar workload. No real profile is opened.
 
 Dependency API: <https://docs.rs/rusqlite/0.41.1/rusqlite/>.

@@ -272,9 +272,9 @@ pub struct Store {
 }
 
 fn database_paused(db: &Connection) -> Result<bool> {
-    let paused = db.query_row("SELECT value FROM settings WHERE key='paused'", [], |r| {
-        r.get::<_, i64>(0)
-    })?;
+    let paused = db
+        .prepare_cached("SELECT value FROM settings WHERE key='paused'")?
+        .query_row([], |r| r.get::<_, i64>(0))?;
     match paused {
         0 => Ok(false),
         1 => Ok(true),
@@ -828,18 +828,9 @@ impl Store {
         {
             return Err(Error::Invalid("retrieval bounds"));
         }
-        // A question needs every candidate, so stream unsorted rows instead
-        // of making SQLite sort up to 4096 complete memory bodies first.
-        let (order, scan_limit) = if terms.is_some_and(|terms| !terms.is_empty()) {
-            ("", MAX_ENTRIES)
-        } else {
-            ("ORDER BY weight DESC,recency DESC,e.id DESC", limit as i64)
-        };
-        let literal_query = if terms.is_some() { "" } else { query };
-        let phrases = terms.map_or_else(Vec::new, |terms| question_phrases(query, terms));
-        let mut statement = tx.prepare(&format!(
-            "SELECT e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
-                    e.origin,e.kind,e.source_refs,u.updated,c.permille,c.assessed,d.half_life_ms,
+        const BODY: &str = "e.id,e.scope,e.key,e.value,e.source,e.revision,e.created,e.expires,
+                            e.origin,e.kind,e.source_refs";
+        const ASSESSMENT: &str = "u.updated,c.permille,c.assessed,d.half_life_ms,
                     CASE WHEN c.permille IS NULL THEN 500
                       WHEN d.half_life_ms IS NULL OR ?2<=c.assessed THEN c.permille
                       ELSE c.permille >> MIN(16,(?2-c.assessed)/d.half_life_ms) END AS weight,
@@ -848,13 +839,28 @@ impl Store {
                ON u.entry_id=e.id AND u.revision=e.revision
              LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
              LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
-             WHERE e.scope=?1 AND (e.expires IS NULL OR e.expires>?2)
-               AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR memory_literal(CAST(e.value AS TEXT),?3))
-             {order} LIMIT ?4",
-        ))?;
+             WHERE e.scope=?1 AND (e.expires IS NULL OR e.expires>?2)";
         let scope_key = scope.key()?;
-        let mut rows =
-            statement.query(params![scope_key, now as i64, literal_query, scan_limit])?;
+        let mut statement;
+        let mut rows = if terms.is_some_and(|terms| !terms.is_empty()) {
+            // Score every question candidate, streaming directly from the scope index.
+            statement = tx.prepare_cached(&format!("SELECT {BODY}, {ASSESSMENT} LIMIT ?3"))?;
+            statement.query(params![scope_key, now as i64, MAX_ENTRIES])?
+        } else {
+            // Sort only IDs and small revision-bound metadata. Load the selected
+            // bodies by primary key in the same statement and SQLite snapshot.
+            statement = tx.prepare_cached(&format!(
+                "SELECT {BODY}, r.updated,r.permille,r.assessed,r.half_life_ms,r.weight,r.recency
+                 FROM (SELECT e.id, {ASSESSMENT}
+                       AND (?3='' OR instr(lower(e.key),lower(?3))>0 OR memory_literal(CAST(e.value AS TEXT),?3))
+                       ORDER BY weight DESC,recency DESC,e.id DESC LIMIT ?4) r
+                 JOIN entries e ON e.id=r.id
+                 ORDER BY r.weight DESC,r.recency DESC,r.id DESC"
+            ))?;
+            let literal_query = if terms.is_some() { "" } else { query };
+            statement.query(params![scope_key, now as i64, literal_query, limit as i64])?
+        };
+        let phrases = terms.map_or_else(Vec::new, |terms| question_phrases(query, terms));
         // One buffer for the entire scan, only if the query has non-CJK words.
         let mut scratch = terms.and_then(FoldedFields::for_terms);
         let terms = terms.map(prepare_terms);
@@ -990,29 +996,37 @@ impl Store {
             } else {
                 return Err(Error::Invalid("scope cursor"));
             };
-            scope.key()?;
+            scope.validate()?;
             Ok(scope)
         }
         if limit == 0 || limit > 100 {
             return Err(Error::Invalid("scope page bounds"));
         }
-        if let Some(cursor) = after {
+        // Keep the continuation query an index range. An optional-cursor
+        // OR in the WHERE clause forces a scan from the first scope each time.
+        let mut stmt;
+        let mut rows = if let Some(cursor) = after {
             decode(cursor)?;
+            stmt = self.db.prepare_cached(
+                "SELECT DISTINCT scope FROM entries WHERE scope > ?1 ORDER BY scope LIMIT ?2",
+            )?;
+            stmt.query(params![cursor, (limit + 1) as i64])?
+        } else {
+            stmt = self
+                .db
+                .prepare_cached("SELECT DISTINCT scope FROM entries ORDER BY scope LIMIT ?1")?;
+            stmt.query([(limit + 1) as i64])?
+        };
+        let mut scopes = Vec::with_capacity(limit);
+        while let Some(row) = rows.next()? {
+            let key = row_text(row, 0)?;
+            if scopes.len() == limit {
+                let next = scopes.last().map(Scope::key).transpose()?;
+                return Ok((scopes, next));
+            }
+            scopes.push(decode(key)?);
         }
-        let mut stmt = self.db.prepare("SELECT DISTINCT scope FROM entries WHERE (?1 IS NULL OR scope > ?1) ORDER BY scope LIMIT ?2")?;
-        let keys = stmt
-            .query_map(params![after, (limit + 1) as i64], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let more = keys.len() > limit;
-        let visible = &keys[..keys.len().min(limit)];
-        let scopes = visible
-            .iter()
-            .map(|k| decode(k))
-            .collect::<Result<Vec<_>>>()?;
-        let next = if more { visible.last().cloned() } else { None };
-        Ok((scopes, next))
+        Ok((scopes, None))
     }
     /// Management lookup includes expired entries so they can still be reviewed/deleted.
     pub fn get(&self, id: i64) -> Result<Option<Entry>> {
@@ -2809,6 +2823,127 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["current", "legacy"]
         );
+    }
+
+    #[test]
+    fn ranked_reads_filter_before_limiting_and_rebind_the_entire_query() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created,expires) VALUES
+             (1,'global','first','Build 一','a',2,1,100),
+             (2,'global','BUILD','by key','b',1,4,NULL),
+             (3,'global','third','build 三','c',1,4,NULL),
+             (4,'global','other','unrelated','d',1,9,NULL),
+             (5,'task:x','other','build 五','e',1,10,NULL);
+             INSERT INTO entry_updates VALUES(1,2,5);
+             INSERT INTO entry_confidence VALUES(1,2,900,10),(3,1,500,8),(4,1,999,9);
+             INSERT INTO entry_confidence_decay VALUES(1,2,10);
+             UPDATE entries SET source_refs='[\"evt:first\"]' WHERE id=1;",
+            )
+            .unwrap();
+        for (scope, query, now, limit, expected) in [
+            (Scope::Global, "build", 10, 2, vec![1, 3]),
+            (Scope::Global, "三", 10, 1, vec![3]),
+            (Scope::Global, "BUILD", 20, 3, vec![3, 2, 1]),
+            (Scope::Global, "", 100, 4, vec![4, 3, 2]),
+            (Scope::Task("x".into()), "build", 10, 1, vec![5]),
+        ] {
+            let rows = store.retrieve_assessed(&scope, query, now, limit).unwrap();
+            assert_eq!(
+                rows.iter().map(|(entry, _)| entry.id).collect::<Vec<_>>(),
+                expected
+            );
+            for (entry, metadata) in rows {
+                assert_eq!(entry, store.get(entry.id).unwrap().unwrap());
+                assert_eq!(metadata, store.entry_metadata(&entry).unwrap().unwrap());
+            }
+        }
+        // A question consisting only of stop words uses the same ranked
+        // read as an empty literal query. It must forget the previous filter.
+        assert_eq!(
+            store
+                .retrieve_relevant_assessed(&Scope::Global, "how", 10, 2)
+                .unwrap(),
+            store.retrieve_assessed(&Scope::Global, "", 10, 2).unwrap()
+        );
+        store
+            .db
+            .execute("UPDATE entries SET source_refs='bad' WHERE id=2", [])
+            .unwrap();
+        assert!(store
+            .retrieve_assessed(&Scope::Global, "build", 10, 2)
+            .is_ok());
+        assert!(matches!(
+            store.retrieve_assessed(&Scope::Global, "build", 10, 3),
+            Err(Error::Invalid("memory source refs"))
+        ));
+    }
+
+    #[test]
+    fn scope_pages_seek_past_duplicates_and_deleted_cursor_keys() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(scope,key,value,source,revision,created,expires) VALUES
+             ('project:b','one','a','user',1,1,NULL),
+             ('project:b','two','a','user',1,1,2),
+             ('project:b:child','one','a','user',1,1,2),
+             ('task:b','one','a','user',1,1,NULL);",
+            )
+            .unwrap();
+        let (first, cursor) = store.list_scopes(None, 1).unwrap();
+        assert_eq!(first, [Scope::Project("b".into())]);
+        assert_eq!(cursor.as_deref(), Some("project:b"));
+        store
+            .db
+            .execute("DELETE FROM entries WHERE scope='project:b'", [])
+            .unwrap();
+        let (second, cursor) = store.list_scopes(cursor.as_deref(), 1).unwrap();
+        assert_eq!(second, [Scope::Project("b:child".into())]);
+        assert_eq!(cursor.as_deref(), Some("project:b:child"));
+        let (third, end) = store.list_scopes(cursor.as_deref(), 1).unwrap();
+        assert_eq!(third, [Scope::Task("b".into())]);
+        assert!(end.is_none());
+        assert_eq!(
+            store.list_scopes(Some("task:b"), 2).unwrap(),
+            (vec![], None)
+        );
+        // The first page must still see malformed empty scope names.
+        store
+            .db
+            .execute("UPDATE entries SET scope='' WHERE scope='task:b'", [])
+            .unwrap();
+        assert!(matches!(
+            store.list_scopes(None, 1),
+            Err(Error::Invalid("scope cursor"))
+        ));
+    }
+
+    #[test]
+    fn scope_pages_check_the_lookahead_text_before_returning_a_cursor() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(scope,key,value,source,revision,created) VALUES
+             ('global','one','a','user',1,1),
+             ('project:a','one','a','user',1,1),
+             (CAST(x'FF' AS TEXT),'one','a','user',1,1);",
+            )
+            .unwrap();
+        let (_, cursor) = store.list_scopes(None, 1).unwrap();
+        assert_eq!(cursor.as_deref(), Some("global"));
+        assert!(matches!(
+            store.list_scopes(cursor.as_deref(), 1),
+            Err(Error::Database(rusqlite::Error::Utf8Error(0, _)))
+        ));
+        assert!(matches!(
+            store.list_scopes(None, 2),
+            Err(Error::Database(rusqlite::Error::Utf8Error(0, _)))
+        ));
     }
 
     #[test]
