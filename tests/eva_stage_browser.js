@@ -1,8 +1,8 @@
 // Loaded after the Rust example's script by check_eva_stage.py.
 try {
   const check = (ok, message) => { if (!ok) throw Error(message); };
-  const press = (target, key) => target.dispatchEvent(
-    new KeyboardEvent('keydown', {key, cancelable: true, bubbles: true})
+  const press = (target, key, modifiers = {}) => target.dispatchEvent(
+    new KeyboardEvent('keydown', {key, cancelable: true, bubbles: true, ...modifiers})
   );
   const fitInside = (node, box) => {
     const a = node.getBoundingClientRect(), b = box.getBoundingClientRect();
@@ -31,7 +31,8 @@ try {
           projectClip.positionMs === Math.floor(elapsed), 'saved source timeline');
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
-          cutPreview.disabled && cutExport.disabled && cutClear.disabled, 'initial cut controls');
+          cutPreview.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
+          cutRedo.disabled, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -148,7 +149,22 @@ try {
   press(stage, 'ArrowRight');
   press(stage, 'o');
   check(cutStart.value === '0.120' && cutEnd.value === '0.240' && el('cut').open, 'cut shortcuts');
+  check(press(cutEnd, 'z', {ctrlKey:true}) && press(stage, 'z', {ctrlKey:true, isComposing:true}) &&
+    cutEnd.value === '0.240', 'leave text undo and composition alone');
+  check(!press(stage, 'z', {ctrlKey:true}) && !cutEnd.value && cutStart.value === '0.120' &&
+    !cutRedo.disabled && document.activeElement === stage, 'undo out point from stage');
+  press(stage, 'z', {metaKey:true});
+  check(cutUndo.disabled && cutClear.disabled && elapsed === 240, 'undo in point');
+  press(stage, 'Z', {shiftKey:true, metaKey:true});
+  press(stage, 'y', {ctrlKey:true});
+  check(cutRedo.disabled && cutStart.value === '0.120' && cutEnd.value === '0.240', 'redo cut');
+  view.click();
+  check(press(stage, 'z', {ctrlKey:true}) && cutEnd.value === '0.240', 'hidden history');
+  view.click();
   cutClear.click();
+  cutUndo.click();
+  check(cutStart.value === '0.120' && cutEnd.value === '0.240', 'undo clear together');
+  cutRedo.click();
   seek(0);
   press(stage, 'ArrowRight');
   check(elapsed === 120, 'paper frame');
@@ -165,7 +181,7 @@ try {
   speed.value = '1';
   speed.onchange();
   el('cut').open = true;
-  for (const control of [cutStart, cutEnd, markStart, markEnd, cutPreview, cutClear, cutExport]) fitInside(control, el('cut'));
+  for (const control of [cutStart, cutEnd, markStart, markEnd, cutUndo, cutRedo, cutPreview, cutClear, cutExport]) fitInside(control, el('cut'));
   seek(120);
   markStart.click();
   check(cutStart.value === '0.120' && cutEnd.value === '' && !cutClear.disabled, 'open ended cut');
@@ -209,15 +225,31 @@ try {
   check(!preview && !playing && elapsed === 51 && cutStart.value === '0.051', 'remark at source position');
   cutPreview.click();
   seek(20);
+  cutUndo.click();
+  check(!preview && !playing && elapsed === 71 && !cutStart.value && cutEnd.value === '0.241',
+    'undo in preview keeps displayed source frame');
+  cutRedo.click();
+  check(!preview && !playing && elapsed === 71 && cutStart.value === '0.051', 'redo without preview');
+  cutPreview.click();
+  seek(20);
   cutClear.click();
   check(!preview && !playing && elapsed === 71 && scrub.value === '71' && cutPreview.disabled,
     'clear without restoring bookmark');
   markEnd.click();
+  for (let ms = 101; ms <= 152; ms++) {
+    seek(ms);
+    markStart.click();
+  }
+  markStart.click();
+  for (let i = 0; i < 50; i++) cutUndo.click();
+  check(cutUndo.disabled && !cutRedo.disabled && cutStart.value === '0.102', 'bounded history and duplicate marks');
+  markStart.click();
+  check(cutRedo.disabled && !cutUndo.disabled, 'edit after undo discards redo');
   // Begin in the middle of the picker. A single program visits every
   // performance exactly once without letting a late timer drift the clock.
   const choose = name => el('choices').querySelector('[value="' + name + '"]').click();
   choose('moon_boat');
-  check(!cutEnd.value && cutExport.disabled, 'new clip clears selection');
+  check(!cutEnd.value && cutExport.disabled && cutUndo.disabled && cutRedo.disabled, 'new clip clears selection');
   all.click();
   check(playing && program.length === 12 && new Set(program.map(t => t.id)).size === 12 &&
     !el('program').hidden && el('earlier').disabled && !el('later').disabled, 'start program');
@@ -240,6 +272,12 @@ try {
   check(!playing && elapsed === 123 && cutStart.valueAsNumber * 1000 === program[7].start &&
     cutEnd.valueAsNumber * 1000 === program[7].end, 'select current scene');
   fitInside(cutScene, el('cut'));
+  jump(2);
+  cutUndo.click();
+  check(cutClear.disabled && cutUndo.disabled && key === program[2].id, 'undo entire scene after skip');
+  cutRedo.click();
+  check(cutStart.valueAsNumber * 1000 === program[7].start && cutEnd.valueAsNumber * 1000 === program[7].end &&
+    key === program[2].id && elapsed === 0, 'restore both marks without moving playhead');
   cutClear.click();
   seekAll(4357);
   markStart.click();
@@ -520,7 +558,8 @@ try {
   checkView();
   press(stage, ' ');
   press(stage, 'O');
-  check(!playing && !cutEnd.value && !program && cutScene.hidden, 'still view respects reduced motion');
+  check(!playing && !cutEnd.value && !program && cutScene.hidden && cutUndo.disabled && cutRedo.disabled,
+    'still view respects reduced motion');
   press(stage, 'Escape');
   check(!viewing() && !playing, 'leave still view');
   parent.document.title = 'PASS ' + count;

@@ -309,6 +309,19 @@ Seeking outside the selection on **全程** or choosing a task step outside
 the selection leaves the preview at the requested position. Editing a
 mark or choosing **清除选段** leaves the preview at the displayed frame.
 
+Use **撤销** and **重做** in **选段导出** to undo or redo up to 50 mark
+edits. With the artwork focused in regular view, use **Ctrl+Z** and
+**Ctrl+Shift+Z** or **Ctrl+Y**. On a Mac use **⌘Z** and **⌘⇧Z**.
+The time fields keep their own text shortcuts. Press Enter or leave a
+field to record the whole edit as one step. **选中本段** and **清除选段**
+each change both marks in one step.
+
+Undoing during preview pauses at the displayed source frame. A running
+export keeps its original selection. A new edit replaces the redo history.
+History follows the current timeline across scene changes in a program.
+Changing timelines, switching to static motion or restoring a project
+clears it. Project files keep only the current marks.
+
 The preview and file include the start and stop just before the end. A cut inside
 a frame saves only the portion within the selection. For example, start
 **连播全部** at **月下泛舟** and select 4.357 to 8.071 seconds. The

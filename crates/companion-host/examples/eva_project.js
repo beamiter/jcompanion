@@ -148,6 +148,7 @@ applyProject.onclick = () => {
   selectGroup(p.group, p);
   cutStart.value = p.fromMs === null ? '' : projectSeconds(p.fromMs);
   cutEnd.value = p.untilMs === null ? '' : projectSeconds(p.untilMs);
+  resetCutHistory();
   el('cut').open = p.fromMs !== null || p.untilMs !== null;
   updateAnimationButton();
   stage.focus();

@@ -41,6 +41,65 @@ function programClips() {
 // A selection belongs to one timeline, not the currently visible frame.
 // Keep marks across seeks and program transitions, including loop wrap.
 let cutSource, cutLength;
+const cutUndo = el('cut-undo'), cutRedo = el('cut-redo');
+const cutHistory = [], cutHistoryLimit = 50;
+let cutIndex = 0;
+function resetCutHistory() {
+  cutHistory.length = 0;
+  cutHistory.push([cutStart.value, cutEnd.value]);
+  cutIndex = 0;
+}
+function unfinishedCut() {
+  // A partial number such as "-" has an empty value. Never save it as
+  // a deliberate blank endpoint. Undo can still discard that input.
+  return cutStart.validity.badInput || cutEnd.validity.badInput;
+}
+function changedCut() {
+  const [from, until] = cutHistory[cutIndex];
+  return cutStart.value !== from || cutEnd.value !== until;
+}
+function commitCut() {
+  if (unfinishedCut() || !changedCut()) return;
+  cutHistory.length = cutIndex + 1;
+  cutHistory.push([cutStart.value, cutEnd.value]);
+  if (cutHistory.length > cutHistoryLimit + 1) cutHistory.shift();
+  cutIndex = cutHistory.length - 1;
+}
+function editCut(from, until) {
+  leavePreviewAtPlayhead();
+  // Finish any field edit first. Replacing both endpoints is one step.
+  commitCut();
+  cutStart.value = from;
+  cutEnd.value = until;
+  commitCut();
+  updateAnimationButton();
+}
+function restoreCut(delta) {
+  leavePreviewAtPlayhead();
+  if (!unfinishedCut()) {
+    commitCut();
+    if (cutHistory[cutIndex + delta]) cutIndex += delta;
+  }
+  [cutStart.value, cutEnd.value] = cutHistory[cutIndex];
+  updateAnimationButton();
+}
+cutUndo.onclick = () => restoreCut(-1);
+cutRedo.onclick = () => restoreCut(1);
+// Only the focused artwork owns these shortcuts. Number fields retain
+// the browser's own undo stack until the edit is committed.
+stage.addEventListener('keydown', e => {
+  if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey === e.metaKey ||
+      viewing() || project.open || editor.open || lineup.open) return;
+  const key = e.key.toLowerCase();
+  const button = key === 'z' ? (e.shiftKey ? cutRedo : cutUndo) :
+    key === 'y' && e.ctrlKey && !e.shiftKey ? cutRedo : null;
+  if (!button || button.disabled) return;
+  e.preventDefault();
+  if (!e.repeat) {
+    el('cut').open = true;
+    button.click();
+  }
+});
 function cutBounds() {
   const from = cutStart.value ? Math.round(cutStart.valueAsNumber*1000) : 0;
   const until = cutEnd.value ? Math.round(cutEnd.valueAsNumber*1000) : cutLength;
@@ -55,9 +114,13 @@ function updateCut(grid) {
     cutSource = source;
     cutLength = length;
     cutStart.value = cutEnd.value = '';
+    resetCutHistory();
     cutStart.max = cutEnd.max = cutEnd.placeholder = seconds(length);
   }
   cutStart.disabled = cutEnd.disabled = markStart.disabled = markEnd.disabled = play.disabled;
+  const pending = unfinishedCut() || changedCut();
+  cutUndo.disabled = play.disabled || (!pending && cutIndex === 0);
+  cutRedo.disabled = play.disabled || pending || cutIndex === cutHistory.length - 1;
   const invalid = !cutStart.validity.valid || !cutEnd.validity.valid;
   const empty = !invalid && !cutStart.value && !cutEnd.value;
   cutClear.disabled = empty;
@@ -90,29 +153,28 @@ for (const [button, input] of [[markStart, cutStart], [markEnd, cutEnd]]) {
   button.onclick = () => {
     if (playing) play.click();
     const at = preview?.ended ? preview.until : sceneOffset() + elapsed;
-    leavePreviewAtPlayhead();
-    input.value = (Math.round(at)/1000).toFixed(3);
-    updateAnimationButton();
+    const value = (Math.round(at)/1000).toFixed(3);
+    if (input === cutStart) editCut(value, cutEnd.value);
+    else editCut(cutStart.value, value);
   };
   input.oninput = () => {
     leavePreviewAtPlayhead();
     updateAnimationButton();
   };
+  input.onchange = input.onblur = commitCut;
+  input.onkeydown = e => {
+    if (e.key === 'Enter' && !e.isComposing) commitCut();
+  };
 }
 cutClear.onclick = () => {
-  leavePreviewAtPlayhead();
-  cutStart.value = cutEnd.value = '';
-  updateAnimationButton();
+  editCut('', '');
   cutStart.focus();
 };
 cutScene.onclick = () => {
   if (!program || play.disabled) return;
   if (playing) play.click();
-  leavePreviewAtPlayhead();
   const scene = program.find(item => item.id === key);
-  cutStart.value = (scene.start/1000).toFixed(3);
-  cutEnd.value = (scene.end/1000).toFixed(3);
-  updateAnimationButton();
+  editCut((scene.start/1000).toFixed(3), (scene.end/1000).toFixed(3));
 };
 
 // Merge timestamps, not frame numbers. Each shorter gesture holds its
