@@ -1514,3 +1514,178 @@ fn rejected_or_unsent_imports_cannot_leave_a_retry_blocked() {
         );
     }
 }
+
+fn dialogue_event(context: &ContextRef, turn: &str, status: &str) -> Reply {
+    Reply::Dialogue {
+        turn_id: turn.into(),
+        context: context.clone(),
+        status: status.into(),
+        reply: status
+            .starts_with("generated")
+            .then(|| format!("answer for {turn}")),
+    }
+}
+
+#[test]
+fn unread_progress_follows_the_latest_phase_and_yields_to_the_final_reply() {
+    for terminal in [
+        "generated",
+        "provider_Timeout",
+        "provider_Cancelled",
+        "withheld_while_locked_or_unknown",
+    ] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.dialogue_progress_supported = true;
+        let ctx = observe(&mut host, 1);
+        host.send(dialogue_request(&ctx, "turn"));
+        let progress = |phase| {
+            WorkerEvent::Reply(Reply::DialogueProgress {
+                context: ctx.clone(),
+                turn_id: "turn".into(),
+                phase,
+            })
+        };
+        events
+            .send(WorkerEvent::Reply(dialogue_event(
+                &ctx,
+                "turn",
+                "generating",
+            )))
+            .unwrap();
+        events
+            .send(progress(DialoguePhase::WaitingProvider))
+            .unwrap();
+        host.poll();
+        events
+            .send(progress(DialoguePhase::UsingTool {
+                name: "search_memory".into(),
+            }))
+            .unwrap();
+        host.poll();
+        assert_eq!(
+            host.take_dialogue(),
+            Some(dialogue_event(&ctx, "turn", "using_tool_search_memory"))
+        );
+        assert!(host.take_dialogue().is_none());
+        events
+            .send(progress(DialoguePhase::WaitingProvider))
+            .unwrap();
+        let completed = dialogue_event(&ctx, "turn", terminal);
+        events.send(WorkerEvent::Reply(completed.clone())).unwrap();
+        events
+            .send(progress(DialoguePhase::WaitingProvider))
+            .unwrap();
+        host.poll();
+        assert_eq!(host.take_dialogue(), Some(completed));
+        assert!(host.take_dialogue().is_none());
+    }
+}
+
+#[test]
+fn a_reset_keeps_the_answer_on_its_old_conversation_even_on_the_same_pane() {
+    for action in [ConversationAction::New, ConversationAction::Clear] {
+        for already_polled in [false, true] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.conversation_supported = true;
+            let ctx = observe(&mut host, 1);
+            host.send(dialogue_request(&ctx, "earlier"));
+            events
+                .send(WorkerEvent::Reply(dialogue_event(
+                    &ctx,
+                    "earlier",
+                    "generated",
+                )))
+                .unwrap();
+            if already_polled {
+                host.poll();
+            }
+            host.send(Request::ConversationControl {
+                context: ctx.clone(),
+                action,
+            });
+            host.send(dialogue_request(&ctx, "fresh"));
+            events
+                .send(WorkerEvent::Reply(dialogue_event(
+                    &ctx,
+                    "fresh",
+                    "generated",
+                )))
+                .unwrap();
+            host.poll();
+            assert_eq!(
+                host.take_dialogue(),
+                Some(dialogue_event(
+                    &ctx,
+                    "earlier",
+                    "generated_for_previous_context"
+                ))
+            );
+            assert_eq!(
+                host.take_dialogue(),
+                Some(dialogue_event(&ctx, "fresh", "generated"))
+            );
+            assert!(host.take_dialogue().is_none());
+        }
+    }
+}
+
+#[test]
+fn progress_does_not_crowd_out_completed_answers_or_disconnect_the_window() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    let ctx = observe(&mut host, 1);
+    for n in 0..32 {
+        let turn = format!("turn-{n}");
+        host.send(dialogue_request(&ctx, &turn));
+        for status in ["generating", "generated"] {
+            events
+                .send(WorkerEvent::Reply(dialogue_event(&ctx, &turn, status)))
+                .unwrap();
+        }
+        host.poll();
+    }
+    host.send(dialogue_request(&ctx, "next"));
+    events
+        .send(WorkerEvent::Reply(dialogue_event(
+            &ctx,
+            "next",
+            "generating",
+        )))
+        .unwrap();
+    host.poll();
+    assert!(!host.failed);
+    for n in 0..32 {
+        assert_eq!(
+            host.take_dialogue(),
+            Some(dialogue_event(&ctx, &format!("turn-{n}"), "generated"))
+        );
+    }
+    assert!(host.take_dialogue().is_none());
+}
+
+#[test]
+fn pausing_or_inspecting_keeps_completed_answers_on_the_same_conversation() {
+    for action in [
+        ConversationAction::Inspect,
+        ConversationAction::Pause,
+        ConversationAction::RevokeSelection,
+    ] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.conversation_supported = true;
+        let ctx = observe(&mut host, 1);
+        let prior = dialogue_event(&ctx, "prior", "generated");
+        let later = dialogue_event(&ctx, "later", "generated");
+        host.send(dialogue_request(&ctx, "prior"));
+        events.send(WorkerEvent::Reply(prior.clone())).unwrap();
+        host.poll();
+        host.send(dialogue_request(&ctx, "later"));
+        host.send(Request::ConversationControl {
+            context: ctx.clone(),
+            action,
+        });
+        events.send(WorkerEvent::Reply(later.clone())).unwrap();
+        host.poll();
+        assert_eq!(host.take_dialogue(), Some(prior));
+        assert_eq!(host.take_dialogue(), Some(later));
+        assert!(host.take_dialogue().is_none());
+    }
+}

@@ -1350,7 +1350,7 @@ pub struct SharedHost {
     control_wake: Option<Arc<ControlWake>>,
     failed: bool,
     metadata: PassiveMetadata,
-    dialogue: std::collections::VecDeque<Reply>,
+    dialogue: card_requests::DialogueQueue,
     memory: std::collections::VecDeque<Reply>,
     card_requests: card_requests::CardRequests,
     plans: plan_messages::PlanMessages,
@@ -2074,7 +2074,7 @@ impl SharedHost {
                         context,
                         status,
                         ..
-                    } = &r
+                    } = &mut r
                     {
                         if self.gate.modern {
                             if !self.gate.admits_work_card()
@@ -2082,7 +2082,8 @@ impl SharedHost {
                             {
                                 continue;
                             }
-                            if work_card::DialogueStatus::from_wire(status).pending() {
+                            let pending = work_card::DialogueStatus::from_wire(status).pending();
+                            if pending {
                                 if !self.current_card(context)
                                     || !self.card_requests.current_turn(turn_id)
                                 {
@@ -2091,12 +2092,15 @@ impl SharedHost {
                             } else if self.current_card(context) {
                                 self.card_requests.finished(turn_id);
                             }
+                            if !self.dialogue.observe(context, turn_id, status, pending) {
+                                continue;
+                            }
                         }
-                        if self.dialogue.len() >= 32 {
+                        if self.dialogue.full() {
                             self.fail_queue();
                             return true;
                         }
-                        self.dialogue.push_back(r);
+                        self.dialogue.ready.push_back(r);
                         continue;
                     }
                     // A spoken reply arrives as a regular MemoryReview before
@@ -2238,10 +2242,7 @@ impl SharedHost {
     fn retire_turn(&mut self) {
         self.conversation = None;
         // Keep completed replies addressed to their original cards.
-        self.dialogue.retain(|r| {
-            !matches!(r, Reply::Dialogue { status, .. }
-            if work_card::DialogueStatus::from_wire(status).pending())
-        });
+        self.dialogue.clear_progress();
     }
 
     fn clear_context_views(&mut self) {
@@ -2262,7 +2263,7 @@ impl SharedHost {
         // status and transferred-history authorizations follow the event.
         self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
         self.clear_context_views();
-        self.dialogue.clear();
+        self.dialogue = Default::default();
         self.memory.clear();
         self.plans.withdrawn();
         self.owner_diagnostics.dismiss();
@@ -2389,7 +2390,7 @@ impl SharedHost {
     /// A completion may already have been queued when the pane changed.
     /// Keep the original context, including its revision, for routing.
     pub fn take_dialogue(&mut self) -> Option<Reply> {
-        let mut reply = self.dialogue.pop_front()?;
+        let mut reply = self.dialogue.ready.pop_front()?;
         if let Reply::Dialogue {
             context, status, ..
         } = &mut reply
@@ -2466,6 +2467,7 @@ impl SharedHost {
                 .as_ref()
                 .is_some_and(|ctx| self.card_requests.request(ctx, &request))
         {
+            self.dialogue.request(&request);
             self.retire_turn();
         }
         if self.gate.conversation_transfer_supported() && self.gate.admits_work_card() {
@@ -2507,7 +2509,7 @@ impl SharedHost {
                 self.history.withdraw_transferred_history();
                 self.card_context = None;
                 self.retire_context();
-                self.dialogue.clear();
+                self.dialogue = Default::default();
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();

@@ -1,5 +1,6 @@
 //! In-flight work-card requests for one exact observed context.
 //! No selected text is retained here while waiting for a review.
+use crate::work_card::DialogueStatus;
 use companion_protocol::{ContextRef, ConversationAction, Reply, Request, SelectionEvidence};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -137,5 +138,100 @@ impl CardRequests {
             } => context == current && self.packet.as_ref() == Some(packet_id),
             _ => false,
         }
+    }
+}
+
+/// Progress is a live status. Completed replies belong to their original
+/// cards, including when New or Clear kept the same pane and revision.
+#[derive(Default)]
+pub(super) struct DialogueQueue {
+    pub ready: VecDeque<Reply>,
+    // Only identifiers of unanswered turns. An unknown completion can still
+    // be delivered to its source card, never presented as a new answer here.
+    outstanding: VecDeque<(ContextRef, String)>,
+}
+
+impl DialogueQueue {
+    const CAPACITY: usize = 32;
+
+    pub fn full(&self) -> bool {
+        self.ready.len() >= Self::CAPACITY
+    }
+
+    pub fn clear_progress(&mut self) {
+        self.ready.retain(|reply| {
+            !matches!(reply, Reply::Dialogue {status, ..}
+            if DialogueStatus::from_wire(status).pending())
+        });
+    }
+
+    pub fn request(&mut self, request: &Request) {
+        match request {
+            Request::DialogueStart {
+                context, turn_id, ..
+            }
+            | Request::DialogueStartRouted {
+                context, turn_id, ..
+            }
+            | Request::DialogueStartWorkspace {
+                context, turn_id, ..
+            } => {
+                if self.outstanding.len() == super::WORKER_QUEUE_CAPACITY {
+                    self.outstanding.pop_front();
+                }
+                self.outstanding
+                    .push_back((context.clone(), turn_id.clone()));
+            }
+            Request::ConversationControl {
+                context,
+                action: ConversationAction::New | ConversationAction::Clear,
+            } => {
+                self.outstanding.retain(|(ctx, _)| ctx != context);
+                for reply in &mut self.ready {
+                    if let Reply::Dialogue {
+                        context: ctx,
+                        status,
+                        ..
+                    } = reply
+                    {
+                        if ctx == context && status == "generated" {
+                            *status = "generated_for_previous_context".into();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// False drops only an advisory progress update when the queue is full.
+    pub fn observe(
+        &mut self,
+        context: &ContextRef,
+        turn_id: &str,
+        status: &mut String,
+        pending: bool,
+    ) -> bool {
+        // Replace unread progress before checking the window's queue limit.
+        self.ready.retain(|reply| {
+            !matches!(reply, Reply::Dialogue {context: ctx, turn_id: id, status: old, ..}
+                if id == turn_id && ctx == context && DialogueStatus::from_wire(old).pending())
+        });
+        if pending {
+            return !self.full();
+        }
+        if self.full() {
+            self.clear_progress();
+        }
+        if let Some(i) = self
+            .outstanding
+            .iter()
+            .position(|(ctx, id)| ctx == context && id == turn_id)
+        {
+            self.outstanding.remove(i);
+        } else if status == "generated" {
+            *status = "generated_for_previous_context".into();
+        }
+        true
     }
 }
