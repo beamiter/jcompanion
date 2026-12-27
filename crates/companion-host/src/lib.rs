@@ -1225,6 +1225,7 @@ impl<W: Fn()> HostWorker<W> {
             features,
         )?;
         let mut accepted = false;
+        let mut admitted = false;
         loop {
             // An enqueue after this clear still leaves a signal for the next wait.
             // Check shutdown after clearing so its wake cannot be consumed and lost.
@@ -1233,7 +1234,7 @@ impl<W: Fn()> HostWorker<W> {
                 return Ok(());
             }
             if !client.boot_id().is_empty() {
-                self.flush(&mut client)?;
+                self.flush_pending(admitted, |request| client.send(request))?;
             }
             let replies = client.poll()?;
             if replies.is_empty() {
@@ -1253,6 +1254,12 @@ impl<W: Fn()> HostWorker<W> {
             accepted |= replies
                 .iter()
                 .any(|reply| matches!(reply, Reply::HostAccepted { .. }));
+            admitted |= replies.iter().any(|reply| {
+                matches!(
+                    reply,
+                    Reply::HostActivated { .. } | Reply::WithdrawalResumed { .. }
+                )
+            });
             let reconnect = replies.iter().any(requires_reconnect);
             for reply in replies {
                 self.events
@@ -1275,11 +1282,11 @@ impl<W: Fn()> HostWorker<W> {
         }
     }
 
-    fn flush(&self, client: &mut companion_client::Client) -> io::Result<()> {
-        self.flush_pending(|request| client.send(request))
-    }
-
-    fn flush_pending(&self, mut send: impl FnMut(Request) -> io::Result<()>) -> io::Result<()> {
+    fn flush_pending(
+        &self,
+        admitted: bool,
+        mut send: impl FnMut(Request) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.stopped() {
             return Ok(());
         }
@@ -1297,6 +1304,19 @@ impl<W: Fn()> HostWorker<W> {
         for request in self.requests.try_iter().take(WORKER_QUEUE_CAPACITY) {
             if self.stopped() {
                 return Ok(());
+            }
+            // The GUI may still be reporting tasks from a lost socket. Its
+            // handoff board replays the latest state after fresh admission,
+            // provided the new coordinator belongs to the same profile.
+            if !admitted
+                && matches!(
+                    request,
+                    Request::AgentHandoffReceipt { .. }
+                        | Request::AgentTaskStatus { .. }
+                        | Request::AgentTaskProgress { .. }
+                )
+            {
+                continue;
             }
             send(request)?;
         }
@@ -1574,7 +1594,9 @@ impl SharedHost {
         self.handoffs.take()
     }
     fn send_handoff(&mut self, request: Option<Request>) {
-        if let Some(request) = request.filter(|_| self.gate.delegation_supported) {
+        if let Some(request) =
+            request.filter(|_| self.gate.delegation_supported && self.gate.admitted)
+        {
             self.send(request);
         }
     }
@@ -2033,8 +2055,15 @@ impl SharedHost {
                         self.memory.push_back(r);
                         continue;
                     }
+                    let profile_change = matches!(&r, Reply::HostAccepted { companion_id, .. }
+                        if self.gate.companion_id.as_ref().is_some_and(|old| old != companion_id));
                     let connected = self.gate.has_connection();
                     let request = self.gate.receive(r);
+                    if profile_change && self.gate.has_connection() {
+                        // A different accepted profile must never receive the
+                        // old profile's operation IDs or native task reports.
+                        self.handoffs = Default::default();
+                    }
                     if connected && !self.gate.has_connection() {
                         self.disconnect_views();
                     }
@@ -3377,7 +3406,7 @@ mod modern_admission_tests {
         stop.store(true, std::sync::atomic::Ordering::Release);
         let mut sent = Vec::new();
         worker
-            .flush_pending(|request| {
+            .flush_pending(true, |request| {
                 sent.push(request);
                 Ok(())
             })
@@ -3389,7 +3418,7 @@ mod modern_admission_tests {
         let (worker, stop) = queued_native_worker();
         let mut sent = Vec::new();
         worker
-            .flush_pending(|request| {
+            .flush_pending(true, |request| {
                 sent.push(request);
                 stop.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())

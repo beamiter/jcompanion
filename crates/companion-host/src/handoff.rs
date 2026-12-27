@@ -8,26 +8,47 @@
 //! lifecycle and validation. Reports are facts from the task runtime, never
 //! commands to it.
 use companion_protocol::{
-    valid_handoff, AgentHandoff, AgentTaskState, AgentValidation, ContextRef, HandoffOutcome,
-    Reply, Request,
+    identifier, valid_handoff, AgentHandoff, AgentTaskState, AgentValidation, ContextRef,
+    HandoffOutcome, Reply, Request,
 };
 use std::collections::{BTreeMap, VecDeque};
 
 pub const MAX_PENDING: usize = 4;
 pub const MAX_LINKS: usize = 32;
 
-fn ident(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Link {
     origin: Option<ContextRef>,
     agent_task_id: Option<String>,
     last: Option<(AgentTaskState, AgentValidation)>,
+    // Archiving clears a notice, but is not an operation outcome.
+    settled: Option<(AgentTaskState, AgentValidation)>,
+}
+
+impl Link {
+    fn record(&mut self, state: AgentTaskState, validation: AgentValidation) -> bool {
+        use AgentTaskState::{Archived, Cancelled, Completed, Failed};
+        if self.last == Some((state, validation)) {
+            return false;
+        }
+        if let Some((outcome, previous)) = self.settled {
+            // Mirror the coordinator's terminal receipts. Validation detail
+            // may change, but the outcome and verified bit cannot. Cancelled
+            // has no verification receipt. Archived is a separate signal.
+            let verification_changed =
+                (previous == AgentValidation::Passed) != (validation == AgentValidation::Passed);
+            if state != Archived
+                && (state != outcome || (state != Cancelled && verification_changed))
+            {
+                return false;
+            }
+        }
+        self.last = Some((state, validation));
+        if matches!(state, Completed | Failed | Cancelled) {
+            self.settled = self.last;
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -72,46 +93,49 @@ impl HandoffBoard {
         self.links.get(operation_id)?.origin.as_ref()
     }
 
-    fn receipt(&self, operation_id: &str, outcome: HandoffOutcome) -> Option<Request> {
-        self.links
-            .contains_key(operation_id)
-            .then(|| Request::AgentHandoffReceipt {
-                operation_id: operation_id.into(),
-                outcome,
-            })
+    fn composer_receipt(&self, operation_id: &str, outcome: HandoffOutcome) -> Option<Request> {
+        if self.links.get(operation_id)?.agent_task_id.is_some() {
+            return None;
+        }
+        Some(Request::AgentHandoffReceipt {
+            operation_id: operation_id.into(),
+            outcome,
+        })
     }
 
     pub fn opened(&self, operation_id: &str) -> Option<Request> {
-        self.receipt(operation_id, HandoffOutcome::ComposerOpened)
+        self.composer_receipt(operation_id, HandoffOutcome::ComposerOpened)
+    }
+
+    fn finish_composer(&mut self, operation_id: &str, outcome: HandoffOutcome) -> Option<Request> {
+        let receipt = self.composer_receipt(operation_id, outcome)?;
+        self.pending
+            .retain(|item| item.operation_id != operation_id);
+        self.links.remove(operation_id);
+        Some(receipt)
     }
 
     /// The user closed the composer without creating a task.
     pub fn closed(&mut self, operation_id: &str) -> Option<Request> {
-        if self.links.get(operation_id)?.agent_task_id.is_some() {
-            return None;
-        }
-        let r = self.receipt(operation_id, HandoffOutcome::ComposerClosed);
-        self.links.remove(operation_id);
-        r
+        self.finish_composer(operation_id, HandoffOutcome::ComposerClosed)
     }
 
     pub fn unavailable(&mut self, operation_id: &str, reason: &str) -> Option<Request> {
-        if !ident(reason) {
+        if !identifier(reason) {
             return None;
         }
-        let r = self.receipt(
+        self.finish_composer(
             operation_id,
             HandoffOutcome::Unavailable {
                 reason: reason.into(),
             },
-        );
-        self.links.remove(operation_id);
-        r
+        )
     }
 
-    /// The task runtime registered a task from this handoff (once).
+    /// Task status callbacks carry only the runtime's task ID. Keep that
+    /// association unique so a second composer cannot redirect them.
     pub fn created(&mut self, operation_id: &str, agent_task_id: &str) -> Option<Request> {
-        if !ident(agent_task_id) {
+        if !identifier(agent_task_id) || self.linked_tasks().any(|task| task == agent_task_id) {
             return None;
         }
         let link = self.links.get_mut(operation_id)?;
@@ -119,12 +143,14 @@ impl HandoffBoard {
             return None;
         }
         link.agent_task_id = Some(agent_task_id.into());
-        self.receipt(
-            operation_id,
-            HandoffOutcome::TaskCreated {
+        self.pending
+            .retain(|item| item.operation_id != operation_id);
+        Some(Request::AgentHandoffReceipt {
+            operation_id: operation_id.into(),
+            outcome: HandoffOutcome::TaskCreated {
                 agent_task_id: agent_task_id.into(),
             },
-        )
+        })
     }
 
     /// Report the task's current lifecycle; unchanged states are not resent.
@@ -138,10 +164,9 @@ impl HandoffBoard {
             .links
             .iter_mut()
             .find(|(_, l)| l.agent_task_id.as_deref() == Some(agent_task_id))?;
-        if link.last == Some((state, validation)) {
+        if !link.record(state, validation) {
             return None;
         }
-        link.last = Some((state, validation));
         Some(Request::AgentTaskStatus {
             operation_id: operation_id.clone(),
             agent_task_id: agent_task_id.into(),
@@ -158,7 +183,8 @@ impl HandoffBoard {
     }
 
     /// After (re)admission: the coordinator may have restarted and marked these
-    /// operations unknown, so resend every created task's last known state.
+    /// operations unknown. Replay the settled receipt if one was observed,
+    /// otherwise the last state, after re-establishing the task association.
     pub fn reconnected(&self) -> Vec<Request> {
         let mut out = Vec::new();
         for (op, link) in &self.links {
@@ -169,7 +195,7 @@ impl HandoffBoard {
                         agent_task_id: task.clone(),
                     },
                 });
-                if let Some((state, validation)) = link.last {
+                if let Some((state, validation)) = link.settled.or(link.last) {
                     out.push(Request::AgentTaskStatus {
                         operation_id: op.clone(),
                         agent_task_id: task.clone(),
@@ -298,5 +324,106 @@ mod tests {
         b.disconnected();
         assert!(b.take().is_none());
         assert!(!b.observe(&Reply::Ack));
+    }
+
+    fn composer(board: &mut HandoffBoard, operation: &str) {
+        assert!(board.observe(&handoff(operation)));
+        assert_eq!(board.take().unwrap().operation_id, operation);
+    }
+
+    #[test]
+    fn repeating_a_task_id_cannot_redirect_the_first_operations_reports() {
+        let mut board = HandoffBoard::default();
+        // The second id sorts first in the map. It must never steal the task.
+        composer(&mut board, "z-first");
+        composer(&mut board, "a-second");
+        assert!(board.created("z-first", "native").is_some());
+        assert!(board.created("a-second", "native").is_none());
+        assert!(matches!(
+            board.status("native",AgentTaskState::Working,AgentValidation::NotRun),
+            Some(Request::AgentTaskStatus {operation_id, ..}) if operation_id == "z-first"
+        ));
+        assert!(board.created("a-second", "different").is_some());
+        assert_eq!(board.linked_tasks().count(), 2);
+    }
+
+    #[test]
+    fn late_composer_callbacks_cannot_detach_a_created_task() {
+        let mut board = HandoffBoard::default();
+        composer(&mut board, "operation");
+        assert!(board.created("operation", "task").is_some());
+        assert!(board.unavailable("operation", "busy").is_none());
+        assert!(board.closed("operation").is_none());
+        assert!(board.opened("operation").is_none());
+        board.disconnected();
+        assert!(board.origin("operation").is_some());
+        assert!(board
+            .status("task", AgentTaskState::Working, AgentValidation::Running)
+            .is_some());
+        assert_eq!(board.reconnected().len(), 2);
+    }
+
+    #[test]
+    fn late_status_cannot_rewrite_a_final_receipt_or_upgrade_unverified_work() {
+        use AgentTaskState::*;
+        use AgentValidation as Check;
+        for (state, validation, stale, later) in [
+            (Completed, Check::Passed, Working, Check::Running),
+            (Completed, Check::NotRun, Completed, Check::Passed),
+            (Failed, Check::Failed, Completed, Check::Passed),
+            (Cancelled, Check::NotRun, Starting, Check::NotRun),
+        ] {
+            let mut board = HandoffBoard::default();
+            composer(&mut board, "operation");
+            let created = board.created("operation", "task").unwrap();
+            let settled = board.status("task", state, validation).unwrap();
+            assert!(board.status("task", stale, later).is_none());
+            board.disconnected();
+            assert_eq!(board.reconnected(), [created, settled]);
+        }
+    }
+
+    #[test]
+    fn archive_can_clear_a_notice_without_erasing_the_outcome_needed_on_reconnect() {
+        let mut board = HandoffBoard::default();
+        composer(&mut board, "operation");
+        let created = board.created("operation", "task").unwrap();
+        board
+            .status("task", AgentTaskState::Failed, AgentValidation::Failed)
+            .unwrap();
+        // A same-state validation update with the same unverified receipt is legal.
+        let settled = board
+            .status(
+                "task",
+                AgentTaskState::Failed,
+                AgentValidation::Inconclusive,
+            )
+            .unwrap();
+        assert!(matches!(
+            board.status("task", AgentTaskState::Archived, AgentValidation::NotRun),
+            Some(Request::AgentTaskStatus {
+                state: AgentTaskState::Archived,
+                ..
+            })
+        ));
+        assert!(board
+            .status("task", AgentTaskState::Archived, AgentValidation::NotRun)
+            .is_none());
+        board.disconnected();
+        assert_eq!(board.reconnected(), [created, settled]);
+    }
+
+    #[test]
+    fn resolved_pending_composers_do_not_reopen_or_lose_their_created_task() {
+        let mut board = HandoffBoard::default();
+        for operation in ["closed", "busy", "created"] {
+            board.observe(&handoff(operation));
+        }
+        assert!(board.closed("closed").is_some());
+        assert!(board.unavailable("busy", "unavailable").is_some());
+        assert!(board.created("created", "task").is_some());
+        assert!(board.take().is_none());
+        board.disconnected();
+        assert_eq!(board.linked_tasks().collect::<Vec<_>>(), ["task"]);
     }
 }

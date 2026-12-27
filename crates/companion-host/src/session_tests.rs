@@ -355,3 +355,135 @@ fn changing_panes_does_not_dismiss_the_desktop_lock_or_accept_an_old_ready() {
         assert_eq!(host.take_plan().is_some(), visible);
     }
 }
+
+#[test]
+fn created_handoffs_replay_only_after_a_valid_same_profile_reconnect() {
+    for same_profile in [true, false] {
+        let (mut host, requests, events) = unthreaded_native_host();
+        // Model a task window admitted without a body grant.
+        host.gate.token = None;
+        host.gate.delegation_supported = true;
+        let context = observe(&mut host, 1);
+        events
+            .send(WorkerEvent::Reply(handoff(&context, "operation")))
+            .unwrap();
+        assert!(host.poll());
+        assert!(host.take_handoff().is_some());
+        host.handoff_created("operation", "native-task");
+        host.agent_task_status(
+            "native-task",
+            AgentTaskState::Working,
+            AgentValidation::NotRun,
+        );
+        requests.try_iter().for_each(drop);
+        events.send(WorkerEvent::Disconnected).unwrap();
+        let mut handshake = reconnect();
+        if !same_profile {
+            let WorkerEvent::Reply(Reply::HostAccepted { companion_id, .. }) = &mut handshake
+            else {
+                unreachable!()
+            };
+            *companion_id = "different-profile".into();
+        }
+        events.send(handshake).unwrap();
+        assert!(host.poll());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::ActivateHost { .. })
+        ));
+        assert!(requests.try_recv().is_err());
+        events
+            .send(WorkerEvent::Reply(Reply::HostActivated {
+                connection_nonce: "replacement".into(),
+                host_id: "h".into(),
+                incarnation: 1,
+                surface_id: "surface".into(),
+                admission_epoch: 1,
+            }))
+            .unwrap();
+        assert!(host.poll());
+        assert!(host.gate.admits_work_card());
+        let replay: Vec<_> = requests.try_iter().collect();
+        if same_profile {
+            assert_eq!(replay, host.handoffs.reconnected());
+            assert_eq!(replay.len(), 2);
+        } else {
+            assert!(replay.is_empty());
+            host.agent_task_status(
+                "native-task",
+                AgentTaskState::Completed,
+                AgentValidation::Passed,
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn queued_task_callbacks_cannot_cross_the_next_admission_handshake() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.agent_task_progress_supported = true;
+    let worker = HostWorker {
+        control: Arc::new(ControlWake::new().unwrap()),
+        requests,
+        events,
+        stop: host.stop.clone(),
+        metadata: host.metadata.clone(),
+        host: host.gate.host.clone(),
+        wake: || {},
+        delegates: true,
+        native_x11_window: None,
+    };
+    let reports = [
+        Request::AgentHandoffReceipt {
+            operation_id: "op".into(),
+            outcome: HandoffOutcome::TaskCreated {
+                agent_task_id: "native".into(),
+            },
+        },
+        Request::AgentTaskStatus {
+            operation_id: "op".into(),
+            agent_task_id: "native".into(),
+            state: AgentTaskState::Working,
+            validation: AgentValidation::Running,
+        },
+        Request::AgentTaskProgress {
+            operation_id: "op".into(),
+            agent_task_id: "native".into(),
+            runtime_id: "runtime".into(),
+            epoch: 1,
+            sequence: 2,
+        },
+    ];
+    let controls = [
+        Request::Retired {
+            token: host.gate.token().cloned().unwrap(),
+            presentation_serial: 10,
+        },
+        Request::ActivateHost {
+            connection_nonce: "replacement".into(),
+        },
+    ];
+    for request in reports.iter().chain(&controls) {
+        host.send(request.clone());
+    }
+    let mut sent = vec![];
+    worker
+        .flush_pending(false, |request| {
+            sent.push(request);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sent, controls);
+    sent.clear();
+    for request in &reports {
+        host.send(request.clone());
+    }
+    worker
+        .flush_pending(true, |request| {
+            sent.push(request);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(sent, reports);
+}
