@@ -213,16 +213,28 @@ def verify_storyboard(page):
             boardLabels.length = 0;
             const sources = program ? program.map(({id}) => tracks.find(clip =>
                 clip.skin === skin.value && clip.mode === mode.value && clip.key === id)) : [track];
-            return times.map(ms => {
+            return times.map((ms, i) => {
+                const card = cutFrames.children[i];
+                if (cutNav.hidden || cutFrames.hidden || +card.value !== ms)
+                    throw Error('missing navigation sample');
                 for (const clip of sources) {
                     const frame = clip.frames.find(([end]) => ms < end);
-                    if (frame) return drawGrid(document.createElement('canvas'), grids[frame[column]],
-                        {cell, palette:palettes[+high], background:high?'#000':rgb(clip.bg)}).toDataURL();
+                    if (frame) {
+                        const rows = grids[frame[column]], thumb = card.querySelector('canvas');
+                        const style = {cell, palette:palettes[+high], background:high?'#000':rgb(clip.bg)};
+                        const ref = drawGrid(document.createElement('canvas'), rows, {
+                            ...style, cell:thumb.width/(gridColumns(rows[0])+4), thumbnail:true
+                        });
+                        if (ref.toDataURL() !== thumb.toDataURL()) throw Error('wrong thumbnail at ' + ms);
+                        return drawGrid(document.createElement('canvas'), rows, style).toDataURL();
+                    }
                     ms -= clip.frames.at(-1)[0];
                 }
                 throw Error('sample past timeline');
             });
         }""", [times, column, cell])
+        names = page.locator("#cut-frames button").evaluate_all("cards => cards.map(b => b.getAttribute('aria-label'))")
+        assert len(names) == len(labels) and all(label in name for label, name in zip(labels, names))
         page.focus("#cut-board")
         state = "() => [currentProject(), preview, playing, cutHistory, cutIndex, art.textContent]"
         before = page.evaluate(state)
@@ -257,10 +269,25 @@ def verify_storyboard(page):
     page.click("#cut summary")
     page.fill("#cut-start", "4.000")
     page.fill("#cut-end", "9.600")
+    page.evaluate("programScrub.value=13000; programScrub.oninput()")
+    page.focus("#cut-nav-toggle")
+    edits = "() => [cutStart.value, cutEnd.value, cutHistory, cutIndex, rate, loop.ariaPressed]"
+    before = page.evaluate(edits)
+    for key, at in [("Tab", 4000), ("End", 9599), ("ArrowLeft", 8479),
+                    ("Home", 4000), ("ArrowRight", 5120)]:
+        page.keyboard.press(key)
+        assert page.evaluate("at => +document.activeElement.value === at && +programScrub.value === 13000", at)
+    page.keyboard.press("Enter")
+    assert page.evaluate("!playing && key === 'moon_boat' && elapsed === 5120 && document.activeElement === stage")
     page.click("#cut-preview")
     page.keyboard.press("End")
     check([4000, 5120, 6240, 7359, 8479, 9599], ["月下泛舟"]*3 + ["初雪"]*3, 1, 12)
-    page.click("#exit-preview")
+    page.locator('#cut-frames [value="7359"]').press("Space")
+    assert page.evaluate("""!playing && !preview.ended && key === 'snow_day' && elapsed === 959 &&
+        +scrub.value === 3359 && cutFrames.querySelector('[aria-current=time]').value === '7359'""")
+    page.keyboard.press("Escape")
+    assert page.evaluate("!preview && !playing && key === 'moon_boat' && elapsed === 5120")
+    assert page.evaluate(edits) == before
     page.evaluate("scrub.value=0; scrub.oninput(); window.CompressionStream=undefined")
     page.set_viewport_size({"width": 320, "height": 568})
     page.click('#layout [value="compact"]')
@@ -271,6 +298,10 @@ def verify_storyboard(page):
     check([6399], ["月下泛舟"], 2, 19)
     page.fill("#cut-end", "6.404")
     check([6399, 6400, 6401, 6402, 6403], ["月下泛舟"] + ["初雪"]*4, 2, 19)
+    page.tap("#play")
+    page.tap('#cut-frames [value="6400"] canvas')
+    assert page.evaluate("""!playing && key === 'snow_day' && elapsed === 0 && +programScrub.value === 6400 &&
+        stage.getBoundingClientRect().top >= -1 && stage.getBoundingClientRect().bottom <= innerHeight+1""")
     page.click("#story")
     page.click("#tiny")
     page.click('#stories [value="retry"]')
@@ -280,8 +311,8 @@ def verify_storyboard(page):
     check([1600, 2140, 2680, 3219, 3759, 4299],
           ["失败重试 · 任务运行中"] + ["失败重试 · 任务失败"]*4 + ["失败重试 · 重新运行"], 3, 70)
     page.emulate_media(reduced_motion="reduce")
-    page.wait_for_function("mode.disabled && cutBoard.disabled && !playing")
-    print("storyboard timestamps, labels, cross-scene samples, preview and exact PNG pixels passed", flush=True)
+    page.wait_for_function("mode.disabled && cutBoard.disabled && cutNav.hidden && !cutFrames.childElementCount && !playing")
+    print("storyboard keyboard, touch, cross-scene preview, thumbnails and exact PNG pixels passed", flush=True)
 
 
 def verify_selection(page):
@@ -389,6 +420,8 @@ def verify_selection(page):
         page.evaluate("cutExport.click(); cutPause.click()")
         assert page.evaluate("!!exporting.paused && !cutPause.hidden && el('cut').scrollWidth === el('cut').clientWidth")
         assert page.evaluate("projects.disabled && cutBoard.disabled && !project.open")
+        page.click("#cut-frames button:first-child")
+        assert page.evaluate("!!exporting.paused && !playing && +programScrub.value === 4357")
         page.click("#cut-undo")
         assert page.evaluate("!!exporting.paused && cutEnd.value === '6.401' && !cutRedo.disabled")
         page.click("#daily")
@@ -808,7 +841,8 @@ if __name__ == "__main__":
         try:
             preview = args.preview.read_text(encoding="utf-8")
             for check in [verify_storyboard, verify_projects, verify, verify_lineup, verify_lineup_animation, verify_selection]:
-                page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference", offline=True)
+                page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference",
+                                         has_touch=check is verify_storyboard, offline=True)
                 page.set_content(preview)
                 check(page)
                 page.close()

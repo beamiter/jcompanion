@@ -32,7 +32,7 @@ try {
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
           cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
-          cutRedo.disabled, 'initial cut controls');
+          cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -197,9 +197,14 @@ try {
   seek(240);
   markEnd.click();
   check(!cutPreview.disabled && !cutBoard.disabled && cutExport.disabled, 'exclusive end includes only one frame');
+  check(!cutNav.hidden && cutFrames.childElementCount === 6, 'held poses can still be navigated');
+  const marked = cutIndex;
+  cutFrames.lastElementChild.click();
+  check(!playing && elapsed === 239 && scrub.value === '239' && cutIndex === marked, 'jump inside a single frame');
   seek(119);
   markEnd.click();
   check(cutPreview.disabled && cutBoard.disabled && cutExport.disabled && !animation.disabled === !!window.CompressionStream, 'reversed cut');
+  check(cutNav.hidden && !cutFrames.childElementCount, 'reversed marks remove stale samples');
   seek(241);
   markEnd.click();
   check(cutExport.disabled === !window.CompressionStream, 'one millisecond of the next frame');
@@ -244,7 +249,10 @@ try {
   cutClear.click();
   check(!preview && !playing && elapsed === 71 && scrub.value === '71' && cutPreview.disabled,
     'clear without restoring bookmark');
+  seek(241);
   markEnd.click();
+  navToggle.click();
+  const sleeping = cutFrames.querySelector('canvas');
   for (let ms = 101; ms <= 152; ms++) {
     seek(ms);
     markStart.click();
@@ -252,6 +260,9 @@ try {
   markStart.click();
   for (let i = 0; i < 50; i++) cutUndo.click();
   check(cutUndo.disabled && !cutRedo.disabled && cutStart.value === '0.102', 'bounded history and duplicate marks');
+  check(sleeping && cutFrames.hidden && cutFrames.querySelector('canvas') === sleeping, 'collapsed strip stays idle');
+  navToggle.click();
+  check(!cutFrames.hidden && cutFrames.firstElementChild.value === '102', 'redraw after collapsed edits');
   markStart.click();
   check(cutRedo.disabled && !cutUndo.disabled, 'edit after undo discards redo');
   // Begin in the middle of the picker. A single program visits every
@@ -300,6 +311,23 @@ try {
   const samples = storyboardPlan(4357, 8071).samples;
   check(samples.map(s => s.at).join() === '4357,5100,5842,6585,7327,8070' &&
     samples.map(s => s.part).join() === '0,0,0,1,1,1', 'even cross-scene samples');
+  const cards = [...cutFrames.children], images = cards.map(card => card.querySelector('canvas'));
+  fitInside(navToggle, cutNav);
+  check(cards.length === samples.length, 'one button per sample');
+  for (const [i, card] of cards.entries()) {
+    fitInside(card, cutFrames);
+    fitInside(images[i], card);
+    const {at, label} = samples[i];
+    check(+card.value === at && card.getAttribute('aria-label').includes(label) &&
+      card.textContent.includes((at/1000).toFixed(3)) && card.scrollWidth === card.clientWidth,
+      'sample label, timestamp or width');
+  }
+  cards[0].click();
+  check(!playing && key === 'moon_boat' && elapsed === 4357 && programScrub.value === '4357' &&
+    cards[0].getAttribute('aria-current') === 'time', 'jump to a different clip');
+  seekAll(8071);
+  check(!cutFrames.querySelector('[aria-current]') && cards.every((card, i) =>
+    card.isConnected && card.querySelector('canvas') === images[i]), 'seek keeps navigation and clears marker');
   for (let n = 1; n <= 6; n++) {
     const short = storyboardPlan(6399, 6399+n).samples;
     check(short.length === n && short.every((s,i) => s.at === 6399+i &&

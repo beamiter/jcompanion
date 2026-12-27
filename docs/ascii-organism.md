@@ -290,27 +290,39 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
 2. For finer control, type seconds to three decimal places. A blank start
    uses the beginning and a blank end uses the full duration. Set at
    least one endpoint. The end must follow the start.
-3. Choose **预览选段** to play just the selected interval. The upper
+3. **分镜导航** appears under the export buttons when the marks form a
+   valid selection. Click or tap a thumbnail to pause at its exact
+   timestamp and return focus to the stage. For keyboard navigation,
+   Tab to a thumbnail, use Left, Right, Home or End to focus another,
+   then press Enter or Space to jump. Moving focus alone keeps playback
+   unchanged. Select **分镜导航** to collapse or expand the thumbnails.
+4. Choose **预览选段** to play just the selected interval. The upper
    scrubber now measures time from the start of the selection. **全程**
    still shows your position in the full program. Change the speed or
    turn on looping to repeat the selection. With focus on the stage,
    Space pauses and resumes, the arrow keys step between frames and
    Home and End jump to the first and last selected frames.
-4. Choose **选段分镜 PNG** to download a single image with up to six
+   You can still jump to a thumbnail during a preview. Esc returns to
+   the position you had before starting the preview.
+5. Choose **选段分镜 PNG** to download a single image with up to six
    frames, or **导出选段动图** to download an APNG of the selected skin.
    APNG export requires a change of frame in the current layout and
    browser support for compression. The storyboard and preview work
    without either.
    The regular clip, program and eight-skin buttons keep their full ranges.
 
-The storyboard samples the first and last included milliseconds and
-spaces the remaining samples evenly between them, rounded to the nearest
-millisecond. Cuts shorter than six milliseconds include each millisecond
-once. A held pose can appear more than once. Each frame shows the scene,
-the task step if present, and its source time at 1×. For a program, these
-times start at the beginning of the full program. A long program can
-include scenes between samples. The strip above the frames shows where
-the samples fall.
+The thumbnails and PNG use the same samples. They include the first and
+last milliseconds of the selection. The remaining samples are evenly
+spaced, rounded to the nearest millisecond. Cuts shorter than six
+milliseconds include each millisecond once. A held pose can appear more
+than once. Each thumbnail shows its source time at 1× and the scene name
+or the current task step. In a program, timestamps start at the beginning
+of the first scene. Some scenes may fall between samples. The strip in
+the PNG shows where the samples fall.
+
+A pause badge marks the thumbnail that matches the
+exact paused time. Jumping between samples preserves the marks, undo
+history and any export already in progress.
 
 The PNG uses the current skin, motion, grid and contrast. Saving it keeps
 playback and any preview running or paused as they were. It leaves both

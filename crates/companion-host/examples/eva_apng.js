@@ -127,6 +127,7 @@ function updateCut(grid) {
   const {from, until} = cutBounds();
   const selected = !invalid && !empty && until > from;
   cutPreview.disabled = play.disabled || !selected;
+  updateStoryboard();
   cutBoard.disabled = cutPreview.disabled || !!exporting || comparePNG.hasAttribute('aria-disabled') ||
     el('png').hasAttribute('aria-disabled');
   cutPreview.textContent = preview ? '重新预览' : '预览选段';

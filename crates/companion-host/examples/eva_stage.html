@@ -76,6 +76,22 @@
   #cut-export,#cut-board{color:var(--accent);border-color:#377a69}
   #cut-export{background:#1a3736}
   #cut-board[aria-disabled=true]{opacity:.6;cursor:progress}
+  #cut-nav{container-type:inline-size;border-top:1px solid var(--line)}
+  #cut #cut-nav-toggle{width:100%;justify-content:flex-start;gap:7px;padding:11px 0;border:0;background:none}
+  #cut-nav-toggle::before{content:'';width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+  #cut-nav-toggle[aria-expanded=true]::before{transform:translateY(-2px) rotate(45deg)}
+  #cut-nav-toggle span{margin-left:auto;color:var(--muted);font-size:12px}
+  #cut-nav-toggle[aria-expanded=false] span{display:none}
+  #cut-frames{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;padding:2px 0 16px}
+  #cut-frames button{display:block;position:relative;align-content:start;overflow:hidden;padding:0 0 7px;font-size:12px}
+  #cut-frames canvas{display:block;width:100%;border-bottom:2px solid var(--scene);margin-bottom:5px}
+  #cut-frames span{display:block;text-wrap:balance;padding:0 2px}
+  #cut-frames small{display:block;color:var(--scene);font-size:12px;margin-top:3px}
+  #cut-frames button[aria-current=time]{border-color:var(--scene);box-shadow:0 0 0 1px var(--scene);background:#10161e}
+  #cut-frames [aria-current=time]::before{content:'';position:absolute;top:6px;left:6px;background:var(--scene);border-radius:4px;width:16px;height:16px}
+  #cut-frames [aria-current=time]::after{content:'';position:absolute;top:10px;left:11px;width:2px;height:8px;border-inline:2px solid #10161e}
+  @container(max-width:680px){#cut-frames{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  @media(forced-colors:active){#cut-frames [aria-current=time]{outline:2px solid Highlight;outline-offset:-4px}}
   @media(max-width:620px){
     #cut{padding:0 12px}
     #cut-fields{grid-template-columns:1fr auto}
@@ -329,6 +345,12 @@
           <button id="cut-pause" hidden>暂停选段导出</button>
           <button id="cut-export">导出选段动图</button>
         </div>
+        <div id="cut-nav" hidden>
+          <button id="cut-nav-toggle" aria-controls="cut-frames" aria-expanded="true">
+            分镜导航<span>原速时间 · 点击定位并暂停</span>
+          </button>
+          <div id="cut-frames" role="group" aria-label="选段分镜，左右方向键选帧，回车或空格定位并暂停"></div>
+        </div>
       </details>
     </article>
     <aside>
@@ -570,7 +592,7 @@ function snapshot() {
 function gridColumns(row) {
   return rows[row].reduce((width, run) => width + runs[run][0].length, 0);
 }
-function drawGrid(canvas, indices, {cell, palette, background}, prior) {
+function drawGrid(canvas, indices, {cell, palette, background, thumbnail}, prior) {
   const line = cell*2, padding = cell*2;
   const width = gridColumns(indices[0])*cell + padding*2, height = indices.length*line + padding*2;
   if (canvas.width !== width) canvas.width = width;
@@ -581,6 +603,11 @@ function drawGrid(canvas, indices, {cell, palette, background}, prior) {
   ctx.font = Math.floor(cell*1.6)+'px "DejaVu Sans Mono",Consolas,monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
+  // Preserve thin ASCII strokes after scaling down in the navigation strip.
+  if (thumbnail) {
+    ctx.lineWidth = Math.min(2.4, cell/3);
+    ctx.lineJoin = 'round';
+  }
   for (const [i, row] of indices.entries()) {
     if (prior) {
       if (prior[i] === row) continue;
@@ -591,8 +618,13 @@ function drawGrid(canvas, indices, {cell, palette, background}, prior) {
     for (const run of rows[row]) {
       const [text, color] = runs[run];
       ctx.fillStyle = palette[color];
+      if (thumbnail) ctx.strokeStyle = palette[color];
       for (const c of text) {
-        if (c !== ' ') ctx.fillText(c, x, padding + (i+.5)*line);
+        if (c !== ' ') {
+          const y = padding + (i+.5)*line;
+          ctx.fillText(c, x, y);
+          if (thumbnail) ctx.strokeText(c, x, y);
+        }
         x += cell;
       }
     }
@@ -1240,6 +1272,7 @@ function render() {
     art.setAttribute('aria-label', desc);
   }
   const absolute = sceneOffset() + elapsed;
+  markStoryboardTime(absolute);
   const length = preview ? preview.until - preview.from : duration;
   const ended = preview ? preview.ended : elapsed >= duration;
   const cursor = preview ? ended ? length : absolute - preview.from : elapsed;

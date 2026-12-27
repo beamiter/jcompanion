@@ -1,6 +1,7 @@
 // The sheet uses source milliseconds. Reading the rendered atlas directly
 // keeps the player's clock, selection, preview bookmark and history intact.
 const cutBoard = el('cut-board');
+const sceneColors = ['#85f2cc','#a3baff','#ffcf8f','#f3a9d6'];
 function storyboardPlan(from, until) {
   const column = mini ? 3 : compact ? 2 : 1;
   const parts = [];
@@ -21,10 +22,92 @@ function storyboardPlan(from, until) {
     const frame = clip.frames.find(f => f[0] > local);
     const step = clip.steps?.findLast(([time]) => time <= local)?.[1];
     const scene = groups[group][clip.key];
-    return {at, part, indices:grids[frame[column]], label:step ? scene + ' · ' + step : scene};
+    return {at, part, indices:grids[frame[column]], step, label:step ? scene + ' · ' + step : scene};
   });
   return {from, until, parts, samples};
 }
+
+// The time on a card always refers to the source, even in a preview.
+const cutNav = el('cut-nav'), navToggle = el('cut-nav-toggle'), cutFrames = el('cut-frames');
+let navSource, navView, currentSample;
+function markStoryboardTime(absolute) {
+  if ((!currentSample && playing) || cutNav.hidden || cutFrames.hidden) return;
+  const active = playing ? null : cutFrames.querySelector('[value="' + absolute + '"]');
+  if (currentSample === active) return;
+  currentSample?.removeAttribute('aria-current');
+  active?.setAttribute('aria-current', 'time');
+  currentSample = active;
+}
+function updateStoryboard() {
+  cutNav.hidden = cutPreview.disabled;
+  if (cutNav.hidden) {
+    if (navSource) cutFrames.replaceChildren();
+    navSource = currentSample = null;
+    return;
+  }
+  if (!el('cut').open || cutFrames.hidden || viewing()) return;
+  const {from, until} = cutBounds();
+  const variant = [from, until, track.skin, track.mode, compact, mini, high].join('/');
+  // A program keeps one timeline through every scene. No frame painting
+  // is needed for playback, speed changes, seeks or an export progress update.
+  if (navSource !== cutSource || navView !== variant) {
+    const {parts, samples} = storyboardPlan(from, until);
+    while (cutFrames.childElementCount > samples.length) cutFrames.lastElementChild.remove();
+    for (const [i, {at, part, indices, label, step}] of samples.entries()) {
+      // Reuse the focus target when a resize switches grid or palette.
+      const button = cutFrames.children[i] || document.createElement('button');
+      const canvas = document.createElement('canvas');
+      canvas.setAttribute('aria-hidden', 'true');
+      const {bg} = parts[part].clip;
+      drawGrid(canvas, indices, {
+        cell:Math.floor(456/(gridColumns(indices[0])+4)), thumbnail:true,
+        palette:palettes[Number(high)], background:high ? '#000' : rgb(bg)
+      });
+      const caption = document.createElement('span'), time = document.createElement('small');
+      caption.textContent = step || label;
+      time.textContent = (at/1000).toFixed(3) + 's';
+      button.value = at;
+      button.style.setProperty('--scene', high ? '#fff' : sceneColors[part % sceneColors.length]);
+      button.title = label + '，' + (program ? '全程 ' : '本段 ') + (at/1000).toFixed(3) + ' 秒，定位并暂停';
+      button.setAttribute('aria-label', button.title);
+      button.replaceChildren(canvas, caption, time);
+      if (!button.parentNode) cutFrames.append(button);
+    }
+    navSource = cutSource;
+    navView = variant;
+  }
+  markStoryboardTime(sceneOffset() + elapsed);
+}
+el('cut').ontoggle = updateStoryboard;
+navToggle.onclick = () => {
+  cutFrames.hidden = !cutFrames.hidden;
+  navToggle.setAttribute('aria-expanded', !cutFrames.hidden);
+  updateStoryboard();
+};
+cutFrames.onclick = e => {
+  const button = e.target.closest('button');
+  if (!button || cutPreview.disabled || cutFrames.hidden || viewing()) return;
+  const at = Number(button.value);
+  if (preview) seekPreview(at, false);
+  else if (program) seekProgram(at, false);
+  else {
+    scrub.value = at;
+    scrub.oninput();
+  }
+  // The controls can be a full screen below the picture on a phone.
+  // Return to the paused frame for immediate stepping and mark shortcuts.
+  stage.focus({preventScroll:true});
+  stage.scrollIntoView({block:'nearest'});
+};
+cutFrames.onkeydown = e => {
+  if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+  const next = e.key === 'ArrowLeft' ? e.target.previousElementSibling :
+    e.key === 'ArrowRight' ? e.target.nextElementSibling :
+    e.key === 'Home' ? cutFrames.firstElementChild : e.key === 'End' ? cutFrames.lastElementChild : undefined;
+  if (next === undefined) return;
+  e.preventDefault();
+  next?.focus();
+};
 
 function storyboardSheet({from, until, parts, samples}) {
   const sheet = document.createElement('canvas'), tile = document.createElement('canvas');
@@ -40,8 +123,7 @@ function storyboardSheet({from, until, parts, samples}) {
   const base = high ? '#000' : '#0c121d', panel = high ? '#000' : '#182333';
   const ink = high ? '#fff' : '#f1f5fa', muted = high ? '#fff' : '#b2c2d6';
   const rule = high ? '#fff' : '#354357';
-  const accents = ['#85f2cc','#a3baff','#ffcf8f','#f3a9d6'];
-  const accent = i => high ? '#fff' : accents[i % accents.length];
+  const accent = i => high ? '#fff' : sceneColors[i % sceneColors.length];
   const seconds = ms => (ms / 1000).toFixed(3);
   const right = sheet.width - margin;
   function text(value, x, y, size, color, align = 'left', mono = false) {
