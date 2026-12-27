@@ -1,4 +1,4 @@
-//! Local, user-authored additions and corrections. The daemon still owns
+//! Local, user-authored additions, corrections and single-entry deletions. The daemon still owns
 //! the review, generation check and atomic commit.
 use super::*;
 use companion_memory::MAX_VALUE_BYTES;
@@ -60,22 +60,30 @@ struct Options {
     multiline: bool,
 }
 
-fn usage(edit: bool) -> io::Error {
-    let command = if edit {
-        "--memory-edit ID --revision N"
-    } else {
-        "--memory-add"
+#[derive(Clone, Copy, PartialEq)]
+enum WriteMode {
+    Add,
+    Edit,
+    Delete,
+}
+
+fn usage(mode: WriteMode) -> io::Error {
+    let command = match mode {
+        WriteMode::Add => "--memory-add",
+        WriteMode::Edit => "--memory-edit ID --revision N",
+        WriteMode::Delete => return io::Error::other("usage: jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]"),
     };
     io::Error::other(format!("usage: jcompaniond {command} --scope global|project:ID|task:ID [--kind note|preference|project_knowledge|experience|procedure] [--expires-in 45s|30m|2h|7d|never] [--multiline] [--socket PATH]"))
 }
 
-fn options(mut args: impl Iterator<Item = OsString>, editing: bool) -> io::Result<Options> {
-    let usage = || usage(editing);
+fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Result<Options> {
+    let usage = || usage(mode);
+    let writing_value = mode != WriteMode::Delete;
     let (mut scope, mut socket, mut revision, mut kind) = (None, None, None, None);
     let mut expiry = Expiry::Keep;
     let mut multiline = false;
     while let Some(flag) = args.next() {
-        if flag == "--multiline" && !multiline {
+        if writing_value && flag == "--multiline" && !multiline {
             multiline = true;
             continue;
         }
@@ -84,14 +92,11 @@ fn options(mut args: impl Iterator<Item = OsString>, editing: bool) -> io::Resul
             Some("--scope") if scope.is_none() => {
                 scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
             }
-            Some("--kind") if kind.is_none() => {
-                let name = argument.into_string().map_err(|_| usage())?;
-                kind = Some(
-                    serde_json::from_value(serde_json::Value::String(name)).map_err(|_| usage())?,
-                );
+            Some("--kind") if writing_value && kind.is_none() => {
+                kind = Some(parse_kind(argument).ok_or_else(usage)?);
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
-            Some("--revision") if editing && revision.is_none() => {
+            Some("--revision") if mode != WriteMode::Add && revision.is_none() => {
                 revision = Some(
                     argument
                         .to_str()
@@ -100,7 +105,7 @@ fn options(mut args: impl Iterator<Item = OsString>, editing: bool) -> io::Resul
                         .ok_or_else(usage)?,
                 );
             }
-            Some("--expires-in") if expiry == Expiry::Keep => {
+            Some("--expires-in") if writing_value && expiry == Expiry::Keep => {
                 expiry = argument
                     .to_str()
                     .and_then(Expiry::parse)
@@ -109,7 +114,7 @@ fn options(mut args: impl Iterator<Item = OsString>, editing: bool) -> io::Resul
             _ => return Err(usage()),
         }
     }
-    if editing && revision.is_none() {
+    if mode != WriteMode::Add && revision.is_none() {
         return Err(usage());
     }
     Ok(Options {
@@ -183,7 +188,7 @@ fn prompt_value(multiline: bool) -> io::Result<String> {
 }
 
 pub fn add(args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let mut opts = options(args, false)?;
+    let mut opts = options(args, WriteMode::Add)?;
     write!(
         io::stderr(),
         "New key (1–128 ASCII letters, digits, _, -, . or :): "
@@ -200,14 +205,17 @@ pub fn add(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     submit(&mut client, context, opts, key, value, None)
 }
 
-pub fn edit(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let id = args
-        .next()
+fn target_id(args: &mut impl Iterator<Item = OsString>, mode: WriteMode) -> io::Result<i64> {
+    args.next()
         .and_then(|arg| arg.into_string().ok())
         .and_then(|arg| arg.parse::<i64>().ok())
         .filter(|&v| v > 0)
-        .ok_or_else(|| usage(true))?;
-    let mut opts = options(args, true)?;
+        .ok_or_else(|| usage(mode))
+}
+
+pub fn edit(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let id = target_id(&mut args, WriteMode::Edit)?;
+    let mut opts = options(args, WriteMode::Edit)?;
     let Some((mut client, context)) =
         management_client(opts.socket.take(), &opts.scope, Action::Edit).map_err(prepare_error)?
     else {
@@ -247,6 +255,91 @@ pub fn edit(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
         value,
         Some(previous),
     )
+}
+
+// A delete review names the ID and revision. Bind them to the full row on
+// this connection without printing the value or its evidence.
+pub fn delete(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let id = target_id(&mut args, WriteMode::Delete)?;
+    let opts = options(args, WriteMode::Delete)?;
+    let Some((mut client, context)) =
+        management_client(opts.socket, &opts.scope, Action::Delete).map_err(prepare_error)?
+    else {
+        return Ok(());
+    };
+    let (row, _) = exact_entry(&mut client, &context, &opts.scope, id, opts.revision)?;
+    let revision = row.entry.revision;
+    let change = MemoryChange::Delete {
+        id,
+        expected_revision: revision,
+    };
+    client
+        .send(Request::MemoryPropose {
+            context: context.clone(),
+            change: change.clone(),
+        })
+        .map_err(prepare_error)?;
+    let Reply::MemoryReview {
+        context: returned,
+        review,
+    } = Action::Delete
+        .wait(&mut client, |r| matches!(r, Reply::MemoryReview { .. }))
+        .map_err(prepare_error)?
+    else {
+        unreachable!()
+    };
+    if returned != context || review.change != change {
+        return Err(changed());
+    }
+    let prompt = json!({
+        "action": "delete_permanently", "scope": opts.scope,
+        "entry": summary(&row), "model_retrieval_granted": false,
+    });
+    if !confirm_change(&mut client, &review, &prompt, "delete permanently")? {
+        return Ok(());
+    }
+    // Deletion is allowed while paused. Recheck identity after confirmation
+    // to catch a lock or a replacement with the same ID and revision.
+    let (current, _) = exact_entry(&mut client, &context, &opts.scope, id, Some(revision))?;
+    if current.entry != row.entry {
+        return Err(changed());
+    }
+    commit_review(&mut client, context, review).map_err(|error| write_error(error, true))?;
+    let receipt = json!({"status":"committed","action":"delete","id":id,"revision":revision});
+    writeln!(io::stdout().lock(), "{receipt}")
+}
+
+fn confirm_change(
+    client: &mut Client,
+    review: &MemoryReview,
+    prompt: &serde_json::Value,
+    verb: &str,
+) -> io::Result<bool> {
+    if review.target.is_some()
+        || review.id == 0
+        || review.digest.len() != 64
+        || !review.digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(io::Error::other("memory write review changed"));
+    }
+    // A delete digest can recur after a restart. Use a fresh prompt code
+    // every time, keeping the full daemon digest for the approval request.
+    let challenge = crate::storage::random_id()?;
+    let code = &challenge[..6];
+    write!(
+        io::stderr(),
+        "{}\nType {code} to {verb}, or press Enter to cancel: ",
+        terminal_safe_json(prompt)
+    )?;
+    if read_confirmation(code)? {
+        return Ok(true);
+    }
+    client
+        .send(Request::MemoryCancel {
+            review_id: review.id,
+        })
+        .map_err(prepare_error)?;
+    Ok(false)
 }
 
 fn submit(
@@ -291,14 +384,7 @@ fn submit(
     else {
         unreachable!()
     };
-    if returned != context
-        || reviewed_kind != kind
-        || review.change != change
-        || review.target.is_some()
-        || review.id == 0
-        || review.digest.len() != 64
-        || !review.digest.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if returned != context || reviewed_kind != kind || review.change != change {
         return Err(io::Error::other("memory write review changed"));
     }
     let MemoryChange::Put { key, value, .. } = change else {
@@ -318,20 +404,7 @@ fn submit(
     if let Expiry::After(ms) = opts.expiry {
         prompt["expires_in_seconds_at_review"] = json!(ms / 1000);
     }
-    // A pasted line such as "y" cannot confirm a truncated paste. Only
-    // the full daemon digest is used in the approval request.
-    let code = &review.digest[..6];
-    write!(
-        io::stderr(),
-        "{}\nType {code} to save, or press Enter to cancel: ",
-        terminal_safe_json(&prompt)
-    )?;
-    if !read_confirmation(code)? {
-        client
-            .send(Request::MemoryCancel {
-                review_id: review.id,
-            })
-            .map_err(prepare_error)?;
+    if !confirm_change(client, &review, &prompt, "save")? {
         return Ok(());
     }
     // Put is addressed by (scope, key, revision). Recheck the original row

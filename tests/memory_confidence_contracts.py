@@ -496,7 +496,9 @@ class Confidence(CognitionContracts):
             cli.stdin.write(fields.encode())
             cli.stdin.flush()
             prompts = b""
-            while not (code := re.search(rb"Type ([0-9a-f]{6}) to save, or press Enter to cancel: $", prompts)):
+            verb = b"delete permanently" if args[0] == "--memory-delete" else b"save"
+            pattern = rb"Type ([0-9a-f]{6}) to " + verb + rb", or press Enter to cancel: $"
+            while not (code := re.search(pattern, prompts)):
                 self.assertTrue(select.select([cli.stderr], [], [], 3)[0])
                 chunk = os.read(cli.stderr.fileno(), 4096)
                 self.assertTrue(chunk, prompts)
@@ -810,6 +812,136 @@ class Confidence(CognitionContracts):
         self.assertIn("expiry passed", stale.stderr)
         self.assertEqual(stale.stdout, "")
         self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
+        self.assertFalse(self.requests())
+
+    def test_index_is_negotiated_scoped_batched_and_body_free(self):
+        host = self.host("index", FEATURES + ["memory_index_v1"])
+        context = host.context(project="alpha")
+        for key in ("one", "two", "three"):
+            self.put(host, context, key, "private-body")
+        request = {
+            "type": "memory_index", "context": context, "scope": {"kind": "project", "id": "alpha"},
+            "before_id": None, "limit": 2, "kind": None, "expired": False,
+        }
+        host.send(request)
+        page = host.until("memory_index")
+        self.assertEqual([r["key"] for r in page["entries"]], ["three", "two"])
+        self.assertEqual(page["next_before_id"], 2)
+        for private in ["private-body", "explicit-confidence-fixture", "source_refs", "value"]:
+            self.assertNotIn(private, json.dumps(page))
+        host.send({**request, "scope": {"kind": "project", "id": "other"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        legacy = self.host("no-index")
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_index_not_negotiated")
+        desktop = history_contracts.DesktopPeer(self.path, "index-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        locked = self.read_cli("--memory-list", "--scope", "project:alpha", answer="y\n")
+        self.assertNotEqual(locked.returncode, 0)
+        self.assertEqual(locked.stdout, "")
+        self.assertFalse(self.requests())
+
+    def test_list_filters_and_deleting_one_expired_entry_while_paused(self):
+        host = self.host("expiration")
+        context = host.context(project="alpha")
+        other = self.put(host, context, "keep", "unchanged")
+        scope = ["--scope", "project:alpha"]
+        created = self.save_cli(
+            ["--memory-add", *scope, "--kind", "procedure", "--expires-in", "1s"],
+            "instructions\nprivate-body\ny\n",
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        deadline = json.loads(created.stdout)["expires_at"]
+        self.put(host, context, "later", "another-secret")
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        time.sleep(max(0, deadline / 1000 - time.time()) + 0.05)
+        base = ["--memory-list", *scope]
+        expired = self.read_cli(*base, "--status", "expired", "--kind", "procedure", answer="y\n")
+        self.assertEqual(expired.returncode, 0, expired.stderr)
+        [row] = json.loads(expired.stdout)["entries"]
+        self.assertEqual(row["key"], "instructions")
+        self.assertTrue(row["expired"])
+        active = self.read_cli(*base, "--status", "active", "--kind", "note", answer="y\n")
+        self.assertEqual([r["key"] for r in json.loads(active.stdout)["entries"]], ["later", "keep"])
+        for flags in [["--status", "unknown"], ["--kind", "bad"],
+                      ["--kind", "note"] * 2, ["--status", "active"] * 2]:
+            bad = self.read_cli(*base, *flags, answer="y\n")
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        args = ["--memory-delete", str(row["id"]), *scope, "--revision", str(row["revision"])]
+        result = self.save_cli(args, "y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"action": "delete_permanently"', result.stderr)
+        self.assertIn("instructions", result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "id": row["id"], "revision": row["revision"], "action": "delete", "status": "committed",
+        })
+        for private in ["private-body", "another-secret", "source_event_id", "source_refs"]:
+            self.assertNotIn(private, result.stderr + result.stdout + expired.stdout)
+        page = json.loads(self.read_cli(*base, answer="y\n").stdout)
+        self.assertTrue(page["paused"])
+        self.assertEqual([r["key"] for r in page["entries"]], ["later", "keep"])
+        self.assertEqual(self.row(host, context, 1), other)
+        self.assertFalse(self.requests())
+
+    def test_delete_cli_rejects_invalid_requests_and_never_assumes_approval(self):
+        host = self.host("delete-decline")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "key", "private-body")
+        base = ["--memory-delete", "1", "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        for invalid in [base, [*base, "--revision", "2"], [*args, "--revision", "1"],
+                        [*args, "--multiline"], [*args, "--expires-in", "never"],
+                        [*args, "--kind", "note"], ["--memory-delete", "2", *args[2:]],
+                        ["--memory-delete", "1", "--scope", "global", "--revision", "1"]]:
+            result = self.read_cli(*invalid, answer="y\ny\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("private-body", result.stderr)
+        for answer in ["n\n", "y\n", "y\n\n", "y\ny\n", "y\nwrong\n"]:
+            result = self.read_cli(*args, answer=answer)
+            self.assertEqual((result.returncode, result.stdout), (0, ""))
+            self.assertNotIn("private-body", result.stderr)
+        self.assertEqual(self.row(host, context, 1), row)
+        self.assertFalse(self.requests())
+
+    def test_delete_cli_rechecks_lock_and_id_reuse_after_confirmation(self):
+        host = self.host("delete-race")
+        context = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "delete-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, context, False)
+        self.put(host, context, "same-key", "private-original")
+        args = ["--memory-delete", "1", "--revision", "1", "--scope", "project:alpha"]
+
+        def lock():
+            desktop.lock(True)
+            self.wait_for_lock(host, context, True)
+            desktop.lock(False)
+            self.wait_for_lock(host, context, False)
+
+        def replace():
+            review = self.propose(host, context, {"operation": "delete", "id": 1, "expected_revision": 1})
+            self.assertEqual(self.approve(host, context, review), "committed")
+            self.put(host, context, "same-key", "private-replacement")
+
+        for event, message, expected in [
+            (lock, "desktop_locked_or_unknown", "private-original"),
+            (replace, "missing or changed", "private-replacement"),
+        ]:
+            result = self.save_cli(args, "y\n", during_review=event)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(message, result.stderr)
+            self.assertNotIn("private-", result.stderr)
+            self.assertEqual(self.row(host, context, 1)["entry"]["value"], expected)
         self.assertFalse(self.requests())
 
     def test_list_cli_pages_keys_and_metadata_without_printing_values(self):

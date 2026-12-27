@@ -125,6 +125,8 @@ pub enum HostFeature {
     WorkPoseV1,
     /// Neutral Calm idle is sampled on the active surface's local clock.
     LocalCalmIdleV1,
+    /// Bounded, metadata-only memory pages. Requires memory management metadata.
+    MemoryIndexV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -194,7 +196,9 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
     if features.contains(&WaylandOwnerLocationV1) && !features.contains(&OwnerDiagnosticsV1) {
         return false;
     }
-    if (features.contains(&MemoryConfidenceV1) || features.contains(&MemoryTypedV1))
+    if (features.contains(&MemoryConfidenceV1)
+        || features.contains(&MemoryTypedV1)
+        || features.contains(&MemoryIndexV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -233,6 +237,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         PlanReportProcedureV1,
         WorkPoseV1,
         LocalCalmIdleV1,
+        MemoryIndexV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -774,6 +779,21 @@ pub struct MemoryManagementEntry {
     /// Absent if metadata for the listed revision is no longer available.
     pub metadata: Option<MemoryManagementMetadata>,
 }
+/// Management index rows deliberately have no body, source ID or evidence fields.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryIndexEntry {
+    pub id: i64,
+    pub revision: u64,
+    pub key: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    pub expired: bool,
+    pub updated_at: Option<u64>,
+    pub kind: MemoryManagementKind,
+    pub origin: MemoryManagementOrigin,
+    pub confidence: Option<MemoryConfidence>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct MemoryReview {
@@ -952,6 +972,14 @@ pub enum Request {
         scope: MemoryScope,
         query: String,
         before_id: Option<i64>,
+    },
+    MemoryIndex {
+        context: ContextRef,
+        scope: MemoryScope,
+        before_id: Option<i64>,
+        limit: u8,
+        kind: Option<MemoryManagementKind>,
+        expired: Option<bool>,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1819,6 +1847,13 @@ pub enum Reply {
         next_before_id: Option<i64>,
         paused: bool,
     },
+    MemoryIndex {
+        context: ContextRef,
+        scope: MemoryScope,
+        entries: Vec<MemoryIndexEntry>,
+        next_before_id: Option<i64>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -2617,6 +2652,19 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_context_selection".into())
         }
+        Request::MemoryIndex {
+            context,
+            scope,
+            before_id,
+            limit,
+            ..
+        } if !valid_context(context)
+            || !valid_scope(scope)
+            || before_id.is_some_and(|id| id <= 0)
+            || !(1..=20).contains(limit) =>
+        {
+            return Err("invalid_memory_index".into())
+        }
         Request::MemoryList {
             context,
             scope,
@@ -2872,6 +2920,47 @@ mod tests {
             serde_json::to_value(&metadata).unwrap()["confidence"]["permille"],
             750
         );
+    }
+
+    #[test]
+    fn memory_index_requires_metadata_and_a_bounded_page() {
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryIndexV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.push(MemoryIndexV1);
+        assert!(!valid_host_features(&features));
+        let envelope = serde_json::json!({
+            "protocol_version": 1, "event_id": "index", "source_id": "host", "source_seq": 1,
+            "boot_id": "boot", "session_id": "session", "body": {
+                "type": "memory_index", "context": {"host_id": "host", "pane_id": "p", "revision": 1},
+                "scope": {"kind": "global"}, "limit": 20, "before_id": 5, "kind": "note", "expired": true
+            }
+        });
+        assert!(decode(&serde_json::to_vec(&envelope).unwrap()).is_ok());
+        for (field, value) in [
+            ("limit", serde_json::json!(0)),
+            ("limit", serde_json::json!(21)),
+            ("before_id", serde_json::json!(0)),
+            ("kind", serde_json::json!("unknown")),
+            ("scope", serde_json::json!({"kind":"task","id":""})),
+            ("include_value", serde_json::json!(true)),
+        ] {
+            let mut invalid = envelope.clone();
+            invalid["body"][field] = value;
+            assert!(
+                decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{field}"
+            );
+        }
     }
 
     #[test]

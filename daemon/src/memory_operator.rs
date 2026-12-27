@@ -1,6 +1,6 @@
 //! Explicit local memory management through authenticated host IPC.
 mod write;
-pub use write::{add, edit};
+pub use write::{add, delete, edit};
 
 use companion_client::{terminal_safe_json, Client};
 use companion_protocol::*;
@@ -20,6 +20,8 @@ enum Action {
     Confidence(i64),
     Add,
     Edit,
+    Delete,
+    Index,
     ReadOnly(&'static str),
 }
 
@@ -282,6 +284,9 @@ fn connect_management(
         if !matches!(action, Action::Add) {
             requested.push(HostFeature::MemoryConfidenceV1);
         }
+        if matches!(action, Action::Index) {
+            requested.push(HostFeature::MemoryIndexV1);
+        }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
         }
@@ -301,7 +306,21 @@ fn connect_management(
         features,
         connection_nonce,
         ..
-    } = action.wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))?
+    } = action
+        .wait(&mut client, |r| matches!(r, Reply::HostAccepted { .. }))
+        .map_err(|error| {
+            // Only a schema rejection before admission permits a legacy list.
+            if matches!(action, Action::Index)
+                && matches!(
+                    error.to_string().as_str(),
+                    "invalid_schema" | "invalid_host_features"
+                )
+            {
+                io::Error::new(io::ErrorKind::Unsupported, "memory index unavailable")
+            } else {
+                error
+            }
+        })?
     else {
         unreachable!()
     };
@@ -371,6 +390,8 @@ fn management_client(
             Action::ReadOnly(operation) => prompt(operation)?,
             Action::Add => prompt("add")?,
             Action::Edit => prompt("edit")?,
+            Action::Delete => prompt("delete")?,
+            Action::Index => prompt("list")?,
         };
         if !approved {
             return Ok(None);
@@ -511,7 +532,7 @@ impl ReadMode {
     fn usage(self) -> io::Error {
         match self {
             Self::Search => search_usage(),
-            Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--socket PATH]"),
+            Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--limit 1..20] [--before-id ID] [--socket PATH]"),
             Self::Show => io::Error::other("usage: jcompaniond --memory-show ID --scope global|project:ID|task:ID [--revision N] [--socket PATH]"),
         }
     }
@@ -531,6 +552,7 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
     } else {
         None
     };
+    let mut filters = IndexFilters::default();
     let (mut scope, mut socket, mut limit, mut before, mut revision) =
         (None, None, None, None, None);
     while let Some(flag) = arguments.next() {
@@ -540,6 +562,16 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
                 scope = Some(argument.to_str().and_then(parse_scope).ok_or_else(usage)?);
             }
             Some("--socket") if socket.is_none() => socket = Some(PathBuf::from(argument)),
+            Some("--status") if matches!(mode, ReadMode::List) && filters.expired.is_none() => {
+                filters.expired = Some(match argument.to_str() {
+                    Some("expired") => true,
+                    Some("active") => false,
+                    _ => return Err(usage()),
+                });
+            }
+            Some("--kind") if matches!(mode, ReadMode::List) && filters.kind.is_none() => {
+                filters.kind = Some(parse_kind(argument).ok_or_else(usage)?);
+            }
             Some("--limit") if id.is_none() && limit.is_none() => {
                 let n = positive(argument)?;
                 if n > 20 {
@@ -568,6 +600,26 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
             ("search", read_query(io::stdin().lock())?)
         }
     };
+    let limit = limit.unwrap_or(8);
+    if matches!(mode, ReadMode::List) {
+        match management_client(socket.clone(), &scope, Action::Index) {
+            Ok(Some((mut client, context))) => {
+                let report = read_index(&mut client, context, scope, filters, before, limit)
+                    .map_err(read_error)?;
+                return writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report));
+            }
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                if filters != IndexFilters::default() {
+                    return Err(io::Error::other(
+                        "upgrade the coordinator to filter memory lists",
+                    ));
+                }
+                // An older coordinator can still serve the original unfiltered view.
+            }
+            Err(e) => return Err(read_error(e)),
+        }
+    }
     let Some((mut client, context)) =
         management_client(socket, &scope, Action::ReadOnly(operation)).map_err(read_error)?
     else {
@@ -579,17 +631,74 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
         };
         report
     } else {
-        read_page(
-            &mut client,
-            context,
-            scope,
-            query,
-            before,
-            limit.unwrap_or(8),
-        )
-        .map_err(read_error)?
+        read_page(&mut client, context, scope, query, before, limit).map_err(read_error)?
     };
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
+}
+
+fn parse_kind(argument: OsString) -> Option<MemoryManagementKind> {
+    serde_json::from_value(serde_json::Value::String(argument.into_string().ok()?)).ok()
+}
+
+#[derive(Default, PartialEq)]
+struct IndexFilters {
+    kind: Option<MemoryManagementKind>,
+    expired: Option<bool>,
+}
+
+fn read_index(
+    client: &mut Client,
+    context: ContextRef,
+    scope: MemoryScope,
+    filters: IndexFilters,
+    before_id: Option<i64>,
+    limit: usize,
+) -> io::Result<serde_json::Value> {
+    client.send(Request::MemoryIndex {
+        context: context.clone(),
+        scope: scope.clone(),
+        before_id,
+        limit: limit as u8,
+        kind: filters.kind,
+        expired: filters.expired,
+    })?;
+    let Reply::MemoryIndex {
+        context: returned_context,
+        scope: returned_scope,
+        entries,
+        next_before_id,
+        paused,
+    } = Action::Index.wait(client, |r| matches!(r, Reply::MemoryIndex { .. }))?
+    else {
+        unreachable!()
+    };
+    if returned_context != context
+        || returned_scope != scope
+        || entries.len() > limit
+        || next_before_id.is_some()
+            && (entries.len() != limit || entries.last().map(|e| e.id) != next_before_id)
+    {
+        return Err(changed());
+    }
+    let mut cursor = before_id;
+    for entry in &entries {
+        if entry.id <= 0
+            || entry.revision == 0
+            || !identifier(&entry.key)
+            || cursor.is_some_and(|id| entry.id >= id)
+            || filters.kind.is_some_and(|kind| entry.kind != kind)
+            || filters
+                .expired
+                .is_some_and(|expired| entry.expired != expired)
+            || entry.expired && entry.expires_at.is_none()
+        {
+            return Err(changed());
+        }
+        cursor = Some(entry.id);
+    }
+    Ok(serde_json::json!({
+        "scope": scope, "paused": paused, "entries": entries, "next_before_id": next_before_id
+    }))
 }
 
 fn read_error(error: io::Error) -> io::Error {

@@ -107,6 +107,21 @@ fn confidence_view(value: memory::Confidence, now: u64) -> MemoryConfidence {
         effective_permille: value.half_life_ms.map(|_| value.effective_permille(now)),
     }
 }
+fn management_kind(kind: memory::Kind) -> MemoryManagementKind {
+    match kind {
+        memory::Kind::Note => MemoryManagementKind::Note,
+        memory::Kind::Preference => MemoryManagementKind::Preference,
+        memory::Kind::ProjectKnowledge => MemoryManagementKind::ProjectKnowledge,
+        memory::Kind::Experience => MemoryManagementKind::Experience,
+        memory::Kind::Procedure => MemoryManagementKind::Procedure,
+    }
+}
+fn management_origin(origin: memory::Origin) -> MemoryManagementOrigin {
+    match origin {
+        memory::Origin::User => MemoryManagementOrigin::User,
+        memory::Origin::EvaSuggestion => MemoryManagementOrigin::EvaSuggestion,
+    }
+}
 fn management_metadata(
     metadata: memory::EntryMetadata,
     confidence: bool,
@@ -114,17 +129,8 @@ fn management_metadata(
 ) -> MemoryManagementMetadata {
     let provenance = metadata.provenance;
     MemoryManagementMetadata {
-        kind: match provenance.kind {
-            memory::Kind::Note => MemoryManagementKind::Note,
-            memory::Kind::Preference => MemoryManagementKind::Preference,
-            memory::Kind::ProjectKnowledge => MemoryManagementKind::ProjectKnowledge,
-            memory::Kind::Experience => MemoryManagementKind::Experience,
-            memory::Kind::Procedure => MemoryManagementKind::Procedure,
-        },
-        origin: match provenance.origin {
-            memory::Origin::User => MemoryManagementOrigin::User,
-            memory::Origin::EvaSuggestion => MemoryManagementOrigin::EvaSuggestion,
-        },
+        kind: management_kind(provenance.kind),
+        origin: management_origin(provenance.origin),
         source_refs: provenance.source_refs,
         updated_at: metadata.updated_at,
         confidence: if confidence {
@@ -254,6 +260,57 @@ impl Gateway {
                 Ok(Reply::MemoryResult {
                     review_id: None,
                     status: "management_scope_granted_not_model_access".into(),
+                })
+            }
+            Request::MemoryIndex {
+                context,
+                scope,
+                before_id,
+                limit,
+                kind,
+                expired,
+            } => {
+                validate(context)?;
+                if !list_metadata {
+                    return Err("memory_index_not_negotiated".into());
+                }
+                if !allowed(scope, context) && !granted.contains(scope) {
+                    return Err("memory_scope_denied".into());
+                }
+                let page = s
+                    .index_page(
+                        &convert(scope)?,
+                        now,
+                        *before_id,
+                        usize::from(*limit),
+                        convert(kind)?,
+                        *expired,
+                    )
+                    .map_err(error)?;
+                let mut entries = Vec::with_capacity(page.entries.len());
+                for row in page.entries {
+                    entries.push(MemoryIndexEntry {
+                        id: row.id,
+                        revision: row.revision,
+                        key: row.key,
+                        created_at: row.created_at,
+                        expires_at: row.expires_at,
+                        expired: row.expires_at.is_some_and(|t| t <= now),
+                        updated_at: row.updated_at,
+                        kind: management_kind(row.kind),
+                        origin: management_origin(row.origin),
+                        confidence: row
+                            .confidence
+                            .filter(|_| confidence_supported)
+                            .map(|value| confidence_view(value, now)),
+                    });
+                }
+                Ok(Reply::MemoryIndex {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    entries,
+                    next_before_id: page.next_before_id,
+                    paused: page.paused,
                 })
             }
             Request::MemoryList {

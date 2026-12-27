@@ -127,12 +127,43 @@ lock or loss of the desktop observer. Keep scope names private.
 
 Run `jcompaniond --memory-list --scope global|project:ID|task:ID` to list
 entries without entering a phrase. Project and task scopes require a
-management review. The CLI uses the existing local management channel,
-which sends the full record to the local process. The CLI prints only
+management review. With `memory_index_v1`, the coordinator sends one page
+of metadata without any values, evidence references or source IDs. The CLI prints
 keys, IDs, revisions, creation, update and expiry times, expiry status,
 kind, origin and available confidence metadata. Timestamps are Unix
 milliseconds. Missing data may be null. The result has the same scope,
 pause flag, descending ID cursor and limit options as a search.
+
+Use `--status active` for entries with a future expiry or no deadline and
+`--status expired` for entries whose deadline has passed. Omit the option
+to include both. Combine it with `--kind note|preference|project_knowledge|experience|procedure`.
+Keep the same filters on subsequent pages. Expiry is evaluated at each request.
+Active entries remain subject to all pause and retrieval consent rules.
+
+If an older coordinator rejects the new feature during admission, an
+unfiltered list can still use the original one-record requests. In that
+case the CLI receives the full record locally and prints only the metadata.
+Filtered lists require the updated coordinator and never broaden the request.
+
+### Delete one memory
+
+Run `jcompaniond --memory-delete ID --scope global|project:ID|task:ID --revision N`.
+Both numbers are required. Check them against a fresh list. Project and task
+scopes require a separate management confirmation. Check the key, creation
+time, scope, ID and revision on standard error. The review keeps the value
+private. Use `--memory-show` separately if you need to read it first.
+
+Enter the displayed six-character code to delete permanently. Press Enter
+to cancel. The CLI rechecks the entry after confirmation and the coordinator
+checks the store generation at commit. A lock, an intervening write or a
+replacement under the same ID invalidates the review. The command works for
+expired entries and while retrieval is paused. It leaves the pause setting
+unchanged and grants no model access.
+
+Only a `committed` receipt on standard output confirms deletion. It includes
+the deleted ID and revision. If the connection fails, check a fresh list
+before retrying because IDs can be reused. Deletion clears the local entry
+and its derived records. It cannot recall content already sent to a provider.
 
 ### Inspect one value
 

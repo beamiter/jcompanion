@@ -1,5 +1,6 @@
 //! Local explicitly reviewed memory. No file scanning, automatic import or network.
 //! The host must call `approve` only from its real review UI, never model output.
+pub mod index;
 use memchr::memmem::Finder;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::{params, Connection, OptionalExtension};

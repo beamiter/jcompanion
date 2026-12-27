@@ -139,3 +139,20 @@ Task, input, voice, movement, quiet, lock and sleep decisions stay with
 the coordinator. Explicit blinks are still separate poses. Disconnect
 clears the capability. A client or coordinator that does not negotiate
 it uses the original coordinator-driven Calm gesture cadence.
+
+## Local memory index
+
+Append `memory_index_v1` to the ordered feature list after any other
+options. It requires `memory_management_metadata_v1`. A host can then
+request `MemoryIndex` for its exact current context and one authorized
+scope. The existing management-only scope grants and desktop withdrawal
+rules also apply here. The request takes an exclusive positive `before_id`
+cursor, a `limit` from 1 to 20 and optional `kind` and `expired` filters.
+Filters run before pagination. A null filter includes all values.
+
+The reply echoes the context and scope, with descending metadata rows,
+`paused` and `next_before_id` from one read snapshot. The cursor is the
+last returned ID if another match exists. Rows exclude bodies, source
+event IDs and evidence references. Confidence requires `memory_confidence_v1`.
+Legacy `MemoryList` messages and replies are unchanged. Neither operation
+grants model access.
