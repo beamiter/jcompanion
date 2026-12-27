@@ -12,18 +12,23 @@ import ipc_contracts as ipc
 from memory_confidence_contracts import Confidence
 
 
-def measure(fixture, binaries, runs):
+def measure(fixture, binaries, runs, list_pages=False):
     host = fixture.host("operator-bench")
     context = host.context(project="alpha")
     for i in range(20):
-        fixture.put(host, context, f"note-{i:02d}", f"Rust 编译记录 {i}")
+        value = "私密" * 1365 if list_pages else f"Rust 编译记录 {i}"
+        fixture.put(host, context, f"note-{i:02d}", value)
     # Input includes an explicit, simulated review of the synthetic project.
     # Keep the same server and records for every CLI process.
-    cases = {
-        "probe": (["--doctor", str(fixture.profile), "--probe"], ""),
-        **{f"search_{n}": (["--memory-search", "--scope", "project:alpha", "--limit", str(n)],
-                           "编译记录\ny\n") for n in (1, 8, 20)},
-    }
+    if list_pages:
+        cases = {f"list_{n}": (["--memory-list", "--scope", "project:alpha", "--limit", str(n)],
+                               "y\n") for n in (1, 8, 20)}
+    else:
+        cases = {
+            "probe": (["--doctor", str(fixture.profile), "--probe"], ""),
+            **{f"search_{n}": (["--memory-search", "--scope", "project:alpha", "--limit", str(n)],
+                               "编译记录\ny\n") for n in (1, 8, 20)},
+        }
     samples = {path: {name: [] for name in cases} for path in binaries}
     reference = {}
     for i in range(runs + 1):
@@ -44,6 +49,9 @@ def measure(fixture, binaries, runs):
                         f"note-{19-j:02d}" for j in range(count)
                     ]
                     assert (report["next_before_id"] is None) == (count == 20)
+                    if list_pages:
+                        assert "私密" not in result.stdout + result.stderr
+                        assert all("value" not in row and "excerpt" not in row for row in report["entries"])
                 assert report == reference.setdefault(name, report)
                 if i:  # Skip the warmup round.
                     samples[path][name].append(elapsed)
@@ -59,6 +67,8 @@ if __name__ == "__main__":
     parser.add_argument("binaries", nargs="+", type=Path,
                         help="first binary also serves as the coordinator for all commands")
     parser.add_argument("--runs", type=int, default=11)
+    parser.add_argument("--list-pages", action="store_true",
+                        help="time metadata pages of 1, 8 and 20 entries with 8190-byte bodies")
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION or args.runs < 1:
         parser.error("use XDG_SESSION_ID=" + ipc.SESSION + " and a positive run count")
@@ -67,6 +77,6 @@ if __name__ == "__main__":
     isolated = Confidence()
     try:
         isolated.setUp()
-        measure(isolated, paths, args.runs)
+        measure(isolated, paths, args.runs, args.list_pages)
     finally:
         isolated.doCleanups()

@@ -17,6 +17,17 @@ milliseconds. Timings include process launch, IPC, simulated confirmation
 and output collection. Each search reads 1, 8 or 20 of the same 20
 synthetic project entries. The probe checks the local handshake.
 
+For the metadata index, put the updated coordinator first and the previous
+CLI second. Both must support `--memory-list`. The same alternating test
+checks pages of 1, 8 and 20 records, with 8,190 UTF-8 bytes per body.
+It compares the entire output, including the continuation cursor, and
+checks that values and excerpts stay out of the list.
+
+```sh
+env -u SSH_CONNECTION -u SSH_TTY XDG_SESSION_ID=eva-fault-test \
+  python3 tests/bench_operator.py --list-pages --runs 15 target/release/jcompaniond /path/to/previous/jcompaniond
+```
+
 The Rust benchmark uses 64 prebuilt user and assistant pairs. It times
 excerpt admission and byte accounting in isolation. It compares
 whole-message sizing with incremental sizing for short, multilingual and
