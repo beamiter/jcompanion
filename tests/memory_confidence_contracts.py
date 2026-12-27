@@ -7,6 +7,7 @@ import json
 import os
 import re
 import select
+import socket
 import subprocess
 import sys
 import termios
@@ -813,6 +814,47 @@ class Confidence(CognitionContracts):
         self.assertEqual(stale.stdout, "")
         self.assertEqual(json.loads(self.scope_cli().stdout)["scopes"], [])
         self.assertFalse(self.requests())
+
+    def test_metadata_cli_rejects_legacy_handshakes_without_fallback(self):
+        host = self.host("legacy-fixture")
+        self.put(host, host.context(project="alpha"), "private-key", "private body")
+        self.stop()
+        self.path.unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(self.path))
+            self.path.chmod(0o600)
+            listener.listen(1)
+            listener.settimeout(3)
+            for command, feature in [("--memory-stats", "memory_stats_v1"),
+                                     ("--memory-expiring", "memory_expiring_v1")]:
+                for reason in ("invalid_schema", "invalid_host_features"):
+                    with self.subTest(command=command, reason=reason), subprocess.Popen(
+                        [str(ipc.BINARY), command, "--scope", "project:alpha", "--socket", str(self.path)],
+                        env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE, text=True,
+                    ) as cli:
+                        try:
+                            with listener.accept()[0] as peer, peer.makefile("rb") as stream:
+                                peer.settimeout(3)
+                                size = int.from_bytes(stream.read(4), "big")
+                                self.assertTrue(0 < size <= ipc.MAX_FRAME)
+                                hello = json.loads(stream.read(size))["body"]
+                                self.assertEqual(hello["type"], "hello_with_features")
+                                self.assertIn(feature, hello["features"])
+                                reply = json.dumps({"type": "rejected", "reason": reason}).encode()
+                                peer.sendall(len(reply).to_bytes(4, "big") + reply)
+                                out, err = cli.communicate(timeout=3)
+                                self.assertEqual(stream.read(1), b"")
+                        finally:
+                            if cli.poll() is None:
+                                cli.kill()
+                        # The listener remains open until exit, including any queued retry.
+                        self.assertFalse(select.select([listener], [], [], 0)[0])
+                        self.assertNotEqual(cli.returncode, 0)
+                        self.assertEqual(out, "")
+                        self.assertIn(f"upgrade the coordinator to use {command}", err)
+                        self.assertNotIn("[y/N]", err)
+                        self.assertNotIn("private", err)
 
     def test_stats_use_separate_negotiation_and_disclose_only_aggregate_counts(self):
         host = self.host("stats", LEGACY + ["memory_stats_v1"])
