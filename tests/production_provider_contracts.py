@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -33,13 +32,8 @@ class ProductionProvider(CognitionContracts):
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 self.fail("normal fixture daemon exited before admission")
-            if self.path.exists():
-                with socket.socket(socket.AF_UNIX) as probe:
-                    try:
-                        probe.connect(str(self.path))
-                        return
-                    except OSError:
-                        pass
+            if ipc.daemon_socket_ready(self.path):
+                return
             time.sleep(.01)
         self.fail("normal fixture daemon startup deadline")
 

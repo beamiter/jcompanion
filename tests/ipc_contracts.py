@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -16,6 +17,19 @@ import unittest
 SESSION = "eva-fault-test"
 MAX_FRAME = 65536
 BINARY = None
+
+
+def daemon_socket_ready(path):
+    # bind() starts listening before the daemon applies its final permissions.
+    # Restart fixtures can terminate it immediately after this probe. Waiting
+    # for both prevents leaving a socket the next instance must refuse.
+    try:
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.settimeout(0.2)
+            probe.connect(str(path))
+            return stat.S_IMODE(path.stat().st_mode) == 0o600
+    except OSError:
+        return False
 
 
 class PeerRejected(RuntimeError):
@@ -251,15 +265,8 @@ class DaemonContracts(unittest.TestCase):
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
                 self.fail("daemon failed: " + (self.root / "daemon.log").read_text())
-            if self.path.exists():
-                probe = socket.socket(socket.AF_UNIX)
-                try:
-                    probe.connect(str(self.path))
-                    return
-                except OSError:
-                    pass
-                finally:
-                    probe.close()
+            if daemon_socket_ready(self.path):
+                return
             time.sleep(0.01)
         self.fail("daemon startup deadline")
 
