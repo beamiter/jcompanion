@@ -77,6 +77,9 @@ Open **选段收藏** and choose **收藏当前** to keep up to eight named rang
 on this timeline. Select a name to restore its marks in one undoable step.
 Save the project before changing timelines or closing the page. This player
 reads both the original v1 format and v2 projects with saved ranges.
+Choose **连播收藏** to play just the saved ranges in list order.
+Use **导出收藏动图** to export that sequence as one APNG. Gaps are
+skipped and overlapping portions play once for each range that includes them.
 
 Choose **专注观看** or press **F** with focus on the stage to hide the editor.
 The scene menu jumps to any part of a playlist or the current preview.
@@ -185,6 +188,15 @@ in order. The default is seven days. Use `--days` to look further ahead.
 
 To continue, replace `--days 30` with `--after` followed by the returned
 `next_after` string. Keep the same scope and any `--kind` filter.
+
+To [change the kind of a memory](docs/cards-and-consent.md#change-a-memory-kind),
+use its current ID and revision. Review the key and both categories before
+entering the confirmation code. The text, origin, evidence, confidence
+and expiry stay intact.
+
+```sh
+./target/debug/jcompaniond --memory-set-kind 12 --scope project:alpha --revision 3 --kind experience
+```
 
 To [rename a memory key](docs/cards-and-consent.md#rename-a-memory-key),
 use the ID and revision from `--memory-list`. Enter the new key at the

@@ -44,13 +44,17 @@ The five-minute code remains valid after the source connection closes. An accept
 
 After a successful move, choose **This pane** and **Load** in the destination's history panel to read the imported exchanges. Hosts that negotiate `transferred_dialogue_history_v1` show those live messages with their original host and pane labels. This view follows the current working conversation. Locking the desktop hides history. After unlocking the same connection, use **Load** to see it again. Task, project and voice history keep their existing scopes.
 
-If you submit two import codes before the first reply arrives, a rejected
-code no longer hides a successful move. The host tracks pending attempts
-for the exact destination without retaining the codes. Clearing the card,
-changing context, locking or disconnecting discards pending imports.
-Protocol v1 identifies the pane and status on a transfer reply. To avoid
-ambiguous failure messages, finish an import before exporting from the
-same pane.
+The host tracks pending imports, exports and revocations for the exact
+pane. A failed attempt or a revoked outgoing code cannot hide a successful
+import. If you export a fresh code immediately after an import, the host
+can deliver the code to the Copy action and the move to the next refresh.
+
+Protocol v1 transfer replies have no individual request IDs. After clearing
+or changing a conversation, a pending import in the same context may need
+to finish before you can transfer again. If prompted, wait a moment and
+try again. Paste the import code again yourself. The host does not retain
+or automatically retry submitted codes. You can still revoke an outgoing
+code while waiting.
 
 ### Models and connection
 
@@ -177,6 +181,28 @@ pages. Restart the query to review changes. A null cursor ends the list.
 Each project or task page requires a fresh scope review. This read works
 while recall is paused and grants no model access. It never changes an
 expiry. A coordinator without `memory_expiring_v1` needs an upgrade.
+
+### Change a memory kind
+
+To fix a category without replacing the text, choose one entry from
+`--memory-list` and use its current ID and revision.
+
+```sh
+jcompaniond --memory-set-kind 12 --scope project:alpha --revision 3 --kind experience
+```
+
+Choose `note`, `preference`, `project_knowledge`, `experience` or `procedure`.
+Confirm the project or task scope, then check the key, `entry.kind` and
+`new_kind`. Press Enter to cancel or enter the six-character code to save.
+The CLI receives only metadata. The receipt gives the ID, new revision and
+kind. If the receipt is lost, check the list before attempting another edit.
+
+The body, origin, evidence, expiry and confidence assessment stay intact.
+The new category affects filters and counts, and the updated time may affect
+recall order. An expired entry stays expired. Categorizing text as a procedure
+does not run it or grant model access. This operation requires
+`memory_set_kind_v1` and unpaused memory. The coordinator rejects an
+unchanged kind and withdraws the review on lock or context loss.
 
 ### Rename a memory key
 
