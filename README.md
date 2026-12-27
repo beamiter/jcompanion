@@ -68,6 +68,9 @@ Choose **专注观看** or press **F** with focus on the stage to hide the edito
 The scene menu jumps to any part of a playlist or the current preview.
 In the editor, press **I** and **O** on the stage to mark the start and end,
 or choose **选中本段** for the exact boundaries of the current scene.
+Choose **撤销** or **重做** to step through the last 50 selection edits.
+With focus on the artwork, use **Ctrl+Z** and **Ctrl+Shift+Z** (⌘ on Mac).
+Project files retain the current marks. Undo history stays in this session.
 When both views are open, **Esc** leaves focus mode first.
 
 Open **同时看 8 套皮肤**
@@ -146,6 +149,18 @@ Both `--memory-add` and `--memory-edit` accept [multi-line input and
 expiry options](docs/cards-and-consent.md#correct-a-saved-memory).
 
 ## Review expired memories
+
+To count records in one scope without displaying any keys or text, run
+the following command. Add `--zh` for a Chinese summary.
+
+```sh
+./target/debug/jcompaniond --memory-stats --scope project:alpha
+```
+
+The report groups active and expired entries by kind. The count due to
+expire in the next seven days is included in the active count. Check
+`next_expiry_at` for the nearest future deadline in Unix milliseconds.
+The coordinator must support [scope statistics](docs/cards-and-consent.md#count-memories-by-kind).
 
 List the expired preferences in a project. Omit `--kind` for all kinds,
 or use `--status active` for entries that have not expired.
