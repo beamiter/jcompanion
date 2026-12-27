@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import statistics
+import time
 
 from history_contracts import HistoryContracts, ids
 import ipc_contracts as ipc
 
 
-def measure(binary, turns, pages):
+def measure(binary, turns, pages, walk=False):
     ipc.BINARY = binary
     fixture = HistoryContracts()
     try:
@@ -44,18 +45,30 @@ def measure(binary, turns, pages):
 
         def read_pages(end):
             before = cursor(rows[end]) if end < turns else None
+            elapsed = 0
             started = cpu()
-            for _ in range(pages):
+            for page in range(pages):
+                # Stay within the daemon's 200 requests/s limit. Exclude the
+                # idle intervals from the coordinator CPU measurement.
+                if page and page % 128 == 0:
+                    elapsed += cpu() - started
+                    time.sleep(1.01)
+                    started = cpu()
                 reply = host.history(context, "context", before)
                 assert reply["status"] == "ok", reply["status"]
-                assert ids(reply) == [f"turn-{i}" for i in range(end-1, end-9, -1)]
+                start = max(0, end - 8)
+                assert ids(reply) == [f"turn-{i}" for i in range(end - 1, start - 1, -1)]
                 assert all(e["text"] == "earlier_session" for e in reply["entries"])
-                end -= 8
+                end = start
                 before = reply["next_before"]
                 assert before == (cursor(rows[end]) if end else None)
-            return (cpu() - started) / pages / 1000
+            return (elapsed + cpu() - started) / pages / 1000
 
         recent = read_pages(turns)
+        if walk:
+            # Start cold after the restart and follow only returned cursors.
+            assert recent > 0, "Linux schedstat unavailable"
+            return (recent,)
         older = read_pages(8 * pages)
         started = cpu()
         for i in range(5):
@@ -71,19 +84,26 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path, nargs="+")
     parser.add_argument("--turns", type=int, default=4096)
-    parser.add_argument("--pages", type=int, default=16)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pages", type=int, default=16)
+    mode.add_argument("--walk", action="store_true",
+                      help="measure only a complete newest-to-oldest traversal after restart")
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
     if os.environ.get("XDG_SESSION_ID") != ipc.SESSION:
         parser.error("launch with XDG_SESSION_ID=" + ipc.SESSION)
-    if not (1 <= args.pages <= 32 and 16 * args.pages <= args.turns <= 4096 and args.runs > 0):
+    if not (1 <= args.turns <= 4096 and args.runs > 0):
+        parser.error("require 1–4096 turns and positive runs")
+    if args.walk:
+        args.pages = (args.turns + 7) // 8
+    elif not (1 <= args.pages <= 32 and 16 * args.pages <= args.turns):
         parser.error("require 1–32 pages, 16 * pages to 4096 turns and positive runs")
     samples = {p.resolve(strict=True): [] for p in args.binaries}
     for i in range(args.runs):
         for path in (reversed(samples) if i % 2 else samples):
-            samples[path].append(measure(path, args.turns, args.pages))
+            samples[path].append(measure(path, args.turns, args.pages, args.walk))
     for path, values in samples.items():
         print(json.dumps(dict(binary=str(path), turns=args.turns, pages=args.pages,
-                              cpu_us=["recent_page", "older_page", "offline_turn"],
+                              cpu_us=["walk_page"] if args.walk else ["recent_page", "older_page", "offline_turn"],
                               medians=list(map(statistics.median, zip(*values))),
                               samples=values)))

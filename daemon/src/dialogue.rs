@@ -1,7 +1,7 @@
 //! One ledger for text and authenticated Eva voice observations. Turn metadata
 //! and result references are durable; optional dialogue text is session-only.
 //! Selection evidence, PCM, credentials and execution permits never enter the ledger.
-use crate::dialogue_store::Journal;
+use crate::dialogue_store::{Journal, Turn};
 use companion_openai::{ContextRef, Error, Usage};
 use companion_protocol::{AudioState, Host, TaskStatus, VoiceLease};
 use serde::{Deserialize, Serialize};
@@ -186,7 +186,7 @@ impl Ledger {
             .as_ref()
             .filter(|_| !self.journal_failed)
             .ok_or("history_unavailable")?;
-        let mut rows = journal.turns().iter().rev().filter(|row| {
+        let visible = |row: &Turn| {
             in_scope(&row.entry.origin, context, scope)
                 || (scope == view::Scope::Context
                     && row.boot_id == journal.boot_id()
@@ -197,17 +197,26 @@ impl Ledger {
                                 .history_entry(id, origin)
                                 .is_some_and(|e| !e.reviewed_selection)
                     }))
-        });
+        };
         // A cursor is a position only within the *current* visible subset.
         // Never accept one from another pane or a withdrawn transfer.
-        if let Some(before) = before {
-            rows.find(|row| row.cursor() == before)
-                .ok_or("history_cursor_stale")?;
-        }
+        let turns = journal.turns();
+        let end = match before {
+            Some(cursor) => journal
+                .before_position(cursor, visible)
+                .ok_or("history_cursor_stale")?,
+            None => turns.len(),
+        };
+        let rows = turns[..end]
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, row)| visible(row));
         let mut entries = Vec::with_capacity(view::MAX_PAGE);
         let mut bytes = 0;
+        let mut boundary = None;
         let mut more = false;
-        for row in rows {
+        for (position, row) in rows {
             if entries.len() == view::MAX_PAGE {
                 more = true;
                 break;
@@ -303,11 +312,10 @@ impl Ledger {
             }
             debug_assert!(page.valid());
             bytes += size;
+            boundary = Some(position);
             entries.push(page);
         }
-        let next = more
-            .then(|| entries.last().map(|e| e.cursor.clone()))
-            .flatten();
+        let next = boundary.filter(|_| more).map(|i| journal.page_boundary(i));
         Ok((entries, next))
     }
     pub fn open(dir: &std::path::Path, companion: &str, boot: &str) -> std::io::Result<Self> {

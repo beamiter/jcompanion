@@ -68,6 +68,13 @@ CPU time in microseconds per page or per turn, from Linux schedstat.
 Startup, Python execution and time waiting for disk are excluded. This
 is a protocol benchmark. The host view still holds at most 32 entries.
 
+Add `--walk` to follow the returned cursors from the newest page through
+the oldest after restart. This mode also checks the last page when fewer
+than eight entries remain. It skips the write test and excludes pauses for
+the request rate limit. For each cursor the coordinator can reuse a
+position from the current process. It checks the row identity and current
+visibility on every lookup. Restart and eviction discard the hints.
+
 ## Coordinator dispatch benchmark
 
 Build each revision with the same release toolchain. Keep the earlier

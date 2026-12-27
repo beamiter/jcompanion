@@ -4,11 +4,12 @@ use crate::dialogue::{End, Entry, Origin, Route};
 use companion_protocol::{identifier, valid_context, Host, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -69,6 +70,9 @@ pub struct Journal {
     path: PathBuf,
     boot_id: String,
     document: Document,
+    // Only positions emitted as next_before, at most one per retained turn.
+    // Never cache a visibility decision or transcript text.
+    page_starts: Mutex<HashMap<String, usize>>,
 }
 
 fn invalid(reason: &str) -> io::Error {
@@ -146,6 +150,42 @@ impl Journal {
     pub(crate) fn turns(&self) -> &[Turn] {
         &self.document.turns
     }
+
+    pub(crate) fn before_position(
+        &self,
+        before: &str,
+        visible: impl Fn(&Turn) -> bool,
+    ) -> Option<usize> {
+        // A page boundary is a hint, not a grant. A previously visible row
+        // may now be out of scope or have lost a transfer grant.
+        let turns = self.turns();
+        let hint = self
+            .page_starts
+            .lock()
+            .ok()
+            .and_then(|starts| starts.get(before).copied());
+        if let Some(i) = hint {
+            if let Some(turn) = turns.get(i).filter(|turn| turn.cursor() == before) {
+                return visible(turn).then_some(i);
+            }
+        }
+        // A caller may have kept a cursor across a restart or an eviction,
+        // or used the cursor of an entry in the middle of a page.
+        turns
+            .iter()
+            .rposition(|turn| visible(turn) && turn.cursor() == before)
+    }
+
+    pub(crate) fn page_boundary(&self, position: usize) -> String {
+        let cursor = self.turns()[position].cursor();
+        if let Ok(mut starts) = self.page_starts.lock() {
+            if !starts.contains_key(cursor) {
+                starts.insert(cursor.to_owned(), position);
+            }
+        }
+        cursor.to_owned()
+    }
+
     pub(crate) fn boot_id(&self) -> &str {
         &self.boot_id
     }
@@ -233,6 +273,7 @@ impl Journal {
             path,
             boot_id: boot_id.into(),
             document,
+            page_starts: Mutex::default(),
         };
         if recovered {
             journal.persist()?;
@@ -308,7 +349,14 @@ impl Journal {
             entry: metadata(entry),
             cursor: OnceLock::new(),
         };
-        self.append(|doc| &mut doc.turns, turn, evict)
+        self.append(|doc| &mut doc.turns, turn, evict)?;
+        // Only a successful eviction shifts the remaining positions.
+        if evict.is_some() {
+            if let Ok(starts) = self.page_starts.get_mut() {
+                starts.clear();
+            }
+        }
+        Ok(())
     }
 
     pub fn result(
@@ -604,6 +652,9 @@ mod tests {
         }
     }
     fn say(ledger: &mut Ledger, id: &str, context: &ContextRef, selection: bool) {
+        say_on(ledger, id, context, selection, Route::Offline);
+    }
+    fn say_on(ledger: &mut Ledger, id: &str, context: &ContextRef, selection: bool, route: Route) {
         let turn = companion_openai::UserTurn {
             turn_id: id.into(),
             context: context.clone(),
@@ -617,7 +668,7 @@ mod tests {
             }),
             approved_workspace: None,
         };
-        ledger.begin_input(&turn, Route::Offline, None).unwrap();
+        ledger.begin_input(&turn, route, None).unwrap();
         ledger.finish_output(id, &format!("reply {id}")).unwrap();
     }
     fn ids(page: &[companion_protocol::history::Entry]) -> Vec<&str> {
@@ -875,6 +926,34 @@ mod tests {
     }
 
     #[test]
+    fn cached_history_boundary_requires_the_current_transfer() {
+        use companion_protocol::history::{Scope, MAX_PAGE};
+        let temp = Temp::new();
+        let mut ledger = Ledger::open(&temp.0, "eva", "boot").unwrap();
+        let source = at("host", "source", None, Some("project"));
+        let destination = at("host", "target", None, Some("project"));
+        say(&mut ledger, "local", &destination, false);
+        let mut grants = Vec::new();
+        for i in 0..MAX_PAGE {
+            let id = format!("transferred-{i}");
+            say_on(&mut ledger, &id, &source, false, Route::TextResponses);
+            grants.push((id, source.clone()));
+        }
+        let read = |before, grants: &[_]| {
+            ledger.history_with_transferred(&destination, Scope::Context, before, grants)
+        };
+        let (page, cursor) = read(None, &grants).unwrap();
+        assert_eq!(page.last().unwrap().turn_id, "transferred-0");
+        let before = Some(cursor.as_deref().unwrap());
+        assert_eq!(ids(&read(before, &grants).unwrap().0), ["local"]);
+        assert_eq!(
+            read(before, &grants[1..]).err(),
+            Some("history_cursor_stale")
+        );
+        assert_eq!(ids(&read(before, &grants).unwrap().0), ["local"]);
+    }
+
+    #[test]
     fn cursor_cache_is_lazy_volatile_and_stable_across_updates_and_restarts() {
         use companion_protocol::history::{Scope, MAX_PAGE};
         let temp = Temp::new();
@@ -939,7 +1018,8 @@ mod tests {
                 status: TaskStatus::Running,
                 observed_at_ms: 1,
             }));
-        let first_old = journal.turns()[1].cursor().to_owned();
+        let first_old = journal.page_boundary(1);
+        let surviving = journal.page_boundary(2);
         journal.persist().unwrap();
         let snapshot = fs::read(temp.path()).unwrap();
         let original = journal.path.clone();
@@ -954,10 +1034,23 @@ mod tests {
             .result(&host(), "new", None, 1, TaskStatus::Running)
             .is_err());
         assert_eq!(journal.turns()[1].cursor.get(), Some(&first_old));
+        // A rolled-back eviction leaves even a deep boundary a single lookup.
+        let checked = std::cell::Cell::new(0);
+        assert_eq!(
+            journal.before_position(&surviving, |_| {
+                checked.set(checked.get() + 1);
+                true
+            }),
+            Some(2)
+        );
+        assert_eq!(checked.get(), 1);
         assert_eq!(serde_json::to_vec(&journal.document).unwrap(), snapshot);
         assert_eq!(fs::read(temp.path()).unwrap(), snapshot);
         journal.path = original;
         journal.record("new", &entry).unwrap();
+        assert!(journal.page_starts.lock().unwrap().is_empty());
+        assert_eq!(journal.before_position(&first_old, |_| true), None);
+        assert_eq!(journal.before_position(&surviving, |_| true), Some(1));
         journal
             .result(&host(), "new", None, 1, TaskStatus::Running)
             .unwrap();

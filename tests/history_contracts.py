@@ -260,6 +260,40 @@ class HistoryContracts(legacy.DaemonContracts):
         self.assertEqual(host.until('operation_error')['reason'], 'invalid_history_request')
         self.record('paging', first=len(first['entries']), second=len(second['entries']))
 
+    def test_project_page_boundary_is_rechecked_across_panes_and_restart(self):
+        reader, writer = self.host('reader'), self.host('writer')
+        a = reader.context(project='alpha')
+        b = writer.context(project='alpha', pane='pane-b')
+        reader.say('older', a, '翻页后仍可见')
+        for turn in range(8):
+            writer.say(f'shared-{turn}', b)
+        first = reader.history(a, 'project')
+        boundary = first['next_before']
+        self.assertEqual(first['entries'][-1]['turn_id'], 'shared-0')
+        self.assertEqual(boundary, first['entries'][-1]['cursor'])
+        hidden = reader.history(a, 'context', boundary)
+        self.assertEqual((hidden['status'], hidden['entries']), ('history_cursor_stale', []))
+        own = writer.history(b, 'context', boundary)
+        self.assertEqual((own['status'], own['entries']), ('ok', []))
+        middle = reader.history(a, 'project', first['entries'][-2]['cursor'])
+        self.assertEqual(ids(middle), ['shared-0', 'older'])
+        second = reader.history(a, 'project', boundary)
+        self.assertEqual(ids(second), ['older'])
+        self.assertEqual(second['entries'][0]['input'], '翻页后仍可见')
+        for host in (reader, writer):
+            host.close()
+            self.peers.remove(host)
+        self.stop()
+        self.start()
+        reader = self.host('reader')
+        a = reader.context(project='alpha')
+        resumed = reader.history(a, 'project', boundary)
+        self.assertEqual(ids(resumed), ['older'])
+        self.assertEqual(resumed['entries'][0]['text'], 'earlier_session')
+        self.assertIsNone(resumed['entries'][0]['input'])
+        self.assertEqual(reader.history(a, 'context', boundary)['status'], 'history_cursor_stale')
+        self.record('project page boundary', cross_pane_refused=True, resumed=ids(resumed))
+
     def test_reused_turn_id_after_restart_keeps_distinct_cursors_and_text(self):
         host = self.host('reused-id')
         context = host.context(project='alpha')
