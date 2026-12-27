@@ -18,6 +18,7 @@ pub mod plan_work_card;
 pub use companion_client::plans as plan_review;
 pub mod pty_session;
 pub mod shell_identity;
+mod transfer;
 pub mod voice_text;
 #[cfg(target_os = "linux")]
 pub mod wayland_owner;
@@ -1354,7 +1355,7 @@ pub struct SharedHost {
     card_requests: card_requests::CardRequests,
     plans: plan_messages::PlanMessages,
     conversation: Option<Reply>,
-    conversation_transfer: Option<Reply>,
+    conversation_transfer: transfer::Ready,
     proactivity: Option<ProactivityView>,
     withdrawal_generation: u64,
     /// Read-only history page for this window; see [`history::HistoryView`].
@@ -1589,7 +1590,7 @@ impl SharedHost {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
@@ -1766,7 +1767,7 @@ impl SharedHost {
         if self.failed {
             return false;
         }
-        let mut changed = false;
+        let mut changed = self.conversation_transfer.refresh();
         loop {
             match self.rx.try_recv() {
                 Ok(WorkerEvent::Reply(mut r)) => {
@@ -1814,6 +1815,14 @@ impl SharedHost {
                             self.owner_diagnostics.observe(r);
                         }
                         continue;
+                    }
+                    // Locked transfer requests receive a privacy error instead
+                    // of a transfer receipt. Never leave a retry blocked on it.
+                    if matches!(&r, Reply::OperationError { operation, reason }
+                        if operation == "privacy" && reason == "desktop_locked_or_unknown")
+                    {
+                        self.history.hide_transferred_history();
+                        self.conversation_transfer = Default::default();
                     }
                     if matches!(r, Reply::DialogueHistoryWithdrawn { .. }) {
                         // Lock cancels proposals on the coordinator, but keeps the
@@ -1873,7 +1882,11 @@ impl SharedHost {
                         context, status, ..
                     } = &r
                     {
-                        if self.gate.conversation_transfer_supported && self.current_card(context) {
+                        if self.gate.conversation_transfer_supported {
+                            if !self.current_card(context) {
+                                self.history.transfers.observe(context, status);
+                                continue;
+                            }
                             if !self.history.observe_transfer(
                                 context,
                                 status,
@@ -1885,16 +1898,7 @@ impl SharedHost {
                                 self.card_requests = Default::default();
                                 self.retire_turn();
                             }
-                            // The renderer needs the move to reset its own card,
-                            // even if a repeated one-use code failed in this poll.
-                            if history::import_failure(status)
-                                && matches!(&self.conversation_transfer,
-                                    Some(Reply::ConversationTransfer { status, .. })
-                                    if matches!(status.as_str(), "imported" | "moved"))
-                            {
-                                continue;
-                            }
-                            self.conversation_transfer = Some(r);
+                            self.conversation_transfer.push(r);
                         }
                         continue;
                     }
@@ -2243,7 +2247,7 @@ impl SharedHost {
     fn clear_context_views(&mut self) {
         self.card_requests = Default::default();
         self.retire_turn();
-        self.conversation_transfer = None;
+        self.conversation_transfer = Default::default();
         self.proactivity = None;
     }
 
@@ -2465,23 +2469,19 @@ impl SharedHost {
             self.retire_turn();
         }
         if self.gate.conversation_transfer_supported() && self.gate.admits_work_card() {
-            match &request {
-                Request::ConversationTransferImport { context, code }
-                    if self.card_context.as_ref() == Some(context)
-                        && valid_conversation_transfer_code(code) =>
+            if let Some(context) = &self.card_context {
+                if !self.history.transfers.submit(context, &request) {
+                    self.conversation_transfer.retry(context);
+                    return;
+                }
+                if matches!(&request, Request::ConversationControl {
+                    context: target,
+                    action: ConversationAction::New | ConversationAction::Clear,
+                } if target == context)
                 {
-                    self.history.begin_transfer_import(context);
-                }
-                Request::ConversationControl {
-                    context,
-                    action:
-                        companion_protocol::ConversationAction::New
-                        | companion_protocol::ConversationAction::Clear,
-                } if self.card_context.as_ref() == Some(context) => {
                     self.history.reset_transferred_context(context);
-                    self.conversation_transfer = None;
+                    self.conversation_transfer = Default::default();
                 }
-                _ => {}
             }
         }
         if self.plans.request(&request).is_err() {
@@ -2937,7 +2937,7 @@ mod tests {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
@@ -2995,7 +2995,7 @@ mod tests {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
@@ -3094,7 +3094,7 @@ mod tests {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),
@@ -3266,7 +3266,7 @@ mod modern_admission_tests {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             proactivity: None,
             withdrawal_generation: 0,
             history: Default::default(),

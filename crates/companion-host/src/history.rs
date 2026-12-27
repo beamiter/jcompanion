@@ -38,9 +38,7 @@ pub struct HistoryView {
     status: String,
     capped: bool,
     revision: u64,
-    // v1 replies identify the destination, not an individual import. Keep
-    // only the number of outstanding attempts, never their one-use codes.
-    transfer_import: Option<(ContextRef, usize)>,
+    pub(super) transfers: super::transfer::Receipts,
     transferred_contexts: Vec<ContextRef>,
     shown_transferred: bool,
 }
@@ -70,23 +68,11 @@ fn belongs(entry: &Entry, context: &ContextRef, scope: Scope) -> bool {
     }
 }
 
-pub(crate) fn import_failure(status: &str) -> bool {
-    matches!(
-        status,
-        "transfer_busy"
-            | "transfer_destination_has_history"
-            | "transfer_unavailable"
-            | "transfer_already_here"
-    )
-}
-
 impl HistoryView {
-    /// Called only after a negotiated import has been submitted for this scope.
-    pub(crate) fn begin_transfer_import(&mut self, context: &ContextRef) {
-        match &mut self.transfer_import {
-            Some((pending, count)) if pending == context => *count = count.saturating_add(1),
-            _ => self.transfer_import = Some((context.clone(), 1)),
-        }
+    #[cfg(test)]
+    fn begin_transfer_import(&mut self, context: &ContextRef) -> bool {
+        self.transfers
+            .begin(context, super::transfer::Action::Import)
     }
     /// Only an outstanding import can replace the current card. A source
     /// window receives "moved" without submitting an import.
@@ -97,22 +83,11 @@ impl HistoryView {
         allow_history: bool,
     ) -> bool {
         if status == "moved" {
-            self.reset_transferred_context(context);
+            self.remove_transfer_grant(context);
             return true;
         }
-        if status != "imported" && !import_failure(status) {
-            return true;
-        }
-        let Some((_, count)) = self
-            .transfer_import
-            .as_mut()
-            .filter(|(ctx, _)| ctx == context)
-        else {
-            return status != "imported";
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.transfer_import = None;
+        if !self.transfers.observe(context, status) {
+            return false;
         }
         if status == "imported" && allow_history {
             self.transferred_contexts
@@ -126,15 +101,12 @@ impl HistoryView {
         true
     }
     pub(crate) fn reset_transferred_context(&mut self, context: &ContextRef) {
+        self.transfers.retire(None);
+        self.remove_transfer_grant(context);
+    }
+    fn remove_transfer_grant(&mut self, context: &ContextRef) {
         self.transferred_contexts
             .retain(|old| !same_origin(old, context));
-        if self
-            .transfer_import
-            .as_ref()
-            .is_some_and(|(old, _)| same_origin(old, context))
-        {
-            self.transfer_import = None;
-        }
         if self
             .pending
             .as_ref()
@@ -151,11 +123,11 @@ impl HistoryView {
     /// Privacy hide retires outstanding reads, not the clean consumed conversation.
     /// The caller must still re-admit the exact current scope before another load.
     pub(crate) fn hide_transferred_history(&mut self) {
-        self.transfer_import = None;
+        self.transfers = Default::default();
         self.clear();
     }
     pub(crate) fn withdraw_transferred_history(&mut self) {
-        self.transfer_import = None;
+        self.transfers = Default::default();
         self.transferred_contexts.clear();
         self.clear();
     }
@@ -221,19 +193,13 @@ impl HistoryView {
         let stale = shown.is_some_and(|shown| {
             current.is_none_or(|c| !same_origin(shown, c) || (transferred && shown != c))
         });
-        if self
-            .transfer_import
-            .as_ref()
-            .is_some_and(|(pending, _)| Some(pending) != current)
-        {
-            self.transfer_import = None;
-        }
+        self.transfers.retire(current);
         if stale {
             self.clear_with("The pane or task changed. Load history again.");
         }
     }
     pub fn disconnected(&mut self) {
-        self.transfer_import = None;
+        self.transfers = Default::default();
         self.transferred_contexts.clear();
         if !self.entries.is_empty() || self.pending.is_some() {
             self.clear_with("Coordinator disconnected. History cleared.");
@@ -912,7 +878,7 @@ mod tests {
         let mut wrong = a.clone();
         wrong.revision += 1;
         view.observe_transfer(&wrong, "imported", true);
-        assert_eq!(view.transfer_import, Some((a.clone(), 1)));
+        assert_eq!(view.transfers.pending(), 1);
         view.observe_transfer(&a, "imported", true);
         view.clear(); // Successful import handlers may hide the old history UI.
         let request = view.request(&a, false).unwrap();
@@ -969,7 +935,7 @@ mod tests {
                 1,
                 "{failure} must not settle both imports"
             );
-            assert!(view.transfer_import.is_none());
+            assert_eq!(view.transfers.pending(), 0);
         }
     }
 
@@ -1085,7 +1051,7 @@ mod tests {
         view.begin_transfer_import(&destination);
         view.observe_transfer(&destination, "exported", true);
         view.observe_transfer(&destination, "revoked", true);
-        assert_eq!(view.transfer_import, Some((destination.clone(), 1)));
+        assert_eq!(view.transfers.pending(), 1);
         view.observe_transfer(&destination, "imported", true);
         let request = view.request(&destination, false).unwrap();
         view.observe(&page(
@@ -1165,7 +1131,7 @@ mod tests {
                 view.observe(&locked);
             }
             assert!(view.entries().is_empty() && !view.pending() && !view.can_load_older());
-            assert!(view.transfer_import.is_none());
+            assert_eq!(view.transfers.pending(), 0);
             assert!(view.status().contains("hidden"));
             view.observe(&page(
                 &before_lock,

@@ -195,11 +195,17 @@ fn delayed_conversation_and_transfer_do_not_replace_the_current_revision() {
             }))
             .unwrap();
     };
+    host.send(Request::ConversationTransferExport {
+        context: old.clone(),
+    });
     deliver(&old);
     assert!(host.poll());
     let current = observe(&mut host, 2);
     assert!(host.take_conversation().is_none());
     assert!(host.take_conversation_transfer().is_none());
+    host.send(Request::ConversationTransferExport {
+        context: current.clone(),
+    });
     deliver(&current);
     deliver(&old);
     assert!(host.poll());
@@ -1184,6 +1190,11 @@ fn transfer_withdraws_sources_and_selection_only_when_the_conversation_moves() {
         events
             .send(WorkerEvent::Reply(conversation_sources(&ctx, turn)))
             .unwrap();
+        if status == "transfer_busy" {
+            host.send(Request::ConversationTransferExport {
+                context: ctx.clone(),
+            });
+        }
         events.send(transfer(status)).unwrap();
         events
             .send(WorkerEvent::Reply(Reply::ContextAccessReview { evidence }))
@@ -1302,5 +1313,204 @@ fn a_retired_import_cannot_clear_the_new_work_card_or_its_selection() {
             assert_eq!(host.take_context_access(), Some(expected));
             assert!(host.take_conversation_transfer().is_none());
         }
+    }
+}
+
+#[test]
+fn a_delayed_export_failure_cannot_retire_a_new_import() {
+    for failure in ["transfer_busy", "transfer_unavailable"] {
+        for reset in [false, true] {
+            let (mut host, _requests, events) = unthreaded_native_host();
+            host.gate.conversation_transfer_supported = true;
+            host.gate.transferred_dialogue_history_supported = true;
+            let ctx = observe(&mut host, 1);
+            host.send(Request::ConversationTransferExport {
+                context: ctx.clone(),
+            });
+            if reset {
+                host.send(Request::ConversationControl {
+                    context: ctx.clone(),
+                    action: ConversationAction::New,
+                });
+            }
+            host.send(Request::ConversationTransferImport {
+                context: ctx.clone(),
+                code: "a".repeat(32),
+            });
+            let reply = |status: &str| Reply::ConversationTransfer {
+                context: ctx.clone(),
+                status: status.into(),
+                code: None,
+            };
+            for status in [failure, "imported"] {
+                events.send(WorkerEvent::Reply(reply(status))).unwrap();
+            }
+            host.poll();
+            assert_eq!(host.take_conversation_transfer(), Some(reply("imported")));
+            events.send(WorkerEvent::Reply(reply("imported"))).unwrap();
+            host.poll();
+            assert!(host.take_conversation_transfer().is_none());
+        }
+    }
+}
+
+#[test]
+fn an_imported_card_survives_immediate_revocation_of_outgoing_codes() {
+    for order in [["imported", "revoked"], ["revoked", "imported"]] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.conversation_transfer_supported = true;
+        let ctx = observe(&mut host, 1);
+        host.send(Request::ConversationTransferImport {
+            context: ctx.clone(),
+            code: "a".repeat(32),
+        });
+        host.send(Request::ConversationTransferRevoke {
+            context: ctx.clone(),
+        });
+        let reply = |status: &str| Reply::ConversationTransfer {
+            context: ctx.clone(),
+            status: status.into(),
+            code: None,
+        };
+        for status in order {
+            events.send(WorkerEvent::Reply(reply(status))).unwrap();
+        }
+        host.poll();
+        assert_eq!(host.take_conversation_transfer(), Some(reply("imported")));
+    }
+}
+
+#[test]
+fn an_unread_success_after_reset_cannot_be_used_for_another_attempt() {
+    for switch in [false, true] {
+        let (mut host, requests, events) = unthreaded_native_host();
+        host.gate.conversation_transfer_supported = true;
+        host.gate.transferred_dialogue_history_supported = true;
+        host.gate.history_supported = true;
+        let ctx = observe(&mut host, 1);
+        let import = || Request::ConversationTransferImport {
+            context: ctx.clone(),
+            code: "a".repeat(32),
+        };
+        host.send(import());
+        if switch {
+            host.send(Request::ContextObserved {
+                context: ContextRef {
+                    pane_id: "other".into(),
+                    ..ctx.clone()
+                },
+            });
+            host.send(Request::ContextObserved {
+                context: ctx.clone(),
+            });
+        } else {
+            host.send(Request::ConversationControl {
+                context: ctx.clone(),
+                action: ConversationAction::Clear,
+            });
+        }
+        host.send(import());
+        let reply = |status: &str| Reply::ConversationTransfer {
+            context: ctx.clone(),
+            status: status.into(),
+            code: None,
+        };
+        events.send(WorkerEvent::Reply(reply("imported"))).unwrap();
+        host.poll();
+        assert_eq!(
+            host.take_conversation_transfer(),
+            Some(reply("transfer_retry_after_reset"))
+        );
+        assert_eq!(
+            requests
+                .try_iter()
+                .filter(|r| matches!(r, Request::ConversationTransferImport { .. }))
+                .count(),
+            1
+        );
+        host.send(import());
+        events.send(WorkerEvent::Reply(reply("imported"))).unwrap();
+        host.poll();
+        assert_eq!(host.take_conversation_transfer(), Some(reply("imported")));
+    }
+}
+
+#[test]
+fn an_export_after_import_reaches_copy_without_losing_the_card_reset() {
+    for revoke in [false, true] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        host.gate.conversation_transfer_supported = true;
+        let ctx = observe(&mut host, 1);
+        host.send(Request::ConversationTransferImport {
+            context: ctx.clone(),
+            code: "a".repeat(32),
+        });
+        host.send(Request::ConversationTransferExport {
+            context: ctx.clone(),
+        });
+        let reply = |status: &str| Reply::ConversationTransfer {
+            context: ctx.clone(),
+            status: status.into(),
+            code: (status == "exported").then(|| "c".repeat(32)),
+        };
+        for status in ["imported", "exported"] {
+            events.send(WorkerEvent::Reply(reply(status))).unwrap();
+        }
+        if revoke {
+            host.send(Request::ConversationTransferRevoke {
+                context: ctx.clone(),
+            });
+            events.send(WorkerEvent::Reply(reply("revoked"))).unwrap();
+        }
+        assert!(host.poll());
+        if !revoke {
+            assert_eq!(host.take_conversation_transfer(), Some(reply("exported")));
+            assert!(host.poll());
+        }
+        assert_eq!(host.take_conversation_transfer(), Some(reply("imported")));
+        assert!(host.take_conversation_transfer().is_none());
+    }
+}
+
+#[test]
+fn rejected_or_unsent_imports_cannot_leave_a_retry_blocked() {
+    for locked in [false, true] {
+        let (mut host, requests, events) = unthreaded_native_host();
+        host.gate.conversation_transfer_supported = true;
+        host.gate.history_supported = true;
+        let ctx = observe(&mut host, 1);
+        let import = || Request::ConversationTransferImport {
+            context: ctx.clone(),
+            code: "a".repeat(32),
+        };
+        if !locked {
+            drop(requests);
+            host.send(import());
+            assert!(host.failed);
+            assert_eq!(host.history.transfers.pending(), 0);
+            continue;
+        }
+        host.send(import());
+        host.send(Request::ConversationControl {
+            context: ctx.clone(),
+            action: ConversationAction::New,
+        });
+        events
+            .send(WorkerEvent::Reply(Reply::OperationError {
+                operation: "privacy".into(),
+                reason: "desktop_locked_or_unknown".into(),
+            }))
+            .unwrap();
+        host.poll();
+        assert_eq!(host.history.transfers.pending(), 0);
+        host.send(import());
+        assert!(host.take_conversation_transfer().is_none());
+        assert_eq!(
+            requests
+                .try_iter()
+                .filter(|r| matches!(r, Request::ConversationTransferImport { .. }))
+                .count(),
+            2
+        );
     }
 }

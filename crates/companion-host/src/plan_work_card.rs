@@ -2731,7 +2731,7 @@ mod preparation_tests {
             card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
-            conversation_transfer: None,
+            conversation_transfer: Default::default(),
             card_context: None,
             proactivity: None,
             withdrawal_generation: 0,

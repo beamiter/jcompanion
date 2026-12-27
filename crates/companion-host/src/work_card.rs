@@ -386,6 +386,7 @@ impl ConversationTransferView {
             "moved" => "This conversation continued in another window.",
             "revoked" => "The code is no longer active.",
             "transfer_busy" => "Wait until the current reply finishes.",
+            "transfer_retry_after_reset" => "An earlier transfer is finishing. Wait a moment and try again. For imports, paste the code again.",
             "transfer_no_conversation" => "Start a conversation before creating a code.",
             "transfer_already_here" => "This conversation is already here.",
             "transfer_destination_has_history" => {
