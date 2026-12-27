@@ -165,6 +165,19 @@ break ties in that order.
 If nothing matches, the same confidence and recency order supplies a fallback.
 Literal search keeps all words, including those skipped for questions.
 
+`preview_relevant(scope, question, now, limit)` returns the same entries in
+the same order as `retrieve_relevant_assessed` for one scope and snapshot.
+`RecallPreview::matched` is true when at least one active entry scores a
+positive match. Empty results, questions without scoring terms and fallback
+results all set it to false. The storage API accepts up to 8,192 UTF-8
+bytes without NUL and a limit from 1 to 100. A paused store returns
+`Error::Paused`. An entry expiring at `now` is already excluded.
+
+Preview scores borrowed text locally and retains only `IndexEntry` metadata,
+including keys. It returns no bodies, excerpts, source event IDs or evidence
+references. The read saves no question and grants no model access. A later
+turn can see different results after a review, expiry or confidence decay.
+
 A CJK-only question scans the original values. When the other terms are
 ASCII words, recall folds ASCII in a single reusable buffer. The two
 Unicode exceptions `İ` and `K` trigger full lowercase conversion, as do
@@ -347,6 +360,8 @@ Rename tests cover key validation, same-scope conflicts during review or
 commit, cross-scope names, ID reuse, expired entries and preserved metadata.
 Kind tests cover digest binding, conflicting writes without a revision
 change, ID reuse, pause, cancellation, expiry, evidence and decay.
+Preview tests check retrieval order and every returned field across scan
+directions, decay, expiry, scope boundaries, fallback and corrupt rows.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and

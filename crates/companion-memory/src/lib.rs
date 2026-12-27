@@ -960,6 +960,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<(Entry, EntryMetadata)>> {
         self.retrieve_assessed_rows(scope, query, now, limit, None)
+            .map(|(_, rows)| rows)
     }
 
     /// Select question-relevant memories from one bounded scope snapshot.
@@ -972,6 +973,17 @@ impl Store {
         now: u64,
         limit: usize,
     ) -> Result<Vec<(Entry, EntryMetadata)>> {
+        self.question_rows(scope, question, now, limit)
+            .map(|(_, rows)| rows)
+    }
+
+    fn question_rows<T: RecallRow>(
+        &self,
+        scope: &Scope,
+        question: &str,
+        now: u64,
+        limit: usize,
+    ) -> Result<(bool, Vec<T>)> {
         if question.len() > MAX_VALUE_BYTES
             || question.contains('\0')
             || now > i64::MAX as u64
@@ -984,14 +996,14 @@ impl Store {
         self.retrieve_assessed_rows(scope, question, now, limit, Some(&terms))
     }
 
-    fn retrieve_assessed_rows(
+    fn retrieve_assessed_rows<T: RecallRow>(
         &self,
         scope: &Scope,
         query: &str,
         now: u64,
         limit: usize,
         terms: Option<&[String]>,
-    ) -> Result<Vec<(Entry, EntryMetadata)>> {
+    ) -> Result<(bool, Vec<T>)> {
         // The pause decision and the rows must come from the same SQLite snapshot.
         let tx = self.db.unchecked_transaction()?;
         if database_paused(&tx)? {
@@ -1047,7 +1059,7 @@ impl Store {
         let mut scratch = terms.and_then(FoldedFields::for_terms);
         let terms = terms.map(prepare_terms);
         let mut matched = false;
-        let mut ranked: Vec<(_, (Entry, EntryMetadata))> = Vec::with_capacity(limit);
+        let mut ranked: Vec<(_, T)> = Vec::with_capacity(limit);
         let mut provenance = Provenance::default();
         while let Some(row) = rows.next()? {
             // Score borrowed SQLite text. Even discarded rows must pass
@@ -1082,24 +1094,20 @@ impl Store {
             let rank = (score, weight, recency, entry.id);
             let at = ranked.partition_point(|(previous, _)| *previous > rank);
             if at < limit {
-                // All slots were materialized from this same scope. Reuse
-                // the evicted strings even if every row improves the rank.
-                let (entry, spare) = if ranked.len() == limit {
-                    let (_, (mut evicted, old)) = ranked.pop().expect("positive limit");
-                    entry.copy_into(&mut evicted);
-                    (evicted, old.provenance)
-                } else {
-                    (entry.into_entry(scope.clone()), Provenance::default())
-                };
-                let metadata = EntryMetadata {
-                    provenance: std::mem::replace(&mut provenance, spare),
+                let evicted =
+                    (ranked.len() == limit).then(|| ranked.pop().expect("positive limit").1);
+                let selected = T::select(
+                    entry,
+                    scope,
+                    &mut provenance,
                     updated_at,
                     confidence,
-                };
-                ranked.insert(at, (rank, (entry, metadata)));
+                    evicted,
+                );
+                ranked.insert(at, (rank, selected));
             }
         }
-        Ok(ranked.into_iter().map(|(_, row)| row).collect())
+        Ok((matched, ranked.into_iter().map(|(_, row)| row).collect()))
     }
     /// Exact scope, literal search, stable descending ID cursor. No hidden cross-project union.
     /// `include_expired` is only for explicit memory management, never model retrieval.
@@ -1408,6 +1416,43 @@ impl<'a> EntryFields<'a> {
         entry.revision = self.revision;
         entry.created_at = self.created_at;
         entry.expires_at = self.expires_at;
+    }
+}
+
+// The same scan and rank decide both model retrieval and local preview.
+// Copy only the requested fields, reusing strings from an evicted result.
+trait RecallRow: Sized {
+    fn select(
+        entry: EntryFields<'_>,
+        scope: &Scope,
+        provenance: &mut Provenance,
+        updated_at: Option<u64>,
+        confidence: Option<Confidence>,
+        evicted: Option<Self>,
+    ) -> Self;
+}
+
+impl RecallRow for (Entry, EntryMetadata) {
+    fn select(
+        entry: EntryFields<'_>,
+        scope: &Scope,
+        provenance: &mut Provenance,
+        updated_at: Option<u64>,
+        confidence: Option<Confidence>,
+        evicted: Option<Self>,
+    ) -> Self {
+        let (entry, spare) = if let Some((mut old, metadata)) = evicted {
+            entry.copy_into(&mut old);
+            (old, metadata.provenance)
+        } else {
+            (entry.into_entry(scope.clone()), Provenance::default())
+        };
+        let metadata = EntryMetadata {
+            provenance: std::mem::replace(provenance, spare),
+            updated_at,
+            confidence,
+        };
+        (entry, metadata)
     }
 }
 
@@ -2515,6 +2560,12 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.id, 1);
+        let preview = store
+            .preview_relevant(&Scope::Global, "zebrafish", 5000, 4)
+            .unwrap();
+        assert!(preview.matched);
+        assert_eq!(preview.entries.len(), 1);
+        assert_eq!(preview.entries[0].id, rows[0].0.id);
     }
 
     fn rename(revision: u64, new_key: &str) -> Change {

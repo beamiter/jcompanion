@@ -16,6 +16,50 @@ pub struct IndexEntry {
 }
 
 #[derive(Debug)]
+pub struct RecallPreview {
+    /// False for an empty result or a fallback to confidence and recency.
+    pub matched: bool,
+    pub entries: Vec<IndexEntry>,
+}
+
+impl IndexEntry {
+    fn from_fields(
+        entry: EntryFields<'_>,
+        provenance: &Provenance,
+        updated_at: Option<u64>,
+        confidence: Option<Confidence>,
+        mut key: String,
+    ) -> Self {
+        entry.key.clone_into(&mut key);
+        Self {
+            id: entry.id,
+            key,
+            revision: entry.revision,
+            created_at: entry.created_at,
+            expires_at: entry.expires_at,
+            updated_at,
+            kind: provenance.kind,
+            origin: provenance.origin,
+            confidence,
+        }
+    }
+}
+
+impl RecallRow for IndexEntry {
+    fn select(
+        entry: EntryFields<'_>,
+        _scope: &Scope,
+        provenance: &mut Provenance,
+        updated_at: Option<u64>,
+        confidence: Option<Confidence>,
+        evicted: Option<Self>,
+    ) -> Self {
+        let key = evicted.map_or_else(String::new, |old| old.key);
+        Self::from_fields(entry, provenance, updated_at, confidence, key)
+    }
+}
+
+#[derive(Debug)]
 pub struct IndexPage {
     pub entries: Vec<IndexEntry>,
     pub next_before_id: Option<i64>,
@@ -190,6 +234,19 @@ const INDEX_SELECT: &str =
      LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision";
 
 impl Store {
+    /// Preview the exact single-scope retrieval order without returning bodies
+    /// or evidence. Respects pause and expiry. This grants no retrieval consent.
+    pub fn preview_relevant(
+        &self,
+        scope: &Scope,
+        question: &str,
+        now: u64,
+        limit: usize,
+    ) -> Result<RecallPreview> {
+        let (matched, entries) = self.question_rows(scope, question, now, limit)?;
+        Ok(RecallPreview { matched, entries })
+    }
+
     /// Read counts for one explicit scope at a single Unix-millisecond instant.
     /// The summary checks the fields it counts. It never decodes a memory body.
     pub fn index_stats(&self, scope: &Scope, now: u64) -> Result<IndexStats> {
@@ -503,18 +560,10 @@ impl Store {
             if entries.len() == limit {
                 return Ok((entries, last_cursor));
             }
-            let metadata = IndexEntry {
-                id: entry.id,
-                key: entry.key.to_owned(),
-                revision: entry.revision,
-                created_at: entry.created_at,
-                expires_at: entry.expires_at,
-                updated_at,
-                kind: provenance.kind,
-                origin: provenance.origin,
-                confidence,
-            };
-            let (item, cursor) = project(metadata, entry.value)?;
+            let value = entry.value;
+            let metadata =
+                IndexEntry::from_fields(entry, &provenance, updated_at, confidence, String::new());
+            let (item, cursor) = project(metadata, value)?;
             last_cursor = Some(cursor);
             entries.push(item);
         }
@@ -525,6 +574,142 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_follows_question_order_including_decay_fallback_and_expiry() {
+        let store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        store.db.execute_batch(
+            "INSERT INTO entries(id,scope,key,value,source,revision,created,expires,kind) VALUES
+             (1,'project:alpha','build-socket','Rust 编译','internal:one',1,1,NULL,'project_knowledge'),
+             (2,'project:alpha','second','RUST 编译','internal:two',2,2,NULL,'procedure'),
+             (3,'project:alpha','other','unrelated','internal:three',3,3,NULL,'note'),
+             (4,'project:alpha','early','deadline','internal:four',1,4,20,'experience'),
+             (5,'task:alpha','foreign','foreign','internal:five',1,5,NULL,'preference');
+             UPDATE entries SET origin='eva_suggestion',source_refs='[\"evt:private\"]' WHERE id=1;
+             INSERT INTO entry_updates VALUES(2,2,9);
+             INSERT INTO entry_confidence VALUES(1,1,900,10),(3,3,1000,10);
+             INSERT INTO entry_confidence_decay VALUES(1,1,20);"
+        ).unwrap();
+        let changes = store.db.total_changes();
+        for reverse in [false, true] {
+            store
+                .db
+                .pragma_update(None, "reverse_unordered_selects", reverse)
+                .unwrap();
+            for (question, now, matched, ids) in [
+                ("Rust 编译", 20, true, vec![1, 2]),
+                ("编译", 30, true, vec![2, 1]),
+                ("socket", 20, true, vec![1]),
+                ("deadline", 19, true, vec![4]),
+                ("deadline", 20, false, vec![3, 1, 2]),
+                ("foreign", 20, false, vec![3, 1, 2]),
+                ("how", 20, false, vec![3, 1, 2]),
+                ("", 30, false, vec![3, 2, 1]),
+            ] {
+                for limit in [1, 2, 4, 100] {
+                    let preview = store
+                        .preview_relevant(&scope, question, now, limit)
+                        .unwrap();
+                    assert_eq!(preview.matched, matched, "{question}");
+                    let expected = store
+                        .retrieve_relevant_assessed(&scope, question, now, limit)
+                        .unwrap();
+                    assert_eq!(preview.entries.len(), expected.len());
+                    assert_eq!(preview.entries.len(), ids.len().min(limit));
+                    for ((item, (entry, metadata)), id) in
+                        preview.entries.iter().zip(expected).zip(&ids)
+                    {
+                        assert_eq!(item.id, *id);
+                        assert_eq!(item.id, entry.id);
+                        assert_eq!(item.key, entry.key);
+                        assert_eq!(item.revision, entry.revision);
+                        assert_eq!(item.created_at, entry.created_at);
+                        assert_eq!(item.expires_at, entry.expires_at);
+                        assert_eq!(item.updated_at, metadata.updated_at);
+                        assert_eq!(item.kind, metadata.provenance.kind);
+                        assert_eq!(item.origin, metadata.provenance.origin);
+                        assert_eq!(item.confidence, metadata.confidence);
+                    }
+                    let printed = format!("{preview:?}");
+                    for private in ["internal:", "evt:private", "编译", "unrelated"] {
+                        assert!(!printed.contains(private));
+                    }
+                }
+            }
+        }
+        assert_eq!(store.db.total_changes(), changes);
+    }
+
+    #[test]
+    fn preview_observes_retrieval_bounds_empty_scopes_and_pause() {
+        let mut store = Store::in_memory().unwrap();
+        let empty = store
+            .preview_relevant(
+                &Scope::Global,
+                &"x".repeat(MAX_VALUE_BYTES),
+                i64::MAX as u64,
+                100,
+            )
+            .unwrap();
+        assert!(!empty.matched);
+        assert!(empty.entries.is_empty());
+        for (question, now, limit) in [
+            ("hello".to_owned(), 10, 0),
+            ("hello".to_owned(), 10, 101),
+            ("hello".to_owned(), u64::MAX, 1),
+            ("a\0b".to_owned(), 10, 1),
+            ("猫".repeat(MAX_VALUE_BYTES / 3 + 1), 10, 1),
+        ] {
+            assert!(matches!(
+                store.preview_relevant(&Scope::Global, &question, now, limit),
+                Err(Error::Invalid("retrieval bounds"))
+            ));
+        }
+        assert!(store
+            .preview_relevant(&Scope::Project("".into()), "hello", 10, 1)
+            .is_err());
+        store.set_paused(true).unwrap();
+        for question in ["", "hello"] {
+            assert!(matches!(
+                store.preview_relevant(&Scope::Global, question, 10, 1),
+                Err(Error::Paused)
+            ));
+        }
+    }
+
+    #[test]
+    fn preview_validates_even_discarded_question_candidates() {
+        let store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entries(id,scope,key,value,source,revision,created) VALUES
+             (1,'global','one','relevant','s1',1,10),
+             (2,'global','two','other','s2',1,1);
+             UPDATE entries SET source_refs='[] []' WHERE id=2;",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.preview_relevant(&Scope::Global, "relevant", 20, 1),
+            Err(Error::Invalid("memory source refs"))
+        ));
+        store
+            .db
+            .execute(
+                "UPDATE entries SET source_refs='[]',value=CAST(x'FF' AS TEXT) WHERE id=2",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.preview_relevant(&Scope::Global, "relevant", 20, 1),
+            Err(Error::Database(rusqlite::Error::Utf8Error(3, _)))
+        ));
+        // The no-term path asks SQLite to load only the selected row.
+        let fallback = store.preview_relevant(&Scope::Global, "", 20, 1).unwrap();
+        assert!(!fallback.matched);
+        assert_eq!(fallback.entries[0].id, 1);
+    }
 
     #[test]
     fn duplicates_use_exact_bodies_across_kinds_and_expiry_in_one_scope() {
