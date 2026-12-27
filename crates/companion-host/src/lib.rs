@@ -116,6 +116,20 @@ struct WithdrawalAttempt {
     resume_requested: bool,
     resume_sent: bool,
 }
+/// A readiness reply is never authority to draw. Retain just enough to
+/// identify a matching revoke if the following grant is lost in transit.
+#[derive(Debug)]
+struct PreparedTarget {
+    boot_id: String,
+    epoch: u64,
+    // An earlier retirement may have lost its acknowledgement too.
+    deferred_revoke: Option<Box<Token>>,
+}
+impl PreparedTarget {
+    fn matches(&self, token: &Token) -> bool {
+        self.epoch == token.epoch && self.boot_id == token.boot_id
+    }
+}
 #[derive(Debug)]
 pub struct HostGate {
     modern: bool,
@@ -129,6 +143,8 @@ pub struct HostGate {
     reclose_after_resume: bool,
     host: Host,
     boot: Option<String>,
+    companion_id: Option<String>,
+    prepared: Option<PreparedTarget>,
     token: Option<Token>,
     retired: Option<(Token, u64)>,
     retirement_submitted: bool,
@@ -201,6 +217,8 @@ impl HostGate {
             reclose_after_resume: false,
             host,
             boot: None,
+            companion_id: None,
+            prepared: None,
             token: None,
             retired: None,
             retirement_submitted: false,
@@ -568,6 +586,57 @@ impl HostGate {
             && t.incarnation == self.host.incarnation
             && t.surface_id == self.host.surface_id
     }
+    fn revoke(&mut self, token: Token) {
+        if !self.matches_host(&token) {
+            return;
+        }
+        if self.token.as_ref() == Some(&token) {
+            self.start_clearance(token);
+            return;
+        }
+        // A lost grant can be reconciled only before re-admission. A retry
+        // of an already outstanding revoke must preserve its frame boundary.
+        if !self.modern
+            || !self.has_connection()
+            || self.admitted
+            || self.token.is_some()
+            || self.companion_id.as_ref() != Some(&token.companion_id)
+        {
+            return;
+        }
+        let Some(prepared) = self.prepared.as_mut().filter(|p| p.matches(&token)) else {
+            return;
+        };
+        if let Some((old, _)) = &self.retired {
+            if old.companion_id != token.companion_id || old.epoch >= token.epoch {
+                return;
+            }
+            if self.retirement_accepted.as_ref() != Some(old) {
+                prepared.deferred_revoke = Some(Box::new(token));
+                return;
+            }
+        }
+        self.start_clearance(token);
+    }
+    fn start_clearance(&mut self, token: Token) {
+        // The daemon refuses initial activation while this token is
+        // outstanding. Retry only after a fresh native frame and exact ACK.
+        self.activation_sent = false;
+        self.prepared = None;
+        self.token = None;
+        self.work_pose = None;
+        self.pending_work_position = false;
+        self.drawn = None;
+        self.presented = None;
+        if let Some(withdrawal) = self.withdrawal.as_mut() {
+            withdrawal.previous_token = Some(token.clone());
+            withdrawal.ready = false;
+            withdrawal.resume_sent = false;
+        }
+        self.retired = Some((token, self.frame));
+        self.retirement_submitted = false;
+        self.status = "Eva moving — awaiting cleared frame".into();
+    }
     pub fn accepts_callback(&self, t: &Token) -> bool {
         self.token() == Some(t) && self.boot.as_deref() == Some(t.boot_id.as_str())
     }
@@ -655,11 +724,16 @@ impl HostGate {
         match reply {
             Reply::HostAccepted {
                 boot_id,
+                companion_id,
                 features,
                 connection_nonce,
                 ..
             } if self.modern => {
-                if !valid_host_features(&features) || !identifier(&connection_nonce) {
+                if !valid_host_features(&features)
+                    || !identifier(&connection_nonce)
+                    || !identifier(&companion_id)
+                    || !identifier(&boot_id)
+                {
                     self.disconnect();
                     self.status = "Eva host capabilities unavailable".into();
                     return None;
@@ -732,6 +806,13 @@ impl HostGate {
                 self.admission_epoch = 0;
                 self.activation_sent = false;
                 self.connection_nonce = Some(connection_nonce);
+                if self.companion_id.as_ref() != Some(&companion_id) {
+                    self.prepared = None;
+                } else if let Some(prepared) = self.prepared.as_mut() {
+                    // Require reconciliation again on the new connection.
+                    prepared.deferred_revoke = None;
+                }
+                self.companion_id = Some(companion_id);
                 if let Some((_, after)) = self.retired.as_mut() {
                     // Reconcile the old exact token with a clearance begun
                     // after this new connection was accepted, never by
@@ -763,6 +844,7 @@ impl HostGate {
                 && admission_epoch >= self.admission_epoch =>
             {
                 if !self.admitted {
+                    self.prepared = None;
                     self.admitted = true;
                     self.admission_epoch = admission_epoch;
                     self.admission_generation = self.admission_generation.saturating_add(1);
@@ -784,6 +866,7 @@ impl HostGate {
                     .as_mut()
                     .filter(|w| w.intent == intent && w.previous_token == retired_token)
                 {
+                    self.prepared = None;
                     withdrawal.ready = true;
                 }
             }
@@ -832,6 +915,13 @@ impl HostGate {
                     && self.retirement_submitted
                 {
                     self.retirement_accepted = Some(token);
+                    if let Some(next) = self
+                        .prepared
+                        .as_mut()
+                        .and_then(|p| p.deferred_revoke.take())
+                    {
+                        self.start_clearance(*next);
+                    }
                 }
             }
             Reply::Comfort { quiet, night } => {
@@ -865,11 +955,23 @@ impl HostGate {
                 self.status = format!("Eva unavailable: {reason}");
             }
             Reply::Prepare { epoch } => {
-                if self.boot.is_some()
-                    && (!self.modern || self.admitted)
+                let boot = self.boot.as_ref()?;
+                if epoch > 0
+                    && (!self.modern
+                        || (self.admitted
+                            && self.withdrawal.is_none()
+                            && self.token.is_none()
+                            && self.prepared.as_ref().is_none_or(|p| p.epoch <= epoch)))
                     && self.host.retirement != RetirementCapability::None
                     && (self.retired.is_none() || self.retirement_submitted)
                 {
+                    if self.modern {
+                        self.prepared = Some(PreparedTarget {
+                            boot_id: boot.clone(),
+                            epoch,
+                            deferred_revoke: None,
+                        });
+                    }
                     return Some(Request::Prepared { epoch });
                 }
             }
@@ -877,7 +979,9 @@ impl HostGate {
                 if self.host.retirement != RetirementCapability::None
                     && (!self.modern
                         || (self.connection_nonce.is_some()
-                            && (self.admitted || self.withdrawal.is_some())))
+                            && self.admitted
+                            && self.companion_id.as_ref() == Some(&token.companion_id)
+                            && self.prepared.as_ref().is_none_or(|p| p.matches(&token))))
                     && self.matches_host(&token)
                     && self.boot.as_deref() == Some(token.boot_id.as_str())
                     && revision >= self.revision
@@ -890,6 +994,7 @@ impl HostGate {
                         .as_ref()
                         .is_none_or(|current| token.epoch >= current.epoch)
                 {
+                    self.prepared = None;
                     self.revision = revision;
                     self.withdrawal_accepted = false;
                     self.retired = None;
@@ -905,34 +1010,7 @@ impl HostGate {
                     self.status = "Eva · waiting".into();
                 }
             }
-            Reply::Revoke { token } => {
-                if self.matches_host(&token)
-                    && (self.token.as_ref() == Some(&token)
-                        || self.retired.as_ref().is_some_and(|(old, _)| old == &token))
-                {
-                    if self.retired.as_ref().is_some_and(|(old, _)| old == &token)
-                        && self.token.is_none()
-                    {
-                        // Reliable-stream retries can arrive after a genuine
-                        // native frame was requested or submitted. Nothing
-                        // could have redrawn this retired token meanwhile.
-                        // Keep its exact obligation and original frame bound.
-                        return self.next_control();
-                    }
-                    self.token = None;
-                    self.work_pose = None;
-                    self.pending_work_position = false;
-                    self.drawn = None;
-                    self.presented = None;
-                    self.retired = Some((token, self.frame));
-                    if let Some(withdrawal) = self.withdrawal.as_mut() {
-                        withdrawal.previous_token =
-                            self.retired.as_ref().map(|(token, _)| token.clone());
-                    }
-                    self.retirement_submitted = false;
-                    self.status = "Eva moving — awaiting cleared frame".into();
-                }
-            }
+            Reply::Revoke { token } => self.revoke(token),
             Reply::Snapshot {
                 revision,
                 token,
@@ -4169,6 +4247,251 @@ mod modern_admission_tests {
         assert!(!gate.has_connection());
         assert_eq!(gate.possible_body_token(), Some(&token(1)));
         assert!(!gate.withdrawal_accepted());
+    }
+    fn prepared_without_grant() -> HostGate {
+        let mut gate = HostGate::new_modern(host());
+        gate.receive(accepted("first", "boot"));
+        gate.receive(Reply::HostActivated {
+            connection_nonce: "first".into(),
+            host_id: "h".into(),
+            incarnation: 1,
+            surface_id: "surface".into(),
+            admission_epoch: 1,
+        });
+        assert!(matches!(
+            gate.receive(Reply::Prepare { epoch: 1 }),
+            Some(Request::Prepared { epoch: 1 })
+        ));
+        gate
+    }
+
+    #[test]
+    fn lost_grant_requires_fresh_clearance_then_retries_activation() {
+        for boot in ["boot", "restart"] {
+            let mut gate = prepared_without_grant();
+            let state = companion_core::State::new("eva".into(), "boot".into(), "session".into());
+            let (state, _) = state.request(host()).unwrap();
+            // The coordinator committed the grant but its message never reached the GUI.
+            let (state, lost) = state.prepared(&host(), 1).unwrap();
+            assert!(matches!(lost[0].reply, Reply::Grant { .. }));
+            let mut blocked = state.disconnected("h");
+            if boot != "boot" {
+                blocked = blocked.recover(boot.into());
+            }
+            gate.disconnect();
+            gate.begin_frame(20);
+            assert!(matches!(
+                gate.receive(accepted("second", boot)),
+                Some(Request::ActivateHost { .. })
+            ));
+            gate.begin_frame(21);
+            assert!(gate
+                .receive(blocked.reconciliation(&host()).unwrap())
+                .is_none());
+            gate.receive(Reply::OperationError {
+                operation: "host_activate".into(),
+                reason: "old_surface_clearance_required".into(),
+            });
+            assert!(gate.token().is_none());
+            assert!(!gate.accepts_callback(&token(1)));
+            assert_eq!(gate.pending_retirement_boundary(), Some((&token(1), 21)));
+            gate.receive(Reply::RetirementAccepted { token: token(1) });
+            assert!(!gate.retirement_accepted(&token(1)));
+            assert!(gate.frame_presented(21).is_none());
+            let Some(Request::Retired {
+                token: old,
+                presentation_serial,
+            }) = gate.frame_presented(22)
+            else {
+                panic!("missing clearance for the lost grant")
+            };
+            assert_eq!(old, token(1));
+            assert!(gate.next_control().is_none());
+            let (cleared, effects) = blocked.retired(&host(), &old, presentation_serial).unwrap();
+            assert!(effects.is_empty());
+            assert!(cleared.possible_body.is_none());
+            assert!(matches!(
+                gate.receive(Reply::RetirementAccepted { token: old }),
+                Some(Request::ActivateHost { connection_nonce }) if connection_nonce == "second"
+            ));
+            assert!(!gate.admits_work_card());
+            gate.receive(Reply::HostActivated {
+                connection_nonce: "second".into(),
+                host_id: "h".into(),
+                incarnation: 1,
+                surface_id: "surface".into(),
+                admission_epoch: 1,
+            });
+            assert!(gate.admits_work_card());
+            assert!(gate.token().is_none());
+        }
+    }
+
+    #[test]
+    fn lost_grant_recovery_rejects_unrelated_or_stale_revoke() {
+        let mut gate = prepared_without_grant();
+        assert!(gate.receive(Reply::Revoke { token: token(1) }).is_none());
+        assert!(!gate.pending_retirement());
+        gate.disconnect();
+        gate.receive(accepted("second", "restart"));
+        for wrong in [
+            Token {
+                host_id: "other".into(),
+                ..token(1)
+            },
+            Token {
+                incarnation: 2,
+                ..token(1)
+            },
+            Token {
+                surface_id: "other".into(),
+                ..token(1)
+            },
+            Token {
+                companion_id: "other".into(),
+                ..token(1)
+            },
+            Token {
+                boot_id: "restart".into(),
+                ..token(1)
+            },
+            token(2),
+        ] {
+            gate.receive(Reply::Revoke { token: wrong });
+            assert!(!gate.pending_retirement());
+        }
+        gate.disconnect();
+        let mut different_profile = accepted("third", "restart");
+        if let Reply::HostAccepted { companion_id, .. } = &mut different_profile {
+            *companion_id = "other".into();
+        }
+        gate.receive(different_profile);
+        gate.receive(Reply::Revoke { token: token(1) });
+        assert!(!gate.pending_retirement());
+    }
+
+    #[test]
+    fn lost_grant_while_withdrawing_rebinds_the_exact_clearance() {
+        let mut gate = prepared_without_grant();
+        gate.begin_withdrawal();
+        assert!(matches!(
+            gate.next_control(),
+            Some(Request::WithdrawIntent {
+                previous_token: None,
+                ..
+            })
+        ));
+        gate.disconnect();
+        assert!(matches!(
+            gate.receive(accepted("second", "restart")),
+            Some(Request::WithdrawIntent {
+                previous_token: None,
+                ..
+            })
+        ));
+        gate.begin_frame(8);
+        gate.receive(Reply::Revoke { token: token(1) });
+        gate.receive(ready("second", 1, None));
+        assert!(!gate.withdrawal_accepted());
+        gate.cancel_withdrawal();
+        assert!(matches!(
+            gate.frame_presented(9),
+            Some(Request::Retired { .. })
+        ));
+        gate.disconnect();
+        gate.begin_frame(10);
+        assert!(matches!(gate.receive(accepted("third", "restart")),
+            Some(Request::WithdrawIntent { previous_token: Some(old), .. }) if old == token(1)));
+        gate.receive(Reply::RetirementAccepted { token: token(1) });
+        assert!(gate.frame_presented(10).is_none());
+        assert!(matches!(
+            gate.frame_presented(11),
+            Some(Request::Retired { .. })
+        ));
+        gate.receive(Reply::RetirementAccepted { token: token(1) });
+        assert!(gate.receive(ready("second", 1, Some(token(1)))).is_none());
+        assert!(matches!(
+            gate.receive(ready("third", 1, Some(token(1)))),
+            Some(Request::ResumeWithdrawal { intent: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn withdrawing_does_not_answer_a_late_prepare() {
+        let mut gate = prepared_without_grant();
+        gate.begin_withdrawal();
+        gate.next_control();
+        assert!(gate.receive(Reply::Prepare { epoch: 2 }).is_none());
+        gate.disconnect();
+        gate.receive(accepted("next", "boot"));
+        gate.receive(Reply::Grant {
+            token: token(1),
+            revision: 2,
+        });
+        assert!(gate.possible_body_token().is_none());
+        gate.receive(Reply::Revoke { token: token(1) });
+        assert!(gate.pending_retirement());
+    }
+
+    #[test]
+    fn superseded_preparation_cannot_authorize_a_stale_grant_or_clearance() {
+        let mut gate = prepared_without_grant();
+        assert!(matches!(
+            gate.receive(Reply::Prepare { epoch: 2 }),
+            Some(Request::Prepared { epoch: 2 })
+        ));
+        assert!(gate.receive(Reply::Prepare { epoch: 1 }).is_none());
+        for wrong in [
+            token(1),
+            Token {
+                companion_id: "unrelated".into(),
+                ..token(2)
+            },
+        ] {
+            gate.receive(Reply::Grant {
+                token: wrong,
+                revision: 2,
+            });
+            assert!(gate.possible_body_token().is_none());
+        }
+        gate.disconnect();
+        gate.receive(accepted("second", "boot"));
+        gate.receive(Reply::Revoke { token: token(1) });
+        assert!(!gate.pending_retirement());
+        gate.receive(Reply::Revoke { token: token(2) });
+        assert_eq!(gate.pending_retirement_boundary(), Some((&token(2), 0)));
+    }
+
+    #[test]
+    fn lost_grant_cannot_replace_an_unconfirmed_earlier_retirement() {
+        let mut gate = active();
+        gate.receive(Reply::Revoke { token: token(1) });
+        gate.frame_presented(3).unwrap();
+        assert!(matches!(
+            gate.receive(Reply::Prepare { epoch: 2 }),
+            Some(Request::Prepared { epoch: 2 })
+        ));
+        gate.disconnect();
+        gate.begin_frame(4);
+        gate.receive(accepted("next", "restart"));
+        gate.receive(Reply::Revoke { token: token(2) });
+        assert_eq!(gate.pending_retirement_boundary(), Some((&token(1), 4)));
+        gate.begin_frame(5);
+        assert!(
+            matches!(gate.frame_presented(5), Some(Request::Retired { token: old, .. }) if old == token(1))
+        );
+        assert!(gate
+            .receive(Reply::RetirementAccepted { token: token(1) })
+            .is_none());
+        assert_eq!(gate.pending_retirement_boundary(), Some((&token(2), 5)));
+        assert!(gate.frame_presented(5).is_none());
+        assert!(
+            matches!(gate.frame_presented(6), Some(Request::Retired { token: next, .. }) if next == token(2))
+        );
+        assert!(matches!(
+            gate.receive(Reply::RetirementAccepted { token: token(2) }),
+            Some(Request::ActivateHost { .. })
+        ));
     }
     #[test]
     fn cancel_keeps_exact_proof_and_requires_bound_resume_ack_before_new_grant() {

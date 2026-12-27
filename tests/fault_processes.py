@@ -129,6 +129,63 @@ for journal in ('residence.json', 'operations.json', 'goals.json',
   assert stat.S_ISFIFO(os.lstat(fifo).st_mode), journal+' was replaced'
 print('PASS: seven startup journals reject FIFOs without blocking or replacing evidence')
 
+def wait_for_phase(profile, phase):
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        with open(profile + '/residence.json') as checkpoint:
+            state = json.load(checkpoint)
+        if state['phase'] == phase:
+            return state
+        time.sleep(.01)
+    raise AssertionError(f'coordinator did not reach {phase}')
+
+
+def check_unread_grant():
+    """Lose a durable grant before the receiving GUI can observe its token."""
+    from withdrawal_contracts import ModernPeer
+
+    with tempfile.TemporaryDirectory() as root:
+        profile = root + '/profile'
+        path = root + '/eva.sock'
+        daemon = launch(profile, path)
+        peers = []
+        try:
+            first = ModernPeer(path, 'unread')
+            peers.append(first)
+            first.activate()
+            first.geometry()
+            first.send(dict(type='recall'))
+            epoch = first.until('prepare')['epoch']
+            first.send(dict(type='prepared', epoch=epoch))
+            # Read the durable checkpoint, never the queued grant.
+            old = wait_for_phase(profile, 'granted')['possible_body']
+            assert old['epoch'] == epoch and old['boot_id'] == first.boot
+            daemon.kill()
+            daemon.wait(timeout=3)
+            first.close()
+            daemon = launch(profile, path)
+            returning = ModernPeer(path, 'unread')
+            peers.append(returning)
+            assert returning.boot != first.boot and returning.nonce != first.nonce
+            returning.send(dict(type='activate_host', connection_nonce=returning.nonce))
+            assert returning.until('revoke')['token'] == old
+            assert returning.until('operation_error')['reason'] == 'old_surface_clearance_required'
+            assert wait_for_phase(profile, 'recovery_blocked')['possible_body'] == old
+            returning.retire(old, serial=2)
+            returning.activate()
+            replacement = returning.acquire()
+            assert replacement['boot_id'] == returning.boot and replacement['epoch'] > epoch
+        finally:
+            for peer in peers:
+                peer.close()
+            daemon.terminate()
+            daemon.wait(timeout=3)
+
+
+check_unread_grant()
+print('PASS: restart after an unread grant requires exact clearance before re-admission')
+
+
 def check_owner_loss_after_prepare(ready):
     """A disconnected owner still needs proof. Only Prepared confirms a destination."""
     with tempfile.TemporaryDirectory() as root:
@@ -142,10 +199,6 @@ def check_owner_loss_after_prepare(ready):
             hosts.append(host)
             return host
 
-        def journal():
-            with open(profile + '/residence.json') as checkpoint:
-                return json.load(checkpoint)
-
         try:
             owner = connect('owner')
             token = owner.acquire()
@@ -157,12 +210,7 @@ def check_owner_loss_after_prepare(ready):
                 target.send(dict(type='prepared', epoch=epoch))
                 assert owner.until('revoke')['token'] == token
             owner.s.close()
-            deadline = time.monotonic() + 3
-            while journal()['phase'] != 'recovery_blocked':
-                if time.monotonic() >= deadline:
-                    raise AssertionError('owner disconnect was not recorded')
-                time.sleep(.01)
-            assert journal()['possible_body'] == token
+            assert wait_for_phase(profile, 'recovery_blocked')['possible_body'] == token
             returning = connect('owner')
             assert returning.until('revoke')['token'] == token
             returning.send(dict(type='retired', token=token, presentation_serial=1))
@@ -170,8 +218,7 @@ def check_owner_loss_after_prepare(ready):
 
             if not ready:
                 # The exact clearance alone must never grant an unprepared target.
-                cleared = journal()
-                assert cleared['phase'] == 'unplaced' and cleared['possible_body'] is None
+                assert wait_for_phase(profile, 'unplaced')['possible_body'] is None
                 target.send(dict(type='recall'))
                 retry = target.until('prepare')['epoch']
                 assert retry > epoch
@@ -181,7 +228,7 @@ def check_owner_loss_after_prepare(ready):
                 target.send(dict(type='prepared', epoch=epoch))
             replacement = target.until('grant')['token']
             assert replacement['host_id'] == 'target' and replacement['epoch'] == epoch
-            assert journal()['possible_body'] == replacement
+            assert wait_for_phase(profile, 'granted')['possible_body'] == replacement
         finally:
             for host in hosts:
                 host.s.close()

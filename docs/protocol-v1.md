@@ -39,6 +39,17 @@ happens after `Prepared`, the confirmed destination can still receive the
 grant for that epoch once exact retirement is proven. Disconnecting an
 unrelated host leaves the current body's presentation status unchanged.
 
+The coordinator can commit a grant and lose the connection before the
+window reads it. A window using `withdrawal_resume_v1` remembers the last
+Prepare it answered. On reconnect, before activation, it can accept a
+Revoke for that exact companion, original boot, epoch, host, incarnation
+and surface. Only a new body-free frame begun after this Revoke can supply
+the retirement proof. The window waits for `RetirementAccepted` before
+retrying activation or completing a withdrawal. If a previous retirement
+still needs acknowledgement, the window settles it first and then starts
+a separate clearance frame for the lost grant. This path never permits
+drawing. A new window cannot take over the old window's proof.
+
 `NativePresented`: renderer has truthfully reached its native successful body-free presentation/submission boundary. This alone is not compositor scanout/GPU completion under arbitrary freezing. `CompositorPresented`: integration has authoritative compositor retirement evidence; not implemented by merely naming this value. `None`: no evidence; native grants denied. Scene-only clean bootstrap may allow one None body, with no ability to retire it by timeout.
 
 The ordered feature prefixes accepted in `HelloWithFeatures` start at `withdrawal_resume_v1`, followed by `dialogue_history_v1`, `voice_text_v1`, `cognition_notice_v1` and `cognition_proposal_v1`. After the full prefix, hosts can add the optional features `cognition_delegation_v1`, `conversation_context_v1`, `dialogue_progress_v1`, `conversation_transfer_v1`, `provider_controls_v1`, `proactivity_controls_v1`, `conversation_sources_v1`, `x11_loss_v1`, `memory_management_metadata_v1`, `owner_diagnostics_v1` and `wayland_owner_location_v1` in that order. Conversation transfer and conversation sources require conversation context. Wayland owner location requires owner diagnostics. Conversation context adds `ConversationControl`, `ConversationSelectionGrant` and `ConversationContext`. Dialogue progress adds `DialogueProgress` for a host's own active turn. [Dialogue and consent](cards-and-consent.md#dialogue)
