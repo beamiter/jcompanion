@@ -78,6 +78,11 @@ fn default_skin() -> String {
 fn default_motion() -> String {
     "calm".into()
 }
+fn matches_surface(host: &Host, token: &Token) -> bool {
+    token.host_id == host.id
+        && token.incarnation == host.incarnation
+        && token.surface_id == host.surface_id
+}
 impl State {
     pub fn validate(&self) -> Result<(), String> {
         self.validate_x11_loss()?;
@@ -280,12 +285,10 @@ impl State {
         }
         if !self.revoke_intent
             && self.target.is_none()
-            && self.possible_body.as_ref().is_some_and(|t| {
-                t.host_id == host.id
-                    && t.incarnation == host.incarnation
-                    && t.surface_id == host.surface_id
-                    && t.boot_id == self.boot_id
-            })
+            && self
+                .possible_body
+                .as_ref()
+                .is_some_and(|t| matches_surface(host, t) && t.boot_id == self.boot_id)
         {
             return Ok(None);
         }
@@ -305,7 +308,7 @@ impl State {
             .as_ref()
             .is_some_and(|t| t.host_id == host.id && t.incarnation == host.incarnation)
         {
-            return Ok(None);
+            return Err("wrong_host_surface".into());
         }
         let mut n = self.clone();
         n.epoch = n.epoch.checked_add(1).ok_or("epoch_exhausted")?;
@@ -381,11 +384,7 @@ impl State {
         token: &Token,
         serial: u64,
     ) -> Result<(Self, Vec<Effect>), String> {
-        if host.id == token.host_id
-            && host.incarnation == token.incarnation
-            && host.surface_id == token.surface_id
-            && self.retired_tokens.contains(token)
-        {
+        if matches_surface(host, token) && self.retired_tokens.contains(token) {
             return Ok((self.clone(), vec![]));
         }
         if self.require_compositor && host.retirement != RetirementCapability::CompositorPresented {
@@ -393,9 +392,7 @@ impl State {
         }
         if !self.revoke_intent
             || self.possible_body.as_ref() != Some(token)
-            || host.id != token.host_id
-            || host.incarnation != token.incarnation
-            || host.surface_id != token.surface_id
+            || !matches_surface(host, token)
             || host.retirement == RetirementCapability::None
             || serial == 0
         {
@@ -431,9 +428,7 @@ impl State {
     pub fn retirement_record_covers(&self, host: &Host, token: &Token) -> bool {
         valid_token(token)
             && token.companion_id == self.companion_id
-            && token.host_id == host.id
-            && token.incarnation == host.incarnation
-            && token.surface_id == host.surface_id
+            && matches_surface(host, token)
             && self
                 .retired_tokens
                 .last()
@@ -448,8 +443,7 @@ impl State {
             || self.revoke_intent
             || self.possible_body.as_ref() != Some(token)
             || token.boot_id != self.boot_id
-            || token.host_id != host.id
-            || token.incarnation != host.incarnation
+            || !matches_surface(host, token)
         {
             return Err("stale_presented".into());
         }
@@ -458,6 +452,16 @@ impl State {
         n.revision += 1;
         Ok((n, vec![]))
     }
+    /// Cancelling a destination cannot cancel a revoke already in flight.
+    fn cancel_target(&mut self) {
+        if self.target.take().is_some() && self.phase == Phase::Preparing {
+            self.phase = if self.possible_body.is_some() {
+                Phase::Granted
+            } else {
+                Phase::Unplaced
+            };
+        }
+    }
     pub fn recall(&self, host: Host) -> (Self, Vec<Effect>) {
         let mut n = self.clone();
         n.revision += 1;
@@ -465,16 +469,7 @@ impl State {
             n.mode = Presence::FollowMe;
         }
         n.pending_recall = Some(host);
-        if n.target.is_some() {
-            n.target = None;
-            if !n.revoke_intent {
-                n.phase = if n.possible_body.is_some() {
-                    Phase::Granted
-                } else {
-                    Phase::Unplaced
-                };
-            }
-        }
+        n.cancel_target();
         (n, vec![])
     }
     pub fn cancel_recall(&self, id: &str) -> Self {
@@ -499,21 +494,20 @@ impl State {
     pub fn withdraw(&self, host: &Host) -> Result<(Self, Vec<Effect>), String> {
         let mut n = self.clone();
         n.revision += 1;
-        if n.target.as_ref() == Some(host) {
-            n.target = None;
-            if !n.revoke_intent {
-                n.phase = if n.possible_body.is_some() {
-                    Phase::Granted
-                } else {
-                    Phase::Unplaced
-                };
-            }
+        if n.pending_recall.as_ref() == Some(host) {
+            n.pending_recall = None;
         }
-        if let Some(t) = n
+        if n.target.as_ref() == Some(host) {
+            n.cancel_target();
+        }
+        if let Some(t) = self
             .possible_body
-            .clone()
+            .as_ref()
             .filter(|t| t.host_id == host.id && t.incarnation == host.incarnation)
         {
+            if t.surface_id != host.surface_id {
+                return Err("wrong_host_surface".into());
+            }
             n.target = None;
             n.revoke_intent = true;
             n.phase = Phase::AwaitingRemovalProof;
@@ -521,7 +515,7 @@ impl State {
                 n,
                 vec![Effect {
                     host: host.id.clone(),
-                    reply: Reply::Revoke { token: t },
+                    reply: Reply::Revoke { token: t.clone() },
                 }],
             ))
         } else {
@@ -536,6 +530,9 @@ impl State {
         if n.compositor_only {
             if known {
                 n.locked = locked;
+            }
+            if !known || locked {
+                n.cancel_target();
             }
             (n, vec![])
         } else if known {
@@ -567,7 +564,7 @@ impl State {
         if mode != Presence::Hidden {
             return (n, vec![]);
         }
-        n.target = None;
+        n.cancel_target();
         n.pending_recall = None;
         if n.compositor_only
             && !n.revoke_intent
@@ -595,17 +592,16 @@ impl State {
     pub fn disconnected(&self, id: &str) -> Self {
         let mut n = self.cancel_recall(id);
         if n.target.as_ref().is_some_and(|h| h.id == id) {
-            n.target = None;
+            n.cancel_target();
         }
         if n.possible_body.as_ref().is_some_and(|t| t.host_id == id) {
+            // Before Prepared the destination has not confirmed readiness.
+            // Only a confirmed target may inherit the next grant after proof.
+            if n.phase == Phase::Preparing {
+                n.target = None;
+            }
             n.phase = Phase::RecoveryBlocked;
             n.revoke_intent = true;
-        } else if n.target.is_none() && !n.revoke_intent {
-            n.phase = if n.possible_body.is_none() {
-                Phase::Unplaced
-            } else {
-                Phase::Granted
-            };
         }
         n.revision += 1;
         n
@@ -613,12 +609,7 @@ impl State {
     pub fn reconciliation(&self, h: &Host) -> Option<Reply> {
         self.possible_body
             .as_ref()
-            .filter(|t| {
-                self.revoke_intent
-                    && t.host_id == h.id
-                    && t.incarnation == h.incarnation
-                    && t.surface_id == h.surface_id
-            })
+            .filter(|t| self.revoke_intent && matches_surface(h, t))
             .map(|t| Reply::Revoke { token: t.clone() })
     }
 }
@@ -904,6 +895,91 @@ mod tests {
         assert!(e.is_empty());
         assert!(s.possible_body.is_none());
     }
+
+    #[test]
+    fn owner_loss_before_prepared_requires_a_fresh_handshake_after_retirement() {
+        let (preparing, _) = active().request(host("b")).unwrap();
+        let old = preparing.possible_body.clone().unwrap();
+        let blocked = preparing.disconnected("a");
+        blocked.validate().unwrap();
+        assert_eq!(blocked.phase, Phase::RecoveryBlocked);
+        assert_eq!(blocked.possible_body.as_ref(), Some(&old));
+        assert!(blocked.prepared(&host("b"), preparing.epoch).is_err());
+        assert!(blocked.request(host("b")).is_err());
+
+        let (cleared, effects) = blocked.retired(&host("a"), &old, 1).unwrap();
+        assert!(effects.is_empty());
+        assert_eq!(cleared.phase, Phase::Unplaced);
+        let (retry, _) = cleared.request(host("b")).unwrap();
+        assert!(retry.epoch > preparing.epoch);
+        assert!(retry.prepared(&host("b"), preparing.epoch).is_err());
+        let (granted, effects) = retry.prepared(&host("b"), retry.epoch).unwrap();
+        assert!(matches!(effects[0].reply, Reply::Grant { .. }));
+        granted.validate().unwrap();
+    }
+
+    #[test]
+    fn owner_loss_after_prepared_preserves_the_confirmed_target() {
+        let (preparing, _) = active().request(host("b")).unwrap();
+        let old = preparing.possible_body.clone().unwrap();
+        let (awaiting, _) = preparing.prepared(&host("b"), preparing.epoch).unwrap();
+        let blocked = awaiting.disconnected("a").disconnected("other");
+        assert_eq!(blocked.target, Some(host("b")));
+        let (granted, effects) = blocked.retired(&host("a"), &old, 1).unwrap();
+        assert!(matches!(effects[0].reply, Reply::Grant { .. }));
+        assert_eq!(granted.possible_body.as_ref().unwrap().host_id, "b");
+        granted.validate().unwrap();
+    }
+
+    #[test]
+    fn unrelated_disconnect_preserves_activity_and_suppression() {
+        let granted = active();
+        let token = granted.possible_body.as_ref().unwrap();
+        let (presented, _) = granted.presented(&host("a"), token).unwrap();
+        let (hidden, _) = initial().presence(Presence::Hidden);
+        for original in [presented, hidden] {
+            let after = original.disconnected("other");
+            assert_eq!(after.phase, original.phase);
+            assert_eq!(after.possible_body, original.possible_body);
+            after.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn replacement_surface_cannot_claim_or_withdraw_the_original_grant() {
+        let state = active();
+        let token = state.possible_body.as_ref().unwrap();
+        let replacement = Host {
+            surface_id: "replacement".into(),
+            ..host("a")
+        };
+        assert!(state.presented(&replacement, token).is_err());
+        assert!(state.request_if_changed(&replacement).is_err());
+        assert!(state.withdraw(&replacement).is_err());
+        let (awaiting, _) = state.withdraw(&host("a")).unwrap();
+        assert!(awaiting.retired(&replacement, token, 1).is_err());
+        assert!(awaiting.reconciliation(&replacement).is_none());
+    }
+
+    #[test]
+    fn scene_suppression_discards_speculative_target_but_keeps_current_body() {
+        let mut state = initial();
+        state.compositor_only = true;
+        let (first, _) = state.request(host("scene")).unwrap();
+        let (owner, _) = first.prepared(&host("scene"), first.epoch).unwrap();
+        let (preparing, _) = owner.request(host("next")).unwrap();
+        for (suppressed, effects) in [
+            preparing.presence(Presence::Hidden),
+            preparing.desktop_status(true, true),
+            preparing.desktop_status(false, false),
+        ] {
+            suppressed.validate().unwrap();
+            assert!(effects.is_empty());
+            assert_eq!(suppressed.possible_body, owner.possible_body);
+            assert!(suppressed.target.is_none());
+            assert!(suppressed.prepared(&host("next"), preparing.epoch).is_err());
+        }
+    }
 }
 #[cfg(test)]
 mod fault_traces {
@@ -1096,6 +1172,18 @@ mod recall_and_retirement_tests {
         let (s, _) = s.lock(false);
         assert!(s.drive_recall(&host("b")).is_err());
         assert!(s.disconnected("b").pending_recall.is_none());
+    }
+
+    #[test]
+    fn withdrawal_cancels_only_the_withdrawing_hosts_queued_recall() {
+        let (queued, _) = active().recall(host("b"));
+        let (unrelated, _) = queued.withdraw(&host("c")).unwrap();
+        assert_eq!(unrelated.pending_recall, Some(host("b")));
+        let (cancelled, effects) = unrelated.withdraw(&host("b")).unwrap();
+        assert!(effects.is_empty());
+        assert!(cancelled.pending_recall.is_none());
+        assert_eq!(cancelled.possible_body, queued.possible_body);
+        cancelled.validate().unwrap();
     }
     #[test]
     fn lost_retirement_ack_is_idempotent_across_restart() {

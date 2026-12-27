@@ -129,6 +129,69 @@ for journal in ('residence.json', 'operations.json', 'goals.json',
   assert stat.S_ISFIFO(os.lstat(fifo).st_mode), journal+' was replaced'
 print('PASS: seven startup journals reject FIFOs without blocking or replacing evidence')
 
+def check_owner_loss_after_prepare(ready):
+    """A disconnected owner still needs proof. Only Prepared confirms a destination."""
+    with tempfile.TemporaryDirectory() as root:
+        profile = root + '/profile'
+        path = root + '/eva.sock'
+        daemon = launch(profile, path)
+        hosts = []
+
+        def connect(name):
+            host = Host(path, name)
+            hosts.append(host)
+            return host
+
+        def journal():
+            with open(profile + '/residence.json') as checkpoint:
+                return json.load(checkpoint)
+
+        try:
+            owner = connect('owner')
+            token = owner.acquire()
+            target = connect('target')
+            target.geometry()
+            target.send(dict(type='recall'))
+            epoch = target.until('prepare')['epoch']
+            if ready:
+                target.send(dict(type='prepared', epoch=epoch))
+                assert owner.until('revoke')['token'] == token
+            owner.s.close()
+            deadline = time.monotonic() + 3
+            while journal()['phase'] != 'recovery_blocked':
+                if time.monotonic() >= deadline:
+                    raise AssertionError('owner disconnect was not recorded')
+                time.sleep(.01)
+            assert journal()['possible_body'] == token
+            returning = connect('owner')
+            assert returning.until('revoke')['token'] == token
+            returning.send(dict(type='retired', token=token, presentation_serial=1))
+            assert returning.until('retirement_accepted')['token'] == token
+
+            if not ready:
+                # The exact clearance alone must never grant an unprepared target.
+                cleared = journal()
+                assert cleared['phase'] == 'unplaced' and cleared['possible_body'] is None
+                target.send(dict(type='recall'))
+                retry = target.until('prepare')['epoch']
+                assert retry > epoch
+                target.send(dict(type='prepared', epoch=epoch))
+                assert target.until('operation_error')['reason'] == 'stale_prepare'
+                epoch = retry
+                target.send(dict(type='prepared', epoch=epoch))
+            replacement = target.until('grant')['token']
+            assert replacement['host_id'] == 'target' and replacement['epoch'] == epoch
+            assert journal()['possible_body'] == replacement
+        finally:
+            for host in hosts:
+                host.s.close()
+            daemon.terminate()
+            daemon.wait(timeout=3)
+
+for ready in (False, True):
+    check_owner_loss_after_prepare(ready)
+print('PASS: owner loss before and after Prepared requires exact clearance and a ready target')
+
 with tempfile.TemporaryDirectory() as d:
  profile=d+'/profile';path=d+'/eva.sock';os.chmod(d,0o700)
  daemon=launch(profile,path);parent,pipe=MP.Pipe();old=MP.Process(target=child,args=(path,pipe));old.start();token=parent.recv()
