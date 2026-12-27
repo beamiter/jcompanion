@@ -277,6 +277,7 @@ def verify_selection(page):
     with page.expect_download(timeout=90_000) as pending:
         page.evaluate("cutExport.click(); cutPause.click()")
         assert page.evaluate("!!exporting.paused && !cutPause.hidden && el('cut').scrollWidth === el('cut').clientWidth")
+        assert page.evaluate("projects.disabled && !project.open")
         page.click("#daily")
         page.click("#contrast")
         assert page.evaluate("cutClear.disabled && !cutExport.disabled")
@@ -290,6 +291,7 @@ def verify_selection(page):
     page.on("download", lambda item: unexpected.append(item.suggested_filename))
     page.evaluate("cutExport.click(); cutPause.click(); cutExport.click()")
     page.wait_for_function("!exporting && !cutExport.disabled")
+    assert page.evaluate("!projects.disabled")
     assert "取消" in page.locator("#export-message").inner_text()
     assert "取消" in page.locator("#cut-message").inner_text()
     page.evaluate("cutPreview.click(); cutExport.click(); cutPause.click()")
@@ -427,6 +429,138 @@ def verify_playlist(page):
     print("playlist round trip, invalid files and delayed reads passed", flush=True)
 
 
+def verify_projects(page):
+    page.set_viewport_size({"width": 320, "height": 568})
+    page.select_option("#mode", "Calm")
+    page.select_option("#skin", index=6)
+    page.select_option("#speed", "1.5")
+    page.click("#contrast")
+    page.click("#loop")
+    page.click('#layout [value="compact"]')
+    page.click("#edit")
+    scenes = ["moon_boat", "quiet", "snow_day"]
+    for scene in scenes:
+        page.click(f"#catalog [value={scene}]")
+    page.click("#begin")
+    page.click("#cut summary")
+    page.fill("#cut-start", "4.357")
+    page.fill("#cut-end", "8.071")
+    page.click("#cut-preview")
+    page.keyboard.press("End")
+    frame = page.text_content("#art")
+    page.click("#projects")
+    raw = download(page, "#save-project")
+    saved = json.loads(raw)
+    assert saved["scenes"] == saved["playlist"] == scenes and saved["key"] == "quiet"
+    assert (saved["positionMs"], saved["fromMs"], saved["untilMs"]) == (1670, 4357, 8071)
+    assert saved["loop"] and saved["speed"] == 1.5 and saved["mode"] == "Calm"
+    assert len(raw) < 4096 and saved["format"] == "eva-project/v1"
+    page.keyboard.press("Escape")
+    assert page.evaluate("!project.open && !!preview && !playing && preview.ended")
+    page.click("#story")
+    page.click("#tiny")
+    page.select_option("#mode", "Full")
+    page.select_option("#speed", "1")
+    page.select_option("#skin", index=1)
+    page.click("#loop")
+    page.click("#contrast")
+    page.click("#projects")
+    state = "() => [currentProject(), playing, preview, art.textContent]"
+    before = page.evaluate(state)
+
+    def upload(data, name="project.json", mime="application/json", picker=False):
+        payload = {"name": name, "mimeType": mime, "buffer": data}
+        if picker:
+            with page.expect_file_chooser() as choose:
+                page.click("#open-project")
+            choose.value.set_files(payload)
+        else:
+            page.locator("#project-file").set_input_files(payload)
+        page.wait_for_function("!projectStatus.textContent.includes('正在读取')")
+        assert page.locator("#project-file").input_value() == ""
+
+    upload(raw, picker=True)
+    assert page.evaluate("!applyProject.disabled && !el('project-preview').hidden")
+    assert page.evaluate("""() => {
+        const area = el('project-body');
+        return project.scrollWidth === project.clientWidth && area.scrollWidth === area.clientWidth &&
+            applyProject.getBoundingClientRect().bottom <= project.getBoundingClientRect().bottom && !playing;
+    }""")
+    assert "静坐" in page.inner_text("#project-clip") and "8.071" in page.inner_text("#project-cut")
+    assert page.evaluate(state) == before
+    invalid_files = [
+        (raw, "project.txt"), (raw, "project.json", "text/html"), (b"",), (b"\xff",),
+        (b"{",), (raw.ljust(4097),), (b'["eva-playlist/v1",["quiet"]]',),
+    ]
+    for patch in [
+        {"format": "eva-project/v2"}, {"extra": True}, {"group": "__proto__"},
+        {"key": "constructor"}, {"skin": "unknown"}, {"mode": "Static"},
+        {"layout": "mini"}, {"speed": "1.5"}, {"loop": 0}, {"highContrast": "false"},
+        {"scenes": ["quiet", "quiet"]}, {"playlist": ["unknown"]}, {"scenes": ["happy"]},
+        {"positionMs": 4501}, {"positionMs": -1}, {"fromMs": 8071}, {"untilMs": 16901},
+        {"positionMs": 0.001}, {"fromMs": -1}, {"fromMs": None, "untilMs": 0},
+    ]:
+        invalid_files.append((json.dumps({**saved, **patch}).encode(),))
+    for invalid in invalid_files:
+        upload(*invalid)
+        assert page.evaluate("applyProject.disabled && el('project-preview').hidden && projectStatus.classList.contains('error')")
+        assert page.evaluate(state) == before
+
+    # An old read must never supply a candidate to a reopened dialog.
+    page.evaluate("""raw => {
+        const file = new File([raw], 'slow.json', {type:'application/json'});
+        file.arrayBuffer = () => new Promise(resolve => {
+            window.finishProject = () => resolve(new TextEncoder().encode(raw));
+        });
+        const transfer = new DataTransfer();
+        transfer.items.add(file);
+        projectFile.files = transfer.files;
+        window.slowRead = projectFile.onchange();
+    }""", raw.decode())
+    page.click("#cancel-project")
+    page.click("#projects")
+    page.evaluate("finishProject(); slowRead")
+    assert page.evaluate("applyProject.disabled && !projectStatus.textContent")
+    upload(raw.ljust(4096), "resume.JSON", "", picker=True)
+    page.click("#apply-project")
+    assert page.evaluate("!playing && !preview && !project.open && document.activeElement === stage")
+    assert page.evaluate("currentProject()") == saved
+    assert page.text_content("#art") == frame
+    assert page.evaluate("programScrub.value === '8070' && el('cut').open && !cutPreview.disabled")
+
+    # Single-ended marks survive and invalid edits can still be replaced.
+    page.fill("#cut-end", "")
+    page.click("#projects")
+    open_end = download(page, "#save-project")
+    page.click("#cancel-project")
+    page.fill("#cut-end", "1")
+    page.click("#projects")
+    assert page.evaluate("saveProject.disabled && !el('open-project').disabled")
+    upload(open_end)
+    page.click("#apply-project")
+    assert page.evaluate("!cutEnd.value && cutStart.value === '4.357' && !playing")
+    page.click("#projects")
+    upload(raw)
+    page.emulate_media(reduced_motion="reduce")
+    page.wait_for_function("mode.disabled && !project.open && !program && !playing")
+    page.click("#story")
+    page.click("#tiny")
+    page.click("#steps button:last-child")
+    page.click("#projects")
+    still = download(page, "#save-project")
+    assert json.loads(still)["mode"] == "Static"
+    upload(raw)
+    assert page.evaluate("applyProject.disabled && !playing && projectStatus.textContent.includes('静态')")
+    page.click("#cancel-project")
+    page.click("#daily")
+    page.click("#projects")
+    upload(still)
+    page.click("#apply-project")
+    assert page.evaluate("mode.disabled && !playing && play.disabled && mini && group === 'stories'")
+    assert page.evaluate("currentProject()") == json.loads(still)
+    print("project round trip, boundaries, delayed reads and reduced motion passed", flush=True)
+
+
 def verify(page):
     page.evaluate("scrub.value = 0; scrub.oninput()")
     assert download(page, "#save").decode() == page.locator("#art").text_content() + "\n"
@@ -545,7 +679,7 @@ if __name__ == "__main__":
         chromium = api.chromium.launch(executable_path=browser)
         try:
             preview = args.preview.read_text(encoding="utf-8")
-            for check in [verify, verify_lineup, verify_lineup_animation, verify_selection]:
+            for check in [verify_projects, verify, verify_lineup, verify_lineup_animation, verify_selection]:
                 page = chromium.new_page(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference", offline=True)
                 page.set_content(preview)
                 check(page)

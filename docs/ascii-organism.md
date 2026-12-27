@@ -199,6 +199,32 @@ returns to the editor without restarting playback. During a selection
 preview, the first **Esc** leaves the expanded view. A second **Esc**
 ends the preview and restores the saved position.
 
+### Save or restore an editing session
+
+Open **工程文件** at the top of the page. Playback pauses while the dialog
+is open. **保存当前工程** downloads `eva-project.json`. It records the tab,
+scene, position within that scene, both selection marks, skin, motion,
+layout, contrast, speed and loop setting. It also keeps the active program
+and the last custom playlist separately. An unfinished playlist draft can
+be saved in **节目单**. Nothing is saved to browser storage.
+
+Choose **打开工程** to inspect the file. Check the scene, time, settings
+and both lists before choosing **恢复工程**. This replaces the current
+session, so save the current one first if you need it. Restoration always
+pauses on the source timeline. A project saved during a selection preview
+opens at the displayed position with the marks intact. **返回** or Esc
+closes the dialog without applying the file and resumes any previous
+playback. Finish or cancel an animation export before opening a project.
+
+The player accepts UTF-8 JSON files up to 4 KiB with format
+`eva-project/v1`. Positions are integer milliseconds at 1×. Marks refer
+to the entire program when present. A blank endpoint stays blank.
+Invalid files leave the current session intact. With system reduced motion
+enabled, only Static projects can be restored. Select a scene again to save
+a static version of a pose frozen by a system setting change.
+
+### Play a program
+
 Select **连播全部** to play each expression once, starting with the selected
 one and wrapping around the list. At 1×, all twelve take 60.5 seconds.
 
@@ -235,6 +261,8 @@ keeps the current clip and position. Changing tabs or enabling static motion
 exits the program. The upper scrubber moves within the current clip.
 Drag **全程** to pause anywhere in the program, including
 across scene boundaries. The program clock shows the position at 1× speed.
+
+### Export frames and selections
 
 High contrast changes only colors. **单帧 TXT** saves the grid with spaces and line
 breaks intact. **单帧 PNG** exports a fixed-cell image of the current layout and
@@ -348,8 +376,9 @@ To check the preview at four viewport widths, run
 `python3 tests/check_eva_stage.py eva-stage.html` with Google Chrome on
 the path, or pass `--browser chromium`. Each size gets a temporary profile.
 For environments that block local file URLs, the optional Python Playwright
-mode loads the HTML in memory. The second check reloads a downloaded playlist
-and checks that invalid files and late reads leave edits intact. It also uses
+mode loads the HTML in memory. The second check reloads a downloaded project
+and playlist, including selection boundaries and reduced motion, and checks
+that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
 in the downloaded animations, including partial frame delays and cuts
 across scene boundaries. The comparison checks verify skin labels

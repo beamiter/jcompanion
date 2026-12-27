@@ -26,6 +26,9 @@ try {
         check(el('stage-choices').hidden === (tab !== 'show'), 'program visibility');
         check(all.disabled === (daily || play.disabled) && el('edit').disabled === all.disabled, 'program availability');
         if (playing) play.click();
+        const projectClip = checkProject(currentProject());
+        check(projectClip.key === key && projectClip.length === duration &&
+          projectClip.positionMs === Math.floor(elapsed), 'saved source timeline');
         if (speed === 'Static') check(!playing && play.disabled, 'static autoplay');
         check(markStart.disabled === play.disabled && cutEnd.disabled === play.disabled &&
           cutPreview.disabled && cutExport.disabled && cutClear.disabled, 'initial cut controls');
@@ -118,6 +121,13 @@ try {
   el('show').click();
   el('layout').children[0].click();
   seek(0);
+  fitInside(projects, document.querySelector('main > header'));
+  projects.click();
+  check(project.open && !playing && applyProject.disabled && !saveProject.disabled &&
+    project.scrollWidth === project.clientWidth, 'project dialog');
+  for (const id of ['open-project','save-project','cancel-project','apply-project']) fitInside(el(id), project);
+  el('cancel-project').click();
+  check(!project.open && !playing && elapsed === 0, 'close paused project');
   press(stage, 'f');
   const player = stage.closest('article');
   const checkView = () => {
@@ -252,6 +262,11 @@ try {
     cutPreview.click();
     check(playing && key === 'moon_boat' && elapsed === 4357 && scrub.max === '3714' &&
       programScrub.value === '4357' && loop.title.includes('选段'), 'preview across program');
+    projects.click();
+    press(project, 'Escape');
+    check(!playing && preview && currentProject().positionMs === 4357, 'modal preserves preview');
+    el('cancel-project').click();
+    check(playing && preview && elapsed === 4357, 'resume preview after project dialog');
     view.click();
     checkView();
     fitInside(part, player);

@@ -287,6 +287,8 @@ function updateAnimationButton() {
   const stillClip = play.disabled || still(track);
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
   const busy = comparePNG.hasAttribute('aria-disabled');
+  projects.disabled = busy || !!exporting || el('png').hasAttribute('aria-disabled');
+  projects.title = projects.disabled ? '请等待导出完成或取消导出' : '保存或恢复本地编辑进度';
   const cutting = exporting?.button === cutExport;
   cutScene.hidden = !program || cutting;
   cutPause.hidden = cutProgress.hidden = !cutting;
@@ -334,6 +336,7 @@ pauseExport.onclick = comparePause.onclick = cutPause.onclick = () => {
 };
 
 animation.onclick = programExport.onclick = compareAnimation.onclick = cutExport.onclick = async ({currentTarget: button}) => {
+  if (project.open) return;
   if (exporting) {
     exporting.controller.abort();
     return;

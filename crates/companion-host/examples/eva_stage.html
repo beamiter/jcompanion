@@ -14,7 +14,7 @@
   h1{margin:0;font-size:20px;letter-spacing:.03em;font-weight:600}
   h1 strong{font:750 27px/1 system-ui;color:var(--accent);letter-spacing:-.04em}
   h1 svg{width:38px;color:var(--accent)}
-  .status{font-size:13px;gap:8px;color:var(--muted)}
+  .status{font-size:13px;gap:8px;color:var(--muted);margin-left:auto}
   .status::before{content:'';width:7px;height:7px;background:var(--accent);border-radius:50%}
   small,output{color:var(--muted);font:13px "DejaVu Sans Mono",monospace}
   #tabs{display:flex;gap:30px;border-bottom:1px solid var(--line);margin:18px 0 22px}
@@ -111,6 +111,27 @@
   #lineup{color:inherit;padding:0;width:min(1420px,96vw);max-width:96vw;max-height:94dvh}
   #lineup[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
   dialog::backdrop{background:#070b10de}
+  #projects{font-size:13px;padding:7px 10px}
+  #project{color:inherit;width:min(460px,94vw);max-width:94vw;max-height:94dvh;padding:18px}
+  #project[open]{display:grid;grid-template-rows:minmax(0,1fr) auto}
+  #project-body{overflow:auto;margin:-5px;padding:5px}
+  #project h2{margin:0;font-size:18px}
+  #project p{margin:8px 0 12px;color:var(--muted);font-size:13px}
+  #project :is(.exports,footer){gap:8px}
+  #project button{font-size:14px;flex:1;gap:5px}
+  #project p:empty{display:none}
+  #project p.error{color:#ffb99c}
+  #project dl{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;margin:12px 0;padding:12px;background:#10161e;border-radius:8px;font-size:13px}
+  #project dt{color:var(--muted)}
+  #project dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+  #project footer{display:grid;grid-template-columns:1fr 1fr;margin:12px 0 0;border-top:1px solid var(--line);padding-top:12px;color:inherit}
+  #project #project-warning{grid-column:1/-1;margin:0}
+  #project #apply-project{background:var(--accent);color:#101d20;font-weight:650}
+  @media(max-width:440px){
+    .status{display:none}
+    #project{padding:14px}
+    #project button{font-size:13px;padding:9px 5px}
+  }
   #editor{color:inherit;width:min(710px,95vw);max-width:95vw;max-height:92dvh;padding:0}
   #editor[open]{display:grid;grid-template-rows:auto minmax(0,1fr) auto}
   #editor :is(header,footer){padding:14px 18px;margin:0}
@@ -239,6 +260,7 @@
   <header>
     <h1><svg aria-hidden="true" viewBox="0 0 24 20" fill="currentColor" shape-rendering="crispEdges"><path d="M2 2h3v2h3v2h8V4h3V2h3v15h-3v2H5v-2H2z"/><path fill="#0f131a" d="M6 9h2v4H6zm10 0h2v4h-2zm-6 4h4v2h-4z"/></svg><strong>Eva</strong> ASCII 剧场</h1>
     <span class="status">离线预览</span>
+    <button id="projects" aria-haspopup="dialog" aria-controls="project" title="保存或恢复本地编辑进度">工程文件</button>
   </header>
   <div id="tabs" role="group" aria-label="预览类型">
     <button id="show">表情舞台</button><button id="daily">常驻状态</button><button id="motion">小动作</button><button id="story">任务过程</button>
@@ -341,6 +363,34 @@
   </section>
   <footer><span id="help">选中表情重播 · 焦点在画面时按左右键切帧</span></footer>
 </main>
+<dialog id="project" aria-labelledby="project-title" aria-describedby="project-note">
+  <div id="project-body">
+    <h2 id="project-title">工程文件</h2>
+    <p id="project-note">将当前进度保存为本地 JSON 文件。浏览器不会自动保存。只想保存表情顺序时，请使用「节目单」。</p>
+    <div class="exports">
+      <button id="save-project">保存当前工程</button>
+      <button id="open-project">打开工程</button>
+      <input type="file" id="project-file" accept=".json,application/json" hidden>
+    </div>
+    <p id="project-save-status" role="status"></p>
+    <p id="project-status" role="status"></p>
+    <div id="project-preview" tabindex="0" role="group" aria-labelledby="project-status" hidden>
+      <dl>
+        <dt>片段</dt><dd id="project-clip"></dd>
+        <dt>画面</dt><dd id="project-look"></dd>
+        <dt>播放</dt><dd id="project-play"></dd>
+        <dt>选段</dt><dd id="project-cut"></dd>
+        <dt>当前连播</dt><dd id="project-order"></dd>
+        <dt>自选节目单</dt><dd id="project-playlist"></dd>
+      </dl>
+    </div>
+  </div>
+  <footer>
+    <p id="project-warning" hidden>恢复将替换当前进度、选段、外观和节目单，并停在原时间轴。可先保存当前工程。</p>
+    <button id="cancel-project">返回</button>
+    <button id="apply-project" aria-describedby="project-warning" disabled>恢复工程</button>
+  </footer>
+</dialog>
 <dialog id="editor" aria-labelledby="editor-title">
   <header>
     <h2 id="editor-title">自选节目单</h2>
@@ -413,10 +463,12 @@ const hints = {
   voice:'倾听和说话暂时打断任务表情。语音结束后，Eva 继续关注任务。'
 };
 const motionNames = {blink:'眨眼',peek:'探头',sit:'坐下',stretch:'伸懒腰',retreat:'让路',walk:'走动',listen:'倾听',speak:'说话'};
+const groups = {choices:names, states:stateNames, moves:motionNames, stories:storyNames};
 let daily = true, key = 'running', group = 'states', track, duration, elapsed, start, timer, playing;
 let layout = 'auto', compact = false, mini = false;
 const stage = el('screen'), art = el('art');
 const lineup = el('lineup'), portraits = el('portraits'), comparison = el('compare-scrub');
+const project = el('project'), projects = el('projects');
 let tiles = [];
 const contrast = el('contrast'), systemContrast = matchMedia('(prefers-contrast: more)');
 const palettes = [0,1].map(i => colors.map(pair => rgb(pair[i])));
@@ -432,6 +484,7 @@ function applyContrast(value) {
 contrast.onclick = () => applyContrast(!high);
 systemContrast.addEventListener('change', e => applyContrast(e.matches));
 const icons = {
+  projects:'M3 19V5h7l2 2h9v12zM3 10h18',
   view:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6',
   restore:'M9 3v6H3m18 0h-6V3m0 18v-6h6M3 15h6v6',
   prev:'M5 5v14M19 5 9 12l10 7z', next:'M19 5v14M5 5l10 7-10 7z',
@@ -470,7 +523,7 @@ function icon(id) {
   svg.append(path);
   return svg;
 }
-for (const id of ['view','prev','next','loop','contrast','compare','edit','all','save','png']) {
+for (const id of ['projects','view','prev','next','loop','contrast','compare','edit','all','save','png']) {
   el(id).prepend(icon(id === 'png' ? 'save' : id));
 }
 function filename(subject = track.skin) {
@@ -531,8 +584,22 @@ function drawGrid(canvas, indices, {cell, palette, background}, prior) {
   return canvas;
 }
 el('png').onclick = () => {
+  const button = el('png');
+  if (project.open || button.hasAttribute('aria-disabled')) return;
   const name = filename()+'.png';
-  snapshot().toBlob(blob => { if (blob) download(blob, name); });
+  button.setAttribute('aria-disabled', 'true');
+  updateAnimationButton();
+  const finish = blob => {
+    button.removeAttribute('aria-disabled');
+    updateAnimationButton();
+    if (blob) download(blob, name);
+    else exportMessage.textContent = '生成失败，请重试';
+  };
+  try {
+    snapshot().toBlob(finish);
+  } catch {
+    finish(null);
+  }
 };
 // Share the sheet and labels between the 3840px still and 1920px animation.
 // Capture the settings once. Only a changed portrait or task heading needs
@@ -677,7 +744,7 @@ for (const b of el('layout').children) {
 }
 const skins = [...new Set(tracks.map(t => t.skin))];
 for (const name of skins) skin.add(new Option(name, name));
-for (const [group, entries] of [['choices', names], ['states', stateNames], ['moves', motionNames], ['stories', storyNames]]) {
+for (const [group, entries] of Object.entries(groups)) {
   for (const [id, label] of Object.entries(entries)) {
     const button = document.createElement('button');
     button.textContent = label;
@@ -692,14 +759,14 @@ for (const [group, entries] of [['choices', names], ['states', stateNames], ['mo
     el(group).append(button);
   }
 }
-function selectGroup(next) {
+function selectGroup(next, restored) {
   preview = null;
-  program = null;
+  program = restored?.program ?? null;
   group = next;
   daily = group !== 'choices';
   el('tiny').hidden = !daily;
   if (!daily && layout === 'mini') layout = 'compact';
-  key = {states:'running', moves:'walk', choices:'paper_plane', stories:'approval'}[group];
+  key = restored?.key ?? {states:'running', moves:'walk', choices:'paper_plane', stories:'approval'}[group];
   for (const [name,tab,panel] of [['states','daily','residents'],['moves','motion','gestures'],['stories','story','sequences'],['choices','show','stage-choices']]) {
     el(tab).setAttribute('aria-pressed', name === group);
     el(panel).hidden = name !== group;
@@ -707,7 +774,7 @@ function selectGroup(next) {
   el('layout-title').textContent = daily ? '角色大小' : '舞台大小';
   track = null;
   fit();
-  load();
+  load(restored?.positionMs ?? 0, !restored);
 }
 el('daily').onclick = () => selectGroup('states');
 el('story').onclick = () => selectGroup('stories');
@@ -742,11 +809,11 @@ function paint(clip, target, cache) {
   }
   return end;
 }
-function clips() {
-  return group === 'stories' ? sequences : daily ? residents : tracks;
+function clips(source = group) {
+  return source === 'stories' ? sequences : source === 'choices' ? tracks : residents;
 }
 function title() {
-  return ({choices:names, states:stateNames, moves:motionNames, stories:storyNames})[group][key];
+  return groups[group][key];
 }
 function buildLineup() {
   el('compare-title').textContent = title() + ' · ' + el('grid').textContent;
@@ -801,15 +868,15 @@ let program = null, preview = null;
 function sceneOffset() {
   return program ? program.find(item => item.id === key).start : 0;
 }
-function sceneDuration(id) {
-  const clip = tracks.find(t => t.key === id && t.mode === mode.value && t.skin === skin.value);
+function sceneDuration(id, actor = skin.value, motion = mode.value) {
+  const clip = tracks.find(t => t.key === id && t.mode === motion && t.skin === actor);
   return clip.frames.at(-1)[0];
 }
-function makeProgram(order) {
+function makeProgram(order, actor, motion) {
   let end = 0;
   return order.map(id => {
     const start = end;
-    end += sceneDuration(id);
+    end += sceneDuration(id, actor, motion);
     return {id, start, end};
   });
 }
@@ -862,6 +929,27 @@ const editor = el('editor'), catalog = el('catalog'), orderList = el('order');
 let playlist = [], draft = [], resumeAfterEdit = false;
 const orderFile = el('order-file'), fileStatus = el('file-status');
 const orderFormat = 'eva-playlist/v1';
+async function readStageFile(file) {
+  if (!/\.json$/i.test(file.name) || (file.type && file.type !== 'application/json')) {
+    throw Error('请选择 JSON 文件。');
+  }
+  if (!file.size || file.size > 4096) throw Error('请选择非空且不超过 4 KiB 的文件。');
+  try {
+    const bytes = await file.arrayBuffer();
+    return JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes));
+  } catch {
+    throw Error('读取失败，请检查 UTF-8 和 JSON 格式。');
+  }
+}
+function checkOrder(ids, allowEmpty = false) {
+  if (!Array.isArray(ids) || (!allowEmpty && !ids.length) || ids.length > catalog.children.length) {
+    throw Error(allowEmpty ? '连播或节目单格式错误。' : '节目单应包含 1 至 12 段。');
+  }
+  if (!ids.every(id => typeof id === 'string' && Object.hasOwn(names, id))) {
+    throw Error('无法识别节目单中的表情。');
+  }
+  if (new Set(ids).size !== ids.length) throw Error('同一表情只能加入一次。');
+}
 let orderRevision = 0;
 function orderMessage(message, error = false) {
   fileStatus.textContent = message;
@@ -883,29 +971,20 @@ orderFile.onchange = async () => {
   const revision = ++orderRevision;
   // A second import, an edit or a reopened dialog supersedes this read.
   const current = () => editor.open && revision === orderRevision;
-  if (!/\.json$/i.test(file.name) || (file.type && file.type !== 'application/json')) {
-    return orderMessage('请选择 JSON 节目单文件。', true);
-  }
-  if (!file.size || file.size > 4096) return orderMessage('请选择非空且不超过 4 KiB 的文件。', true);
   orderMessage('正在读取节目单…');
-  let data;
+  let ids;
   try {
-    const bytes = await file.arrayBuffer();
+    const data = await readStageFile(file);
     if (!current()) return;
-    data = JSON.parse(new TextDecoder('utf-8', {fatal:true}).decode(bytes));
-  } catch {
-    if (current()) orderMessage('读取失败，请检查 UTF-8 和 JSON 格式。', true);
+    if (!Array.isArray(data) || data.length !== 2 || data[0] !== orderFormat) {
+      throw Error('节目单格式或版本不受支持。');
+    }
+    ids = data[1];
+    checkOrder(ids);
+  } catch (error) {
+    if (current()) orderMessage(error.message, true);
     return;
   }
-  if (!Array.isArray(data) || data.length !== 2 || data[0] !== orderFormat || !Array.isArray(data[1])) {
-    return orderMessage('节目单格式或版本不受支持。', true);
-  }
-  const ids = data[1];
-  if (!ids.length || ids.length > catalog.children.length) return orderMessage('节目单应包含 1 至 12 段。', true);
-  if (!ids.every(id => typeof id === 'string' && Object.hasOwn(names, id))) {
-    return orderMessage('无法识别节目单中的表情。', true);
-  }
-  if (new Set(ids).size !== ids.length) return orderMessage('同一表情只能加入一次。', true);
   draft = ids;
   showOrder();
   orderList.scrollTop = 0;
@@ -1037,7 +1116,7 @@ el('exit-preview').onclick = () => {
 };
 document.addEventListener('keydown', e => {
   if ((!viewing() && !preview) || e.key !== 'Escape' || e.defaultPrevented || e.isComposing ||
-      e.altKey || e.metaKey || e.ctrlKey || editor.open || lineup.open) return;
+      e.altKey || e.metaKey || e.ctrlKey || editor.open || lineup.open || project.open) return;
   e.preventDefault();
   if (!e.repeat) (viewing() ? view : el('exit-preview')).click();
 });
@@ -1381,6 +1460,7 @@ reduced.addEventListener('change', e => {
   if (!e.matches) return;
   exporting?.controller.abort();
   if (editor.open) editor.close();
+  if (project.open) project.close();
   preview = null;
   program = null;
   const at = elapsed;
@@ -1407,6 +1487,7 @@ document.addEventListener('visibilitychange', () => {
     render();
   }
 });
+/*PROJECTS*/
 new ResizeObserver(fit).observe(stage);
 selectGroup('choices');
 </script>
