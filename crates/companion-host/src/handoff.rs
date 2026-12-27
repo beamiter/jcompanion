@@ -55,6 +55,9 @@ impl Link {
 pub struct HandoffBoard {
     pending: VecDeque<AgentHandoff>,
     links: BTreeMap<String, Link>,
+    // Closed editors have no task ID to report on reconnect. Keep only
+    // their exact outcome, never the title, goal or editable draft.
+    finished: VecDeque<(String, HandoffOutcome)>,
 }
 
 impl HandoffBoard {
@@ -64,12 +67,21 @@ impl HandoffBoard {
         };
         if valid_handoff(handoff)
             && !self.links.contains_key(&handoff.operation_id)
+            && !self
+                .finished
+                .iter()
+                .any(|(id, _)| id == &handoff.operation_id)
             && self.links.len() < MAX_LINKS
         {
             if self.pending.len() >= MAX_PENDING {
                 if let Some(old) = self.pending.pop_front() {
                     self.links.remove(&old.operation_id);
                 }
+            }
+            // Active links take priority. Sharing the limit keeps a replay
+            // within two requests per slot even at full occupancy.
+            if self.links.len() + self.finished.len() >= MAX_LINKS {
+                self.finished.pop_front();
             }
             self.links.insert(
                 handoff.operation_id.clone(),
@@ -108,10 +120,11 @@ impl HandoffBoard {
     }
 
     fn finish_composer(&mut self, operation_id: &str, outcome: HandoffOutcome) -> Option<Request> {
-        let receipt = self.composer_receipt(operation_id, outcome)?;
+        let receipt = self.composer_receipt(operation_id, outcome.clone())?;
         self.pending
             .retain(|item| item.operation_id != operation_id);
         self.links.remove(operation_id);
+        self.finished.push_back((operation_id.into(), outcome));
         Some(receipt)
     }
 
@@ -185,6 +198,7 @@ impl HandoffBoard {
     /// After (re)admission: the coordinator may have restarted and marked these
     /// operations unknown. Replay the settled receipt if one was observed,
     /// otherwise the last state, after re-establishing the task association.
+    /// Explicitly closed or unavailable composers have only a final receipt.
     pub fn reconnected(&self) -> Vec<Request> {
         let mut out = Vec::new();
         for (op, link) in &self.links {
@@ -205,7 +219,22 @@ impl HandoffBoard {
                 }
             }
         }
+        out.extend(self.finished.iter().map(|(operation_id, outcome)| {
+            Request::AgentHandoffReceipt {
+                operation_id: operation_id.clone(),
+                outcome: outcome.clone(),
+            }
+        }));
         out
+    }
+
+    /// The daemon accepts identical receipts idempotently but sends no ACK.
+    /// Retry composer outcomes once on readmission, including when a stale
+    /// queued write was lost before the GUI observed the disconnect.
+    pub(crate) fn take_readmission_reports(&mut self) -> Vec<Request> {
+        let reports = self.reconnected();
+        self.finished.clear();
+        reports
     }
 
     /// Unopened handoffs are dropped (the coordinator then sees no receipt);
@@ -425,5 +454,35 @@ mod tests {
         assert!(board.take().is_none());
         board.disconnected();
         assert_eq!(board.linked_tasks().collect::<Vec<_>>(), ["task"]);
+    }
+
+    #[test]
+    fn composer_receipts_yield_capacity_to_active_tasks_and_never_exceed_the_send_queue() {
+        let mut board = HandoffBoard::default();
+        for i in 0..MAX_LINKS + 4 {
+            let op = format!("closed-{i}");
+            composer(&mut board, &op);
+            board.closed(&op).unwrap();
+        }
+        let replay = board.reconnected();
+        assert_eq!(replay.len(), MAX_LINKS);
+        assert!(
+            matches!(&replay[0], Request::AgentHandoffReceipt { operation_id, .. } if operation_id == "closed-4")
+        );
+        board.observe(&handoff("closed-4"));
+        assert!(board.take().is_none(), "a cached operation cannot reopen");
+        for i in 0..MAX_LINKS {
+            let op = format!("active-{i}");
+            let task = format!("task-{i}");
+            composer(&mut board, &op);
+            board.created(&op, &task).unwrap();
+            board
+                .status(&task, AgentTaskState::Working, AgentValidation::Running)
+                .unwrap();
+            let replay = board.reconnected();
+            assert_eq!(replay.len(), MAX_LINKS + i + 1);
+            assert!(replay.len() <= crate::WORKER_QUEUE_CAPACITY);
+        }
+        assert_eq!(board.linked_tasks().count(), MAX_LINKS);
     }
 }

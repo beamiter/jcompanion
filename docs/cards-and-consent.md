@@ -297,6 +297,20 @@ A committed explicit-dialogue decision whose offer is `offer_agent_task` becomes
 
 The host opens its **existing** task composer prefilled. The user edits the title and goal, chooses repository, provider and validation, and creates the task; starting the agent and every approval inside it remain the task panel's own actions. The host reports `AgentHandoffReceipt`: `composer_opened`, `composer_closed` (operation cancelled, watch stopped), `unavailable{reason}` (e.g. agent tasks disabled; failed), or `task_created{agent_task_id}` (running). It then sends `AgentTaskStatus{state, validation}` from its task runtime on every change, and again after re-admission. Only the bound host may report, only for the task it created, and only with legal transitions (a cancelled handoff cannot become a task; a finished one stays finished). States map to world facts on the operation's task ref: working/waiting → running, ready for review → needs review (still not done), completed → succeeded, failed → failed. **Completion counts as verified success only when the task's validation passed.** The watch goal turns ready-for-review, failure or completion into a local notice. After a coordinator restart the operation is `unknown` until that same host reports again; a host that restarted has lost the link, so the operation stays unknown rather than being guessed.
 
+A window can have several handoffs. Each native task ID belongs to one
+handoff. Once a task is created, closing its editor cannot cancel it or
+replace its result. A later archive event can clear a notice while the
+host keeps the settled outcome for reconnects.
+
+If the editor closes before a task is created, the host keeps the
+operation ID and exact close or unavailable outcome. It retries once
+on the next admission to the same companion profile, including when a
+window resumes after a withdrawal. No draft text is kept for this retry.
+Active handoffs take priority over older editor receipts within the
+32-operation limit. This is best-effort recovery in the running host.
+A profile change clears the associations without cancelling tasks.
+Exiting the host discards the in-memory receipts.
+
 With proactivity enabled, Eva can display a local notice for a newly authenticated failed jsh validation on an approved handoff. Workspace verifies the shell receipt against the validation process and its task binding. The host carrying the active Eva body receives the notice in the handoff’s project or exact task context. After an explicit plan-control transfer is accepted, the current receiving pane can also receive fresh failures from that plan’s proven handoffs. The receiving host negotiates the optional `plan_validation_notices_v1` capability for this exact-pane projection. The coordinator rechecks the original executor, task binding and current control grant. A transferred notice stays with its authorized receiving pane. The originating host retains its existing project or exact-task visibility through standard notices.
 
 Each failed receipt has its original five-minute notification deadline. It can be delivered once to each eligible destination while fresh, subject to the existing quiet settings, focus and task pauses, input and voice holds, request concurrency and rate limits. Delivery tracking for a destination survives a transfer away and back for the same receipt. Changing the recipient scope, losing the transferred control grant or replacing the receipt withdraws the corresponding notice. Starting another validation, archiving or settling the task, and a passing validation receipt also clear its failure notice. Replayed receipts are deduplicated by the operation ledger. This local projection adds no model request.

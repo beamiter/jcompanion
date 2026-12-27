@@ -1254,14 +1254,15 @@ impl<W: Fn()> HostWorker<W> {
             accepted |= replies
                 .iter()
                 .any(|reply| matches!(reply, Reply::HostAccepted { .. }));
-            admitted |= replies.iter().any(|reply| {
-                matches!(
-                    reply,
-                    Reply::HostActivated { .. } | Reply::WithdrawalResumed { .. }
-                )
-            });
             let reconnect = replies.iter().any(requires_reconnect);
             for reply in replies {
+                match &reply {
+                    Reply::HostActivated { .. } | Reply::WithdrawalResumed { .. } => {
+                        admitted = true
+                    }
+                    Reply::WithdrawalReady { .. } => admitted = false,
+                    _ => {}
+                }
                 self.events
                     .try_send(WorkerEvent::Reply(reply))
                     .map_err(|_| io::Error::other("GUI event queue saturated"))?;
@@ -1595,7 +1596,7 @@ impl SharedHost {
     }
     fn send_handoff(&mut self, request: Option<Request>) {
         if let Some(request) =
-            request.filter(|_| self.gate.delegation_supported && self.gate.admitted)
+            request.filter(|_| self.gate.delegation_supported && self.gate.admits_work_card())
         {
             self.send(request);
         }
@@ -2108,12 +2109,12 @@ impl SharedHost {
         }
         if !self.gate.delegation_supported || self.failed {
             self.handoffs.disconnected();
-        } else if self.gate.admitted && self.gate.admission_generation() != self.handoff_generation
+        } else if self.gate.admits_work_card()
+            && self.gate.admission_generation() != self.handoff_generation
         {
-            // A fresh admission may follow a coordinator restart: resend what
-            // the task runtime last reported for every created task.
+            // Only the newly admitted connection can settle a lost report.
             self.handoff_generation = self.gate.admission_generation();
-            for request in self.handoffs.reconnected() {
+            for request in self.handoffs.take_readmission_reports() {
                 self.send(request);
             }
         }
@@ -2333,7 +2334,7 @@ impl SharedHost {
             || (matches!(request, Request::PlanRepairPropose { .. })
                 && !self.gate.plan_repair_supported())
             || (matches!(request, Request::AgentTaskProgress { .. })
-                && !self.gate.agent_task_progress_supported())
+                && (!self.gate.agent_task_progress_supported() || !self.gate.admits_work_card()))
         {
             return;
         }

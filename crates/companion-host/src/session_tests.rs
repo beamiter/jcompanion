@@ -359,16 +359,7 @@ fn changing_panes_does_not_dismiss_the_desktop_lock_or_accept_an_old_ready() {
 #[test]
 fn created_handoffs_replay_only_after_a_valid_same_profile_reconnect() {
     for same_profile in [true, false] {
-        let (mut host, requests, events) = unthreaded_native_host();
-        // Model a task window admitted without a body grant.
-        host.gate.token = None;
-        host.gate.delegation_supported = true;
-        let context = observe(&mut host, 1);
-        events
-            .send(WorkerEvent::Reply(handoff(&context, "operation")))
-            .unwrap();
-        assert!(host.poll());
-        assert!(host.take_handoff().is_some());
+        let (mut host, requests, events) = open_composer();
         host.handoff_created("operation", "native-task");
         host.agent_task_status(
             "native-task",
@@ -377,32 +368,7 @@ fn created_handoffs_replay_only_after_a_valid_same_profile_reconnect() {
         );
         requests.try_iter().for_each(drop);
         events.send(WorkerEvent::Disconnected).unwrap();
-        let mut handshake = reconnect();
-        if !same_profile {
-            let WorkerEvent::Reply(Reply::HostAccepted { companion_id, .. }) = &mut handshake
-            else {
-                unreachable!()
-            };
-            *companion_id = "different-profile".into();
-        }
-        events.send(handshake).unwrap();
-        assert!(host.poll());
-        assert!(matches!(
-            requests.try_recv(),
-            Ok(Request::ActivateHost { .. })
-        ));
-        assert!(requests.try_recv().is_err());
-        events
-            .send(WorkerEvent::Reply(Reply::HostActivated {
-                connection_nonce: "replacement".into(),
-                host_id: "h".into(),
-                incarnation: 1,
-                surface_id: "surface".into(),
-                admission_epoch: 1,
-            }))
-            .unwrap();
-        assert!(host.poll());
-        assert!(host.gate.admits_work_card());
+        rejoin(&mut host, &requests, &events, replacement(same_profile));
         let replay: Vec<_> = requests.try_iter().collect();
         if same_profile {
             assert_eq!(replay, host.handoffs.reconnected());
@@ -486,4 +452,175 @@ fn queued_task_callbacks_cannot_cross_the_next_admission_handshake() {
         })
         .unwrap();
     assert_eq!(sent, reports);
+}
+
+fn open_composer() -> (
+    SharedHost,
+    mpsc::Receiver<Request>,
+    mpsc::SyncSender<WorkerEvent>,
+) {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.token = None;
+    host.gate.delegation_supported = true;
+    let context = observe(&mut host, 1);
+    events
+        .send(WorkerEvent::Reply(handoff(&context, "operation")))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.take_handoff().is_some());
+    host.handoff_opened("operation");
+    requests.try_iter().for_each(drop);
+    (host, requests, events)
+}
+
+fn replacement(same_profile: bool) -> WorkerEvent {
+    let mut handshake = reconnect();
+    if !same_profile {
+        let WorkerEvent::Reply(Reply::HostAccepted { companion_id, .. }) = &mut handshake else {
+            unreachable!()
+        };
+        *companion_id = "different-profile".into();
+    }
+    handshake
+}
+
+fn rejoin(
+    host: &mut SharedHost,
+    requests: &mpsc::Receiver<Request>,
+    events: &mpsc::SyncSender<WorkerEvent>,
+    handshake: WorkerEvent,
+) {
+    events.send(handshake).unwrap();
+    assert!(host.poll());
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::ActivateHost { .. })
+    ));
+    assert!(requests.try_recv().is_err());
+    events
+        .send(WorkerEvent::Reply(Reply::HostActivated {
+            connection_nonce: "replacement".into(),
+            host_id: "h".into(),
+            incarnation: 1,
+            surface_id: "surface".into(),
+            admission_epoch: 1,
+        }))
+        .unwrap();
+    assert!(host.poll());
+    assert!(host.gate.admits_work_card());
+}
+
+#[test]
+fn composer_outcome_survives_disconnect_before_or_after_the_gui_observes_it() {
+    for (late, same_profile) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut host, requests, events) = open_composer();
+        events.send(WorkerEvent::Disconnected).unwrap();
+        if !late {
+            assert!(host.poll());
+        }
+        host.handoff_unavailable("operation", "runtime_busy");
+        host.handoff_closed("operation"); // A duplicate callback cannot change the reason.
+        let expected = Request::AgentHandoffReceipt {
+            operation_id: "operation".into(),
+            outcome: HandoffOutcome::Unavailable {
+                reason: "runtime_busy".into(),
+            },
+        };
+        if late {
+            // The worker discards this stale queued message on the next socket.
+            assert_eq!(requests.try_recv().unwrap(), expected);
+        }
+        assert!(requests.try_recv().is_err());
+        rejoin(&mut host, &requests, &events, replacement(same_profile));
+        if same_profile {
+            assert_eq!(requests.try_recv().unwrap(), expected);
+        }
+        assert!(host.take_handoff().is_none());
+        assert!(requests.try_recv().is_err());
+        events.send(WorkerEvent::Disconnected).unwrap();
+        rejoin(&mut host, &requests, &events, reconnect());
+        assert!(
+            requests.try_recv().is_err(),
+            "do not replay an old close on every later admission"
+        );
+    }
+}
+
+#[test]
+fn composer_close_waits_for_matching_withdrawal_resume() {
+    let (mut host, requests, events) = open_composer();
+    host.send(Request::Withdraw);
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::WithdrawIntent { intent: 1, .. })
+    ));
+    events
+        .send(WorkerEvent::Reply(Reply::WithdrawalReady {
+            connection_nonce: "connection".into(),
+            host_id: "h".into(),
+            incarnation: 1,
+            surface_id: "surface".into(),
+            intent: 1,
+            retired_token: None,
+        }))
+        .unwrap();
+    assert!(host.poll());
+    host.handoff_closed("operation");
+    assert!(requests.try_recv().is_err());
+    host.cancel_withdrawal();
+    assert!(matches!(
+        requests.try_recv(),
+        Ok(Request::ResumeWithdrawal { intent: 1, .. })
+    ));
+    for nonce in ["stale", "connection"] {
+        events
+            .send(WorkerEvent::Reply(Reply::WithdrawalResumed {
+                connection_nonce: nonce.into(),
+                host_id: "h".into(),
+                incarnation: 1,
+                surface_id: "surface".into(),
+                intent: 1,
+                retired_token: None,
+                admission_epoch: 2,
+            }))
+            .unwrap();
+        assert!(host.poll());
+        if nonce == "connection" {
+            assert_eq!(
+                requests.try_recv().unwrap(),
+                Request::AgentHandoffReceipt {
+                    operation_id: "operation".into(),
+                    outcome: HandoffOutcome::ComposerClosed,
+                }
+            );
+        }
+        assert!(requests.try_recv().is_err());
+        assert!(host.take_handoff().is_none());
+    }
+}
+
+#[test]
+fn composer_close_waits_for_a_connection_that_negotiates_delegation() {
+    let (mut host, requests, events) = open_composer();
+    events.send(WorkerEvent::Disconnected).unwrap();
+    assert!(host.poll());
+    host.handoff_closed("operation");
+    rejoin(
+        &mut host,
+        &requests,
+        &events,
+        WorkerEvent::Reply(accepted("replacement", "legacy-boot")),
+    );
+    assert!(!host.gate.delegation_supported);
+    assert!(requests.try_recv().is_err());
+    events.send(WorkerEvent::Disconnected).unwrap();
+    rejoin(&mut host, &requests, &events, reconnect());
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        Request::AgentHandoffReceipt {
+            operation_id: "operation".into(),
+            outcome: HandoffOutcome::ComposerClosed,
+        }
+    );
+    assert!(requests.try_recv().is_err());
 }
