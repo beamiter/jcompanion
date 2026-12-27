@@ -191,6 +191,14 @@ selector ranges from 0.5× to 2×. Changing speed preserves the playback positio
 The loop button normally repeats the current clip. Moving the page to the
 background holds the current frame until the page is visible again.
 
+Choose **专注观看** or focus the artwork and press **F** to fill the browser
+window with the player. This hides the editor and keeps the playback
+controls. The automatic layout adapts to the extra space. A manually
+selected size stays selected. **退出专注**, **F** on the artwork or **Esc**
+returns to the editor without restarting playback. During a selection
+preview, the first **Esc** leaves the expanded view. A second **Esc**
+ends the preview and restores the saved position.
+
 Select **连播全部** to play each expression once, starting with the selected
 one and wrapping around the list. At 1×, all twelve take 60.5 seconds.
 
@@ -219,7 +227,10 @@ table above. This example plays four scenes in 21.6 seconds at 1×.
 ```
 
 Loop repeats the current program. Use the previous and next scene buttons or Page Up and Page Down with focus
-on the stage to skip a scene. A skip while paused stays paused. **结束连播**
+on the stage to skip a scene. The menu between **上一段** and **下一段**
+jumps directly to a scene in the current order. During a selection preview,
+only scenes that overlap the selection are available. Jumping back to the
+first one starts at the selection boundary. A skip while paused stays paused. **结束连播**
 keeps the current clip and position. Changing tabs or enabling static motion
 exits the program. The upper scrubber moves within the current clip.
 Drag **全程** to pause anywhere in the program, including
@@ -245,6 +256,9 @@ the program at 1×. Otherwise they refer to the current clip at 1×.
 
 1. Seek to the first frame you want and choose **设为起点**. Seek to the
    end and choose **设为终点**. Marking a position pauses playback.
+   In the regular view, focus the artwork and press **I** and **O** to
+   set the same marks. During a program, **选中本段** sets both marks to
+   the exact boundaries of the current scene and keeps your position.
 2. For finer control, type seconds to three decimal places. A blank start
    uses the beginning and a blank end uses the full duration. Set at
    least one endpoint. The end must follow the start.

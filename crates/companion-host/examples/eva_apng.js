@@ -4,7 +4,7 @@ const animation = el('animation'), programExport = el('program-export');
 const compareAnimation = el('compare-animation');
 const pauseExport = el('pause-export'), comparePause = el('compare-pause');
 const cutExport = el('cut-export'), cutStart = el('cut-start'), cutEnd = el('cut-end');
-const cutPreview = el('cut-preview');
+const cutPreview = el('cut-preview'), cutScene = el('cut-scene');
 const cutPause = el('cut-pause'), cutProgress = el('cut-progress');
 const markStart = el('mark-start'), markEnd = el('mark-end'), cutClear = el('cut-clear');
 const exportMessage = el('export-message');
@@ -104,6 +104,15 @@ cutClear.onclick = () => {
   cutStart.value = cutEnd.value = '';
   updateAnimationButton();
   cutStart.focus();
+};
+cutScene.onclick = () => {
+  if (!program || play.disabled) return;
+  if (playing) play.click();
+  leavePreviewAtPlayhead();
+  const scene = program.find(item => item.id === key);
+  cutStart.value = (scene.start/1000).toFixed(3);
+  cutEnd.value = (scene.end/1000).toFixed(3);
+  updateAnimationButton();
 };
 
 // Merge timestamps, not frame numbers. Each shorter gesture holds its
@@ -279,6 +288,7 @@ function updateAnimationButton() {
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
   const busy = comparePNG.hasAttribute('aria-disabled');
   const cutting = exporting?.button === cutExport;
+  cutScene.hidden = !program || cutting;
   cutPause.hidden = cutProgress.hidden = !cutting;
   cutPreview.hidden = cutClear.hidden = el('cut-message').hidden = cutting;
   cutPause.textContent = exporting?.paused ? '继续选段导出' : '暂停选段导出';

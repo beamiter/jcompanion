@@ -118,6 +118,28 @@ try {
   el('show').click();
   el('layout').children[0].click();
   seek(0);
+  press(stage, 'f');
+  const player = stage.closest('article');
+  const checkView = () => {
+    check(viewing() && document.activeElement === stage && player.clientWidth === innerWidth &&
+      player.clientHeight === innerHeight && player.scrollHeight === player.clientHeight &&
+      player.scrollWidth === player.clientWidth, 'focus view does not fit');
+    fitInside(view, player);
+    fitInside(art, stage);
+    fitInside(scrub, player);
+  };
+  checkView();
+  press(stage, 'i');
+  check(!cutStart.value && !el('cut').open, 'hidden cut editing');
+  press(stage, 'ArrowRight');
+  view.click();
+  check(!viewing() && !playing && elapsed === 120 && document.activeElement === stage, 'restore stage');
+  press(stage, 'i');
+  press(stage, 'ArrowRight');
+  press(stage, 'o');
+  check(cutStart.value === '0.120' && cutEnd.value === '0.240' && el('cut').open, 'cut shortcuts');
+  cutClear.click();
+  seek(0);
   press(stage, 'ArrowRight');
   check(elapsed === 120, 'paper frame');
   el('prev').click();
@@ -198,6 +220,17 @@ try {
   fitInside(programExport, el('actions'));
   check(programScrub.clientWidth >= 90, 'program scrubber too small');
   const seekAll = ms => { programScrub.value = ms; programScrub.oninput(); };
+  const jump = index => { part.selectedIndex = index; part.onchange(); };
+  fitInside(part, el('program'));
+  check(part.length === 12 && part.value === key && !cutScene.hidden, 'program chapters');
+  jump(7);
+  check(playing && key === program[7].id && elapsed === 0, 'jump while playing');
+  seek(123);
+  cutScene.click();
+  check(!playing && elapsed === 123 && cutStart.valueAsNumber * 1000 === program[7].start &&
+    cutEnd.valueAsNumber * 1000 === program[7].end, 'select current scene');
+  fitInside(cutScene, el('cut'));
+  cutClear.click();
   seekAll(4357);
   markStart.click();
   seekAll(8071);
@@ -219,6 +252,17 @@ try {
     cutPreview.click();
     check(playing && key === 'moon_boat' && elapsed === 4357 && scrub.max === '3714' &&
       programScrub.value === '4357' && loop.title.includes('选段'), 'preview across program');
+    view.click();
+    checkView();
+    fitInside(part, player);
+    check(playing && [...part.options].every((option,i) => option.disabled === (i > 1)),
+      'preview chapter limits');
+    jump(1);
+    check(playing && elapsed === 0 && key === 'snow_day', 'preview chapter jump');
+    jump(0);
+    check(playing && elapsed === 4357 && key === 'moon_boat', 'partial chapter start');
+    press(stage, 'Escape');
+    check(!viewing() && playing && preview && elapsed === 4357, 'escape view keeps preview');
     advance(1362);
     check(playing && key === 'snow_day' && elapsed === 0 && scrub.value === '2043' &&
       el('later').disabled && !el('earlier').disabled, 'preview boundary at 1.5x');
@@ -353,12 +397,16 @@ try {
     el('summary').textContent.includes('0:15.7'), 'reorder and remove');
   begin.click();
   check(playing && key === 'moon_boat' && program.length === 3 && programScrub.max === '15700', 'custom start');
+  check([...part.options].map(option => option.value).join() === 'moon_boat,quiet,curious',
+    'custom chapters');
   seekAll(6400);
   check(!playing && key === 'quiet' && elapsed === 0, 'custom boundary');
   markStart.click();
   seekAll(program[2].start);
   markEnd.click();
   cutPreview.click();
+  check(part.options[0].disabled && !part.options[1].disabled && part.options[2].disabled,
+    'exact chapter bounds');
   press(stage, 'End');
   check(!playing && key === 'quiet' && elapsed === duration-1 && el('earlier').disabled &&
     el('later').disabled, 'custom single-scene range ends exactly at next scene');
@@ -453,6 +501,13 @@ try {
   check(!el('help').textContent.includes('空格') && !stage.getAttribute('aria-label').includes('方向键'),
     'stale motion freeze hints');
   el('dismiss').click();
+  view.click();
+  checkView();
+  press(stage, ' ');
+  press(stage, 'O');
+  check(!playing && !cutEnd.value && !program && cutScene.hidden, 'still view respects reduced motion');
+  press(stage, 'Escape');
+  check(!viewing() && !playing, 'leave still view');
   parent.document.title = 'PASS ' + count;
 } catch (error) {
   parent.document.title = 'FAIL ' + error.message;
