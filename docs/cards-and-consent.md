@@ -24,6 +24,11 @@ One-time approval covers the question and any bounded read-only tool rounds it n
 Open a failed Block's menu in Anvil, Forge, Ember or Frost and choose **Analyze failure with Eva**. The preview presents the command, exit status and a bounded excerpt of the retained output. In Aether, choose **Review failed command output** in the work card to see the output excerpt. The review contains up to 4096 UTF-8 bytes. The reviewed text goes to Eva only when the user sends it in the originating pane's context.
 
 ## Dialogue
+The shared host keeps only the newest unread progress update for a turn.
+When the answer arrives it replaces that update. Starting a new conversation
+or clearing the current one routes earlier answers to their original cards
+even in the same pane and revision. This includes answers waiting to be displayed.
+
 DialogueStart carries explicit user text <=8192 bytes. A missing or invalid private `PROFILE/provider.json` leaves the work card in local mode. Enabled config rejects duplicate and unknown fields and checks the file owner and mode. The worker resolves credentials when dispatching an enabled provider request. The provider adapter README lists the exact configuration. The [implementation record](evidence/eva-plan-2026-11-30.md) includes the real connection, usage, and dialogue results.
 
 One text request is in-flight at a time. Context and source peer are retained in the turn ledger; reconnect does not replay old turns. Cancel requests remain pending until the bounded worker exits. `generated` and `DialogueDisplayed` are separate; generation never implies task success or actual audio playback. Model gesture/intent proposals do not execute actions or override behavior. A memory proposal is shown as **pending review, not saved**, and cannot invoke memory approval.
@@ -145,6 +150,27 @@ order. Pass any one of them to `--scope`. To continue, pass the non-null
 `next_after` string to `--memory-scopes --after`. A null cursor ends the
 list. All local memory reads accept `--socket PATH` and stop on desktop
 lock or loss of the desktop observer. Keep scope names private.
+
+### Preview recall for a question
+
+Run `jcompaniond --memory-preview --scope global|project:ID|task:ID`.
+After the coordinator accepts `memory_preview_v1`, confirm a project or task
+scope and enter the question on one line. Global scope skips confirmation.
+Use at most 8192 UTF-8 bytes through stdin or 4094 bytes at a Linux terminal.
+The terminal may echo your input. The CLI reads no question from arguments.
+
+The JSON report shows `scope`, `as_of_ms`, `selection` and up to four unexpired
+`entries` in recall order. Use `--zh` for a Chinese summary. A `matched` result
+only lists hits. With no hits, `fallback` lists the strongest candidates by
+effective confidence, recency and ID. An `empty` result has no candidates.
+The coordinator checks keys and bodies locally. Only metadata crosses back
+to the client. Keys and scope names may still be sensitive.
+
+The preview stores no question and makes no model request. Both
+`model_retrieval_granted` and `context_budget_applied` are false.
+Dialogue needs its own scope grants and checks the 4096-byte memory
+budget across scopes. Paused memory blocks previews. An old coordinator
+requires an upgrade before the CLI will prompt for a question.
 
 ### Count memories by kind
 

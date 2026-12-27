@@ -826,6 +826,7 @@ class Confidence(CognitionContracts):
             listener.listen(1)
             listener.settimeout(3)
             for command, feature in [("--memory-stats", "memory_stats_v1"),
+                                     ("--memory-preview", "memory_preview_v1"),
                                      ("--memory-expiring", "memory_expiring_v1"),
                                      ("--memory-set-expiry", "memory_set_expiry_v1"),
                                      ("--memory-rename", "memory_rename_v1"),
@@ -865,6 +866,7 @@ class Confidence(CognitionContracts):
                         self.assertIn(f"upgrade the coordinator to use {command}", err)
                         self.assertNotIn("[y/N]", err)
                         self.assertNotIn("New key", err)
+                        self.assertNotIn("Question (", err)
                         self.assertNotIn("private", err)
 
     def test_duplicates_bind_scope_context_and_revision_without_sending_text(self):
@@ -983,6 +985,130 @@ class Confidence(CognitionContracts):
         self.assertEqual(stale.stdout, "")
         self.assertIn("refresh --memory-list", stale.stderr)
         self.assertNotIn("secret-key", stale.stderr)
+        self.assertFalse(self.requests())
+
+    def test_preview_matches_authorized_question_recall_without_granting_access(self):
+        self.provider([{"status": 200, "body": envelope(reply())} for _ in range(2)])
+        host = self.host("preview-recall", FEATURES + ["memory_preview_v1"])
+        context = host.context(project="alpha")
+        scope = {"kind": "project", "id": "alpha"}
+        question = "怎么测量窗口渲染延迟？"
+        texts = {"render": "窗口渲染延迟基准 private-render", "window": "窗口 private-window"}
+        for key, value in texts.items():
+            self.put(host, context, key, value)
+        other = self.put(host, context, "unrelated", "bookkeeping")
+        self.assess(host, context, other, 1000)
+        self.put(host, context, "foreign", question, scope={"kind": "global"})
+        host.send({"type": "memory_preview", "context": context, "scope": scope, "question": question})
+        preview = host.until("memory_preview")
+        self.assertEqual(set(preview), {"type", "context", "scope", "as_of_ms", "selection", "entries"})
+        self.assertEqual((preview["context"], preview["scope"]), (context, scope))
+        self.assertEqual(preview["selection"], "matched")
+        keys = [item["key"] for item in preview["entries"]]
+        self.assertEqual(keys, ["render", "window"])
+        for field in [question, "private-", "explicit-confidence-fixture", "source_refs", "excerpt"]:
+            self.assertNotIn(field, json.dumps(preview, ensure_ascii=False))
+        self.assertFalse(self.requests())
+        self.assertEqual(self.ask(host, context, "before-preview-grant", question)["status"], "generated")
+        self.assertEqual(self.memories_sent(), [])
+        host.send({"type": "memory_use", "context": context, "scopes": [scope]})
+        self.assertEqual(host.until("memory_result")["status"], "retrieval_scopes_updated")
+        self.assertEqual(self.ask(host, context, "after-preview-grant", question)["status"], "generated")
+        self.assertEqual([row["text"] for row in self.memories_sent()], [f"{k}: {texts[k]}" for k in keys])
+
+    def test_preview_negotiates_independently_and_respects_scope_pause_and_lock(self):
+        base = self.host("no-preview", FEATURES + ["memory_search_v1", "memory_stats_v1"])
+        context = base.context(project="alpha")
+        row = self.put(base, context, "ranking", "private body")
+        self.assess(base, context, row, 777)
+        request = {"type": "memory_preview", "context": context, "question": "ranking",
+                   "scope": {"kind": "project", "id": "alpha"}}
+        base.send(request)
+        self.assertEqual(base.until("operation_error")["reason"], "memory_preview_not_negotiated")
+        host = self.host("preview-no-confidence", LEGACY + ["memory_preview_v1"])
+        request["context"] = host.context(project="alpha")
+        host.send(request)
+        entry, = host.until("memory_preview")["entries"]
+        self.assertEqual(entry["id"], row["entry"]["id"])
+        self.assertIsNone(entry.get("confidence"))
+        host.send({**request, "scope": {"kind": "project", "id": "beta"}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_scope_denied")
+        host.send({**request, "context": {**request["context"], "revision": 99}})
+        self.assertEqual(host.until("memory_result")["status"], "memory_stale_context")
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        host.send(request)
+        self.assertEqual(host.until("memory_result")["status"], "memory_paused")
+        result = self.read_cli("--memory-preview", "--scope", "project:alpha", answer="y\nranking\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("memory_paused", result.stderr)
+        desktop = history_contracts.DesktopPeer(self.path, "preview-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        self.assertFalse(self.requests())
+
+    def test_preview_cli_bounds_fallback_and_shows_candidates_before_budget(self):
+        host = self.host("preview-cli")
+        context = host.context(project="alpha")
+        row = self.put(host, context, "large", "private-" * 1024)
+        self.assess(host, context, row, 930, 86_400_000)
+        for i in range(5):
+            self.put(host, context, f"new-{i}", "irrelevant")
+        db = self.profile / "memory.sqlite"
+        snapshot = db.read_bytes()
+        args = ["--memory-preview", "--scope", "project:alpha"]
+        match = self.read_cli(*args, answer="y\nprivate needle\r\n")
+        self.assertEqual(match.returncode, 0, match.stderr)
+        self.assertEqual(match.stderr.count("[y/N]"), 1)
+        self.assertIn("Question (", match.stderr)
+        report = json.loads(match.stdout)
+        self.assertEqual(report["selection"], "matched")
+        self.assertFalse(report["context_budget_applied"])
+        self.assertFalse(report["model_retrieval_granted"])
+        best, = report["entries"]
+        self.assertEqual((best["key"], best["confidence"]["permille"]), ("large", 930))
+        fallback = self.read_cli(*args, answer="y\norchards")
+        self.assertEqual(fallback.returncode, 0, fallback.stderr)
+        report = json.loads(fallback.stdout)
+        self.assertEqual(report["selection"], "fallback")
+        self.assertEqual([item["key"] for item in report["entries"]], ["large", "new-4", "new-3", "new-2"])
+        zh = self.read_cli(*args, "--zh", answer="y\norchards\n")
+        self.assertEqual(zh.returncode, 0, zh.stderr)
+        for label in ["未命中", "有效置信度", "large", "未调用模型"]:
+            self.assertIn(label, zh.stdout)
+        empty = self.read_cli("--memory-preview", "--scope", "global", answer="x" * 8192 + "\n")
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertNotIn("[y/N]", empty.stderr)
+        self.assertEqual(json.loads(empty.stdout)["selection"], "empty")
+        self.assertEqual(json.loads(empty.stdout)["entries"], [])
+        for result in [match, fallback, zh, empty]:
+            for private in ["needle", "orchards", "private-", "source_event_id", "source_refs",
+                            "excerpt", "explicit-confidence-fixture", '"value"']:
+                self.assertNotIn(private, result.stdout + result.stderr)
+        self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
+    def test_preview_cli_requires_one_scope_confirmation_then_one_valid_line(self):
+        args = ["--memory-preview", "--scope", "global"]
+        for options in [args[:1], [*args, "--scope", "global"], [*args, "--limit", "3"],
+                        [*args, "--zh", "--zh"], [*args, "secret"], [*args, "--no-excerpt"]]:
+            result = self.read_cli(*options, answer="valid\n")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("Question (", result.stderr)
+        for answer in ["", "  \n", "secret\0x\n", "secret" + "界" * 2730 + "\n"]:
+            result = self.read_cli(*args, answer=answer)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("secret", result.stderr)
+        cancelled = self.read_cli("--memory-preview", "--scope", "task:task1", answer="n\nsecret\n")
+        self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+        self.assertEqual(cancelled.stdout, "")
+        self.assertNotIn("Question (", cancelled.stderr)
         self.assertFalse(self.requests())
 
     def test_stats_use_separate_negotiation_and_disclose_only_aggregate_counts(self):

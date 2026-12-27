@@ -13,22 +13,8 @@ fn usage() -> io::Error {
     io::Error::other("usage: jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]")
 }
 
-pub fn stats(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
-    let (mut scope, mut socket, mut zh) = (None, None, false);
-    while let Some(flag) = arguments.next() {
-        match flag.to_str() {
-            Some("--scope") if scope.is_none() => {
-                let name = arguments.next().ok_or_else(usage)?;
-                scope = Some(name.to_str().and_then(parse_scope).ok_or_else(usage)?);
-            }
-            Some("--socket") if socket.is_none() => {
-                socket = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
-            }
-            Some("--zh") if !zh => zh = true,
-            _ => return Err(usage()),
-        }
-    }
-    let scope = scope.ok_or_else(usage)?;
+pub fn stats(arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
+    let (scope, socket, zh) = scope_options(arguments, usage)?;
     let Some((mut client, context)) =
         management_client(socket, &scope, Action::Stats).map_err(|error| {
             if error.kind() == io::ErrorKind::Unsupported {

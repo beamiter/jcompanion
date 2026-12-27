@@ -1,9 +1,11 @@
 //! Explicit local memory management through authenticated host IPC.
 mod duplicates;
 mod expiring;
+mod preview;
 mod stats;
 mod write;
 pub use expiring::expiring;
+pub use preview::preview;
 pub use stats::stats;
 pub use write::{add, delete, edit, rename, set_expiry, set_kind};
 
@@ -29,6 +31,7 @@ enum Action {
     Index,
     Search,
     Stats,
+    Preview,
     Expiring,
     SetExpiry,
     Duplicates,
@@ -307,6 +310,8 @@ fn connect_management(
             requested.push(HostFeature::MemorySearchV1);
         } else if matches!(action, Action::Stats) {
             requested.push(HostFeature::MemoryStatsV1);
+        } else if matches!(action, Action::Preview) {
+            requested.push(HostFeature::MemoryPreviewV1);
         } else if matches!(action, Action::Expiring) {
             requested.push(HostFeature::MemoryExpiringV1);
         } else if matches!(action, Action::SetExpiry) {
@@ -346,6 +351,7 @@ fn connect_management(
                 Action::Index
                     | Action::Search
                     | Action::Stats
+                    | Action::Preview
                     | Action::Expiring
                     | Action::SetExpiry
                     | Action::Duplicates
@@ -433,6 +439,7 @@ fn management_client(
             Action::Index => prompt("list")?,
             Action::Search => prompt("search")?,
             Action::Stats => prompt("stats")?,
+            Action::Preview => prompt("preview")?,
             Action::Expiring => prompt("expiring")?,
             Action::SetExpiry => prompt("set_expiry")?,
             Action::Duplicates => prompt("duplicates")?,
@@ -499,6 +506,27 @@ pub fn scopes(mut arguments: impl Iterator<Item = OsString>) -> io::Result<()> {
     writeln!(io::stdout().lock(), "{}", terminal_safe_json(&report))
 }
 
+fn scope_options(
+    mut arguments: impl Iterator<Item = OsString>,
+    usage: fn() -> io::Error,
+) -> io::Result<(MemoryScope, Option<PathBuf>, bool)> {
+    let (mut scope, mut socket, mut zh) = (None, None, false);
+    while let Some(flag) = arguments.next() {
+        match flag.to_str() {
+            Some("--scope") if scope.is_none() => {
+                let name = arguments.next().ok_or_else(usage)?;
+                scope = Some(name.to_str().and_then(parse_scope).ok_or_else(usage)?);
+            }
+            Some("--socket") if socket.is_none() => {
+                socket = Some(PathBuf::from(arguments.next().ok_or_else(usage)?));
+            }
+            Some("--zh") if !zh => zh = true,
+            _ => return Err(usage()),
+        }
+    }
+    Ok((scope.ok_or_else(usage)?, socket, zh))
+}
+
 // Emit only canonical --scope arguments, with a strictly advancing cursor.
 fn scope_name(scope: &MemoryScope) -> String {
     match scope {
@@ -538,6 +566,10 @@ fn search_usage() -> io::Error {
 fn read_query(input: impl BufRead) -> io::Result<String> {
     read_field(input, 256).ok_or_else(search_usage)
 }
+
+// Linux canonical input silently drops bytes after the first 4095. A line
+// filling that buffer is indistinguishable from a truncated paste.
+const TERMINAL_LIMIT: usize = 4094;
 
 fn read_field(input: impl BufRead, max_bytes: usize) -> Option<String> {
     read_line_field(input, max_bytes, false).filter(|field| !field.trim().is_empty())

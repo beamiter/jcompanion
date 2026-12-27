@@ -138,9 +138,6 @@ fn options(mut args: impl Iterator<Item = OsString>, mode: WriteMode) -> io::Res
     })
 }
 
-// Linux canonical input silently drops bytes after the first 4095. A line
-// filling that buffer is indistinguishable from a truncated paste.
-const TERMINAL_LIMIT: usize = 4094;
 fn read_value(mut input: impl BufRead, multiline: bool, terminal: bool) -> Option<String> {
     let limit = if terminal {
         TERMINAL_LIMIT

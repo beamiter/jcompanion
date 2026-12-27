@@ -101,6 +101,7 @@ struct Peer {
     memory_index: bool,
     memory_search: bool,
     memory_stats: bool,
+    memory_preview: bool,
     memory_expiring: bool,
     memory_set_expiry: bool,
     memory_duplicates: bool,
@@ -711,6 +712,7 @@ fn main() {
         Some("--memory-confidence") => memory_operator::run(arguments),
         Some("--memory-scopes") => memory_operator::scopes(arguments),
         Some("--memory-stats") => memory_operator::stats(arguments),
+        Some("--memory-preview") => memory_operator::preview(arguments),
         Some("--memory-expiring") => memory_operator::expiring(arguments),
         Some("--memory-set-expiry") => memory_operator::set_expiry(arguments),
         Some("--memory-rename") => memory_operator::rename(arguments),
@@ -743,6 +745,7 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
        jcompaniond --memory-delete ID --revision N --scope global|project:ID|task:ID [--socket PATH]
        jcompaniond --memory-scopes [--after global|project:ID|task:ID] [--socket PATH]
        jcompaniond --memory-stats --scope global|project:ID|task:ID [--zh] [--socket PATH]
+       jcompaniond --memory-preview --scope global|project:ID|task:ID [--zh] [--socket PATH]
        jcompaniond --memory-expiring --scope global|project:ID|task:ID
                     [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]
        jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID
@@ -774,6 +777,9 @@ End multiline input with a single dot. Double a leading dot to keep it.
 --memory-scopes lists names you can pass to --scope without reading entries.
 --memory-stats counts active, expired and next-seven-day expirations by kind.
 It returns no keys or values. Add --zh for a Chinese summary.
+--memory-preview reads one question from stdin after scope confirmation.
+It shows up to four ranked candidates before the model context budget is applied.
+No bodies, model calls or new retrieval grants. Add --zh for a Chinese summary.
 --memory-expiring lists upcoming expirations, nearest first (default 7 days).
 Reuse next_after with the same scope and kind, omitting --days.
 --memory-set-expiry changes only the deadline after a metadata review.
@@ -1119,6 +1125,7 @@ fn start(
                             memory_index: false,
                             memory_search: false,
                             memory_stats: false,
+                            memory_preview: false,
                             memory_expiring: false,
                             memory_set_expiry: false,
                             memory_duplicates: false,
@@ -1411,6 +1418,7 @@ fn start(
                                 p.memory_index = features.contains(&HostFeature::MemoryIndexV1);
                                 p.memory_search = features.contains(&HostFeature::MemorySearchV1);
                                 p.memory_stats = features.contains(&HostFeature::MemoryStatsV1);
+                                p.memory_preview = features.contains(&HostFeature::MemoryPreviewV1);
                                 p.memory_expiring =
                                     features.contains(&HostFeature::MemoryExpiringV1);
                                 p.memory_set_expiry =
@@ -2466,6 +2474,7 @@ fn start(
                                     | Request::MemoryIndex { .. }
                                     | Request::MemorySearch { .. }
                                     | Request::MemoryStats { .. }
+                                    | Request::MemoryPreview { .. }
                                     | Request::MemoryExpiring { .. }
                                     | Request::MemoryExpiryPropose { .. }
                                     | Request::MemoryDuplicates { .. }
@@ -2994,6 +3003,13 @@ fn start(
                                 })?;
                                 None
                             }
+                            Request::MemoryPreview { .. } if !p.memory_preview => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_preview".into(),
+                                    reason: "memory_preview_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemorySearch { .. } if !p.memory_search => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_search".into(),
@@ -3015,6 +3031,7 @@ fn start(
                             | Request::MemoryIndex { .. }
                             | Request::MemorySearch { .. }
                             | Request::MemoryStats { .. }
+                            | Request::MemoryPreview { .. }
                             | Request::MemoryExpiring { .. }
                             | Request::MemoryExpiryPropose { .. }
                             | Request::MemoryDuplicates { .. }

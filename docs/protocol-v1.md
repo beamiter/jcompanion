@@ -332,7 +332,8 @@ before considering another write.
 
 ## Change a memory kind
 
-Append `memory_set_kind_v1` last. It requires `memory_management_metadata_v1`
+Place `memory_set_kind_v1` before `memory_preview_v1` when both are present.
+It requires `memory_management_metadata_v1`
 and works independently of typed puts, key changes and expiry edits.
 Send `MemoryKindPropose` with the current `context`, one authorized `scope`,
 a positive `id`, `expected_revision` from 1 through 2⁶³ − 2 and `new_kind`.
@@ -353,3 +354,24 @@ previous kind again inside the write transaction. Lock or context loss
 withdraws the review. A successful commit increments the revision, updates
 the modification time and preserves the origin, evidence, confidence and
 deadline. Setting `procedure` grants no execution or recall permissions.
+
+## Preview question recall
+
+Append `memory_preview_v1` last. It requires `memory_management_metadata_v1`.
+Send `MemoryPreview` with the current `context`, one authorized `scope` and
+a nonblank `question` of at most 8192 UTF-8 bytes with no NUL. Without
+negotiation the coordinator returns `memory_preview_not_negotiated`.
+The scope must match the context or have a management grant. Desktop
+withdrawal blocks the request and paused memory returns `memory_paused`.
+
+The `MemoryPreview` reply echoes `context` and `scope` and includes `as_of_ms`,
+`selection` and up to four active `MemoryIndexEntry` rows in `entries`.
+For `matched`, only positive matches appear, ranked by relevance, effective
+confidence, recency and ID in descending order. `fallback` uses the last
+three criteria when no terms match. `empty` means no active entries.
+Only hosts with `memory_confidence_v1` receive assessment details.
+
+The coordinator uses the same per-scope ranking as dialogue before the
+combined memory size check. No question, body, excerpt, source ID or
+evidence appears in the reply. The operation neither changes `MemoryUse`
+grants nor starts a model request.

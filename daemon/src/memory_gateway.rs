@@ -311,6 +311,35 @@ impl Gateway {
                     status: "management_scope_granted_not_model_access".into(),
                 })
             }
+            Request::MemoryPreview {
+                context,
+                scope,
+                question,
+            } => {
+                // Management access only. No prompt construction or model grants.
+                let scope_db = metadata_scope(context, scope, "memory_preview_not_negotiated")?;
+                let preview = s
+                    .preview_relevant(&scope_db, question, now, MEMORY_RECALL_LIMIT)
+                    .map_err(error)?;
+                let selection = if preview.entries.is_empty() {
+                    MemoryPreviewSelection::Empty
+                } else if preview.matched {
+                    MemoryPreviewSelection::Matched
+                } else {
+                    MemoryPreviewSelection::Fallback
+                };
+                Ok(Reply::MemoryPreview {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    as_of_ms: now,
+                    selection,
+                    entries: preview
+                        .entries
+                        .into_iter()
+                        .map(|row| index_entry(row, confidence_supported, now))
+                        .collect(),
+                })
+            }
             Request::MemoryStats { context, scope } => {
                 let scope_db = metadata_scope(context, scope, "memory_stats_not_negotiated")?;
                 let stats = s.index_stats(&scope_db, now).map_err(error)?;
@@ -802,9 +831,12 @@ impl Gateway {
                 }
                 let stored_scope = convert(scope)?;
                 let selected = match query {
-                    MemoryQuery::Question(question) => {
-                        store.retrieve_relevant_assessed(&stored_scope, question, now, 4)
-                    }
+                    MemoryQuery::Question(question) => store.retrieve_relevant_assessed(
+                        &stored_scope,
+                        question,
+                        now,
+                        MEMORY_RECALL_LIMIT,
+                    ),
                     MemoryQuery::Literal(query) => {
                         store.retrieve_assessed(&stored_scope, query, now, 4)
                     }
