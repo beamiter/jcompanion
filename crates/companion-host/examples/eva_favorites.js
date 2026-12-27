@@ -4,6 +4,7 @@ const favoriteLimit = 8;
 const favoriteToggle = el('favorite-toggle'), favoriteBody = el('favorite-body');
 const favoriteName = el('favorite-name'), favoriteSave = el('favorite-save');
 const favoriteList = el('favorite-list'), favoriteStatus = el('favorite-status');
+const favoritePart = el('favorite-part'), favoritePlay = el('favorite-play');
 let favorites = [];
 function validFavoriteName(name) {
   // Match the input's UTF-16 length limit. Preserve emoji and joined glyphs
@@ -36,11 +37,13 @@ function matchingFavorite() {
 function updateFavorites() {
   el('cut-favorites').hidden = play.disabled;
   const current = matchingFavorite(), name = favoriteName.value.trim();
+  const sequence = preview?.sequence;
   const full = !current && favorites.length >= favoriteLimit;
-  favoriteName.disabled = cutPreview.disabled || full;
+  favoriteName.disabled = !!sequence || cutPreview.disabled || full;
   favoriteName.placeholder = current ? '新名称' : '名称（留空自动命名）';
   favoriteSave.textContent = current ? '重命名' : '收藏当前';
-  const problem = cutPreview.disabled ? '请先选取有效时间段。' :
+  const problem = sequence ? '点名称跳转。退出预览后可编辑收藏。' :
+    cutPreview.disabled ? '请先选取有效时间段。' :
     full ? '已达收藏上限，请先移除一条。' :
     name && !validFavoriteName(name) ? '请输入有效的单行名称。' :
     favorites.some(f => f !== current && f.name === name) ? '名称已用，请换一个。' : '';
@@ -49,9 +52,13 @@ function updateFavorites() {
   if (favoriteStatus.textContent !== hint) favoriteStatus.textContent = hint;
   for (const [i, item] of favorites.entries()) {
     const button = favoriteList.children[i].firstElementChild;
+    button.nextElementSibling.disabled = !!sequence;
+    button.title = sequence ? '跳至收藏' : '恢复选段';
+    button.setAttribute('aria-label', button.title + ' ' + item.name + '，' + button.lastElementChild.textContent);
     if (item === current) button.setAttribute('aria-current', 'true');
     else button.removeAttribute('aria-current');
   }
+  if (sequence) selectFavoritePart();
 }
 function restoreFavorite(item) {
   favoriteName.value = '';
@@ -67,9 +74,11 @@ function renderFavorites() {
     name.textContent = item.name;
     time.textContent = seconds(item.fromMs) + ' – ' + seconds(item.untilMs) + ' s';
     restore.append(name, time);
-    restore.title = '恢复选段';
-    restore.setAttribute('aria-label', '恢复选段 ' + item.name + '，' + time.textContent);
-    restore.onclick = () => restoreFavorite(item);
+    restore.onclick = () => {
+      if (!preview?.sequence) return restoreFavorite(item);
+      jumpFavorite(i);
+      stage.focus();
+    };
     const remove = document.createElement('button');
     remove.append(icon('remove'));
     remove.title = '移除收藏';
@@ -77,7 +86,7 @@ function renderFavorites() {
     remove.onclick = () => {
       favorites.splice(i, 1);
       renderFavorites();
-      updateFavorites();
+      updateAnimationButton();
       const next = favoriteList.children[i] || favoriteList.lastElementChild;
       (next?.firstElementChild || favoriteToggle).focus();
     };
@@ -87,6 +96,7 @@ function renderFavorites() {
 }
 function resetFavorites(items = []) {
   favorites = items;
+  favoritePart.replaceChildren();
   favoriteName.value = '';
   expandFavorites(items.length > 0);
   renderFavorites();
@@ -110,6 +120,36 @@ favoriteSave.onclick = () => {
   else favorites.push({name, fromMs:from, untilMs:until});
   favoriteName.value = '';
   renderFavorites();
-  updateFavorites();
+  updateAnimationButton();
   if (!typing) favoriteList.querySelector('[aria-current]').focus();
 };
+
+favoritePlay.onclick = () => {
+  if (!favorites.length || play.disabled) return;
+  let end = 0;
+  favoritePart.replaceChildren();
+  const sequence = favorites.map(({name, fromMs:from, untilMs:until}, index) => {
+    favoritePart.add(new Option((index+1) + ' / ' + favorites.length + ' · ' + name, index));
+    const offset = end;
+    end += until - from;
+    return {from, until, offset, end};
+  });
+  startPreview(sequence);
+};
+function selectFavoritePart() {
+  const {index, sequence} = preview;
+  favoritePart.selectedIndex = index;
+  el('favorite-prev').disabled = index === 0;
+  el('favorite-next').disabled = index === sequence.length - 1;
+  for (const [i, row] of [...favoriteList.children].entries()) {
+    if (i === index) row.firstElementChild.setAttribute('aria-current', 'true');
+    else row.firstElementChild.removeAttribute('aria-current');
+  }
+}
+function jumpFavorite(index) {
+  const item = preview?.sequence?.[index];
+  if (item) seekPreviewOffset(item.offset, playing);
+}
+favoritePart.onchange = () => jumpFavorite(favoritePart.selectedIndex);
+el('favorite-prev').onclick = () => jumpFavorite(preview.index - 1);
+el('favorite-next').onclick = () => jumpFavorite(preview.index + 1);

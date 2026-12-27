@@ -340,7 +340,7 @@ The list holds up to eight distinct ranges. Each saves both times at
 1×, using the start or end of the timeline for a blank field. Names
 must be unique and fit the input's 24 UTF-16 code units.
 
-Click or tap a name to restore both marks. With the name focused, press
+Outside **连播收藏**, click or tap a name to restore both marks. With the name focused, press
 Enter or Space. Playback stays at the current position. Restoring different
 marks during a preview ends it and pauses on the displayed frame.
 **撤销** reverses the change in one step. Use **预览选段** to play
@@ -355,6 +355,42 @@ Favorites stay available across scenes in the same program. Changing
 timelines, starting another program, switching to static motion or
 closing the page clears them. Save the project first to keep them.
 The playlist and image downloads exclude favorite names.
+
+#### Play or export all favorites in order
+
+With at least one favorite, choose **连播收藏** in **选段收藏**. Each
+range plays in list order, even if it starts earlier than the previous
+one. Gaps are skipped and overlapping material plays once per range.
+There is no need to set new marks. The current selection and its undo
+history stay intact.
+
+The upper scrubber spans the combined duration at 1×. Drag it to pause
+anywhere in the sequence. In a program, **全程** still displays the
+original source position. For example, with favorites covering
+4.000–9.600 and 7.000–11.900 seconds, the combined duration is 10.500
+seconds. At 5.600 seconds on the upper scrubber the second favorite
+begins, and **全程** moves back to 7.000 seconds.
+
+- **上一条**, **下一条** and the menu between them jump to the start
+  of a favorite. The highlighted name in the list follows playback.
+  Tap any name to jump. A paused sequence stays paused when you jump.
+- With the artwork focused, press Space to pause or resume, Page Up
+  or Page Down to switch favorites, and Home or End to reach the ends
+  of the sequence. The left and right arrows step across frame and
+  favorite boundaries. Speed and loop apply to the whole sequence.
+- **重播收藏** starts again from the first entry. **退出预览** or Esc
+  returns to the original position and pauses. In **专注观看**, press
+  Esc once to return to the editor first. Exit the preview to edit
+  favorite names or remove entries. Seeking on the source timeline
+  outside the current favorite leaves the preview at the requested time.
+
+Choose **导出收藏动图** to save one APNG of the entire list at the current
+speed, loop setting, skin, motion, layout and contrast. You can export
+without starting playback. This requires compression support and a
+change of frame across the combined selection. Adjacent identical frames
+can share a hold, including at a join. The filename includes the number
+of favorites. The separate clip, program and selection export buttons
+keep their usual ranges.
 
 #### Preview, export and undo
 
@@ -380,7 +416,8 @@ save the current picture in Static mode or with system reduced motion.
 Without looping, playback stops on the last included frame. **重新预览**
 starts the selection again. **退出预览** or Esc returns to the position
 before the first preview and pauses there with both marks intact.
-During a preview, Page Up and Page Down on the stage stay within the selected scenes.
+During a single-selection preview, Page Up and Page Down on the stage
+stay within the selected scenes.
 Seeking outside the selection on **全程** or choosing a task step outside
 the selection leaves the preview at the requested position. Editing a
 mark, moving the selection or choosing **清除选段** ends the preview
@@ -471,7 +508,7 @@ and playlist, including favorites, selection boundaries and reduced motion,
 and checks that invalid files and late reads leave edits intact. It also uses
 Pillow to verify timing, every composited frame, changed bounds and looping
 in the downloaded animations, including partial frame delays and cuts
-across scene boundaries. The comparison checks verify skin labels
+across scene boundaries and overlapping favorites. The comparison checks verify skin labels
 and compare all eight portraits pixel by pixel against their respective
 frames in the still and animation. Storyboard checks compare each sampled
 grid with the original pixels and verify scene labels, times and very short

@@ -88,6 +88,7 @@ cutFrames.onclick = e => {
   const button = e.target.closest('button');
   if (!button || cutPreview.disabled || cutFrames.hidden || viewing()) return;
   const at = Number(button.value);
+  if (preview?.sequence && (at < preview.from || at >= preview.until)) leavePreviewAtPlayhead();
   if (preview) seekPreview(at, false);
   else if (program) seekProgram(at, false);
   else {

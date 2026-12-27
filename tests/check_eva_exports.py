@@ -122,11 +122,11 @@ def verify_lineup(page):
     print("eight-skin PNG pixels, labels, keyboard, playback, held poses and static steps passed", flush=True)
 
 
-def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None):
+def verify_animation(page, duration, repeat, whole=False, comparison=False, selection=None, collection=False):
     state = "() => [key, elapsed, playing, lineup.open, skin.value, layout, mode.value, high, rate, !!preview]"
     before = page.evaluate(state)
     selector = "#compare-animation" if comparison else "#program-export" if whole else "#animation"
-    raw = download(page, "#cut-export" if selection else selector)
+    raw = download(page, "#favorite-export" if collection else "#cut-export" if selection else selector)
     assert page.evaluate(state) == before, "export moved playback"
     rate, timeline = page.evaluate("""([whole, comparison]) => {
         const column = mini ? 3 : compact ? 2 : 1;
@@ -152,6 +152,22 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False, sele
         }
         return [rate, timeline];
     }""", [whole, comparison])
+    source_times = {}
+    if collection:
+        # Build the expected timeline from the original frame tables. Keep
+        # the source time for each frame, including overlapping favorites.
+        joined = []
+        offset = 0
+        for favorite in page.evaluate("currentProject().favorites"):
+            previous = 0
+            for end, grid in timeline:
+                left, right = max(previous, favorite["fromMs"]), min(end, favorite["untilMs"])
+                if left < right:
+                    source_times[offset] = left
+                    offset += right - left
+                    joined.append((offset, grid))
+                previous = end
+        timeline = joined
     # Only consecutive holds of the same grid may share a delay.
     ends = [end for i, (end, grid) in enumerate(timeline)
             if i + 1 == len(timeline) or timeline[i + 1][1] != grid]
@@ -171,12 +187,13 @@ def verify_animation(page, duration, repeat, whole=False, comparison=False, sele
             image.seek(i)
             # An independent seek must match every composited frame, including
             # old glyphs erased between two disjoint areas of motion.
+            time = ends[i - 1] if i else first
             url = page.evaluate("""([whole, sheet, time, first]) => {
               const slider = sheet ? comparison : whole && !preview ? programScrub : scrub;
               slider.value = preview ? time - first : time;
               slider.oninput();
               return (sheet ? lineupSnapshot(true) : snapshot()).toDataURL();
-            }""", [whole, comparison, ends[i - 1] if i else first, first])
+            }""", [whole, comparison, source_times.get(time, time), first])
             with Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))) as still:
                 assert image.size == still.size
                 assert image.convert("RGBA").tobytes() == still.convert("RGBA").tobytes(), i
@@ -369,6 +386,38 @@ def verify_cut_shift(page):
     print("selection drag, cancellation, boundaries, keyboard and touch nudges passed", flush=True)
 
 
+def verify_collection(page):
+    # Two overlapping, cross-scene favorites restored with no active marks.
+    before = page.evaluate("currentProject()")
+    page.tap("#favorite-play")
+    page.keyboard.press("Home")
+    assert page.evaluate("""!playing && +scrub.max === 7428 && +programScrub.value === 4357 &&
+        favoriteName.disabled && cutPreview.disabled && !favoriteExport.disabled""")
+    page.tap("#favorite-next")
+    assert page.evaluate("!playing && +scrub.value === 3714 && +programScrub.value === 4457")
+    page.select_option("#favorite-part", index=0)
+    assert page.evaluate("+scrub.value === 0 && el('favorite-prev').disabled")
+    page.tap("#favorite-list li:last-child button:first-child")
+    assert page.evaluate("preview.index === 1 && !playing && document.activeElement === stage")
+    page.keyboard.press("End")
+    assert page.evaluate("preview.ended && +programScrub.value === 8170 && +scrub.value === 7428")
+    page.keyboard.press("Escape")
+    assert page.evaluate("!preview && !playing && cutUndo.disabled && cutRedo.disabled")
+    assert page.evaluate("currentProject()") == before
+    page.select_option("#speed", "1.5")
+    page.click("#loop")
+    raw = verify_animation(page, 4952, 0, whole=True, collection=True)
+    with page.expect_download(timeout=90_000) as pending:
+        page.evaluate("favoriteExport.click(); favoritePause.click()")
+        assert page.evaluate("!!exporting.paused && !favoritePause.hidden && projects.disabled && cutBoard.disabled")
+        page.select_option("#speed", "1")
+        page.click("#loop")
+        page.tap("#favorite-pause")
+    assert "favorites-2" in pending.value.suggested_filename
+    assert pending.value.path().read_bytes() == raw
+    print("favorite sequence touch, bookmark, APNG pixels, timing and pause/resume passed", flush=True)
+
+
 def verify_favorites(page):
     page.set_viewport_size({"width": 320, "height": 568})
     page.click('#choices [value="moon_boat"]')
@@ -419,6 +468,7 @@ def verify_favorites(page):
     assert page.evaluate("currentProject()") == saved
     assert page.evaluate("""el('cut').open && !favoriteBody.hidden && cutUndo.disabled &&
         cutPreview.disabled && !playing && !favoriteName.value && !favoriteList.querySelector('b')""")
+    verify_collection(page)
     page.get_by_role("button", name="恢复选段 雪夜 🌙", exact=False).press("Enter")
     page.tap("#favorite-list li:last-child button:last-child")
     assert page.evaluate("favorites.length === 1 && cutStart.value === '4.457' && cutEnd.value === '8.171'")

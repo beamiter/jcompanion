@@ -34,7 +34,8 @@ try {
           cutPreview.disabled && cutBoard.disabled && cutExport.disabled && cutClear.disabled && cutUndo.disabled &&
           cutRedo.disabled && cutNav.hidden && !cutFrames.childElementCount &&
           el('cut-shift').hidden && cutStep.disabled && favoriteSave.disabled &&
-          el('cut-favorites').hidden === play.disabled && !favorites.length, 'initial cut controls');
+          el('cut-favorites').hidden === play.disabled && !favorites.length &&
+          favoritePlay.disabled && favoriteExport.disabled && el('favorite-nav').hidden, 'initial cut controls');
         for (const instructions of [el('help').textContent, stage.getAttribute('aria-label')]) {
           check(instructions.includes('空格') === !play.disabled &&
             instructions.includes('方向键') === !scrub.disabled, 'stale keyboard hints');
@@ -203,6 +204,12 @@ try {
   check(favorites.length === 1 && favorites[0].name === '选段 1' && favorites[0].fromMs === 120 &&
     favorites[0].untilMs === 6000 && !cutEnd.value && cutIndex === openMark && favoriteSave.disabled,
     'favorite resolves open endpoint without touching marks or history');
+  favoritePlay.click();
+  press(stage, 'Home');
+  check(!program && preview.sequence.length === 1 && scrub.max === '5880' &&
+    el('favorite-prev').disabled && el('favorite-next').disabled && elapsed === 120,
+    'single favorite needs no program');
+  press(stage, 'Escape');
   for (const control of [favoriteToggle, favoriteName, favoriteSave, ...favoriteList.querySelectorAll('button')]) {
     fitInside(control, el('cut'));
   }
@@ -413,6 +420,57 @@ try {
   const advance = ms => { now += ms; clearTimeout(timer); tick(); };
   try {
     seekAll(program[6].start + 123);
+    // One interval overlaps the first and crosses a clip boundary by
+    // one millisecond. The last entry jumps back to the opening scene.
+    editCut('6.399', '6.401');
+    favoriteSave.click();
+    editCut('0.201', '0.304');
+    favoriteSave.click();
+    cutUndo.click();
+    cutUndo.click();
+    const beforeFavorites = JSON.stringify([currentProject(), cutIndex, cutHistory]);
+    check(!favoritePlay.disabled && favoriteExport.disabled === !window.CompressionStream &&
+      favoritePlan(1).reduce((sum, f) => sum + f.delay, 0) === 3819, 'collection timing');
+    favoritePlay.click();
+    for (const control of [favoritePart, el('favorite-prev'), el('favorite-next'), el('exit-preview')]) {
+      fitInside(control, el('preview'));
+    }
+    for (const control of [favoritePlay, favoriteExport, el('favorite-duration')]) fitInside(control, el('cut'));
+    check(playing && preview.index === 0 && +scrub.max === 3819 && elapsed === 4357 &&
+      favoritePart.length === 3 && favoriteName.disabled && favoriteSave.disabled &&
+      favoriteList.lastElementChild.lastElementChild.disabled, 'start collection at first saved mark');
+    advance(3714);
+    check(playing && preview.index === 1 && +scrub.value === 3714 && +programScrub.value === 6399,
+      'overlap plays twice');
+    advance(1);
+    check(key === 'snow_day' && elapsed === 0 && preview.index === 1, 'inside short favorite');
+    advance(1);
+    check(key === 'moon_boat' && elapsed === 201 && favoritePart.selectedIndex === 2 &&
+      el('favorite-next').disabled, 'ordered jump backwards');
+    advance(103);
+    check(!playing && preview.ended && +scrub.value === 3819 && elapsed === 303, 'exclusive collection end');
+    play.click();
+    check(playing && elapsed === 4357 && !preview.ended && preview.index === 0, 'replay collection');
+    press(stage, 'PageDown');
+    check(playing && elapsed === 6399 && preview.index === 1, 'skip while playing');
+    press(stage, ' ');
+    press(stage, 'PageUp');
+    check(!playing && elapsed === 4357 && preview.index === 0, 'skip while paused');
+    seek(3713);
+    press(stage, 'ArrowRight');
+    check(+scrub.value === 3714 && elapsed === 6399, 'step across collection seam');
+    press(stage, 'End');
+    press(stage, 'ArrowLeft');
+    check(preview.index === 2 && +scrub.value < 3819 && !playing, 'step back from collection end');
+    loop.click();
+    press(stage, 'Home');
+    play.click();
+    advance(3819 * 4 + 3715);
+    check(playing && preview.index === 1 && elapsed === 0 && key === 'snow_day', 'delayed full collection loop');
+    loop.click();
+    el('exit-preview').click();
+    check(!preview && !playing && el('favorite-nav').hidden &&
+      JSON.stringify([currentProject(), cutIndex, cutHistory]) === beforeFavorites, 'restore project and history');
     speed.value = '1.5';
     speed.onchange();
     cutPreview.click();

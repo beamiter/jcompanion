@@ -54,6 +54,15 @@
   #steps button span{font:11px monospace}
   #preview{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;background:#1a3736;color:var(--accent);font-size:13px}
   #preview button{padding:5px 10px;color:inherit;border-color:#377a69;background:transparent}
+  #preview{flex-wrap:wrap}
+  #favorite-nav{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;min-width:0}
+  #favorite-nav select{flex:1;margin:0;padding:5px 6px;max-width:260px;color:inherit;font-size:13px}
+  #favorite-nav button{white-space:nowrap}
+  #program.favorites> :not(.range){display:none}
+  @media(max-width:780px){
+    #favorite-nav{order:1;flex-basis:100%}
+    #favorite-nav button{padding:7px 9px}
+  }
   #preview:not([hidden]) + .bar{gap:6px}
   #cut{border-top:1px solid var(--line);font-size:13px;padding:0 16px}
   #cut summary{padding:12px 0;cursor:pointer}
@@ -103,6 +112,15 @@
   #favorite-name::placeholder{color:var(--muted)}
   #favorite-save{flex:none;color:var(--accent);border-color:#377a69}
   #favorite-status{margin:6px 0 0;color:var(--muted);font-size:12px}
+  #favorite-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 10px}
+  #favorite-duration{margin-right:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  #favorite-play,#favorite-export{color:var(--accent);border-color:#377a69}
+  #favorite-play{background:#1a3736}
+  #favorite-play::before{content:'';border-left:8px solid currentColor;border-block:5px solid transparent}
+  @container(max-width:450px){
+    #favorite-duration{flex-basis:100%}
+    #favorite-actions button{flex:1;white-space:nowrap}
+  }
   #favorite-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:0;padding:0;list-style:none}
   #favorite-list:not(:empty){margin-top:10px}
   #favorite-list li{display:flex;align-items:center;gap:4px}
@@ -335,6 +353,11 @@
       <div id="screen" tabindex="0" role="group" aria-label="Eva 舞台"><pre id="art" role="img"></pre></div>
       <div id="preview" hidden>
         <span id="preview-status" role="status"></span>
+        <div id="favorite-nav" role="group" aria-label="收藏连播导航" hidden>
+          <button id="favorite-prev" title="上一条收藏 (Page Up)">上一条</button>
+          <select id="favorite-part" aria-label="跳至收藏"></select>
+          <button id="favorite-next" title="下一条收藏 (Page Down)">下一条</button>
+        </div>
         <button id="exit-preview" title="回到预览前的位置并暂停">退出预览</button>
       </div>
       <div class="bar">
@@ -398,6 +421,12 @@
             选段收藏<span id="favorite-count"></span>
           </button>
           <div id="favorite-body" hidden>
+            <div id="favorite-actions" hidden>
+              <span id="favorite-duration"></span>
+              <button id="favorite-play" aria-controls="screen preview" title="按列表顺序预览所有收藏，保留当前选段">连播收藏</button>
+              <button id="favorite-pause" hidden>暂停导出</button>
+              <button id="favorite-export">导出收藏动图</button>
+            </div>
             <div class="exports">
               <input id="favorite-name" type="text" aria-label="收藏名称" maxlength="24" autocomplete="off"
                 spellcheck="false" placeholder="名称（留空自动命名）" aria-describedby="favorite-status">
@@ -996,18 +1025,24 @@ function makeProgram(order, actor, motion) {
 }
 function updateProgram() {
   const active = !!program;
+  const queue = !!preview?.sequence;
   all.disabled = el('edit').disabled = daily || play.disabled;
   all.setAttribute('aria-pressed', active);
   all.lastElementChild.textContent = active ? '结束连播' : '连播全部';
   all.title = active ? '结束连播，保留当前表情' : '从当前表情开始，依次播放全部表情';
   el('program').hidden = !active;
+  el('program').classList.toggle('favorites', queue);
   el('preview').hidden = !preview;
-  scrub.setAttribute('aria-label', preview ? '选段播放位置' : '播放位置');
-  comparison.setAttribute('aria-label', preview ? '对照选段播放位置' : '对照播放位置');
-  loop.title = preview ? '循环播放选段' : active ? '循环整场表演' : '循环播放';
+  el('favorite-nav').hidden = !queue;
+  if (!queue && favoritePart.length) favoritePart.replaceChildren();
+  const positionLabel = queue ? '收藏连播位置' : preview ? '选段播放位置' : '播放位置';
+  scrub.setAttribute('aria-label', positionLabel);
+  comparison.setAttribute('aria-label', '对照' + positionLabel);
+  loop.title = queue ? '循环播放全部收藏' : preview ? '循环播放选段' : active ? '循环整场表演' : '循环播放';
   loop.setAttribute('aria-label', loop.title);
   if (!active) return;
   programScrub.max = program.at(-1).end;
+  if (queue) return;
   // Reuse the options on automatic scene changes. Only chapters overlapping
   // the half-open selection are reachable while previewing a cut.
   for (const [index, scene] of program.entries()) {
@@ -1212,15 +1247,16 @@ el('later').onclick = () => skip(1);
 
 // Keep a bookmark in the source, even when the selected interval spans
 // several scenes. Replaying or looping never replaces this bookmark.
-cutPreview.onclick = () => {
+function startPreview(sequence) {
   if (playing) play.click();
-  const {from, until} = cutBounds();
+  const {from, until} = sequence ? sequence[0] : cutBounds();
   const bookmark = preview?.bookmark ?? {key, elapsed};
-  preview = {from, until, bookmark, ended:false};
+  preview = {from, until, bookmark, ended:false, sequence, index:0};
   if (program) seekProgram(from, true);
   else load(from, true);
   stage.focus();
-};
+}
+cutPreview.onclick = () => startPreview();
 el('exit-preview').onclick = () => {
   const bookmark = preview.bookmark;
   preview = null;
@@ -1244,6 +1280,25 @@ function leavePreviewAtPlayhead() {
   updateAnimationButton();
   render();
 }
+// A collection has its own continuous clock. The artwork and project
+// always use the source clock, even across overlaps or backwards jumps.
+function previewLength() {
+  return preview.sequence ? preview.sequence.at(-1).end : preview.until - preview.from;
+}
+function previewCursor(absolute) {
+  return (preview.sequence?.[preview.index].offset ?? 0) + absolute - preview.from;
+}
+function seekPreviewOffset(offset, resume, now) {
+  if (!preview.sequence) return seekPreview(preview.from + offset, resume, now);
+  const items = preview.sequence;
+  const index = items.findIndex(item => offset < item.end);
+  preview.index = index < 0 ? items.length - 1 : index;
+  const item = items[preview.index];
+  preview.from = item.from;
+  preview.until = item.until;
+  selectFavoritePart();
+  seekPreview(item.from + offset - item.offset, resume, now);
+}
 function seekPreview(cursor, resume, now = performance.now()) {
   // The endpoint is exclusive. At rest, show the final included
   // millisecond, even if a different scene begins exactly at the end.
@@ -1261,7 +1316,7 @@ function seekPreview(cursor, resume, now = performance.now()) {
   render();
 }
 function previewStatus() {
-  const message = '选段预览 · ' + (preview.ended ? '已播完' :
+  const message = (preview.sequence ? '收藏连播' : '选段预览') + ' · ' + (preview.ended ? '已播完' :
     loop.getAttribute('aria-pressed') === 'true' ? '循环播放' : '播放一次');
   const status = el('preview-status');
   if (status.textContent !== message) status.textContent = message;
@@ -1279,13 +1334,12 @@ function advanceIfDue(now, resume = true, nextRate = rate) {
   const at = sourceTime(now);
   if (!playing) return false;
   if (preview) {
-    let cursor = sceneOffset() + at;
-    if (at < duration && cursor < preview.until) return false;
-    if (cursor >= preview.until && loop.getAttribute('aria-pressed') === 'true') {
-      cursor = preview.from + (cursor - preview.from) % (preview.until - preview.from);
-    }
+    const absolute = sceneOffset() + at;
+    if (at < duration && absolute < preview.until) return false;
+    let cursor = previewCursor(absolute);
+    if (loop.getAttribute('aria-pressed') === 'true') cursor %= previewLength();
     rate = nextRate;
-    seekPreview(cursor, resume, now);
+    seekPreviewOffset(cursor, resume, now);
     return true;
   }
   if (!program || at < duration) return false;
@@ -1338,9 +1392,9 @@ function render() {
   }
   const absolute = sceneOffset() + elapsed;
   markStoryboardTime(absolute);
-  const length = preview ? preview.until - preview.from : duration;
+  const length = preview ? previewLength() : duration;
   const ended = preview ? preview.ended : elapsed >= duration;
-  const cursor = preview ? ended ? length : absolute - preview.from : elapsed;
+  const cursor = preview ? ended ? length : previewCursor(absolute) : elapsed;
   if (preview) {
     end = Math.min(end, preview.until - sceneOffset());
     previewStatus();
@@ -1387,13 +1441,15 @@ function updateHelp() {
   const controls = scrub.disabled ? '当前为静态画面' : play.disabled ?
     '按左右方向键切换画面' : '按空格播放或暂停，按左右方向键切换画面';
   let keys = controls;
-  if (preview) keys += '。Home 和 End 定位选段首尾';
+  if (preview) keys += preview.sequence ? '。Home 和 End 定位收藏连播首尾' : '。Home 和 End 定位选段首尾';
   keys += viewing() ? '。Esc 退出专注' : '。F 专注观看';
   if (!viewing() && preview) keys += '，Esc 退出预览';
   if (!viewing() && !play.disabled) keys += '，I 和 O 标记选段起点和终点';
   stage.setAttribute('aria-label', 'Eva 舞台，' + keys);
   const hint = scrub.disabled ? '当前为静态画面，可切换角色或保存单帧。' : '聚焦画面后，' + keys + '。';
-  el('help').textContent = hint + (program ? '按 Page Up 或 Page Down 换段，拖动全程进度条可跨段定位。' : '') + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
+  const skipHint = preview?.sequence ? '按 Page Up 或 Page Down 切换收藏。' :
+    program ? '按 Page Up 或 Page Down 换段，拖动全程进度条可跨段定位。' : '';
+  el('help').textContent = hint + skipHint + (track.steps ? '点击阶段查看对应画面。' : '') + (daily ? '示例不执行任务。' : '');
 }
 function load(at = 0, resume = true, now) {
   clearTimeout(timer);
@@ -1483,7 +1539,7 @@ play.onclick = () => {
   const now = performance.now();
   if (advanceIfDue(now, false)) return;
   if (playing) elapsed = position(now);
-  else if (preview?.ended) return seekPreview(preview.from, true);
+  else if (preview?.ended) return seekPreviewOffset(0, true);
   else if (elapsed >= duration) {
     if (program && key === program.at(-1).id) {
       key = program[0].id;
@@ -1496,7 +1552,7 @@ play.onclick = () => {
   render();
 };
 scrub.oninput = () => {
-  if (preview) return seekPreview(preview.from + Number(scrub.value), false);
+  if (preview) return seekPreviewOffset(Number(scrub.value), false);
   clearTimeout(timer);
   playing = false;
   elapsed = Number(scrub.value);
@@ -1525,9 +1581,13 @@ stage.onkeydown = e => {
     if (!e.repeat) play.click();
     return;
   }
-  if (program && (e.key === 'PageUp' || e.key === 'PageDown')) {
+  if ((preview?.sequence || program) && (e.key === 'PageUp' || e.key === 'PageDown')) {
     e.preventDefault();
-    if (!e.repeat) skip(e.key === 'PageUp' ? -1 : 1);
+    if (!e.repeat) {
+      const delta = e.key === 'PageUp' ? -1 : 1;
+      if (preview?.sequence) jumpFavorite(preview.index + delta);
+      else skip(delta);
+    }
     return;
   }
   if (scrub.disabled || !['ArrowLeft','ArrowRight','Home','End'].includes(e.key)) return;
@@ -1538,14 +1598,16 @@ el('prev').onclick = () => step('ArrowLeft');
 el('next').onclick = () => step('ArrowRight');
 function step(direction) {
   const length = Number(scrub.max);
-  const from = preview?.from ?? 0;
-  const at = preview ? preview.ended ? length : sceneOffset() + elapsed - from : elapsed;
+  const at = preview ? preview.ended ? length : previewCursor(sceneOffset() + elapsed) : elapsed;
   const scenes = preview && program ? program : [{id:key, start:0}];
-  const points = [0, ...scenes.flatMap(scene => {
+  const boundaries = scenes.flatMap(scene => {
     const active = clips().filter(t => t.key === scene.id && t.mode === track.mode &&
       (lineup.open || t.skin === track.skin));
-    return active.flatMap(t => t.frames.map(frame => scene.start + frame[0] - from));
-  }).filter(t => t > 0 && t < length).sort((a,b) => a-b)];
+    return active.flatMap(t => t.frames.map(frame => scene.start + frame[0]));
+  }).sort((a,b) => a-b);
+  const ranges = preview?.sequence ?? [{from:preview?.from ?? 0, until:preview?.until ?? length, offset:0}];
+  const points = ranges.flatMap(({from, until, offset}) =>
+    [offset, ...boundaries.filter(t => t > from && t < until).map(t => offset + t - from)]);
   const next = direction === 'Home' ? 0 : direction === 'End' ? length :
     direction === 'ArrowRight' ? points.find(t=>t>at) ?? length :
     points.findLast(t=>t<at) ?? 0;
