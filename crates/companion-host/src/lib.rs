@@ -1,5 +1,6 @@
 //! One GUI-owned Eva adapter. Transport work never runs on the rendering thread.
 //! A native presentation acknowledgement is not a compositor scanout guarantee.
+mod card_requests;
 pub mod conversation_switch;
 pub mod dialogue_save;
 pub mod expressions;
@@ -1350,7 +1351,7 @@ pub struct SharedHost {
     metadata: PassiveMetadata,
     dialogue: std::collections::VecDeque<Reply>,
     memory: std::collections::VecDeque<Reply>,
-    context_access: std::collections::VecDeque<Reply>,
+    card_requests: card_requests::CardRequests,
     plans: plan_messages::PlanMessages,
     conversation: Option<Reply>,
     conversation_transfer: Option<Reply>,
@@ -1585,7 +1586,7 @@ impl SharedHost {
             metadata,
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
@@ -1834,6 +1835,12 @@ impl SharedHost {
                     } = &mut r
                     {
                         if self.gate.conversation_supported && self.current_card(context) {
+                            if turn_id
+                                .as_deref()
+                                .is_some_and(|id| !self.card_requests.current_turn(id))
+                            {
+                                continue;
+                            }
                             if !self.gate.conversation_sources_supported
                                 || turn_id.is_none()
                                 || used_turn_ids.len() != used_turns.len()
@@ -1867,6 +1874,10 @@ impl SharedHost {
                     } = &r
                     {
                         if self.gate.conversation_transfer_supported && self.current_card(context) {
+                            if matches!(status.as_str(), "imported" | "moved") {
+                                self.card_requests = Default::default();
+                                self.retire_turn();
+                            }
                             if self.gate.transferred_dialogue_history_supported() {
                                 self.history.observe_transfer(context, status);
                             }
@@ -2025,14 +2036,45 @@ impl SharedHost {
                             | Reply::WorkspaceContextReview { .. }
                             | Reply::WorkspaceContextProgress { .. }
                     ) {
-                        if self.context_access.len() >= 8 {
+                        if self.gate.modern
+                            && (!self.gate.admits_work_card()
+                                || !self
+                                    .card_context
+                                    .as_ref()
+                                    .is_some_and(|ctx| self.card_requests.accepts_review(ctx, &r)))
+                        {
+                            continue;
+                        }
+                        if self.card_requests.reviews.len() >= 8 {
                             self.fail_queue();
                             return true;
                         }
-                        self.context_access.push_back(r);
+                        self.card_requests.reviews.push_back(r);
                         continue;
                     }
-                    if matches!(&r, Reply::Dialogue { .. }) {
+                    if let Reply::Dialogue {
+                        turn_id,
+                        context,
+                        status,
+                        ..
+                    } = &r
+                    {
+                        if self.gate.modern {
+                            if !self.gate.admits_work_card()
+                                || context.host_id != self.gate.host_id()
+                            {
+                                continue;
+                            }
+                            if work_card::DialogueStatus::from_wire(status).pending() {
+                                if !self.current_card(context)
+                                    || !self.card_requests.current_turn(turn_id)
+                                {
+                                    continue;
+                                }
+                            } else if self.current_card(context) {
+                                self.card_requests.finished(turn_id);
+                            }
+                        }
                         if self.dialogue.len() >= 32 {
                             self.fail_queue();
                             return true;
@@ -2176,8 +2218,18 @@ impl SharedHost {
         self.gate.admits_work_card() && self.card_context.as_ref() == Some(context)
     }
 
-    fn clear_context_views(&mut self) {
+    fn retire_turn(&mut self) {
         self.conversation = None;
+        // Keep completed replies addressed to their original cards.
+        self.dialogue.retain(|r| {
+            !matches!(r, Reply::Dialogue { status, .. }
+            if work_card::DialogueStatus::from_wire(status).pending())
+        });
+    }
+
+    fn clear_context_views(&mut self) {
+        self.card_requests = Default::default();
+        self.retire_turn();
         self.conversation_transfer = None;
         self.proactivity = None;
     }
@@ -2194,7 +2246,6 @@ impl SharedHost {
         self.withdrawal_generation = self.withdrawal_generation.wrapping_add(1);
         self.clear_context_views();
         self.dialogue.clear();
-        self.context_access.clear();
         self.memory.clear();
         self.plans.withdrawn();
         self.owner_diagnostics.dismiss();
@@ -2316,10 +2367,21 @@ impl SharedHost {
         self.conversation_transfer.take()
     }
     pub fn take_context_access(&mut self) -> Option<Reply> {
-        self.context_access.pop_front()
+        self.card_requests.reviews.pop_front()
     }
+    /// A completion may already have been queued when the pane changed.
+    /// Keep the original context, including its revision, for routing.
     pub fn take_dialogue(&mut self) -> Option<Reply> {
-        self.dialogue.pop_front()
+        let mut reply = self.dialogue.pop_front()?;
+        if let Reply::Dialogue {
+            context, status, ..
+        } = &mut reply
+        {
+            if self.gate.modern && status == "generated" && !self.current_card(context) {
+                *status = "generated_for_previous_context".into();
+            }
+        }
+        Some(reply)
     }
     /// The next plan response for this exact work-card context. PlanResult
     /// retains its legacy shape; request tags exclude late results on a switch.
@@ -2381,6 +2443,14 @@ impl SharedHost {
         {
             return;
         }
+        if self.gate.admits_work_card()
+            && self
+                .card_context
+                .as_ref()
+                .is_some_and(|ctx| self.card_requests.request(ctx, &request))
+        {
+            self.retire_turn();
+        }
         if self.gate.transferred_dialogue_history_supported() && self.gate.admits_work_card() {
             match &request {
                 Request::ConversationTransferImport { context, .. }
@@ -2422,6 +2492,7 @@ impl SharedHost {
                 self.history.withdraw_transferred_history();
                 self.card_context = None;
                 self.retire_context();
+                self.dialogue.clear();
                 self.plans.withdrawn();
                 self.gate.begin_withdrawal();
                 self.flush_controls();
@@ -2848,7 +2919,7 @@ mod tests {
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
@@ -2906,7 +2977,7 @@ mod tests {
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
@@ -3005,7 +3076,7 @@ mod tests {
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
@@ -3177,7 +3248,7 @@ mod modern_admission_tests {
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,

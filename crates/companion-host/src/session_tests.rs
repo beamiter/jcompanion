@@ -920,3 +920,285 @@ fn disconnected_forget_reports_uncertainty_and_never_carries_into_the_next_profi
     assert!(host.poll());
     assert!(host.voice_text.status().is_empty());
 }
+
+fn selection(ctx: &ContextRef, text: &str) -> SelectionEvidence {
+    SelectionEvidence {
+        context: ctx.clone(),
+        text: text.into(),
+        source_event_id: "command".into(),
+        captured_at_ms: 1234,
+        consent_id: "approval".into(),
+    }
+}
+
+fn request_selection(host: &mut SharedHost, evidence: &SelectionEvidence) {
+    host.send(Request::ContextAccessRequested {
+        context: evidence.context.clone(),
+        text: evidence.text.clone(),
+        source_event_id: evidence.source_event_id.clone(),
+        captured_at_ms: evidence.captured_at_ms,
+    });
+}
+
+fn begin_packet(host: &mut SharedHost, ctx: &ContextRef, id: &str) -> Reply {
+    host.send(Request::WorkspaceContextBegin {
+        context: ctx.clone(),
+        packet_id: id.into(),
+        conversation: "workspace".into(),
+        revision: 1,
+        bytes: 1,
+        digest: "a".repeat(64),
+    });
+    Reply::WorkspaceContextProgress {
+        context: ctx.clone(),
+        packet_id: id.into(),
+        next_index: 0,
+        received_bytes: 0,
+    }
+}
+
+#[test]
+fn switching_panes_retires_queued_reviews_and_late_packets_before_queue_limits() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.workspace_context_supported = true;
+    let first = observe(&mut host, 1);
+    let evidence = selection(&first, "private selection");
+    request_selection(&mut host, &evidence);
+    let stale = begin_packet(&mut host, &first, "stale");
+    events
+        .send(WorkerEvent::Reply(Reply::ContextAccessReview { evidence }))
+        .unwrap();
+    events.send(WorkerEvent::Reply(stale.clone())).unwrap();
+    assert!(host.poll());
+    let current = observe(&mut host, 2);
+    assert!(host.take_context_access().is_none());
+    let expected = begin_packet(&mut host, &current, "live");
+    for _ in 0..9 {
+        events.send(WorkerEvent::Reply(stale.clone())).unwrap();
+    }
+    events.send(WorkerEvent::Reply(expected.clone())).unwrap();
+    assert!(host.poll());
+    assert_eq!(host.take_context_access(), Some(expected));
+    assert!(host.take_context_access().is_none());
+    assert!(host.gate.admits_work_card());
+}
+
+#[test]
+fn same_pane_replacements_ignore_old_selections_and_cancel_only_the_named_packet() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.workspace_context_supported = true;
+    let ctx = observe(&mut host, 1);
+    let old = selection(&ctx, "first");
+    let fresh = selection(&ctx, "second");
+    request_selection(&mut host, &old);
+    request_selection(&mut host, &fresh);
+    let stale = begin_packet(&mut host, &ctx, "old");
+    let expected = begin_packet(&mut host, &ctx, "new");
+    host.send(Request::WorkspaceContextCancel {
+        context: ctx.clone(),
+        packet_id: "old".into(),
+    });
+    let latest = Reply::ContextAccessReview { evidence: fresh };
+    for r in [
+        stale,
+        Reply::ContextAccessReview { evidence: old },
+        latest.clone(),
+        expected.clone(),
+    ] {
+        events.send(WorkerEvent::Reply(r)).unwrap();
+    }
+    assert!(host.poll());
+    assert_eq!(host.take_context_access(), Some(latest));
+    host.send(Request::WorkspaceContextCancel {
+        context: ctx,
+        packet_id: "new".into(),
+    });
+    events.send(WorkerEvent::Reply(expected)).unwrap();
+    assert!(host.poll());
+    assert!(host.take_context_access().is_none());
+}
+
+fn dialogue_request(context: &ContextRef, turn_id: &str) -> Request {
+    Request::DialogueStart {
+        context: context.clone(),
+        turn_id: turn_id.into(),
+        text: "hello".into(),
+        approved_selection: None,
+    }
+}
+
+fn conversation_sources(context: &ContextRef, id: &str) -> Reply {
+    Reply::ConversationContext {
+        context: context.clone(),
+        conversation_id: "session".into(),
+        paused: false,
+        selection_expires_in_ms: None,
+        turn_id: Some(id.into()),
+        used_turn_ids: vec!["prior".into()],
+        used_turns: vec![HistorySource {
+            turn_id: "prior".into(),
+            user: "private input".into(),
+            assistant: "private reply".into(),
+        }],
+        used_compacted_turn_ids: vec![],
+    }
+}
+
+#[test]
+fn same_context_retires_old_turn_sources_and_progress_when_sending_or_clearing() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.conversation_supported = true;
+    host.gate.conversation_sources_supported = true;
+    host.gate.dialogue_progress_supported = true;
+    let ctx = observe(&mut host, 1);
+    let emit = |turn: &str| {
+        events
+            .send(WorkerEvent::Reply(conversation_sources(&ctx, turn)))
+            .unwrap();
+        events
+            .send(WorkerEvent::Reply(Reply::DialogueProgress {
+                turn_id: turn.into(),
+                context: ctx.clone(),
+                phase: DialoguePhase::WaitingProvider,
+            }))
+            .unwrap();
+    };
+    host.send(dialogue_request(&ctx, "old"));
+    emit("old");
+    host.poll();
+    host.send(dialogue_request(&ctx, "fresh"));
+    assert!(host.take_conversation().is_none());
+    assert!(host.take_dialogue().is_none());
+    emit("fresh");
+    emit("old");
+    host.poll();
+    assert_eq!(
+        host.take_conversation(),
+        Some(conversation_sources(&ctx, "fresh"))
+    );
+    assert!(matches!(host.take_dialogue(),Some(Reply::Dialogue {turn_id, ..}) if turn_id=="fresh"));
+    assert!(host.take_dialogue().is_none());
+    host.send(Request::ConversationControl {
+        context: ctx.clone(),
+        action: ConversationAction::Clear,
+    });
+    emit("fresh");
+    host.poll();
+    assert!(host.take_conversation().is_none() && host.take_dialogue().is_none());
+}
+
+#[test]
+fn lock_or_withdrawal_cannot_resurrect_an_inflight_selection() {
+    for lock in [true, false] {
+        let (mut host, _requests, events) = unthreaded_native_host();
+        let ctx = observe(&mut host, 1);
+        let evidence = selection(&ctx, "private");
+        request_selection(&mut host, &evidence);
+        if lock {
+            events
+                .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+                    reason: "desktop_locked_or_unknown".into(),
+                }))
+                .unwrap();
+        } else {
+            host.send(Request::Withdraw);
+        }
+        events
+            .send(WorkerEvent::Reply(Reply::ContextAccessReview { evidence }))
+            .unwrap();
+        assert!(host.poll());
+        assert!(host.take_context_access().is_none());
+        if lock {
+            let fresh = selection(&ctx, "fresh");
+            request_selection(&mut host, &fresh);
+            let expected = Reply::ContextAccessReview { evidence: fresh };
+            events.send(WorkerEvent::Reply(expected.clone())).unwrap();
+            host.poll();
+            assert_eq!(host.take_context_access(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn completed_dialogue_keeps_the_original_card_without_reviving_its_progress() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    let source = observe(&mut host, 1);
+    host.send(dialogue_request(&source, "earlier"));
+    let reply = |status: &str| Reply::Dialogue {
+        turn_id: "earlier".into(),
+        context: source.clone(),
+        status: status.into(),
+        reply: Some("answer for the old card".into()),
+    };
+    events.send(WorkerEvent::Reply(reply("generated"))).unwrap();
+    host.poll();
+    let current = observe(&mut host, 2);
+    host.send(dialogue_request(&current, "current"));
+    assert_eq!(
+        host.take_dialogue(),
+        Some(reply("generated_for_previous_context"))
+    );
+    let earlier = Reply::Dialogue {
+        turn_id: "other".into(),
+        context: source.clone(),
+        status: "generated_for_previous_context".into(),
+        reply: Some("late completion".into()),
+    };
+    events.send(WorkerEvent::Reply(earlier.clone())).unwrap();
+    let progress = Reply::Dialogue {
+        turn_id: "current".into(),
+        context: current,
+        status: "generating".into(),
+        reply: None,
+    };
+    events.send(WorkerEvent::Reply(progress.clone())).unwrap();
+    host.poll();
+    assert_eq!(host.take_dialogue(), Some(earlier));
+    assert_eq!(host.take_dialogue(), Some(progress));
+    events
+        .send(WorkerEvent::Reply(reply("generated_for_previous_context")))
+        .unwrap();
+    host.poll();
+    host.send(Request::Withdraw);
+    assert!(host.take_dialogue().is_none());
+}
+
+#[test]
+fn transfer_withdraws_sources_and_selection_only_when_the_conversation_moves() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.conversation_supported = true;
+    host.gate.conversation_transfer_supported = true;
+    host.gate.conversation_sources_supported = true;
+    let ctx = observe(&mut host, 1);
+    let transfer = |status: &str| {
+        WorkerEvent::Reply(Reply::ConversationTransfer {
+            context: ctx.clone(),
+            status: status.into(),
+            code: None,
+        })
+    };
+    for (turn, status) in [("first", "transfer_busy"), ("second", "moved")] {
+        host.send(dialogue_request(&ctx, turn));
+        let evidence = selection(&ctx, turn);
+        request_selection(&mut host, &evidence);
+        events
+            .send(WorkerEvent::Reply(conversation_sources(&ctx, turn)))
+            .unwrap();
+        events.send(transfer(status)).unwrap();
+        events
+            .send(WorkerEvent::Reply(Reply::ContextAccessReview { evidence }))
+            .unwrap();
+        host.poll();
+        assert_eq!(
+            host.take_conversation().is_some(),
+            status == "transfer_busy"
+        );
+        assert_eq!(
+            host.take_context_access().is_some(),
+            status == "transfer_busy"
+        );
+        assert!(
+            matches!(host.take_conversation_transfer(),Some(Reply::ConversationTransfer {status:returned,..}) if returned==status)
+        );
+    }
+}

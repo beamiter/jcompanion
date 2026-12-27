@@ -6,6 +6,17 @@ The daemon now connects the local coordination protocol to the reviewed SQLite s
 A native GUI publishes `ContextObserved` from its actual pane/project/task/revision. An independent companion card can use `pane_id=companion-card` with no task/project. The host ID must match the bound connection. Dialogue and memory review operations require the exact current ContextRef, not merely the same host. Context change invalidates pending memory approvals and selected-text consent. Replies always carry original context. Late generation is labeled `generated_for_previous_context` and must remain in its original source card; it is never permission to attach content to the newly active pane/project.
 
 ## Explicit selection
+
+The shared native host checks each incoming selection review against the
+current pane, task, project and revision, as well as the latest capture's
+source, timestamp and text. It keeps a digest for that comparison while
+waiting. Starting a replacement capture retires the previous review.
+Workspace upload progress and reviews must match the active packet.
+Switching panes discards queued review text. A completed dialogue reply
+still belongs to its original card, even when the pane changed after the
+reply entered the queue. Starting a new turn clears the previous source
+preview and progress.
+
 `ContextAccessRequested` includes only user-selected text <=4096 bytes, source_event_id and Unix captured_at_ms (at most5min old). It is local review data, not a provider call. The daemon returns `ContextAccessReview` containing a random consent_id. UI shows the exact text/source/scope and only a deliberate approve action sends `ContextAccessGranted`. A subsequent DialogueStart may include that exact SelectionEvidence once, within60s, in the same current context. A guessed consent string, changed text, expired review or changed context is rejected. No filesystem, scrollback, clipboard, screenshot or raw-audio collector exists.
 
 One-time approval covers the question and any bounded read-only tool rounds it needs. The selected text, question, answer, tool results and encrypted reasoning stay out of later requests. Hosts that negotiate `conversation_context_v1` can send `ConversationSelectionGrant` for the exact current review when the user chooses to reuse those materials. The daemon keeps the evidence in memory for 30 minutes in the original conversation and exact context revision. A new capture, changed context, lock, lost desktop observer, pause, clear or revocation ends that grant and cancels any in-flight turn that depends on it.

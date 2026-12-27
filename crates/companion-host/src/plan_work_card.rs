@@ -2728,7 +2728,7 @@ mod preparation_tests {
             metadata: Arc::new(std::sync::Mutex::new([None, None, None])),
             dialogue: Default::default(),
             memory: Default::default(),
-            context_access: Default::default(),
+            card_requests: Default::default(),
             plans: Default::default(),
             conversation: None,
             conversation_transfer: None,
