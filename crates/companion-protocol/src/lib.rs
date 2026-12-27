@@ -135,6 +135,8 @@ pub enum HostFeature {
     MemoryExpiringV1,
     /// Review a change to a single expiry without transmitting the memory body.
     MemorySetExpiryV1,
+    /// Same-scope, byte-identical memory bodies. Returns metadata only.
+    MemoryDuplicatesV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -210,7 +212,8 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         || features.contains(&MemorySearchV1)
         || features.contains(&MemoryStatsV1)
         || features.contains(&MemoryExpiringV1)
-        || features.contains(&MemorySetExpiryV1))
+        || features.contains(&MemorySetExpiryV1)
+        || features.contains(&MemoryDuplicatesV1))
         && !features.contains(&MemoryManagementMetadataV1)
     {
         return false;
@@ -254,6 +257,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemoryStatsV1,
         MemoryExpiringV1,
         MemorySetExpiryV1,
+        MemoryDuplicatesV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1098,6 +1102,14 @@ pub enum Request {
         id: i64,
         expected_revision: u64,
         expiry: MemoryExpiry,
+    },
+    MemoryDuplicates {
+        context: ContextRef,
+        scope: MemoryScope,
+        id: i64,
+        expected_revision: u64,
+        before_id: Option<i64>,
+        limit: u8,
     },
     MemoryPropose {
         context: ContextRef,
@@ -1997,6 +2009,15 @@ pub enum Reply {
         next_after: Option<MemoryExpiryCursor>,
         paused: bool,
     },
+    MemoryDuplicates {
+        context: ContextRef,
+        scope: MemoryScope,
+        as_of_ms: u64,
+        target: MemoryIndexEntry,
+        entries: Vec<MemoryIndexEntry>,
+        next_before_id: Option<i64>,
+        paused: bool,
+    },
     MemoryReview {
         context: ContextRef,
         review: MemoryReview,
@@ -2822,6 +2843,22 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_memory_expiring".into())
         }
+        Request::MemoryDuplicates {
+            context,
+            scope,
+            id,
+            expected_revision,
+            before_id,
+            limit,
+        } if !valid_context(context)
+            || !valid_scope(scope)
+            || *id <= 0
+            || !(1..=i64::MAX as u64).contains(expected_revision)
+            || before_id.is_some_and(|id| id <= 0)
+            || !(1..=20).contains(limit) =>
+        {
+            return Err("invalid_memory_duplicates".into())
+        }
         Request::MemorySearch { query, .. }
             if query.len() > 256 || query.contains('\0') || query.trim().is_empty() =>
         {
@@ -3271,6 +3308,56 @@ mod tests {
             ("as_of_ms", json!(1)),
         ] {
             assert!(!accepts(field, value), "{field}");
+        }
+    }
+
+    #[test]
+    fn duplicates_require_metadata_an_exact_target_and_bounded_paging() {
+        use serde_json::json;
+        use HostFeature::*;
+        let mut features = vec![
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+            MemoryDuplicatesV1,
+        ];
+        assert!(!valid_host_features(&features));
+        features.insert(5, MemoryManagementMetadataV1);
+        assert!(valid_host_features(&features));
+        features.insert(6, MemorySetExpiryV1);
+        assert!(valid_host_features(&features));
+        features.swap(6, 7);
+        assert!(!valid_host_features(&features));
+        features[7] = MemoryDuplicatesV1;
+        assert!(!valid_host_features(&features));
+
+        let envelope = json!({
+            "protocol_version":1,"event_id":"duplicates","source_id":"host","source_seq":1,
+            "boot_id":"boot","session_id":"session","body":{
+                "type":"memory_duplicates","context":{"host_id":"host","pane_id":"p","revision":1},
+                "scope":{"kind":"project","id":"alpha"},"id":1,
+                "expected_revision":i64::MAX,"limit":20
+            }
+        });
+        let accepts = |msg: &serde_json::Value| decode(&serde_json::to_vec(msg).unwrap()).is_ok();
+        assert!(accepts(&envelope));
+        for (name, value) in [
+            ("context", json!(null)),
+            ("scope", json!({"kind":"project","id":""})),
+            ("id", json!(0)),
+            ("expected_revision", json!(0)),
+            ("expected_revision", json!(u64::MAX)),
+            ("before_id", json!(-1)),
+            ("limit", json!(0)),
+            ("limit", json!(21)),
+            ("value", json!("body")),
+            ("include_excerpt", json!(true)),
+        ] {
+            let mut bad = envelope.clone();
+            bad["body"][name] = value;
+            assert!(!accepts(&bad), "{name}");
         }
     }
 

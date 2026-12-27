@@ -255,7 +255,8 @@ no retrieval access.
 
 ## Reviewed memory expiry changes
 
-Append `memory_set_expiry_v1` last. It requires
+Place `memory_set_expiry_v1` before `memory_duplicates_v1` when both
+are present. It requires
 `memory_management_metadata_v1` and is independent of expiry listing.
 Each `MemoryExpiryPropose` must supply the current `context`, one authorized
 `scope`, a positive entry `id`, its `expected_revision` and an explicit
@@ -279,3 +280,24 @@ withdraws the review. On a matching committed `MemoryResult`, the revision
 has advanced by one. The original provenance and confidence assessment
 survive the change. Hosts must refresh their metadata after an unknown
 outcome and never automatically retry the write.
+
+## Find exact duplicates
+
+Append `memory_duplicates_v1` last. It requires `memory_management_metadata_v1`
+and works independently of index and search. Send `MemoryDuplicates` with the
+current `context`, one authorized `scope`, a positive `id`, an
+`expected_revision` from 1 through 2⁶³ − 1, a `limit` from 1 through 20
+and an optional positive, exclusive `before_id`. This request follows the
+desktop, context and scope checks for a management list. An unnegotiated
+request returns `memory_duplicates_not_negotiated`. Missing targets,
+targets in another scope and revision mismatches return `memory_conflict`.
+
+The reply echoes `context` and `scope` and reports `as_of_ms`, `paused`,
+`target`, `entries` and `next_before_id`. Both the target and each result
+are `MemoryIndexEntry` records. Confidence requires `memory_confidence_v1`.
+The coordinator compares the exact UTF-8 bytes of the stored bodies inside
+one SQLite snapshot. The target is excluded from the matches. Expired
+records and every kind are eligible. Results have descending IDs. For
+another page use the last returned ID in `next_before_id`. Null ends the
+list. Each page checks the scope and target again. The cursor grants no
+access and does not freeze the database between requests.

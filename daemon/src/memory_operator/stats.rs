@@ -1,7 +1,7 @@
 //! Aggregate review of one scope. Never fall back to reading individual entries.
 use super::*;
 
-const KINDS: [(MemoryManagementKind, &str); 5] = [
+pub(super) const KINDS: [(MemoryManagementKind, &str); 5] = [
     (MemoryManagementKind::Note, "笔记"),
     (MemoryManagementKind::Preference, "偏好"),
     (MemoryManagementKind::ProjectKnowledge, "项目知识"),

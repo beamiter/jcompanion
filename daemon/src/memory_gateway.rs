@@ -333,6 +333,38 @@ impl Gateway {
                     paused: stats.paused,
                 })
             }
+            Request::MemoryDuplicates {
+                context,
+                scope,
+                id,
+                expected_revision,
+                before_id,
+                limit,
+            } => {
+                let scope_db = metadata_scope(context, scope, "memory_duplicates_not_negotiated")?;
+                let page = s
+                    .duplicate_page(
+                        &scope_db,
+                        *id,
+                        *expected_revision,
+                        *before_id,
+                        usize::from(*limit),
+                    )
+                    .map_err(error)?;
+                Ok(Reply::MemoryDuplicates {
+                    context: context.clone(),
+                    scope: scope.clone(),
+                    as_of_ms: now,
+                    target: index_entry(page.target, confidence_supported, now),
+                    entries: page
+                        .entries
+                        .into_iter()
+                        .map(|row| index_entry(row, confidence_supported, now))
+                        .collect(),
+                    next_before_id: page.next_before_id,
+                    paused: page.paused,
+                })
+            }
             Request::MemoryExpiring {
                 context,
                 scope,

@@ -201,6 +201,29 @@ unfiltered list can still use the original one-record requests. In that
 case the CLI receives the full record locally and prints only the metadata.
 Filtered lists require the updated coordinator and never broaden the request.
 
+### Find exact duplicates
+
+Use the ID and revision from the same list row to look for other entries
+with the same body in that scope.
+
+```sh
+jcompaniond --memory-duplicates 12 --scope project:alpha --revision 3
+```
+
+The coordinator compares stored bytes, including case, whitespace, line
+breaks and Unicode spelling. It sends metadata for the target and matches
+without the body, excerpts, source IDs, evidence or a content hash. The keys
+and the fact that two records match can still be private. Matches can have
+different kinds, deadlines, origins and confidence. Check these before
+deciding whether to keep each copy.
+
+The command is read-only, works during a pause and grants no model access.
+Each project or task page requires scope confirmation. Use `--zh` for a
+Chinese summary, `--limit` for 1 to 20 matches (default 8) and
+`--before-id` with the returned `next_before_id` to continue. Check the
+target on every page, especially after deletion and ID reuse. An older
+coordinator needs an upgrade. There is no fallback to full records.
+
 ### Delete one memory
 
 Run `jcompaniond --memory-delete ID --scope global|project:ID|task:ID --revision N`.

@@ -827,9 +827,12 @@ class Confidence(CognitionContracts):
             listener.settimeout(3)
             for command, feature in [("--memory-stats", "memory_stats_v1"),
                                      ("--memory-expiring", "memory_expiring_v1"),
-                                     ("--memory-set-expiry", "memory_set_expiry_v1")]:
-                extra = (["1", "--revision", "1", "--expires-in", "1d"]
-                         if command == "--memory-set-expiry" else [])
+                                     ("--memory-set-expiry", "memory_set_expiry_v1"),
+                                     ("--memory-duplicates", "memory_duplicates_v1")]:
+                extra = {
+                    "--memory-set-expiry": ["1", "--revision", "1", "--expires-in", "1d"],
+                    "--memory-duplicates": ["1", "--revision", "1"],
+                }.get(command, [])
                 for reason in ("invalid_schema", "invalid_host_features"):
                     with self.subTest(command=command, reason=reason), subprocess.Popen(
                         [str(ipc.BINARY), command, *extra, "--scope", "project:alpha", "--socket", str(self.path)],
@@ -858,6 +861,124 @@ class Confidence(CognitionContracts):
                         self.assertIn(f"upgrade the coordinator to use {command}", err)
                         self.assertNotIn("[y/N]", err)
                         self.assertNotIn("private", err)
+
+    def test_duplicates_bind_scope_context_and_revision_without_sending_text(self):
+        host = self.host("copies", FEATURES + ["memory_duplicates_v1"])
+        context = host.context(project="alpha")
+        value = "Private text\n微风"
+        row = self.put(host, context, "one", value)
+        self.assess(host, context, row, 803)
+        self.put(host, context, "two", value)
+        self.put(host, context, "different-case", value.lower())
+        self.put(host, context, "more-space", value + " ")
+        self.put(host, context, "elsewhere", value, scope={"kind": "global"})
+        request = {
+            "type": "memory_duplicates", "context": context,
+            "scope": row["entry"]["scope"], "id": 1, "expected_revision": 2, "limit": 8,
+        }
+        host.send(request)
+        page = host.until("memory_duplicates")
+        self.assertEqual(page["context"], context)
+        self.assertEqual(page["scope"], request["scope"])
+        self.assertEqual(page["target"]["key"], "one")
+        self.assertEqual(page["target"]["confidence"]["permille"], 803)
+        self.assertEqual([r["key"] for r in page["entries"]], ["two"])
+        self.assertIsNone(page["next_before_id"])
+        for private in ("Private text", "explicit-confidence-fixture", "source", "excerpt", "value"):
+            self.assertNotIn(private, json.dumps(page))
+        minimal = self.host("no-weight", LEGACY + ["memory_duplicates_v1"])
+        minimal.send({**request, "context": minimal.context(project="alpha")})
+        self.assertIsNone(minimal.until("memory_duplicates")["target"]["confidence"])
+        for options, error in [
+            ({"scope": {"kind": "project", "id": "beta"}}, "memory_scope_denied"),
+            ({"scope": {"kind": "global"}}, "memory_conflict"),
+            ({"context": {**context, "revision": context["revision"] + 1}}, "memory_stale_context"),
+            ({"expected_revision": 1}, "memory_conflict"),
+            ({"id": 42}, "memory_conflict"),
+        ]:
+            host.send({**request, **options})
+            self.assertEqual(host.until("memory_result")["status"], error)
+        legacy = self.host("list-only", FEATURES + ["memory_index_v1"])
+        legacy.send({**request, "context": legacy.context(project="alpha")})
+        self.assertEqual(legacy.until("operation_error")["reason"], "memory_duplicates_not_negotiated")
+        desktop = history_contracts.DesktopPeer(self.path, "copies-desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("dialogue_history_withdrawn")
+        host.send(request)
+        self.assertEqual(host.until("operation_error")["reason"], "desktop_locked_or_unknown")
+        self.assertFalse(self.requests())
+
+    def test_duplicates_cli_pages_across_kinds_while_paused_without_writes(self):
+        host = self.host("same-content")
+        ctx = host.context(project="alpha")
+        scope = ["--scope", "project:alpha"]
+        self.put(host, ctx, "old", "hidden-body")
+        self.put(host, ctx, "target", "hidden-body")
+        self.put(host, ctx, "unrelated", "not a match")
+        self.put(host, ctx, "newer", "hidden-body")
+        created = self.save_cli(
+            ["--memory-add", *scope, "--kind", "preference"], "pref\nhidden-body\ny\n"
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        db = self.profile / "memory.sqlite"
+        snapshot = db.read_bytes()
+
+        def read(*options, ident="2"):
+            result = self.read_cli("--memory-duplicates", ident, *scope, "--revision", "1",
+                                   "--limit", "2", *options, answer="y\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('"model_retrieval_granted": false', result.stderr)
+            self.assertIn('"duplicates"', result.stderr)
+            for private in ("hidden-body", "explicit-confidence-fixture", "source", "value", "excerpt"):
+                self.assertNotIn(private, result.stdout + result.stderr)
+            return result.stdout
+
+        page = json.loads(read())
+        self.assertTrue(page["paused"])
+        self.assertEqual(page["target"]["key"], "target")
+        self.assertEqual([row["id"] for row in page["entries"]], [5, 4])
+        self.assertEqual(page["next_before_id"], 4)
+        last = json.loads(read("--before-id", "4"))
+        self.assertEqual([row["key"] for row in last["entries"]], ["old"])
+        self.assertIsNone(last["next_before_id"])
+        read_zh = read("--zh")
+        for label in ("已暂停", "版本 1", "偏好", "本页有 2 条", "--before-id 4"):
+            self.assertIn(label, read_zh)
+        self.assertIn("本页没有其他", read("--zh", ident="3"))
+        self.assertEqual(db.read_bytes(), snapshot)
+        self.assertFalse(self.requests())
+
+    def test_duplicates_cli_requires_explicit_target_and_current_version(self):
+        host = self.host("copies-cancel")
+        context = host.context(project="alpha")
+        self.put(host, context, "secret-key", "private text")
+        self.put(host, context, "second-key", "private text")
+        base = ["--memory-duplicates", "1", "--scope", "project:alpha"]
+        args = [*base, "--revision", "1"]
+        for answer in ("", "n\n", "Y\n"):
+            cancelled = self.read_cli(*args, answer=answer)
+            self.assertEqual((cancelled.returncode, cancelled.stdout), (0, ""))
+            self.assertNotIn("secret-key", cancelled.stderr)
+        for invalid in [base, [*base, "--revision", "0"], [*args, "--kind", "note"],
+                        [*args, "--limit", "21"], [*args, "--before-id", "0"],
+                        [*args, "--revision", "1"], [*args, "--zh", "--zh"],
+                        [*args, "--status", "active"], [*args, "--no-excerpt"]]:
+            closed = self.read_cli(*invalid, answer="y\n")
+            self.assertNotEqual(closed.returncode, 0)
+            self.assertEqual(closed.stdout, "")
+            self.assertNotIn("[y/N]", closed.stderr)
+        first = self.read_cli(*args, "--limit", "1", answer="y\n")
+        self.assertEqual(json.loads(first.stdout)["entries"][0]["key"], "second-key")
+        self.put(host, context, "secret-key", "changed text", expected=1)
+        stale = self.read_cli(*args, "--before-id", "2", answer="y\n")
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertEqual(stale.stdout, "")
+        self.assertIn("refresh --memory-list", stale.stderr)
+        self.assertNotIn("secret-key", stale.stderr)
+        self.assertFalse(self.requests())
 
     def test_stats_use_separate_negotiation_and_disclose_only_aggregate_counts(self):
         host = self.host("stats", LEGACY + ["memory_stats_v1"])

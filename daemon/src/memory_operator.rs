@@ -1,4 +1,5 @@
 //! Explicit local memory management through authenticated host IPC.
+mod duplicates;
 mod expiring;
 mod stats;
 mod write;
@@ -30,6 +31,7 @@ enum Action {
     Stats,
     Expiring,
     SetExpiry,
+    Duplicates,
     ReadOnly(&'static str),
 }
 
@@ -307,6 +309,8 @@ fn connect_management(
             requested.push(HostFeature::MemoryExpiringV1);
         } else if matches!(action, Action::SetExpiry) {
             requested.push(HostFeature::MemorySetExpiryV1);
+        } else if matches!(action, Action::Duplicates) {
+            requested.push(HostFeature::MemoryDuplicatesV1);
         }
         if matches!(action, Action::Add | Action::Edit) {
             requested.push(HostFeature::MemoryTypedV1);
@@ -338,6 +342,7 @@ fn connect_management(
                     | Action::Stats
                     | Action::Expiring
                     | Action::SetExpiry
+                    | Action::Duplicates
             ) && matches!(
                 error.to_string().as_str(),
                 "invalid_schema" | "invalid_host_features"
@@ -422,6 +427,7 @@ fn management_client(
             Action::Stats => prompt("stats")?,
             Action::Expiring => prompt("expiring")?,
             Action::SetExpiry => prompt("set_expiry")?,
+            Action::Duplicates => prompt("duplicates")?,
         };
         if !approved {
             return Ok(None);
@@ -557,6 +563,7 @@ pub enum ReadMode {
     List,
     Search,
     Show,
+    Duplicates,
 }
 
 impl ReadMode {
@@ -565,6 +572,7 @@ impl ReadMode {
             Self::Search => search_usage(),
             Self::List => io::Error::other("usage: jcompaniond --memory-list --scope global|project:ID|task:ID [--status active|expired] [--kind note|preference|project_knowledge|experience|procedure] [--limit 1..20] [--before-id ID] [--socket PATH]"),
             Self::Show => io::Error::other("usage: jcompaniond --memory-show ID --scope global|project:ID|task:ID [--revision N] [--socket PATH]"),
+            Self::Duplicates => io::Error::other("usage: jcompaniond --memory-duplicates ID --revision N --scope global|project:ID|task:ID [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]"),
         }
     }
 }
@@ -578,15 +586,20 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
             .filter(|n| *n > 0)
             .ok_or_else(usage)
     };
-    let id = if matches!(mode, ReadMode::Show) {
+    let id = if matches!(mode, ReadMode::Show | ReadMode::Duplicates) {
         Some(positive(arguments.next().ok_or_else(usage)?)?)
     } else {
         None
     };
     let mut filters = IndexFilters::default();
+    let mut zh = false;
     let (mut scope, mut socket, mut limit, mut before, mut revision) =
         (None, None, None, None, None);
     while let Some(flag) = arguments.next() {
+        if matches!(mode, ReadMode::Duplicates) && flag == "--zh" && !zh {
+            zh = true;
+            continue;
+        }
         if matches!(mode, ReadMode::Search) && flag == "--no-excerpt" && !filters.no_excerpt {
             filters.no_excerpt = true;
             continue;
@@ -607,14 +620,14 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
             Some("--kind") if id.is_none() && filters.kind.is_none() => {
                 filters.kind = Some(parse_kind(argument).ok_or_else(usage)?);
             }
-            Some("--limit") if id.is_none() && limit.is_none() => {
+            Some("--limit") if !matches!(mode, ReadMode::Show) && limit.is_none() => {
                 let n = positive(argument)?;
                 if n > 20 {
                     return Err(usage());
                 }
                 limit = Some(n as usize);
             }
-            Some("--before-id") if id.is_none() && before.is_none() => {
+            Some("--before-id") if !matches!(mode, ReadMode::Show) && before.is_none() => {
                 before = Some(positive(argument)?);
             }
             Some("--revision") if id.is_some() && revision.is_none() => {
@@ -624,7 +637,19 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
         }
     }
     let scope = scope.ok_or_else(usage)?;
+    let limit = limit.unwrap_or(8);
     let (operation, query) = match mode {
+        ReadMode::Duplicates => {
+            return duplicates::read(
+                socket,
+                scope,
+                id.ok_or_else(usage)?,
+                revision.ok_or_else(usage)?,
+                before,
+                limit,
+                zh,
+            );
+        }
         ReadMode::List => ("list", String::new()),
         ReadMode::Show => ("show", String::new()),
         ReadMode::Search => {
@@ -635,7 +660,6 @@ pub fn read(mode: ReadMode, mut arguments: impl Iterator<Item = OsString>) -> io
             ("search", read_query(io::stdin().lock())?)
         }
     };
-    let limit = limit.unwrap_or(8);
     if id.is_none() {
         let action = if query.is_empty() {
             Action::Index

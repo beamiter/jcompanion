@@ -103,6 +103,7 @@ struct Peer {
     memory_stats: bool,
     memory_expiring: bool,
     memory_set_expiry: bool,
+    memory_duplicates: bool,
     workspace_context_supported: bool,
     plan_repair_supported: bool,
     plan_repair_evidence_supported: bool,
@@ -710,6 +711,9 @@ fn main() {
         Some("--memory-stats") => memory_operator::stats(arguments),
         Some("--memory-expiring") => memory_operator::expiring(arguments),
         Some("--memory-set-expiry") => memory_operator::set_expiry(arguments),
+        Some("--memory-duplicates") => {
+            memory_operator::read(memory_operator::ReadMode::Duplicates, arguments)
+        }
         Some("--memory-list") => memory_operator::read(memory_operator::ReadMode::List, arguments),
         Some("--memory-search") => {
             memory_operator::read(memory_operator::ReadMode::Search, arguments)
@@ -736,6 +740,8 @@ const HELP: &str = "Usage: jcompaniond PRIVATE_PROFILE_DIRECTORY [--compositor-o
                     [--days 1..365 | --after CURSOR] [--kind KIND] [--limit 1..20] [--socket PATH]
        jcompaniond --memory-set-expiry ID --revision N --scope global|project:ID|task:ID
                     --expires-in 45s|30m|2h|7d|never [--socket PATH]
+       jcompaniond --memory-duplicates ID --revision N --scope global|project:ID|task:ID
+                    [--limit 1..20] [--before-id ID] [--zh] [--socket PATH]
        jcompaniond --memory-list --scope global|project:ID|task:ID
                     [--status active|expired] [--kind KIND]
                     [--limit 1..20] [--before-id ID] [--socket PATH]
@@ -761,6 +767,8 @@ It returns no keys or values. Add --zh for a Chinese summary.
 Reuse next_after with the same scope and kind, omitting --days.
 --memory-set-expiry changes only the deadline after a metadata review.
 Durations start at review time. Use never to remove a deadline.
+--memory-duplicates lists other keys with identical bodies in one scope, including expired entries.
+It returns metadata only. No entries are changed or merged.
 --memory-list prints keys and metadata without values. Kinds match the write options.
 --memory-show asks before printing one full value. Use --revision to reject edits.
 --memory-search reads a literal query from stdin and prints matching excerpts.
@@ -1102,6 +1110,7 @@ fn start(
                             memory_stats: false,
                             memory_expiring: false,
                             memory_set_expiry: false,
+                            memory_duplicates: false,
                             workspace_context_supported: false,
                             plan_repair_supported: false,
                             plan_repair_evidence_supported: false,
@@ -1393,6 +1402,8 @@ fn start(
                                     features.contains(&HostFeature::MemoryExpiringV1);
                                 p.memory_set_expiry =
                                     features.contains(&HostFeature::MemorySetExpiryV1);
+                                p.memory_duplicates =
+                                    features.contains(&HostFeature::MemoryDuplicatesV1);
                                 p.workspace_context_supported =
                                     features.contains(&HostFeature::WorkspaceContextV1);
                                 p.plan_repair_supported =
@@ -2441,6 +2452,7 @@ fn start(
                                     | Request::MemoryStats { .. }
                                     | Request::MemoryExpiring { .. }
                                     | Request::MemoryExpiryPropose { .. }
+                                    | Request::MemoryDuplicates { .. }
                                     | Request::MemoryUse { .. }
                                     | Request::MemoryPropose { .. }
                                     | Request::MemoryProposeTyped { .. }
@@ -2922,6 +2934,13 @@ fn start(
                                 }
                                 None
                             }
+                            Request::MemoryDuplicates { .. } if !p.memory_duplicates => {
+                                p.queue(&Reply::OperationError {
+                                    operation: "memory_duplicates".into(),
+                                    reason: "memory_duplicates_not_negotiated".into(),
+                                })?;
+                                None
+                            }
                             Request::MemoryExpiryPropose { .. } if !p.memory_set_expiry => {
                                 p.queue(&Reply::OperationError {
                                     operation: "memory_expiry_propose".into(),
@@ -2966,6 +2985,7 @@ fn start(
                             | Request::MemoryStats { .. }
                             | Request::MemoryExpiring { .. }
                             | Request::MemoryExpiryPropose { .. }
+                            | Request::MemoryDuplicates { .. }
                             | Request::MemoryPropose { .. }
                             | Request::MemoryProposeTyped { .. }
                             | Request::MemoryApprove { .. }
