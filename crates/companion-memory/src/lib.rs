@@ -239,9 +239,21 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         half_life_ms: Option<u64>,
     },
+    SetExpiry {
+        id: i64,
+        expected_revision: u64,
+        /// Unix milliseconds. Removing a deadline requires an explicit null.
+        #[serde(deserialize_with = "Option::deserialize")]
+        expires_at: Option<u64>,
+    },
     Clear {
         scope: Scope,
     },
+}
+impl Change {
+    fn allowed_while_paused(&self) -> bool {
+        matches!(self, Self::Delete { .. } | Self::Clear { .. })
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Review {
@@ -281,6 +293,46 @@ fn database_paused(db: &Connection) -> Result<bool> {
         1 => Ok(true),
         _ => Err(Error::Invalid("corrupt memory settings")),
     }
+}
+
+// Install only the metadata selected for this revision. Old writers may
+// leave stale sidecars behind, so never promote them by entry ID alone.
+fn write_revision_metadata(
+    db: &Connection,
+    id: i64,
+    revision: i64,
+    updated: Option<i64>,
+    confidence: Option<Confidence>,
+) -> Result<()> {
+    if let Some(updated) = updated {
+        db.execute(
+            "INSERT INTO entry_updates(entry_id,revision,updated) VALUES(?1,?2,?3)
+             ON CONFLICT(entry_id) DO UPDATE SET revision=excluded.revision, updated=excluded.updated",
+            params![id, revision, updated],
+        )?;
+    } else {
+        db.execute("DELETE FROM entry_updates WHERE entry_id=?1", [id])?;
+    }
+    db.execute("DELETE FROM entry_confidence WHERE entry_id=?1", [id])?;
+    db.execute("DELETE FROM entry_confidence_decay WHERE entry_id=?1", [id])?;
+    if let Some(confidence) = confidence {
+        db.execute(
+            "INSERT INTO entry_confidence(entry_id,revision,permille,assessed) VALUES(?1,?2,?3,?4)",
+            params![
+                id,
+                revision,
+                confidence.permille,
+                confidence.assessed_at as i64
+            ],
+        )?;
+        if let Some(half_life) = confidence.half_life_ms {
+            db.execute(
+                "INSERT INTO entry_confidence_decay(entry_id,revision,half_life_ms) VALUES(?1,?2,?3)",
+                params![id, revision, half_life as i64],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 static STORE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -457,9 +509,7 @@ impl Store {
         {
             return Err(Error::Invalid("memory provenance"));
         }
-        if matches!(change, Change::Put { .. } | Change::SetConfidence { .. })
-            && database_paused(&self.db)?
-        {
+        if !change.allowed_while_paused() && database_paused(&self.db)? {
             return Err(Error::Paused);
         }
         if self.pending.len() >= 32 {
@@ -506,6 +556,17 @@ impl Store {
             {
                 return Err(Error::Invalid("memory confidence target"));
             }
+            Change::SetExpiry {
+                id,
+                expected_revision,
+                expires_at,
+            } if *id <= 0
+                || *expected_revision == 0
+                || *expected_revision >= i64::MAX as u64
+                || expires_at.is_some_and(|t| t == 0 || t > i64::MAX as u64) =>
+            {
+                return Err(Error::Invalid("memory expiry target"));
+            }
             Change::Clear { scope } => {
                 scope.key()?;
             }
@@ -516,10 +577,19 @@ impl Store {
                 id,
                 expected_revision,
                 ..
+            }
+            | Change::SetExpiry {
+                id,
+                expected_revision,
+                ..
             } => {
                 let entry = self.get(*id)?.ok_or(Error::Conflict)?;
                 if entry.revision != *expected_revision {
                     return Err(Error::Conflict);
+                }
+                if matches!(&change, Change::SetExpiry { expires_at, .. } if *expires_at == entry.expires_at)
+                {
+                    return Err(Error::Invalid("unchanged memory expiry"));
                 }
                 Some(entry)
             }
@@ -531,13 +601,12 @@ impl Store {
             .ok_or(Error::Invalid("review id exhausted"))?;
         // Default provenance keeps the original digest shape.
         let bytes = if target.is_some() {
-            serde_json::to_vec(&(
-                self.next,
-                self.generation,
-                &change,
-                "confidence_target",
-                &target,
-            ))
+            let tag = if matches!(change, Change::SetExpiry { .. }) {
+                "expiry_target"
+            } else {
+                "confidence_target"
+            };
+            serde_json::to_vec(&(self.next, self.generation, &change, tag, &target))
         } else if provenance == Provenance::default() {
             serde_json::to_vec(&(self.next, self.generation, &change))
         } else {
@@ -559,8 +628,7 @@ impl Store {
     /// No model-facing endpoint is allowed to call this method automatically.
     pub fn approve(&mut self, id: u64, digest: &str) -> Result<Approved> {
         let r = self.pending.get(&id).ok_or(Error::StaleReview)?;
-        if (matches!(r.change, Change::Put { .. } | Change::SetConfidence { .. })
-            && database_paused(&self.db)?)
+        if (!r.change.allowed_while_paused() && database_paused(&self.db)?)
             || r.digest != digest
             || r.generation != self.generation
         {
@@ -578,11 +646,7 @@ impl Store {
     }
     pub fn commit(&mut self, approved: Approved, now: u64) -> Result<()> {
         let tx = self.db.transaction()?;
-        if matches!(
-            approved.review.change,
-            Change::Put { .. } | Change::SetConfidence { .. }
-        ) && database_paused(&tx)?
-        {
+        if !approved.review.change.allowed_while_paused() && database_paused(&tx)? {
             return Err(Error::Paused);
         }
         if approved.store_id != self.store_id || approved.review.generation != self.generation {
@@ -654,13 +718,33 @@ impl Store {
                     }
                     _ => return Err(Error::Conflict),
                 };
-                tx.execute(
-                    "INSERT INTO entry_updates(entry_id,revision,updated) VALUES(?1,?2,?3)
-                     ON CONFLICT(entry_id) DO UPDATE SET revision=excluded.revision, updated=excluded.updated",
-                    params![id, revision, now as i64],
+                write_revision_metadata(&tx, id, revision, Some(now as i64), None)?;
+            }
+            Change::SetExpiry {
+                id,
+                expected_revision,
+                expires_at,
+            } => {
+                if expires_at.is_some_and(|t| t <= now) {
+                    return Err(Error::Invalid("expired proposal"));
+                }
+                let target = approved.review.target.as_ref().ok_or(Error::StaleReview)?;
+                let metadata = Self::entry_metadata_at(&tx, target)?.ok_or(Error::Conflict)?;
+                if tx.execute(
+                    "UPDATE entries SET expires=?1,revision=revision+1 WHERE id=?2 AND revision=?3",
+                    params![expires_at.map(|at| at as i64), id, expected_revision as i64],
+                )? != 1
+                {
+                    return Err(Error::Conflict);
+                }
+                tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
+                write_revision_metadata(
+                    &tx,
+                    id,
+                    expected_revision as i64 + 1,
+                    Some(now as i64),
+                    metadata.confidence,
                 )?;
-                tx.execute("DELETE FROM entry_confidence WHERE entry_id=?1", [id])?;
-                tx.execute("DELETE FROM entry_confidence_decay WHERE entry_id=?1", [id])?;
             }
             Change::SetConfidence {
                 id,
@@ -681,25 +765,19 @@ impl Store {
                 {
                     return Err(Error::Conflict);
                 }
-                let revision = expected_revision + 1;
                 tx.execute("DELETE FROM derived WHERE entry_id=?1", [id])?;
-                tx.execute("DELETE FROM entry_updates WHERE entry_id=?1", [id])?;
-                if let Some(updated) = updated {
-                    tx.execute(
-                        "INSERT INTO entry_updates(entry_id,revision,updated) VALUES(?1,?2,?3)",
-                        params![id, revision as i64, updated],
-                    )?;
-                }
-                tx.execute("DELETE FROM entry_confidence WHERE entry_id=?1", [id])?;
-                tx.execute("DELETE FROM entry_confidence_decay WHERE entry_id=?1", [id])?;
-                if let Some(permille) = confidence_permille {
-                    tx.execute("INSERT INTO entry_confidence(entry_id,revision,permille,assessed) VALUES(?1,?2,?3,?4)",
-                               params![id, revision as i64, permille, now as i64])?;
-                }
-                if let Some(half_life) = half_life_ms {
-                    tx.execute("INSERT INTO entry_confidence_decay(entry_id,revision,half_life_ms) VALUES(?1,?2,?3)",
-                               params![id,revision as i64,half_life as i64])?;
-                }
+                let confidence = confidence_permille.map(|permille| Confidence {
+                    permille,
+                    assessed_at: now,
+                    half_life_ms,
+                });
+                write_revision_metadata(
+                    &tx,
+                    id,
+                    expected_revision as i64 + 1,
+                    updated,
+                    confidence,
+                )?;
             }
             Change::Delete {
                 id,
@@ -1039,10 +1117,14 @@ impl Store {
 
     /// Read management metadata only for the exact listed entry revision.
     pub fn entry_metadata(&self, entry: &Entry) -> Result<Option<EntryMetadata>> {
+        Self::entry_metadata_at(&self.db, entry)
+    }
+
+    fn entry_metadata_at(db: &Connection, entry: &Entry) -> Result<Option<EntryMetadata>> {
         if entry.id <= 0 || entry.revision == 0 || entry.revision > i64::MAX as u64 {
             return Err(Error::Invalid("memory identity"));
         }
-        let mut statement = self.db.prepare_cached(
+        let mut statement = db.prepare_cached(
             "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated,c.permille,c.assessed,d.half_life_ms FROM entries e
              LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
              LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
@@ -2330,6 +2412,292 @@ mod tests {
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.id, 1);
+    }
+
+    fn expiry(revision: u64, at: Option<u64>) -> Change {
+        Change::SetExpiry {
+            id: 1,
+            expected_revision: revision,
+            expires_at: at,
+        }
+    }
+
+    fn approve_expiry(store: &mut Store, revision: u64, at: Option<u64>) -> Approved {
+        let review = store.propose(expiry(revision, at)).unwrap();
+        store.approve(review.id, &review.digest).unwrap()
+    }
+
+    #[test]
+    fn expiry_review_restores_an_expired_entry_without_resetting_its_assessment() {
+        let mut store = Store::in_memory().unwrap();
+        let scope = Scope::Project("alpha".into());
+        let mut change = put(scope.clone(), "reviewed body");
+        if let Change::Put { expires_at, .. } = &mut change {
+            *expires_at = Some(20);
+        }
+        let provenance = suggested(&["evt:1", "evt:2"]);
+        let review = store.propose_with(change, provenance.clone()).unwrap();
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 10).unwrap();
+        commit_change(
+            &mut store,
+            Change::SetConfidence {
+                id: 1,
+                expected_revision: 1,
+                confidence_permille: Some(900),
+                half_life_ms: Some(10),
+            },
+            12,
+        );
+        store
+            .db
+            .execute("INSERT INTO derived VALUES(1,'cached')", [])
+            .unwrap();
+        let original = store.get(1).unwrap().unwrap();
+        let before = store.entry_metadata(&original).unwrap().unwrap();
+        assert!(store.retrieve(&scope, "", 20, 1).unwrap().is_empty());
+        let review = store.propose(expiry(2, Some(50))).unwrap();
+        assert_eq!(review.target.as_ref(), Some(&original));
+        assert_eq!(store.get(1).unwrap().as_ref(), Some(&original));
+        assert!(matches!(
+            store.approve(review.id, "wrong"),
+            Err(Error::StaleReview)
+        ));
+        let approved = store.approve(review.id, &review.digest).unwrap();
+        store.commit(approved, 22).unwrap();
+        assert!(store.entry_metadata(&original).unwrap().is_none());
+        let (restored, metadata) = store
+            .retrieve_assessed(&scope, "", 22, 1)
+            .unwrap()
+            .remove(0);
+        let mut expected = original;
+        expected.revision = 3;
+        expected.expires_at = Some(50);
+        assert_eq!(restored, expected);
+        assert_eq!(metadata.provenance, provenance);
+        assert_eq!(metadata.updated_at, Some(22));
+        assert_eq!(metadata.confidence, before.confidence);
+        assert_eq!(
+            metadata.confidence.as_ref().unwrap().effective_permille(22),
+            450
+        );
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM derived", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .expiring_page(&scope, 22, 50, None, 1, None)
+                .unwrap()
+                .entries[0]
+                .revision,
+            3
+        );
+        assert!(store.propose(expiry(3, Some(50))).is_err());
+        commit_change(&mut store, expiry(3, Some(30)), 25);
+        assert!(store.retrieve(&scope, "", 30, 1).unwrap().is_empty());
+        commit_change(&mut store, expiry(4, None), 32);
+        let (permanent, metadata) = store
+            .retrieve_assessed(&scope, "", 100, 1)
+            .unwrap()
+            .remove(0);
+        expected.revision = 5;
+        expected.expires_at = None;
+        assert_eq!(permanent, expected);
+        assert_eq!(metadata.provenance, provenance);
+        assert_eq!(metadata.updated_at, Some(32));
+        assert_eq!(metadata.confidence, before.confidence);
+        assert_eq!(store.index_stats(&scope, 100).unwrap().next_expiry_at, None);
+    }
+
+    #[test]
+    fn expiry_requires_an_explicit_change_and_future_deadline_at_commit() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        let mut wire = serde_json::to_value(expiry(1, None)).unwrap();
+        assert_eq!(wire["operation"], "set_expiry");
+        assert!(matches!(
+            serde_json::from_value::<Change>(wire.clone()).unwrap(),
+            Change::SetExpiry {
+                expires_at: None,
+                ..
+            }
+        ));
+        wire.as_object_mut().unwrap().remove("expires_at");
+        assert!(serde_json::from_value::<Change>(wire).is_err());
+        let max = i64::MAX as u64;
+        for invalid in [
+            expiry(1, None),
+            expiry(0, Some(20)),
+            expiry(max, Some(20)),
+            expiry(1, Some(0)),
+            expiry(1, Some(max + 1)),
+            Change::SetExpiry {
+                id: 0,
+                expected_revision: 1,
+                expires_at: Some(20),
+            },
+        ] {
+            assert!(matches!(store.propose(invalid), Err(Error::Invalid(_))));
+        }
+        assert!(matches!(
+            store.propose(expiry(2, Some(20))),
+            Err(Error::Conflict)
+        ));
+        assert!(store
+            .propose_with(expiry(1, Some(20)), suggested(&[]))
+            .is_err());
+        let original = store.get(1).unwrap();
+        let generation = store.generation;
+        for now in [20, 21] {
+            let approved = approve_expiry(&mut store, 1, Some(20));
+            assert!(matches!(
+                store.commit(approved, now),
+                Err(Error::Invalid("expired proposal"))
+            ));
+            assert_eq!(store.get(1).unwrap(), original);
+            assert_eq!(store.generation, generation);
+        }
+        commit_change(&mut store, expiry(1, Some(max)), max - 1);
+        assert_eq!(store.get(1).unwrap().unwrap().expires_at, Some(max));
+    }
+
+    #[test]
+    fn expiry_binds_the_exact_target_even_if_an_id_and_revision_are_reused() {
+        let mut store = Store::in_memory().unwrap();
+        let mut other = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        save(&mut other, put(Scope::Global, "replacement"));
+        let original = store.propose(expiry(1, Some(90))).unwrap();
+        let replacement = other.propose(expiry(1, Some(90))).unwrap();
+        assert_eq!(
+            (original.id, original.generation),
+            (replacement.id, replacement.generation)
+        );
+        assert_ne!(original.digest, replacement.digest);
+        assert!(matches!(
+            store.approve(original.id, &replacement.digest),
+            Err(Error::StaleReview)
+        ));
+        let approved = store.approve(original.id, &original.digest).unwrap();
+        // Simulate a nonconforming writer bypassing the store generation.
+        store
+            .db
+            .execute_batch(
+                "DELETE FROM entries WHERE id=1;
+             INSERT INTO entries(id,scope,key,value,source,revision,created)
+             VALUES(1,'global','preference','replacement','explicit-user-1',1,10);",
+            )
+            .unwrap();
+        assert_eq!(store.get(1).unwrap(), replacement.target);
+        assert!(matches!(store.commit(approved, 20), Err(Error::Conflict)));
+        assert_eq!(store.get(1).unwrap(), replacement.target);
+        let crossed = other.approve(replacement.id, &replacement.digest).unwrap();
+        assert!(matches!(store.commit(crossed, 20), Err(Error::StaleReview)));
+    }
+
+    #[test]
+    fn pause_and_generation_changes_invalidate_expiry_reviews_and_approvals() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        let pending = store.propose(expiry(1, Some(30))).unwrap();
+        let approved = approve_expiry(&mut store, 1, Some(40));
+        let stale = approve_expiry(&mut store, 1, Some(50));
+        store.set_paused(true).unwrap();
+        assert!(matches!(
+            store.propose(expiry(1, Some(40))),
+            Err(Error::Paused)
+        ));
+        assert!(matches!(
+            store.approve(pending.id, &pending.digest),
+            Err(Error::StaleReview)
+        ));
+        assert!(matches!(store.commit(approved, 20), Err(Error::Paused)));
+        store.set_paused(false).unwrap();
+        assert!(matches!(store.commit(stale, 20), Err(Error::StaleReview)));
+        let stale = approve_expiry(&mut store, 1, Some(40));
+        commit_change(&mut store, expiry(1, Some(30)), 20);
+        assert!(matches!(store.commit(stale, 21), Err(Error::StaleReview)));
+        assert_eq!(store.get(1).unwrap().unwrap().expires_at, Some(30));
+    }
+
+    #[test]
+    fn expiry_cannot_restore_stale_confidence_or_decay_from_another_revision() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        // A legacy writer changed the body without updating either sidecar.
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entry_confidence VALUES(1,1,700,10);
+             INSERT INTO entry_confidence_decay VALUES(1,1,30);
+             UPDATE entries SET value='legacy edit', revision=2;",
+            )
+            .unwrap();
+        commit_change(&mut store, expiry(2, Some(40)), 20);
+        let (entry, metadata) = store
+            .retrieve_assessed(&Scope::Global, "", 20, 1)
+            .unwrap()
+            .remove(0);
+        assert_eq!(entry.value, "legacy edit");
+        assert_eq!(metadata.confidence, None);
+        assert_eq!(metadata.updated_at, Some(20));
+        // Even stale values tagged with the next revision must not become current.
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO entry_confidence VALUES(1,4,700,10);
+             INSERT INTO entry_confidence_decay VALUES(1,4,30);",
+            )
+            .unwrap();
+        commit_change(&mut store, expiry(3, None), 21);
+        assert_eq!(
+            store
+                .entry_metadata(&store.get(1).unwrap().unwrap())
+                .unwrap()
+                .unwrap()
+                .confidence,
+            None
+        );
+    }
+
+    #[test]
+    fn expiry_metadata_failure_rolls_back_the_entire_change() {
+        let mut store = Store::in_memory().unwrap();
+        save(&mut store, put(Scope::Global, "original"));
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO derived VALUES(1,'cache');
+             INSERT INTO entry_confidence VALUES(1,1,840,11);
+             INSERT INTO entry_confidence_decay VALUES(1,1,30);
+             CREATE TRIGGER fail_decay BEFORE INSERT ON entry_confidence_decay
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )
+            .unwrap();
+        let before = store.get(1).unwrap().unwrap();
+        let metadata = store.entry_metadata(&before).unwrap();
+        let generation = store.generation;
+        let approved = approve_expiry(&mut store, 1, Some(90));
+        assert!(matches!(
+            store.commit(approved, 20),
+            Err(Error::Database(_))
+        ));
+        assert_eq!(store.generation, generation);
+        assert_eq!(store.get(1).unwrap().unwrap(), before);
+        assert_eq!(store.entry_metadata(&before).unwrap(), metadata);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM derived", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        store.db.execute_batch("DROP TRIGGER fail_decay").unwrap();
+        commit_change(&mut store, expiry(1, Some(90)), 21);
     }
 
     #[test]

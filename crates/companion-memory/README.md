@@ -9,8 +9,11 @@ output, files, credentials, old application profiles or a network endpoint.
    originating connection, context revision and exact requested scope.
 2. `Store::propose` returns a bounded in-memory review, with a SHA-256 digest of
    the exact change and generation. Nothing has been persisted yet.
-3. The native UI displays that scope, value, target and digest. Only a real user
-   approval action may call `approve`. It returns a private, single-use value.
+3. The UI displays the scope, target and proposed change. It keeps the
+   digest for approval. Expiry
+   reviews identify the target by metadata and show the old and new deadlines.
+   Only a real user approval action may call `approve`. It returns a private,
+   single-use value.
 4. `commit` checks the originating store, generation and record revision inside
    a SQLite transaction. Only a successful transaction means "remembered".
 
@@ -174,6 +177,32 @@ back the binary disables memory instead of corrupting it. The wire
 `MemoryEntry` keeps its original fields. Hosts can request provenance through
 `MemoryManagementMetadataV1`.
 
+## Reviewed expiry changes
+
+`Change::SetExpiry { id, expected_revision, expires_at }` changes one
+entry's deadline through `propose`, `approve` and `commit`. A deadline is
+an absolute Unix timestamp in milliseconds. It must still be strictly in
+the future at commit. Use `None` to remove a deadline. When deserializing
+this storage change, that requires an explicit JSON null. Omitting the
+field is invalid. The IPC request uses the dedicated `MemoryExpiry` type
+with an explicit `Never` choice.
+
+An expired entry can become active again. An unchanged deadline is
+rejected and pausing memory blocks expiry changes. The store includes
+the complete original entry in `Review::target` and binds it to the review
+digest. At commit it verifies that entry again, so a replacement with the
+same ID and revision but a different body cannot inherit the approval.
+Keep this internal review private. The coordinator sends only the
+management metadata, proposed deadline and approval information for this
+operation.
+
+The transaction advances the entry revision and store generation, records
+the update time and clears derived rows. It preserves creation time, scope,
+key, body, provenance, source ID and evidence. Only the confidence and decay
+policy belonging to the reviewed revision carry forward. The original
+assessment time stays fixed, so extending a deadline never restarts decay.
+The database stays at schema 2.
+
 ## Reviewed confidence
 
 An entry can carry an explicit user assessment from 0 to 1000 permille. The
@@ -201,9 +230,10 @@ that body again. A body correction clears its prior assessment and derived
 state. An older schema-2 writer's revision change makes any older assessment
 ineligible for retrieval. The additive sidecar keeps the database at schema 2.
 
-Literal retrieval sorts confidence weight first, then the reviewed body-update
-time and stable ID. Unknown confidence has neutral weight 500 and remains
-unknown in metadata. The confidence weight never changes expiry or scope.
+Literal retrieval sorts confidence weight first, then the most recent body
+or expiry update time and stable ID. Unknown confidence has neutral weight
+500 and remains unknown in metadata. The confidence weight never changes
+expiry or scope.
 Management pagination keeps its stable descending-ID cursor. Consented text
 contexts carry the optional user assessment. Retrieval consent and pause keep
 their existing authority.
@@ -254,6 +284,9 @@ Summary tests cover empty and paused scopes, expiry boundaries through
 SQLite's maximum integer timestamp, invalid inputs and the capacity limit.
 Deadline pagination tests cover ties, kind filters, expired and deleted
 cursor entries, paused read-only access and corrupt lookahead rows.
+Expiry review tests cover reactivation, explicit removal, deadline
+boundaries, reused IDs, stale approvals, preservation of assessed confidence
+and decay, stale sidecars and transaction rollback on a write failure.
 These are database/API tests, not native UI or live model validation.
 
 `tests/memory_confidence_contracts.py` exercises normal framed daemon IPC and
