@@ -1115,6 +1115,41 @@ class Confidence(CognitionContracts):
                          {**original, "revision": 2, "expires_at": request["expiry"]["at"]})
         self.assertFalse(self.requests())
 
+    def test_set_expiry_lock_withdraws_ipc_review_even_after_unlock(self):
+        host = self.host("expiry-lock", FEATURES + ["memory_set_expiry_v1"])
+        ctx = host.context(project="alpha")
+        desktop = history_contracts.DesktopPeer(self.path, "expiry-lock-desktop")
+        self.peers.append(desktop)
+        host.until("dialogue_history_withdrawn")
+        desktop.lock(False)
+        self.wait_for_lock(host, ctx, False)
+        row = self.put(host, ctx, "renew", "unchanged")
+        entry = row["entry"]
+        request = {
+            "type": "memory_expiry_propose", "context": ctx, "scope": entry["scope"],
+            "id": entry["id"], "expected_revision": entry["revision"],
+            "expiry": {"at": int(time.time() * 1000) + 86_400_000},
+        }
+
+        def approval():
+            host.send(request)
+            review = host.until("memory_expiry_review")
+            return {"id": review["review_id"], "digest": review["digest"]}
+
+        stale = approval()
+        for locked in (True, False):
+            desktop.lock(locked)
+            self.wait_for_lock(host, ctx, locked)
+        self.assertIn(
+            self.approve(host, ctx, stale), ("memory_review_not_owned", "memory_stale_review")
+        )
+        self.assertEqual(self.row(host, ctx, entry["id"]), row)
+        self.assertEqual(self.approve(host, ctx, approval()), "committed")
+        self.assertEqual(
+            self.row(host, ctx, entry["id"])["entry"]["expires_at"], request["expiry"]["at"]
+        )
+        self.assertFalse(self.requests())
+
     def test_set_expiry_cli_reactivates_keeps_confidence_and_can_remove_deadline(self):
         host = self.host("renew-cli")
         ctx = host.context(project="alpha")

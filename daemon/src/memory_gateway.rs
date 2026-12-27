@@ -7,7 +7,11 @@ pub struct Gateway {
     scope_reviews: HashMap<String, (u64, ContextRef, MemoryScope, String)>,
     grants: HashMap<u64, Vec<MemoryScope>>,
     store: Option<memory::Store>,
-    reviews: HashMap<(u64, u64), ContextRef>,
+    reviews: HashMap<(u64, u64), ReviewBinding>,
+}
+struct ReviewBinding {
+    context: ContextRef,
+    withdraw_on_lock: bool,
 }
 /// Entries selected together for one current question, before route-specific encoding.
 pub struct Recall {
@@ -181,6 +185,19 @@ impl Gateway {
     /// Unavailable storage counts as paused: nothing may be retained for it.
     pub fn paused(&self) -> bool {
         self.store.as_ref().is_none_or(|s| s.paused())
+    }
+    /// An expiry review is valid only during uninterrupted desktop access.
+    /// Cancel the store entry too, so repeated locks cannot exhaust its slots.
+    pub fn desktop_withheld(&mut self) {
+        self.reviews.retain(|&(_, id), binding| {
+            if binding.withdraw_on_lock {
+                if let Some(store) = &mut self.store {
+                    store.cancel(id);
+                }
+                return false;
+            }
+            true
+        });
     }
     pub fn invalidate(&mut self, peer: u64) {
         self.scope_reviews.retain(|_, r| r.0 != peer);
@@ -524,7 +541,13 @@ impl Gateway {
                     origin: metadata.provenance.origin,
                     confidence: metadata.confidence,
                 };
-                self.reviews.insert((peer, review.id), context.clone());
+                self.reviews.insert(
+                    (peer, review.id),
+                    ReviewBinding {
+                        context: context.clone(),
+                        withdraw_on_lock: true,
+                    },
+                );
                 Ok(Reply::MemoryExpiryReview {
                     context: context.clone(),
                     scope: scope.clone(),
@@ -571,7 +594,13 @@ impl Gateway {
                     _ => s.propose(convert(change)?),
                 }
                 .map_err(error)?;
-                self.reviews.insert((peer, review.id), context.clone());
+                self.reviews.insert(
+                    (peer, review.id),
+                    ReviewBinding {
+                        context: context.clone(),
+                        withdraw_on_lock: false,
+                    },
+                );
                 match request {
                     Request::MemoryProposeTyped { kind, .. } => Ok(Reply::MemoryTypedReview {
                         context: context.clone(),
@@ -590,7 +619,7 @@ impl Gateway {
                 digest,
             } => {
                 validate(context)?;
-                if self.reviews.get(&(peer, *review_id)) != Some(context) {
+                if self.reviews.get(&(peer, *review_id)).map(|r| &r.context) != Some(context) {
                     return Err("memory_review_not_owned".into());
                 }
                 let approved = s.approve(*review_id, digest).map_err(error)?;
@@ -723,7 +752,13 @@ impl Gateway {
             expires_at: None,
         };
         let review = s.propose_with(change, provenance).map_err(error)?;
-        self.reviews.insert((peer, review.id), context.clone());
+        self.reviews.insert(
+            (peer, review.id),
+            ReviewBinding {
+                context: context.clone(),
+                withdraw_on_lock: false,
+            },
+        );
         Ok((review.id, review.digest, key))
     }
     /// Commit a candidate review the user approved through its proposal.
@@ -735,7 +770,7 @@ impl Gateway {
         digest: &str,
         now: u64,
     ) -> Result<(), String> {
-        if self.reviews.get(&(peer, review_id)) != Some(context) {
+        if self.reviews.get(&(peer, review_id)).map(|r| &r.context) != Some(context) {
             return Err("memory_review_not_owned".into());
         }
         let s = self.store.as_mut().ok_or("memory_unavailable")?;

@@ -983,6 +983,7 @@ fn start(
         () => {{
             let withheld = state.locked || (state.desktop_observed && !state.desktop_known);
             if withheld && !history_withheld {
+                memories.desktop_withheld();
                 if let Some((host, reply)) =
                     withdraw_voice_review(&mut voice_pending, "desktop_locked_or_unknown")
                 {
