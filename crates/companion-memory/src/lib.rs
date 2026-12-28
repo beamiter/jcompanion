@@ -317,6 +317,34 @@ fn database_paused(db: &Connection) -> Result<bool> {
     }
 }
 
+// Only a new database may default to unpaused. Never replace a missing
+// pause setting with zero when opening an existing store.
+fn existing_settings(db: &Connection) -> Result<Option<(i64, i64)>> {
+    let empty: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)",
+        [],
+        |row| row.get(0),
+    )?;
+    if empty {
+        return Ok(None);
+    }
+    let setting = |key: &str| {
+        db.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| {
+            row.get::<_, i64>(0)
+        })
+    };
+    let schema = setting("schema")?;
+    if !matches!(schema, 1 | SCHEMA) {
+        return Err(Error::Invalid("unsupported memory schema"));
+    }
+    let generation = setting("generation")?;
+    if generation < 0 {
+        return Err(Error::Invalid("corrupt memory settings"));
+    }
+    database_paused(db)?;
+    Ok(Some((schema, generation)))
+}
+
 fn check_rename(db: &Connection, entry: &Entry, new_key: &str) -> Result<()> {
     if entry.key == new_key {
         return Err(Error::Invalid("unchanged memory key"));
@@ -404,7 +432,7 @@ impl Store {
     pub fn in_memory() -> Result<Self> {
         Self::from_connection(Connection::open_in_memory()?)
     }
-    fn from_connection(db: Connection) -> Result<Self> {
+    fn from_connection(mut db: Connection) -> Result<Self> {
         db.busy_timeout(std::time::Duration::from_millis(250))?;
         // Only direct queries can invoke this connection-local predicate.
         db.create_scalar_function(
@@ -415,57 +443,70 @@ impl Store {
                 | FunctionFlags::SQLITE_DIRECTONLY,
             memory_literal,
         )?;
-        db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-   CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
-   INSERT OR IGNORE INTO settings VALUES('schema',1),('generation',0),('paused',0);
-   CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER,UNIQUE(scope,key));
-   CREATE TABLE IF NOT EXISTS derived(entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,value TEXT NOT NULL);")?;
-        let schema: i64 =
-            db.query_row("SELECT value FROM settings WHERE key='schema'", [], |r| {
-                r.get(0)
-            })?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA synchronous=FULL;",
+        )?;
+        // A WAL conversion must happen outside the migration transaction.
+        // Check the version before changing a persistent mode, and never
+        // start migrating if another reader prevents conversion.
+        let mode: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if mode != "delete" && mode != "memory" {
+            existing_settings(&db)?;
+            let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+            if mode != "delete" {
+                return Err(Error::Invalid("memory journal mode"));
+            }
+        }
+        // Serialize first open and upgrades. Recheck inside the write lock.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let (schema, generation) = if let Some(settings) = existing_settings(&tx)? {
+            settings
+        } else {
+            tx.execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
+                 INSERT INTO settings VALUES('schema',1),('generation',0),('paused',0);
+                 CREATE TABLE entries(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER,UNIQUE(scope,key));",
+            )?;
+            (1, 0)
+        };
         if schema == 1 {
-            // Additive, transactional: existing entries become user-written notes
-            // with no cited sources. A failure leaves schema 1 untouched.
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-   ALTER TABLE entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';
-   ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'note';
-   ALTER TABLE entries ADD COLUMN source_refs TEXT NOT NULL DEFAULT '[]';
-   UPDATE settings SET value=2 WHERE key='schema';
-   COMMIT;",
-            )
-            .inspect_err(|_| {
-                let _ = db.execute_batch("ROLLBACK;");
-            })?;
-        } else if schema != SCHEMA {
-            return Err(Error::Invalid("unsupported memory schema"));
+            // Keep the version bump, indexes and sidecars in one transaction.
+            tx.execute_batch(
+                "ALTER TABLE entries ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';
+                 ALTER TABLE entries ADD COLUMN kind TEXT NOT NULL DEFAULT 'note';
+                 ALTER TABLE entries ADD COLUMN source_refs TEXT NOT NULL DEFAULT '[]';
+                 UPDATE settings SET value=2 WHERE key='schema';",
+            )?;
         }
         // A management page can seek directly into one scope in ID order.
         // The unique (scope, key) index would require sorting the matches.
         // For deadline pages the implicit rowid suffix is the ID tie-breaker.
         // Omit permanent entries and keep bodies out of both indexes.
-        db.execute_batch(
+        tx.execute_batch(
             "CREATE INDEX IF NOT EXISTS entries_scope_id ON entries(scope,id);
              CREATE INDEX IF NOT EXISTS entries_scope_expiry
                  ON entries(scope,expires) WHERE expires IS NOT NULL;",
         )?;
         // Keep schema-2 entries readable by older clients and coordinators.
         // A matching revision is required so an older writer cannot leave a stale date.
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS entry_updates(
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS derived(
+                 entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS entry_updates(
                  entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
                  revision INTEGER NOT NULL,
                  updated INTEGER NOT NULL
              );",
         )?;
-        db.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS entry_confidence_decay(
             entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
             revision INTEGER NOT NULL, half_life_ms INTEGER NOT NULL CHECK(half_life_ms>0)
         );",
         )?;
-        db.execute_batch(
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS entry_confidence(
                  entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
                  revision INTEGER NOT NULL,
@@ -473,15 +514,7 @@ impl Store {
                  assessed INTEGER NOT NULL CHECK(assessed>=0)
              );",
         )?;
-        let generation: i64 = db.query_row(
-            "SELECT value FROM settings WHERE key='generation'",
-            [],
-            |r| r.get(0),
-        )?;
-        if generation < 0 {
-            return Err(Error::Invalid("corrupt memory settings"));
-        }
-        database_paused(&db)?;
+        tx.commit()?;
         let store_id = loop {
             let old = STORE_ID.load(std::sync::atomic::Ordering::Relaxed);
             let new = old
@@ -527,10 +560,13 @@ impl Store {
         if actual as u64 != self.generation {
             return Err(Error::Conflict);
         }
-        tx.execute(
-            "UPDATE settings SET value=?1 WHERE key='paused'",
+        if tx.execute(
+            "UPDATE settings SET value=?1 WHERE key='paused' AND value IN (0,1)",
             [paused as i64],
-        )?;
+        )? != 1
+        {
+            return Err(Error::Invalid("corrupt memory settings"));
+        }
         tx.execute(
             "UPDATE settings SET value=?1 WHERE key='generation'",
             [generation as i64],
@@ -1279,19 +1315,36 @@ impl Store {
     }
 
     fn entry_metadata_at(db: &Connection, entry: &Entry) -> Result<Option<EntryMetadata>> {
-        if entry.id <= 0 || entry.revision == 0 || entry.revision > i64::MAX as u64 {
+        if entry.id <= 0
+            || entry.revision == 0
+            || entry.revision > i64::MAX as u64
+            || entry.created_at > i64::MAX as u64
+            || entry.expires_at.is_some_and(|t| t > i64::MAX as u64)
+        {
             return Err(Error::Invalid("memory identity"));
         }
+        // Deleting the newest row can free its ID for a new revision 1.
+        // Match all persisted entry fields in the statement reading its metadata.
         let mut statement = db.prepare_cached(
             "SELECT e.origin,e.kind,e.source_refs,e.created,u.updated,c.permille,c.assessed,d.half_life_ms FROM entries e
              LEFT JOIN entry_updates u ON u.entry_id=e.id AND u.revision=e.revision
              LEFT JOIN entry_confidence c ON c.entry_id=e.id AND c.revision=e.revision
              LEFT JOIN entry_confidence_decay d ON d.entry_id=e.id AND d.revision=e.revision
-             WHERE e.id=?1 AND e.scope=?2 AND e.revision=?3",
+             WHERE e.id=?1 AND e.scope=?2 AND e.revision=?3
+               AND e.key=?4 AND e.source=?5 AND e.created=?6 AND e.expires IS ?7 AND e.value=?8",
         )?;
         let row = statement
             .query_row(
-                params![entry.id, entry.scope.key()?, entry.revision as i64],
+                params![
+                    entry.id,
+                    entry.scope.key()?,
+                    entry.revision as i64,
+                    entry.key,
+                    entry.source_event_id,
+                    entry.created_at as i64,
+                    entry.expires_at.map(|t| t as i64),
+                    entry.value
+                ],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -4050,27 +4103,30 @@ mod tests {
         let d = std::env::temp_dir().join(format!(
             "eva-memory-v1-{}-{}",
             std::process::id(),
-            STORE_ID.load(std::sync::atomic::Ordering::Relaxed)
+            STORE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
         d
     }
-    #[test]
-    fn schema_one_file_migrates_in_place_and_keeps_every_entry() {
+    fn legacy_database(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
-        let dir = private_dir();
-        let path = dir.join("memory.sqlite");
         {
             // Exactly the schema-1 layout an earlier coordinator wrote.
-            let db = Connection::open(&path).unwrap();
+            let db = Connection::open(path).unwrap();
             db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
               INSERT INTO settings VALUES('schema',1),('generation',7),('paused',0);
               CREATE TABLE entries(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,revision INTEGER NOT NULL,created INTEGER NOT NULL,expires INTEGER,UNIQUE(scope,key));
               CREATE TABLE derived(entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,value TEXT NOT NULL);
               INSERT INTO entries VALUES(3,'global','tone','short replies','user-ev',2,5,NULL);").unwrap();
         }
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    #[test]
+    fn schema_one_file_migrates_in_place_and_keeps_every_entry() {
+        let dir = private_dir();
+        let path = dir.join("memory.sqlite");
+        legacy_database(&path);
         let s = Store::open(&path).unwrap();
         let got = s.retrieve_evidenced(&Scope::Global, "", 10, 4).unwrap();
         assert_eq!(got.len(), 1);
@@ -4097,16 +4153,114 @@ mod tests {
     }
     #[test]
     fn unknown_future_schema_fails_closed() {
-        let db = Connection::open_in_memory().unwrap();
+        let dir = private_dir();
+        let path = dir.join("memory.sqlite");
+        let db = Connection::open(&path).unwrap();
         db.execute_batch(
             "CREATE TABLE settings(key TEXT PRIMARY KEY,value INTEGER NOT NULL);
-            INSERT INTO settings VALUES('schema',3),('generation',0),('paused',0);",
+            INSERT INTO settings VALUES('schema',3);",
         )
         .unwrap();
+        let before = std::fs::read(&path).unwrap();
         assert!(matches!(
             Store::from_connection(db),
             Err(Error::Invalid("unsupported memory schema"))
         ));
+        assert!(std::fs::read(&path).unwrap() == before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_settings_do_not_restore_retrieval_on_reopen() {
+        for key in ["paused", "generation", "schema"] {
+            let mut store = Store::in_memory().unwrap();
+            save(&mut store, put(Scope::Global, "paused note"));
+            store.set_paused(true).unwrap();
+            store
+                .db
+                .execute("DELETE FROM settings WHERE key=?1", [key])
+                .unwrap();
+            assert!(Store::from_connection(store.db).is_err(), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn lost_pause_setting_cannot_acknowledge_a_change_or_advance_generation() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .db
+            .execute("DELETE FROM settings WHERE key='paused'", [])
+            .unwrap();
+        assert!(store.set_paused(false).is_err());
+        assert!(store.paused());
+        assert_eq!(store.generation, 0);
+        let generation: i64 = store
+            .db
+            .query_row(
+                "SELECT value FROM settings WHERE key='generation'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(generation, 0);
+    }
+
+    #[test]
+    fn late_index_error_rolls_back_the_whole_schema_upgrade() {
+        let dir = private_dir();
+        let path = dir.join("memory.sqlite");
+        legacy_database(&path);
+        let db = Connection::open(&path).unwrap();
+        db.execute("CREATE TABLE entries_scope_expiry(dummy INTEGER)", [])
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(Store::from_connection(db).is_err());
+        assert!(std::fs::read(&path).unwrap() == before);
+        Connection::open(&path)
+            .unwrap()
+            .execute("DROP TABLE entries_scope_expiry", [])
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.get(3).unwrap().unwrap().value, "short replies");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_does_not_follow_a_reused_row_id_into_another_note() {
+        let dir = private_dir();
+        let path = dir.join("memory.sqlite");
+        let mut writer = Store::open(&path).unwrap();
+        save(&mut writer, put(Scope::Global, "first note"));
+        let reader = Store::open(&path).unwrap();
+        let listed = reader.get(1).unwrap().unwrap();
+        save(
+            &mut writer,
+            Change::Delete {
+                id: listed.id,
+                expected_revision: listed.revision,
+            },
+        );
+        let review = writer
+            .propose_with(
+                put(Scope::Global, "second note"),
+                suggested(&["evt:second"]),
+            )
+            .unwrap();
+        let approved = writer.approve(review.id, &review.digest).unwrap();
+        writer.commit(approved, listed.created_at).unwrap();
+        let current = reader.get(listed.id).unwrap().unwrap();
+        assert_eq!(
+            (current.revision, &current.key),
+            (listed.revision, &listed.key)
+        );
+        assert!(reader.entry_metadata(&listed).unwrap().is_none());
+        assert_eq!(
+            reader.entry_metadata(&current).unwrap().unwrap().provenance,
+            suggested(&["evt:second"])
+        );
+        drop((reader, writer));
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn procedures_are_review_bound_and_preserve_existing_memory_on_reopen() {

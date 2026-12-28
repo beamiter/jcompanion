@@ -8,11 +8,13 @@ import os
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 import sys
 import termios
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 import history_contracts
@@ -107,6 +109,49 @@ class Confidence(CognitionContracts):
                 if "untrusted_world_snapshot" in data:
                     return data["untrusted_world_snapshot"]["untrusted_memory"]
         self.fail("the request omitted its typed world snapshot")
+
+    def test_missing_pause_setting_refuses_reads_and_resume_across_restart(self):
+        host = self.host("pause-original")
+        context = host.context(project="alpha")
+        body = "private paused note"
+        original = self.put(host, context, "tone", body)
+        host.send({"type": "memory_pause", "paused": True})
+        self.assertEqual(host.until("memory_result")["status"], "paused")
+        host.close()
+        self.stop()
+
+        path = self.profile / "memory.sqlite"
+        paused = path.read_bytes()
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("DELETE FROM settings WHERE key='paused'").rowcount, 1)
+            db.commit()
+        damaged = path.read_bytes()
+        self.assertNotEqual(damaged, paused)
+
+        self.start()
+        host = self.host("pause-damaged")
+        context = host.context(project="alpha")
+        scope = {"kind": "project", "id": "alpha"}
+        host.send({"type": "memory_pause", "paused": False})
+        self.assertEqual(host.until("memory_result")["status"], "memory_unavailable")
+        host.send(dict(type="memory_list", context=context, scope=scope, query="", before_id=None))
+        result = host.until("memory_result")
+        self.assertEqual(result["status"], "memory_unavailable")
+        self.assertNotIn(body, json.dumps([result, *host.pending]))
+        host.close()
+        self.stop()
+        self.assertEqual(path.read_bytes(), damaged)
+
+        path.write_bytes(paused)
+        self.start()
+        host = self.host("pause-restored")
+        context = host.context(project="alpha")
+        host.send(dict(type="memory_list", context=context, scope=scope, query="", before_id=None))
+        page = host.until("memory_list_with_metadata")
+        self.assertTrue(page["paused"])
+        self.assertEqual(page["entries"], [original])
+        host.send({"type": "memory_pause", "paused": False})
+        self.assertEqual(host.until("memory_result")["status"], "resumed")
 
     def test_reviewed_confidence_ranking_keeps_context_grants_and_project_isolation(
         self,

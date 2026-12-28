@@ -35,6 +35,12 @@ expired entries and a stable descending-ID cursor, so all entries remain
 reachable. Search treats user input as literal text, never SQL/FTS syntax.
 SQLite case folding here covers ASCII; other Unicode matches exactly.
 
+For a previously listed entry, `entry_metadata` matches all stored entry
+fields in the same statement that reads provenance and confidence. SQLite
+may reuse a deleted ID for another entry at revision 1. A changed key,
+body, source event, creation time or deadline returns `None` even if the
+scope, ID and revision still match.
+
 `index_page` lists metadata. `search_index_page` adds matched fields.
 With `SearchOptions::default()`, the store skips excerpt construction.
 Set `include_excerpt` to true to request excerpts. Both methods apply
@@ -330,6 +336,18 @@ The database requires an existing private non-symlink directory and private
 regular file, uses foreign keys, secure-delete, DELETE journal and FULL
 synchronization. SQLite busy waits are bounded to 250 ms. No extensions load.
 Same-UID path races are not a strong sandbox guarantee.
+
+Only an empty database receives default settings. Opening an existing
+store requires its schema version, generation and pause setting. A lost
+pause setting cannot silently resume retrieval. Setting pause also
+requires the existing row to contain a valid flag.
+
+First open, migration from schema 1, index creation and metadata table
+creation share one write transaction. A late error rolls the entire schema
+change back. For files using WAL, the store checks settings before changing
+the journal mode. If a reader prevents the switch to DELETE mode, the
+upgrade has not started. SQLite handles the journal mode separately, so
+a successful switch can persist even if a later schema change fails.
 
 Limits: 4,096 entries, 8,192 UTF-8 bytes per value, 32 pending reviews, 256-byte
 literal search query and 100 entries per internal page. IPC must additionally
