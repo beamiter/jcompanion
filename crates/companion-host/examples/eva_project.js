@@ -2,24 +2,29 @@
 // or a command to start playing. Preview and comparison are temporary views.
 const projectFile = el('project-file'), projectStatus = el('project-status');
 const saveProject = el('save-project'), applyProject = el('apply-project');
+const favoriteProject = el('favorite-project');
 const projectFormat = 'eva-project/v1', favoritesFormat = 'eva-project/v2';
 const projectFields = ['format','group','key','skin','mode','layout','highContrast',
   'speed','loop','scenes','playlist','positionMs','fromMs','untilMs'];
 let pendingProject = null, projectRevision = 0, resumeProject = false;
 
 function currentProject() {
-  if (mode.value !== track.mode) throw Error('当前画面已冻结。请重新选择片段后再保存。');
   if (!cutStart.validity.valid || !cutEnd.validity.valid) throw Error('请先修正选段时间再保存。');
   const {from, until} = cutBounds();
+  // Don't round across the end of the last visible frame.
+  return projectData(favorites, key, Math.floor(elapsed), cutStart.value ? from : null,
+    cutEnd.value ? until : null);
+}
+
+function projectData(items, key, positionMs, fromMs, untilMs) {
+  if (mode.value !== track.mode) throw Error('当前画面已冻结。请重新选择片段后再保存。');
   return {
-    format:favorites.length ? favoritesFormat : projectFormat,
+    format:items.length ? favoritesFormat : projectFormat,
     group, key, skin:skin.value, mode:mode.value, layout, highContrast:high,
     speed:rate, loop:loop.getAttribute('aria-pressed') === 'true',
     scenes:program?.map(scene => scene.id) ?? [], playlist:playlist.slice(),
-    // Don't round across the end of the last visible frame.
-    positionMs:Math.floor(elapsed), fromMs:cutStart.value ? from : null,
-    untilMs:cutEnd.value ? until : null,
-    ...(favorites.length ? {favorites:favorites.map(item => ({...item}))} : {})
+    positionMs, fromMs, untilMs,
+    ...(items.length ? {favorites:items.map(item => ({...item}))} : {})
   };
 }
 
@@ -92,6 +97,7 @@ function projectMessage(message, candidate = null, error = false) {
   projectStatus.classList.toggle('error', error);
 }
 saveProject.prepend(icon('save'));
+favoriteProject.prepend(icon('save'));
 el('open-project').prepend(icon('open-order'));
 projects.onclick = () => {
   if (editor.open || lineup.open || project.open || projects.disabled) return;
@@ -113,10 +119,26 @@ projects.onclick = () => {
   project.showModal();
   el('project-body').scrollTop = 0;
 };
-saveProject.onclick = () => {
-  const raw = JSON.stringify(currentProject()) + '\n';
-  download(new Blob([raw], {type:'application/json'}), 'eva-project.json');
-  el('project-save-status').textContent = '已生成 eva-project.json。';
+function downloadProject(data, filename, status) {
+  checkProject(data);
+  const raw = JSON.stringify(data) + '\n';
+  download(new Blob([raw], {type:'application/json'}), filename);
+  status.textContent = '已生成 ' + filename + '。';
+}
+saveProject.onclick = () => downloadProject(currentProject(), 'eva-project.json', el('project-save-status'));
+favoriteProject.onclick = () => {
+  if (favoriteProject.disabled || !favoritePicks?.size) return;
+  const items = outputFavorites();
+  // Open the copy at the first picked range. Marks use the whole source
+  // timeline, while positionMs is relative to the containing scene.
+  const {fromMs, untilMs} = items[0];
+  const scene = program?.find(item => fromMs < item.end);
+  try {
+    const copy = projectData(items, scene?.id ?? key, fromMs - (scene?.start ?? 0), fromMs, untilMs);
+    downloadProject(copy, 'eva-selected-project.json', favoriteStatus);
+  } catch (error) {
+    favoriteStatus.textContent = error.message;
+  }
 };
 el('open-project').onclick = () => projectFile.click();
 projectFile.onchange = async () => {

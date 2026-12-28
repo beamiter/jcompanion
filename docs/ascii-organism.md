@@ -395,7 +395,7 @@ motion clears both histories.
 Choose **挑选收藏** after finishing any arrangement. Tap a thumbnail or
 focus its button and press Space or Enter. **全选** checks every entry
 and **清空选择** clears the checks. You start with nothing checked and
-all three output buttons disabled. The count and duration reflect only
+all four output buttons disabled. The count and duration reflect only
 the checked ranges.
 
 **连播所选**, **所选分镜 PNG** and **导出所选动图** use list order,
@@ -403,9 +403,25 @@ even if you check the last range first. Preview navigation skips unchecked
 entries. Leaving preview or cancelling an export keeps your checks.
 Choose **退出挑选** to return to the complete list and edit it again.
 
-Picking leaves both undo histories intact. The project file still saves
-every favorite. Restoring a project, changing timelines or switching to
-static motion clears the checks.
+Picking leaves both undo histories intact. **工程文件** → **保存当前工程**
+still saves every favorite. Restoring a project, changing timelines or
+switching to static motion clears the checks.
+
+#### Save the checked favorites as a separate project
+
+Choose **另存所选工程** to download `eva-selected-project.json`. The copy
+contains the checked favorites in list order, including their names and
+exact source times. Check the names before sharing. The full source
+timeline, custom playlist, appearance and playback settings travel with
+the copy so the ranges stay editable.
+
+Open the copy in **工程文件**, review the list and choose **恢复工程**.
+The player pauses at the first checked range with its start and end
+marked, even if you saved while previewing a later range. For example,
+checking entries 4 and 2 creates a project with entries 2 and 4 and
+opens at the start of entry 2. Choose **连播收藏** to play both.
+Downloading the copy leaves your original playhead, marks, favorites,
+checks and undo history intact.
 
 #### Play or export all favorites in order
 
@@ -583,6 +599,7 @@ frames in the still and animation. Storyboard checks compare each sampled
 grid with the original pixels and verify scene labels, times and very short
 cuts across boundaries. For favorites, the checks also cover updating
 a range in a full list, picking nonadjacent entries, empty selections,
+restoring a subset project at a scene boundary, independent edits,
 cancellation, undo, redo, list order,
 source and combined times, and exclusion of private names from the image
 and filename. The animation checks also cover pausing, resuming,

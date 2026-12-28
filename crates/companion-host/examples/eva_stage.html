@@ -125,12 +125,17 @@
   #favorite-choose{flex:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
   #favorite-choose button{padding:7px 9px}
   #favorite-duration{margin-right:auto;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
-  #favorite-play,#favorite-export,#favorite-board{color:var(--accent);border-color:#377a69}
+  #favorite-play,#favorite-export,#favorite-board,#favorite-project{color:var(--accent);border-color:#377a69}
+  #favorite-project svg{width:16px;height:16px}
   #favorite-play{background:#1a3736}
   #favorite-play::before{content:'';border-left:8px solid currentColor;border-block:5px solid transparent}
+  #favorite-actions:has(#favorite-project:not([hidden])) #favorite-choose{flex-basis:100%}
+  #favorite-actions:has(#favorite-project:not([hidden]))>button{flex:1}
+  #favorite-actions:has(#favorite-project:not([hidden])) #favorite-duration{margin:0 0 0 auto}
   @container(max-width:520px){
     #favorite-duration,#favorite-choose{flex-basis:100%}
     #favorite-actions button{flex:1;white-space:nowrap}
+    #favorite-actions:has(#favorite-project:not([hidden]))>button{flex-basis:46%}
   }
   @container(max-width:370px){
     #favorite-actions button{font-size:12px;padding:10px 2px;gap:4px}
@@ -491,6 +496,8 @@
               <button id="favorite-board" disabled title="按连播顺序保存各条首帧、原时间和连播位置，图片不含收藏名称">收藏分镜 PNG</button>
               <button id="favorite-pause" hidden>暂停导出</button>
               <button id="favorite-export">导出收藏动图</button>
+              <button id="favorite-project" hidden disabled aria-describedby="favorite-status"
+                title="只保留勾选的收藏及其名称，恢复时定位到第一条">另存所选工程</button>
             </div>
             <div class="exports" id="favorite-fields">
               <input id="favorite-name" type="text" aria-label="收藏名称" maxlength="24" autocomplete="off"

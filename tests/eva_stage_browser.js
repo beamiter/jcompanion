@@ -371,7 +371,7 @@ try {
   check(favorites === updatedList && favoriteUpdate.disabled, 'redo update');
   favoriteUndo.click();
   favoritePick.click();
-  check(favoritePlay.disabled && favoriteBoard.disabled && favoriteExport.disabled &&
+  check(favoritePlay.disabled && favoriteBoard.disabled && favoriteExport.disabled && favoriteProject.disabled &&
     favoriteManage.disabled && favoriteUndo.disabled && favoriteRedo.disabled &&
     favoriteUpdate.disabled && favoriteSave.disabled, 'empty subset never plays or exports everything');
   favoriteAll.click();
@@ -381,7 +381,9 @@ try {
   pickedRows[5].click();
   pickedRows[1].click();
   for (const control of [favoritePick, favoriteAll, favoriteNone, favoritePlay, favoriteExport,
-    favoriteBoard, ...pickedRows, ...favoriteList.querySelectorAll('canvas')]) fitInside(control, el('cut'));
+    favoriteBoard, favoriteProject, ...pickedRows, ...favoriteList.querySelectorAll('canvas')]) fitInside(control, el('cut'));
+  check(!favoriteProject.disabled && favoriteProject.scrollWidth <= favoriteProject.clientWidth + 1,
+    'selected project available and legible');
   const pickedSheet = favoriteStoryboardPlan();
   check(pickedSheet.samples.length === 2 && pickedSheet.samples[0].from === fullList[1].fromMs &&
     pickedSheet.samples[1].from === fullList[5].fromMs && pickedSheet.samples[1].at === 241 - fullList[1].fromMs &&
@@ -397,7 +399,8 @@ try {
   check(pickedRows[1].getAttribute('aria-pressed') === 'true' &&
     pickedRows[0].getAttribute('aria-pressed') === 'false', 'preserve picks after preview');
   favoritePick.click();
-  check(favorites === fullList && favoriteIndex === beforeUpdate && !favoriteRedo.disabled &&
+  check(favoriteProject.hidden && favoriteProject.disabled &&
+    favorites === fullList && favoriteIndex === beforeUpdate && !favoriteRedo.disabled &&
     cutIndex === unchangedCut && favoriteSequence().length === 8, 'exit picking without touching edit history');
   favoriteList.lastElementChild.lastElementChild.click();
   check(favorites.length === 7 && !favoriteName.disabled && !favoriteSave.disabled &&

@@ -366,6 +366,22 @@ def verify_storyboard(page):
     page.tap("#favorite-list li:last-child button:first-child")
     page.locator("#favorite-list li:nth-child(2) button:first-child").press("Space")
     check([6400, 6399], ["初雪", "月下泛舟"], 2, 19, [6401, 6400])
+    # Keep two one-millisecond ranges in list order. The first begins on a
+    # scene boundary, so the saved position is zero inside the second scene.
+    state = "() => [currentProject(), cutHistory, cutIndex, favoriteHistory, favoriteIndex, favoriteSequence()]"
+    before = page.evaluate(state)
+    with page.expect_download() as pending:
+        page.locator("#favorite-project").press("Enter")
+    assert pending.value.suggested_filename == "eva-selected-project.json"
+    copy = pending.value.path().read_bytes()
+    source = before[0]
+    expected = {**source, "key": "snow_day", "positionMs": 0, "fromMs": 6400, "untilMs": 6401,
+                "favorites": [source["favorites"][1], source["favorites"][-1]]}
+    assert json.loads(copy) == expected and b"private-alias" not in copy
+    assert page.evaluate(state) == before
+    page.click("#projects")
+    assert json.loads(download(page, "#save-project")) == source
+    page.click("#cancel-project")
     page.tap("#favorite-pick")
     for _ in range(7):
         page.tap("#cut-undo")
@@ -382,8 +398,26 @@ def verify_storyboard(page):
     page.fill("#cut-end", "4.300")
     check([1600, 2140, 2680, 3219, 3759, 4299],
           ["失败重试 · 任务运行中"] + ["失败重试 · 任务失败"]*4 + ["失败重试 · 重新运行"], 3, 70)
+    page.click("#projects")
+    page.locator("#project-file").set_input_files(
+        {"name": "copy.json", "mimeType": "application/json", "buffer": copy})
+    page.wait_for_selector("#project-preview")
+    assert "private-alias" not in page.inner_text("#project-favorites")
+    page.click("#apply-project")
+    assert page.evaluate("currentProject()") == expected
+    assert page.evaluate("""!playing && !preview && !favoritePicks && favoriteProject.hidden &&
+        +programScrub.value === 6400 && !favoriteBody.hidden && cutUndo.disabled && favoriteUndo.disabled""")
+    page.tap("#favorite-list li:first-child button:last-child")
+    assert page.evaluate("favorites.length") == 1
+    page.tap("#favorite-undo")
+    assert page.evaluate("currentProject()") == expected
+    page.tap("#favorite-pick")
+    page.tap("#favorite-all")
+    assert page.evaluate("!favoriteProject.disabled")
     page.emulate_media(reduced_motion="reduce")
     page.wait_for_function("mode.disabled && cutBoard.disabled && cutNav.hidden && !cutFrames.childElementCount && !playing")
+    assert page.evaluate("favoriteProject.hidden && favoriteProject.disabled && !favoritePicks")
+    print("selected project round trip, boundary, list order, independent edits and full save passed", flush=True)
     print("storyboard keyboard, touch, cross-scene preview, thumbnails and exact PNG pixels passed", flush=True)
 
 
@@ -493,7 +527,7 @@ def verify_collection(page):
     assert page.evaluate("favoriteSequence().length === 1 && favoriteSequence()[0].from === 4357")
     page.evaluate("favoriteExport.click(); favoritePause.click()")
     assert page.evaluate("""exporting.paused && favoriteDuration.getAttribute('aria-busy') === 'true' &&
-        favoritePick.disabled && favoriteAll.disabled &&
+        favoritePick.disabled && favoriteAll.disabled && favoriteProject.disabled &&
         favoriteNone.disabled && [...favoriteList.children].every(row => row.firstElementChild.disabled)""")
     page.tap("#favorite-export")
     page.wait_for_function("!exporting && !favoritePick.disabled")

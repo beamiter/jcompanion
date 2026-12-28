@@ -497,6 +497,8 @@ function updateAnimationButton() {
   const stillLineup = play.disabled || !lineup.open || tiles.every(t => still(t.clip));
   projects.disabled = busy || !!exporting || el('png').hasAttribute('aria-disabled');
   projects.title = projects.disabled ? '请等待导出完成或取消导出' : '保存或恢复本地编辑进度';
+  favoriteProject.hidden = !favoritePicks || exporting?.button === favoriteExport;
+  favoriteProject.disabled = favoriteProject.hidden || projects.disabled || favoritePlay.disabled;
   const cutting = exporting?.button === cutExport;
   cutScene.hidden = !program || cutting;
   cutPause.hidden = cutProgress.hidden = !cutting;

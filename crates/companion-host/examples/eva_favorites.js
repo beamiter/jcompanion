@@ -17,7 +17,7 @@ let favorites = [], favoriteIndex = 0, arrangingFavorites = false;
 const sourceOrder = (a, b) => a.fromMs - b.fromMs || a.untilMs - b.untilMs;
 
 // A temporary filter over immutable entries. An empty selection must never
-// fall back to the full list. Project files and edit history keep every entry.
+// fall back to the full list. Normal saves and edit history keep every entry.
 let favoritePicks = null;
 function outputFavorites() {
   return favoritePicks ? favorites.filter(item => favoritePicks.has(item)) : favorites;
@@ -162,7 +162,7 @@ function updateFavorites() {
   favoriteUpdate.hidden = !favorites.length || !editing;
   favoriteUpdate.disabled = favoriteUpdate.hidden || arranging || cutPreview.disabled || !!current;
   const problem = sequence ? (picking ? '点名称跳转。退出预览后可重新挑选。' : '点名称跳转。退出预览后可编辑收藏。') :
-    picking ? '按列表顺序连播或导出勾选项。保存工程仍包含全部收藏。' :
+    picking ? '按列表顺序输出。另存工程只保留勾选的收藏和名称，「保存当前工程」仍保留全部。' :
     arranging ? '用箭头调整顺序，或聚焦条目后按 Alt + ↑ / ↓。' :
     cutPreview.disabled ? '请先选取有效时间段。' :
     full ? '已达收藏上限，可更新已有收藏或先移除一条。' :
