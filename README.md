@@ -36,6 +36,12 @@ and use `--summary` to list every node. To follow a single node through the
 plan, replace `--state blocked` with `--trace NODE_ID`. This shows what the node
 is waiting for and which tasks depend on it, with one shortest path per result.
 
+With a current terminal host and coordinator, **Watch task** and **Stop
+watching** check the original pane before changing a watch. A late reply
+from a different pane cannot replace the current status. With older
+coordinators, check the [active goals list](docs/cards-and-consent.md)
+if an overlapping action has no status message.
+
 The default socket is `$XDG_RUNTIME_DIR/jcompanion/eva.sock`, falling back to
 `PROFILE/companion.sock` without a runtime directory. `EVA_COMPANION_SOCKET`
 overrides both ends. Use an existing, owned 0700 parent for an override.
@@ -99,7 +105,11 @@ Choose **整理收藏** to move a range with the arrow buttons or **Alt+↑/↓*
 keep the last 50 list edits separate from your clip marks.
 To preview or export a few ranges, choose **挑选收藏** and check their
 thumbnails. **连播所选**, **所选分镜 PNG** and **导出所选动图** use the
-list order. Choose **退出挑选** to work with all favorites again.
+list order. **另存所选工程** saves just the checked favorites to
+`eva-selected-project.json`. The copy opens paused at the first checked
+range and includes the favorite names, source timeline and custom playlist.
+Review those details before sharing. **保存当前工程** still saves every
+favorite. Choose **退出挑选** to work with all favorites again.
 Choose **连播收藏** to play just the saved ranges in list order.
 Use **导出收藏动图** to export that sequence as one APNG. Gaps are
 skipped and overlapping portions play once for each range that includes them.
@@ -127,6 +137,12 @@ cargo run --locked -p companion-host --example eva_stage > eva-stage.html
 ```
 
 ## Save a local memory
+
+If you see `memory_unavailable`, check for another program holding the
+database open. After it releases the file, restart the coordinator.
+A missing pause setting or unsupported schema also prevents opening the
+store. Keep the original file for recovery. See the
+[memory store notes](crates/companion-memory/README.md) for details.
 
 With the coordinator running, try a [reviewed addition](docs/cards-and-consent.md#save-a-new-memory)
 in the same desktop session.
