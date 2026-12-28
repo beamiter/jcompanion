@@ -150,6 +150,8 @@ struct Peer {
     notices: bool,
     /// Host negotiated `CognitionProposalV1`: proposals, goals, watch requests.
     proposals: bool,
+    /// Explicit watches and cancellations can carry their originating pane and request ID.
+    goal_receipts: bool,
     /// Host negotiated `CognitionDelegationV1`: it can open its own task composer.
     delegation: bool,
     /// Metadata from an authorized handoff's live native stream.
@@ -1181,6 +1183,7 @@ fn start(
                             voice_text_host: false,
                             notices: false,
                             proposals: false,
+                            goal_receipts: false,
                             delegation: false,
                             agent_progress: None,
                             voice_text: false,
@@ -1476,6 +1479,7 @@ fn start(
                                 p.voice_text_host = features.contains(&HostFeature::VoiceTextV1);
                                 p.notices = features.contains(&HostFeature::CognitionNoticeV1);
                                 p.proposals = features.contains(&HostFeature::CognitionProposalV1);
+                                p.goal_receipts = features.contains(&HostFeature::GoalReceiptsV1);
                                 p.proactivity_controls =
                                     features.contains(&HostFeature::ProactivityControlsV1);
                                 p.project_notices =
@@ -2590,6 +2594,37 @@ fn start(
                                 }
                             }
                         }
+                        // Check the original pane before any goal lookup or state change.
+                        // A watch can be visible from several panes in the same project.
+                        let goal_receipt = match &body {
+                            Request::WatchTaskReviewed {
+                                request_id,
+                                context,
+                            }
+                            | Request::GoalCancelReviewed {
+                                request_id,
+                                context,
+                                ..
+                            } => {
+                                if !p.goal_receipts {
+                                    p.queue(&Reply::OperationError {
+                                        operation: "goal_action".into(),
+                                        reason: "goal_receipts_not_negotiated".into(),
+                                    })?;
+                                    continue;
+                                }
+                                if p.context.as_ref() != Some(context) || context.host_id != h.id {
+                                    p.queue(&Reply::GoalActionResult {
+                                        request_id: request_id.clone(),
+                                        context: context.clone(),
+                                        status: "stale_context".into(),
+                                    })?;
+                                    continue;
+                                }
+                                Some((request_id.clone(), context.clone()))
+                            }
+                            _ => None,
+                        };
                         let detailed_plan_review = matches!(body, Request::PlanReview { .. });
                         let reviewed_repair_digest = match &body {
                             Request::PlanRepairProposeReviewed { repair_digest, .. } => {
@@ -4429,7 +4464,8 @@ fn start(
                                 })?;
                                 None
                             }
-                            Request::WatchTask { context } => {
+                            Request::WatchTask { context }
+                            | Request::WatchTaskReviewed { context, .. } => {
                                 let status = if !p.proposals {
                                     "proposal_not_negotiated".to_owned()
                                 } else if state.locked
@@ -4470,13 +4506,11 @@ fn start(
                                 } else {
                                     "no_current_task".to_owned()
                                 };
-                                p.queue(&Reply::CognitionProposalResult {
-                                    proposal_id: None,
-                                    status,
-                                })?;
+                                p.queue(&goal_action_reply(goal_receipt, status))?;
                                 None
                             }
-                            Request::GoalCancel { goal_id } => {
+                            Request::GoalCancel { goal_id }
+                            | Request::GoalCancelReviewed { goal_id, .. } => {
                                 let visible = p.context.as_ref().is_some_and(|c| {
                                     goals
                                         .book()
@@ -4497,10 +4531,7 @@ fn start(
                                         Err(e) => e.to_owned(),
                                     }
                                 };
-                                p.queue(&Reply::CognitionProposalResult {
-                                    proposal_id: None,
-                                    status,
-                                })?;
+                                p.queue(&goal_action_reply(goal_receipt, status))?;
                                 None
                             }
                             Request::GoalList { context } => {
@@ -7911,6 +7942,22 @@ fn decision_proposals(
     }
     out
 }
+
+/// Use the request's wire format even if the peer supports both versions.
+fn goal_action_reply(receipt: Option<(String, ContextRef)>, status: String) -> Reply {
+    match receipt {
+        Some((request_id, context)) => Reply::GoalActionResult {
+            request_id,
+            context,
+            status,
+        },
+        None => Reply::CognitionProposalResult {
+            proposal_id: None,
+            status,
+        },
+    }
+}
+
 /// A goal is listed (and may be stopped) where its task is visible: the same
 /// explicit project, or the exact current task.
 fn goal_visible(g: &Goal, c: &ContextRef) -> bool {

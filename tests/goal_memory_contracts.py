@@ -18,6 +18,7 @@ import cognition_contracts as cog
 import ipc_contracts as legacy
 
 FULL = cog.FULL + ["cognition_proposal_v1"]
+RECEIPTS = FULL + ["goal_receipts_v1"]
 OBSERVATIONS = []
 
 
@@ -56,6 +57,10 @@ class GoalMemoryContracts(cog.CognitionContracts):
     def result(self, peer, proposal_id=None):
         return peer.until("cognition_proposal_result",
                           lambda r: r["proposal_id"] == proposal_id, timeout=5)["status"]
+
+    def check_receipt(self, peer, request_id, context, status):
+        self.assertEqual(peer.until("goal_action_result", timeout=5), dict(
+            type="goal_action_result", request_id=request_id, context=context, status=status))
 
     def goal_notice(self, peer):
         return peer.until("cognition_notice", lambda row: row["notice"]["notice_id"].startswith("notice-goal-"),
@@ -309,6 +314,74 @@ class GoalMemoryContracts(cog.CognitionContracts):
         self.assertIn("只在失败时提醒我", data)
         self.assertNotIn("完成和失败都提醒我", data)
         OBSERVATIONS.append(dict(test="correction", revision=rev))
+
+    def test_reviewed_goal_actions_bind_the_pane_even_with_a_shared_project(self):
+        host = self.host("frost", RECEIPTS)
+        first = host.context("build", "alpha")
+        host.send(dict(type="watch_task_reviewed", request_id="create", context=first))
+        self.check_receipt(host, "create", first, "goal_active")
+        listing = host.until("goals", lambda r: r["goals"], timeout=5)
+        [goal] = listing["goals"]
+        cancel = dict(type="goal_cancel_reviewed", goal_id=goal["goal_id"])
+        original = (self.profile / "goals.json").read_bytes()
+
+        # The watch is still visible in the new pane. A stale click must not stop it.
+        current = host.context("lint", "alpha", pane="pane-b")
+        host.until("goals", lambda r: r["context"] == current and r["goals"] == [goal])
+        for index, stale in enumerate([first, dict(current, revision=2), dict(current, host_id="other")]):
+            request_id = f"old-{index}"
+            host.send(dict(cancel, context=stale, request_id=request_id))
+            self.check_receipt(host, request_id, stale, "stale_context")
+        host.send(dict(type="watch_task_reviewed", request_id="old-watch", context=first))
+        self.check_receipt(host, "old-watch", first, "stale_context")
+        self.assertEqual((self.profile / "goals.json").read_bytes(), original)
+
+        other = self.host("ember", RECEIPTS)
+        elsewhere = other.context("test", "beta", pane="pane-e")
+        other.send(dict(cancel, context=elsewhere, request_id="foreign"))
+        self.check_receipt(other, "foreign", elsewhere, "goal_not_visible")
+        self.assertEqual((self.profile / "goals.json").read_bytes(), original)
+        host.send(dict(cancel, context=current, request_id="stop"))
+        self.check_receipt(host, "stop", current, "goal_cancelled")
+        host.until("goals", lambda r: r["context"] == current and not r["goals"])
+        self.none_within(host, "cognition_proposal_result", 0.15)
+
+    def test_reviewed_watches_correlate_each_result_and_respect_lock(self):
+        host = self.host("frost", RECEIPTS)
+        host.acquire()
+        empty = host.context(None, "alpha")
+        host.send(dict(type="watch_task_reviewed", request_id="empty", context=empty))
+        self.check_receipt(host, "empty", empty, "no_current_task")
+        context = host.context("build", "alpha", revision=2)
+        host.socket.sendall(b"".join(host.frame(dict(
+            type="watch_task_reviewed", request_id=key, context=context)) for key in ["first", "again"]))
+        self.check_receipt(host, "first", context, "goal_active")
+        self.check_receipt(host, "again", context, "goal_already_active")
+        self.assertEqual(len(self.goals_file()["goals"]), 1)
+        desktop = cog.history_contracts.DesktopPeer(self.path, "desktop")
+        self.peers.append(desktop)
+        desktop.lock(True)
+        host.until("cognition_notice_withdrawn", timeout=5)
+        host.send(dict(type="watch_task_reviewed", request_id="locked", context=context))
+        self.check_receipt(host, "locked", context, "desktop_locked_or_unknown")
+
+    def test_goal_receipts_are_opt_in_and_legacy_requests_keep_their_format(self):
+        old = self.host("frost")
+        context = old.context("build", "alpha")
+        for kind, fields in [("watch_task_reviewed", {}), ("goal_cancel_reviewed", {"goal_id": "g"})]:
+            old.send(dict(type=kind, request_id="without-feature", context=context, **fields))
+            error = old.until("operation_error", lambda r: r["operation"] == "goal_action")
+            self.assertEqual(error["reason"], "goal_receipts_not_negotiated")
+        old.send(dict(type="watch_task", context=context))
+        self.assertEqual(self.result(old), "goal_active")
+        [goal] = old.until("goals", lambda r: r["goals"])["goals"]
+        modern = self.host("ember", RECEIPTS)
+        current = modern.context("lint", "alpha", pane="pane-e")
+        modern.send(dict(type="goal_cancel", goal_id=goal["goal_id"]))
+        self.assertEqual(self.result(modern), "goal_cancelled")
+        modern.send(dict(type="watch_task", context=current))
+        self.assertEqual(self.result(modern), "goal_active")
+        self.none_within(modern, "goal_action_result", 0.15)
 
     def test_cancel_lock_and_negotiation(self):
         frost = self.host("frost")

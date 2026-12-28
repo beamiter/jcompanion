@@ -145,6 +145,9 @@ pub enum HostFeature {
     MemoryPreviewV1,
     /// Include aggregate match counts and both dialogue encoding sizes.
     MemoryPreviewExplainV1,
+    /// Correlate explicit watch and cancel results with the originating pane.
+    /// Requires proposals and leaves the legacy goal messages unchanged.
+    GoalReceiptsV1,
 }
 /// The only accepted feature sets; order is fixed so a list cannot smuggle duplicates.
 pub fn valid_host_features(features: &[HostFeature]) -> bool {
@@ -278,6 +281,7 @@ pub fn valid_host_features(features: &[HostFeature]) -> bool {
         MemorySetKindV1,
         MemoryPreviewV1,
         MemoryPreviewExplainV1,
+        GoalReceiptsV1,
     ] {
         if remaining.first() == Some(&optional) {
             remaining = &remaining[1..];
@@ -1300,6 +1304,17 @@ pub enum Request {
     GoalCancel {
         goal_id: String,
     },
+    /// Watch only if the supplied context is still current. Requires GoalReceiptsV1.
+    WatchTaskReviewed {
+        request_id: String,
+        context: ContextRef,
+    },
+    /// Stop the visible watch only from the pane that requested cancellation.
+    GoalCancelReviewed {
+        request_id: String,
+        context: ContextRef,
+        goal_id: String,
+    },
     /// Goals visible to this exact current context.
     GoalList {
         context: ContextRef,
@@ -2226,6 +2241,13 @@ pub enum Reply {
         proposal_id: Option<String>,
         status: String,
     },
+    /// Echo the caller's request and context even when the action was refused.
+    /// Goals broadcasts continue to carry the authoritative list of watches.
+    GoalActionResult {
+        request_id: String,
+        context: ContextRef,
+        status: String,
+    },
     /// Active goals visible to `context` (newest first, bounded).
     Goals {
         context: ContextRef,
@@ -2771,7 +2793,20 @@ pub fn decode(bytes: &[u8]) -> Result<Envelope, String> {
         {
             return Err("invalid_goal_request".into())
         }
-        Request::GoalCancel { goal_id } if !identifier(goal_id) => {
+        Request::WatchTaskReviewed {
+            request_id,
+            context,
+        }
+        | Request::GoalCancelReviewed {
+            request_id,
+            context,
+            ..
+        } if !identifier(request_id) || !valid_context(context) => {
+            return Err("invalid_goal_request".into())
+        }
+        Request::GoalCancel { goal_id } | Request::GoalCancelReviewed { goal_id, .. }
+            if !identifier(goal_id) =>
+        {
             return Err("invalid_goal_request".into())
         }
         Request::AgentHandoffReceipt {
@@ -4730,6 +4765,71 @@ mod host_feature_tests {
             HostFeature::CognitionProposalV1
         ]));
     }
+    #[test]
+    fn goal_receipts_require_proposals_and_preserve_negotiation_order() {
+        use HostFeature::*;
+        let prefix = [
+            WithdrawalResumeV1,
+            DialogueHistoryV1,
+            VoiceTextV1,
+            CognitionNoticeV1,
+            CognitionProposalV1,
+        ];
+        let mut features = prefix.to_vec();
+        features.push(GoalReceiptsV1);
+        assert!(valid_host_features(&features));
+        features.insert(prefix.len(), DialogueProgressV1);
+        assert!(valid_host_features(&features));
+        features.push(GoalReceiptsV1);
+        assert!(!valid_host_features(&features));
+        features.pop();
+        features.swap(prefix.len(), prefix.len() + 1);
+        assert!(!valid_host_features(&features));
+        let mut missing = prefix[..4].to_vec();
+        missing.push(GoalReceiptsV1);
+        assert!(!valid_host_features(&missing));
+    }
+
+    #[test]
+    fn reviewed_goal_actions_require_the_exact_request_fields() {
+        use serde_json::json;
+        let context = notice().context;
+        for mut body in [
+            json!({"type":"watch_task_reviewed","request_id":"a","context":context}),
+            json!({"type":"goal_cancel_reviewed","request_id":"b","context":context,"goal_id":"g"}),
+        ] {
+            assert!(decode(&wire(body.clone())).is_ok());
+            for (field, bad) in [
+                ("request_id", json!("")),
+                ("request_id", json!("a".repeat(129))),
+                ("context", json!({"host_id":"h"})),
+                ("goal_id", json!("bad id")),
+                ("status", json!("goal_active")),
+            ] {
+                let mut malformed = body.clone();
+                malformed[field] = bad;
+                assert!(decode(&wire(malformed)).is_err());
+            }
+            body["context"]["pane_id"] = json!("bad pane");
+            assert!(decode(&wire(body)).is_err());
+        }
+        assert!(decode(&wire(
+            json!({"type":"watch_task","context":context,"request_id":"r"})
+        ))
+        .is_err());
+        let reply = Reply::GoalActionResult {
+            request_id: "watch-1".into(),
+            context: context.clone(),
+            status: "goal_active".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            json!({
+                "type":"goal_action_result", "request_id":"watch-1", "context":context, "status":"goal_active"
+            })
+        );
+    }
+
     #[test]
     fn notice_acknowledgements_need_identifiers() {
         for kind in ["cognition_notice_displayed", "cognition_notice_dismissed"] {
