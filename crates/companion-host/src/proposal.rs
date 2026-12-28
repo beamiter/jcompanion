@@ -13,12 +13,44 @@ use std::collections::{BTreeSet, VecDeque};
 
 pub const MAX_PROPOSALS: usize = 4;
 
+// A legacy coordinator returns one anonymous result per watch or cancel.
+// Never guess which pane it came from using arrival order. If a pending
+// group crosses a context boundary, discard the entire overlapping group.
+#[derive(Default)]
+struct LegacyActions {
+    pending: usize,
+    crossed_context: bool,
+    list_requested: bool,
+}
+
+impl LegacyActions {
+    fn accept(&mut self, status: &str) -> bool {
+        // A failed list request can also return either of these errors.
+        // Successful lists are indistinguishable from goal broadcasts.
+        if self.pending == 0
+            || (self.list_requested
+                && matches!(status, "stale_context" | "proposal_not_negotiated"))
+        {
+            return false;
+        }
+        self.pending -= 1;
+        let current = !self.crossed_context;
+        if self.pending == 0 {
+            self.crossed_context = false;
+        }
+        current
+    }
+}
+
 #[derive(Default)]
 pub struct ProposalBoard {
     items: VecDeque<CognitionProposal>,
     // Approving or declining removes the displayed item before the result
     // arrives. Retain just its ID until the reply or a context boundary.
     pending_results: VecDeque<String>,
+    // Only the most recent direct action owns the single outcome label.
+    pending_action: Option<String>,
+    legacy: LegacyActions,
     goals: Vec<GoalView>,
     context: Option<ContextRef>,
     status: String,
@@ -38,6 +70,9 @@ fn status_text(status: &str) -> String {
         "declined" => "Declined. Nothing was saved or started.",
         "goal_cancelled" => "Stopped watching that task.",
         "goal_already_active" => "Eva is already watching that task.",
+        "goal_not_visible" | "goal_not_active" => "That watch is no longer in the active list.",
+        "stale_context" => "The pane or task changed. Try again.",
+        "desktop_locked_or_unknown" => "Unavailable while the session is locked or unknown.",
         "proposal_stale" => "The pane, task or memory changed. Nothing was saved.",
         "plan_report_procedure_stale" => {
             "The retained report or its access changed. Reopen it to review the procedure again."
@@ -93,6 +128,44 @@ impl ProposalBoard {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub(crate) fn goal_request(&mut self, request: Request, reviewed: bool) -> Option<Request> {
+        let current = self.context.as_ref()?;
+        let request = match request {
+            Request::WatchTask { context } if reviewed => Request::WatchTaskReviewed {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                context,
+            },
+            Request::GoalCancel { goal_id } if reviewed => Request::GoalCancelReviewed {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                context: current.clone(),
+                goal_id,
+            },
+            other => other,
+        };
+        match &request {
+            Request::WatchTaskReviewed {
+                request_id,
+                context,
+            }
+            | Request::GoalCancelReviewed {
+                request_id,
+                context,
+                ..
+            } if reviewed && context == current && companion_protocol::identifier(request_id) => {
+                self.pending_action = Some(request_id.clone());
+            }
+            Request::GoalList { context } if context == current => {
+                self.legacy.list_requested = true;
+            }
+            Request::WatchTask { context } if context != current => return None,
+            Request::WatchTask { .. } | Request::GoalCancel { .. } => {
+                self.legacy.pending = self.legacy.pending.saturating_add(1);
+            }
+            _ => return None,
+        }
+        Some(request)
+    }
+
     pub fn observe(&mut self, reply: &Reply) -> bool {
         match reply {
             Reply::CognitionProposal { proposal } => {
@@ -119,6 +192,19 @@ impl ProposalBoard {
                 }
                 true
             }
+            Reply::GoalActionResult {
+                request_id,
+                context,
+                status,
+            } => {
+                if self.context.as_ref() == Some(context)
+                    && self.pending_action.as_ref() == Some(request_id)
+                {
+                    self.pending_action = None;
+                    self.local_status(status);
+                }
+                true
+            }
             Reply::CognitionProposalResult {
                 proposal_id,
                 status,
@@ -141,6 +227,8 @@ impl ProposalBoard {
                     } else {
                         self.items.retain(|p| &p.proposal_id != id);
                     }
+                } else if !self.legacy.accept(status) {
+                    return true;
                 }
                 self.status = status_text(status);
                 self.changed();
@@ -210,7 +298,7 @@ impl ProposalBoard {
         }
         self.context = Some(context.clone());
         self.status.clear();
-        self.pending_results.clear();
+        self.retire_actions();
         self.items.clear();
         self.goals.clear();
         self.plan_binding = None;
@@ -218,10 +306,16 @@ impl ProposalBoard {
         self.changed();
     }
 
+    fn retire_actions(&mut self) {
+        self.pending_results.clear();
+        self.pending_action = None;
+        self.legacy.crossed_context = self.legacy.pending != 0;
+    }
+
     /// The coordinator cancels session-only proposals on desktop lock.
     /// Approved goals remain active and can still be stopped after unlock.
     pub(crate) fn withdrawn(&mut self) {
-        self.pending_results.clear();
+        self.retire_actions();
         if !self.items.is_empty() || !self.status.is_empty() || self.plan_binding.is_some() {
             self.items.clear();
             self.status.clear();
@@ -231,13 +325,18 @@ impl ProposalBoard {
         self.consumed_plan_proposals.clear();
     }
 
-    pub fn disconnected(&mut self) {
+    pub(crate) fn unbind_context(&mut self) {
         self.context = None;
         self.withdrawn();
         if !self.goals.is_empty() {
             self.goals.clear();
             self.changed();
         }
+    }
+
+    pub fn disconnected(&mut self) {
+        self.unbind_context();
+        self.legacy = LegacyActions::default();
     }
 
     /// The approval request for the exact proposal shown; it leaves the list.
@@ -507,11 +606,55 @@ mod tests {
         board.observe(&result("locked", "declined"));
         assert!(board.status().is_empty());
         // Direct task actions have no proposal ID.
+        board
+            .goal_request(
+                Request::GoalCancel {
+                    goal_id: "g".into(),
+                },
+                false,
+            )
+            .unwrap();
         board.observe(&Reply::CognitionProposalResult {
             proposal_id: None,
             status: "goal_cancelled".into(),
         });
         assert!(board.status().starts_with("Stopped watching"));
+    }
+
+    #[test]
+    fn a_list_error_cannot_consume_an_older_watch_and_expose_its_late_result() {
+        let mut board = ProposalBoard::default();
+        let watch = |context| Request::WatchTask { context };
+        let result = |status: &str| Reply::CognitionProposalResult {
+            proposal_id: None,
+            status: status.into(),
+        };
+        board.context_changed(&ctx(1));
+        board
+            .goal_request(Request::GoalList { context: ctx(1) }, false)
+            .unwrap();
+        board.goal_request(watch(ctx(1)), false).unwrap();
+        board.context_changed(&ctx(2));
+        board.observe(&result("stale_context"));
+        board.goal_request(watch(ctx(2)), false).unwrap();
+        board.observe(&result("goal_active"));
+        board.observe(&result("goal_already_active"));
+        assert!(board.status().is_empty());
+        board.observe(&Reply::Goals {
+            context: ctx(2),
+            goals: vec![goal("current")],
+        });
+        assert_eq!(board.goals(), &[goal("current")]);
+        board.goal_request(watch(ctx(2)), false).unwrap();
+        board.observe(&result("goal_active"));
+        assert!(board.status().starts_with("Eva is watching"));
+
+        board.goal_request(watch(ctx(2)), false).unwrap();
+        board.disconnected();
+        board.context_changed(&ctx(3));
+        board.goal_request(watch(ctx(3)), false).unwrap();
+        board.observe(&result("stale_context"));
+        assert!(board.status().contains("pane or task changed"));
     }
 
     #[test]

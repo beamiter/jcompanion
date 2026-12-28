@@ -175,6 +175,7 @@ pub struct HostGate {
     voice_text_supported: bool,
     notices_supported: bool,
     proposals_supported: bool,
+    goal_receipts_supported: bool,
     delegation_supported: bool,
     conversation_supported: bool,
     conversation_sources_supported: bool,
@@ -249,6 +250,7 @@ impl HostGate {
             voice_text_supported: false,
             notices_supported: false,
             proposals_supported: false,
+            goal_receipts_supported: false,
             delegation_supported: false,
             conversation_supported: false,
             conversation_sources_supported: false,
@@ -296,6 +298,10 @@ impl HostGate {
     /// The current connection negotiated `CognitionProposalV1`.
     pub fn proposals_supported(&self) -> bool {
         self.proposals_supported
+    }
+    /// The coordinator can bind direct task watch and cancellation receipts.
+    pub fn goal_receipts_supported(&self) -> bool {
+        self.goal_receipts_supported
     }
     pub fn proactivity_supported(&self) -> bool {
         self.proactivity_supported
@@ -673,6 +679,7 @@ impl HostGate {
         self.voice_text_supported = false;
         self.notices_supported = false;
         self.proposals_supported = false;
+        self.goal_receipts_supported = false;
         self.proactivity_supported = false;
         self.delegation_supported = false;
         self.conversation_supported = false;
@@ -749,6 +756,8 @@ impl HostGate {
                 self.voice_text_supported = features.contains(&HostFeature::VoiceTextV1);
                 self.notices_supported = features.contains(&HostFeature::CognitionNoticeV1);
                 self.proposals_supported = features.contains(&HostFeature::CognitionProposalV1);
+                self.goal_receipts_supported =
+                    self.proposals_supported && features.contains(&HostFeature::GoalReceiptsV1);
                 self.proactivity_supported = features.contains(&HostFeature::ProactivityControlsV1);
                 self.delegation_supported = features.contains(&HostFeature::CognitionDelegationV1);
                 self.provider_controls_supported =
@@ -1433,6 +1442,7 @@ fn worker_features(level: usize, delegates: bool, native_x11: bool) -> Vec<HostF
         .chain(delegates.then_some(HostFeature::PlanReportProcedureV1))
         .chain(std::iter::once(HostFeature::WorkPoseV1))
         .chain(std::iter::once(HostFeature::LocalCalmIdleV1))
+        .chain(std::iter::once(HostFeature::GoalReceiptsV1))
         .take(level.max(1))
         .collect()
 }
@@ -2045,10 +2055,12 @@ impl SharedHost {
                         &r,
                         Reply::CognitionProposal { .. }
                             | Reply::CognitionProposalResult { .. }
+                            | Reply::GoalActionResult { .. }
                             | Reply::Goals { .. }
                     ) {
-                        // Proposal outcomes carry no pane of their own.
-                        if self.gate.proposals_supported && self.card_context.is_some() {
+                        // The board drops unbound results. Account for outstanding
+                        // legacy replies even while a window is being withdrawn.
+                        if self.gate.proposals_supported {
                             self.proposals.observe(&r);
                         }
                         continue;
@@ -2263,7 +2275,7 @@ impl SharedHost {
         self.history.withdraw_transferred_history();
         self.plans.withdrawn();
         self.notices.unbind_context();
-        self.proposals.disconnected();
+        self.proposals.unbind_context();
     }
 
     fn retire_context(&mut self) {
@@ -2472,6 +2484,24 @@ impl SharedHost {
             || (matches!(request, Request::AgentTaskProgress { .. })
                 && (!self.gate.agent_task_progress_supported() || !self.gate.admits_work_card()))
         {
+            return;
+        }
+        if matches!(
+            &request,
+            Request::WatchTask { .. }
+                | Request::GoalCancel { .. }
+                | Request::WatchTaskReviewed { .. }
+                | Request::GoalCancelReviewed { .. }
+                | Request::GoalList { .. }
+        ) {
+            if self.gate.proposals_supported && self.gate.admits_work_card() {
+                if let Some(request) = self
+                    .proposals
+                    .goal_request(request, self.gate.goal_receipts_supported)
+                {
+                    self.send_control(request);
+                }
+            }
             return;
         }
         if self.gate.admits_work_card()
@@ -3632,6 +3662,7 @@ mod modern_admission_tests {
     #[test]
     fn report_procedure_capability_precedes_work_pose_and_resets() {
         let mut features = worker_features(usize::MAX, true, false);
+        assert_eq!(features.pop(), Some(HostFeature::GoalReceiptsV1));
         assert_eq!(features.pop(), Some(HostFeature::LocalCalmIdleV1));
         assert_eq!(features.pop(), Some(HostFeature::WorkPoseV1));
         assert_eq!(features.last(), Some(&HostFeature::PlanReportProcedureV1));
@@ -3658,6 +3689,7 @@ mod modern_admission_tests {
     #[test]
     fn repair_evidence_precedes_procedure_and_resets() {
         let mut latest = worker_features(usize::MAX, true, false);
+        assert_eq!(latest.pop(), Some(HostFeature::GoalReceiptsV1));
         assert_eq!(latest.pop(), Some(HostFeature::LocalCalmIdleV1));
         assert_eq!(latest.pop(), Some(HostFeature::WorkPoseV1));
         let features = worker_features(latest.len() - 1, true, false);
@@ -4240,15 +4272,16 @@ mod modern_admission_tests {
                     delegates
                 );
                 assert_eq!(
-                    all.get(all.len() - 3),
+                    all.get(all.len() - 4),
                     Some(if delegates {
                         &HostFeature::PlanReportProcedureV1
                     } else {
                         &HostFeature::TransferredDialogueHistoryV1
                     })
                 );
-                assert_eq!(all.get(all.len() - 2), Some(&HostFeature::WorkPoseV1));
-                assert_eq!(all.last(), Some(&HostFeature::LocalCalmIdleV1));
+                assert_eq!(all.get(all.len() - 3), Some(&HostFeature::WorkPoseV1));
+                assert_eq!(all.get(all.len() - 2), Some(&HostFeature::LocalCalmIdleV1));
+                assert_eq!(all.last(), Some(&HostFeature::GoalReceiptsV1));
                 let fallback = worker_features(all.len() - 1, delegates, native_x11);
                 assert_eq!(fallback.contains(&HostFeature::PlanRepairV1), delegates);
                 assert_eq!(fallback.contains(&HostFeature::X11LossV1), native_x11);

@@ -180,6 +180,215 @@ fn watch_task_requires_the_current_pane_and_a_live_worker() {
 }
 
 #[test]
+fn direct_goal_receipts_negotiate_independently_and_reset_on_reconnect() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    for supported in [true, false] {
+        let mut reply = accepted("new", "boot");
+        let Reply::HostAccepted { features, .. } = &mut reply else {
+            unreachable!()
+        };
+        *features = worker_features(usize::MAX, false, false);
+        if !supported {
+            assert_eq!(features.pop(), Some(HostFeature::GoalReceiptsV1));
+        }
+        events.send(WorkerEvent::Disconnected).unwrap();
+        events.send(WorkerEvent::Reply(reply)).unwrap();
+        host.poll();
+        assert!(host.gate.proposals_supported());
+        assert_eq!(host.gate.goal_receipts_supported(), supported);
+    }
+    events.send(WorkerEvent::Disconnected).unwrap();
+    host.poll();
+    assert!(!host.gate.goal_receipts_supported());
+}
+
+#[test]
+fn only_the_latest_matching_direct_action_updates_the_active_pane() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    host.gate.goal_receipts_supported = true;
+    let first = observe(&mut host, 1);
+    requests.try_iter().for_each(drop);
+    host.watch_task(&first).unwrap();
+    let Request::WatchTaskReviewed {
+        request_id: old,
+        context,
+    } = requests.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(context, first);
+
+    let other = observe(&mut host, 2);
+    assert_eq!(observe(&mut host, 1), first);
+    requests.try_iter().for_each(drop);
+    host.watch_task(&first).unwrap();
+    let Request::WatchTaskReviewed { request_id, .. } = requests.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_ne!(old, request_id);
+    let reply = |id: &str, ctx: &ContextRef, status: &str| {
+        events
+            .send(WorkerEvent::Reply(Reply::GoalActionResult {
+                request_id: id.into(),
+                context: ctx.clone(),
+                status: status.into(),
+            }))
+            .unwrap();
+    };
+    reply(&old, &first, "goal_active");
+    reply(&request_id, &other, "goal_active");
+    events
+        .send(WorkerEvent::Reply(Reply::CognitionProposalResult {
+            proposal_id: None,
+            status: "goal_active".into(),
+        }))
+        .unwrap();
+    host.poll();
+    assert!(host.proposals.status().is_empty());
+    reply(&request_id, &first, "stale_context");
+    reply(&request_id, &first, "goal_active");
+    host.poll();
+    assert!(host.proposals.status().contains("pane or task changed"));
+
+    events
+        .send(WorkerEvent::Reply(Reply::Goals {
+            context: first.clone(),
+            goals: vec![GoalView {
+                goal_id: "g".into(),
+                task_ref: "task:build".into(),
+                notify_on: vec![TaskStatus::Succeeded],
+                expires_at_ms: 10,
+                origin: "explicit".into(),
+            }],
+        }))
+        .unwrap();
+    host.poll();
+    host.watch_task(&first).unwrap();
+    let Request::WatchTaskReviewed {
+        request_id: watch, ..
+    } = requests.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    host.cancel_goal("g");
+    let Request::GoalCancelReviewed {
+        request_id: cancel,
+        context,
+        goal_id,
+    } = requests.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(context, first);
+    assert_eq!(goal_id, "g");
+    reply(&cancel, &first, "goal_cancelled");
+    reply(&watch, &first, "goal_active");
+    host.poll();
+    assert!(host.proposals.status().starts_with("Stopped watching"));
+    assert_eq!(
+        host.proposals.goals().len(),
+        1,
+        "only a Goals update changes the list"
+    );
+}
+
+#[test]
+fn lock_retires_goal_actions_and_older_coordinators_never_receive_reviewed_requests() {
+    let (mut host, requests, events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    let ctx = observe(&mut host, 1);
+    requests.try_iter().for_each(drop);
+    let watch = Request::WatchTaskReviewed {
+        request_id: "id".into(),
+        context: ctx.clone(),
+    };
+    host.send(watch.clone());
+    assert!(requests.try_recv().is_err());
+    host.gate.goal_receipts_supported = true;
+    host.send(watch.clone());
+    assert_eq!(requests.try_recv(), Ok(watch));
+    events
+        .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+            reason: "desktop_locked_or_unknown".into(),
+        }))
+        .unwrap();
+    events
+        .send(WorkerEvent::Reply(Reply::GoalActionResult {
+            request_id: "id".into(),
+            context: ctx,
+            status: "goal_active".into(),
+        }))
+        .unwrap();
+    host.poll();
+    assert!(host.proposals.status().is_empty());
+}
+
+#[test]
+fn legacy_watch_acknowledgements_never_follow_a_prior_pane_into_a_new_action() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    let send = |status: &str| {
+        events
+            .send(WorkerEvent::Reply(Reply::CognitionProposalResult {
+                proposal_id: None,
+                status: status.into(),
+            }))
+            .unwrap();
+    };
+    let first = observe(&mut host, 1);
+    host.watch_task(&first).unwrap();
+    send("goal_active");
+    host.poll();
+    assert!(host.proposals.status().starts_with("Eva is watching"));
+
+    host.watch_task(&first).unwrap();
+    let second = observe(&mut host, 2);
+    host.watch_task(&second).unwrap();
+    for outcome in ["goal_already_active", "goal_active"] {
+        send(outcome);
+        host.poll();
+        assert!(host.proposals.status().is_empty());
+    }
+    host.watch_task(&second).unwrap();
+    send("goal_already_active");
+    host.poll();
+    assert!(host.proposals.status().contains("already watching"));
+}
+
+#[test]
+fn legacy_actions_drain_even_when_the_window_has_no_current_context() {
+    let (mut host, _requests, events) = unthreaded_native_host();
+    host.gate.proposals_supported = true;
+    let first = observe(&mut host, 1);
+    host.watch_task(&first).unwrap();
+    host.unbind_card_context();
+    let deliver = |host: &mut SharedHost| {
+        events
+            .send(WorkerEvent::Reply(Reply::CognitionProposalResult {
+                proposal_id: None,
+                status: "goal_active".into(),
+            }))
+            .unwrap();
+        host.poll();
+    };
+    deliver(&mut host);
+    assert!(host.proposals.status().is_empty());
+    let next = observe(&mut host, 2);
+    host.watch_task(&next).unwrap();
+    deliver(&mut host);
+    assert!(host.proposals.status().starts_with("Eva is watching"));
+    host.watch_task(&next).unwrap();
+    events
+        .send(WorkerEvent::Reply(Reply::DialogueHistoryWithdrawn {
+            reason: "desktop_locked_or_unknown".into(),
+        }))
+        .unwrap();
+    deliver(&mut host);
+    assert!(host.proposals.status().is_empty());
+}
+
+#[test]
 fn reconnect_in_one_poll_releases_voice_request_and_provider_check() {
     let (mut host, _requests, events) = unthreaded_native_host();
     host.gate.voice_text_supported = true;

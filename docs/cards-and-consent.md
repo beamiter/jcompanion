@@ -554,9 +554,22 @@ The host checks the exact pane and revision again when the user selects **Watch 
 
 Approval and decline results with a proposal ID can update the status only
 for a visible or pending proposal in the current context. Changing panes
-or withdrawing the proposals clears pending IDs. Direct task watch and
-cancel results have no proposal ID in this protocol version. Use the
-context-bound goal list to check which watches are active.
+or withdrawing the proposals clears pending IDs.
+
+When both sides negotiate `goal_receipts_v1`, the host sends
+`WatchTaskReviewed` and `GoalCancelReviewed` with a fresh request ID and
+the exact pane context. The coordinator checks that context before it
+looks up or changes a watch. Only the most recent direct action can update
+the status label, and its `GoalActionResult` must match both the ID and
+the context. Switching panes, closing the window, locking the desktop
+or reconnecting retires that ID, even when returning to the same task.
+
+An older coordinator still accepts `WatchTask` and `GoalCancel`. Its anonymous
+replies cannot distinguish overlapping actions across a pane change or
+lock. In that case the host skips status updates until the outstanding
+replies have drained. An ambiguous list error can keep those labels hidden
+until reconnection. Use the context-bound `Goals` list to check which
+watches are active. Neither kind of action receipt modifies that list.
 
 A goal ("tell me when this task finishes") is created by an approved `watch_task` proposal or by the explicit `WatchTask{context}` button for the current context's task (the task registry binding applies). It only lets Eva notice and tell. Goals are persisted in `PROFILE/goals.json` (atomic write; a corrupt or unwritable file disables goals rather than resetting them), survive coordinator restarts, expire after 24 hours, and are evaluated on authenticated receipts from any host that owns the task. A goal is for the current run while it is still going, otherwise the next run; the first failed / needs-review / succeeded receipt at or after that run fulfils it once. The fulfilment notice is built locally — no model call — and goes to the host holding the body whatever its project, because the user asked to be told; if that host cannot show notices it waits. A fulfilled goal suppresses a proactive model turn for the same receipt. `Goals{context, goals}` lists active goals visible to a context (same explicit project or the exact current task) on context change and after any change; `GoalCancel` stops a visible goal; `GoalList` refreshes.
 
